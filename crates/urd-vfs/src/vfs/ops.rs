@@ -53,9 +53,11 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         }
     }
 
-    /// The entry of `ino`, with one more lookup.
+    /// The entry of `ino`, with one more lookup, if they are counted.
     fn entry(state: &mut State<FileOf<E>>, ino: u64) -> Result<Entry, Stop> {
-        state.node_mut(ino)?.lookups += 1;
+        if !state.uncounted {
+            state.node_mut(ino)?.lookups += 1;
+        }
         Ok(Entry {
             attr: state.attr(ino)?,
             generation: 0,
@@ -276,7 +278,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
 
     /// The new name `name` of `dir`: free, or the error that says why not.
     fn free(&self, state: &mut State<FileOf<E>>, dir: u64, name: &Name) -> Result<(), Stop> {
-        state.ensure(dir)?;
+        state.ensure_live(dir)?;
         match state.find(dir, name.as_str(), self.options.case_insensitive)? {
             Some(_) => Err(Errno::Exist.into()),
             None => Ok(()),
@@ -297,8 +299,8 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         }
         Self::writable(state)?;
         let ci = self.options.case_insensitive;
-        state.ensure(parent)?;
-        state.ensure(new_parent)?;
+        state.ensure_live(parent)?;
+        state.ensure_live(new_parent)?;
         state.load_dir(parent)?;
         state.load_dir(new_parent)?;
         let (src, src_name) = state.find(parent, name.as_str(), ci)?.ok_or(Errno::NoEnt)?;
@@ -395,7 +397,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         ino: u64,
         set: SetAttr,
     ) -> Result<Attr, Stop> {
-        state.ensure(ino)?;
+        state.ensure_live(ino)?;
         let kind = state.node(ino)?.kind();
         if let Some(size) = set.size {
             match kind {
@@ -442,6 +444,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         plus: bool,
         add: &mut (dyn FnMut(DirEntry<'_>) -> bool + Send),
     ) -> Result<(), Stop> {
+        state.live(ino)?;
         let handle = Self::handle(state, ino, fh)?;
         let listing = match (&handle.listing, offset) {
             (Some(listing), 1..) => Arc::clone(listing),
@@ -476,7 +479,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             if !add(entry) {
                 break;
             }
-            if plus {
+            if plus && !state.uncounted {
                 state.node_mut(*number)?.lookups += 1;
             }
         }
@@ -492,7 +495,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         flags: OpenFlags,
     ) -> Result<(Entry, Opened), Stop> {
         Self::writable(state)?;
-        state.ensure(parent)?;
+        state.ensure_live(parent)?;
         if let Some((ino, _)) = state.find(parent, name.as_str(), self.options.case_insensitive)? {
             if flags.exclusive {
                 return Err(Errno::Exist.into());
@@ -555,7 +558,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
         };
         let ci = self.options.case_insensitive;
         self.run(|state| {
-            state.ensure(parent)?;
+            state.ensure_live(parent)?;
             state.dir(parent)?;
             let ino = match &wanted {
                 Wanted::Itself => parent,
@@ -578,6 +581,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
 
     fn forget(&self, ino: u64, count: u64) {
         let mut state = self.lock();
+        if state.uncounted {
+            return;
+        }
         if let Some(node) = state.nodes.get_mut(&ino) {
             node.lookups = node.lookups.saturating_sub(count);
             state.maybe_drop(ino, &self.overlay);
@@ -587,7 +593,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
 
     async fn getattr(&self, ino: u64) -> Result<Attr, Errno> {
         self.run(|state| {
-            state.ensure(ino)?;
+            state.ensure_live(ino)?;
             state.attr(ino)
         })
         .await
@@ -599,7 +605,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
 
     async fn readlink(&self, ino: u64) -> Result<Vec<u8>, Errno> {
         self.run(|state| {
-            state.ensure(ino)?;
+            state.ensure_live(ino)?;
             let Body::Link(link) = &state.node(ino)?.body else {
                 return Err(Errno::Inval.into());
             };
@@ -665,7 +671,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
         let ci = self.options.case_insensitive;
         self.run(|state| {
             Self::writable(state)?;
-            state.ensure(parent)?;
+            state.ensure_live(parent)?;
             let (ino, real) = state.find(parent, name.as_str(), ci)?.ok_or(Errno::NoEnt)?;
             if state.node(ino)?.kind() == Kind::Dir {
                 return Err(Errno::IsDir.into());
@@ -680,7 +686,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
         let ci = self.options.case_insensitive;
         self.run(|state| {
             Self::writable(state)?;
-            state.ensure(parent)?;
+            state.ensure_live(parent)?;
             let (ino, real) = state.find(parent, name.as_str(), ci)?.ok_or(Errno::NoEnt)?;
             if state.node(ino)?.kind() != Kind::Dir {
                 return Err(Errno::NotDir.into());
@@ -709,7 +715,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
 
     async fn open(&self, ino: u64, flags: OpenFlags) -> Result<Opened, Errno> {
         self.run(|state| {
-            state.ensure(ino)?;
+            state.ensure_live(ino)?;
             self.open_in(state, ino, flags)
         })
         .await
@@ -722,6 +728,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
                 if !handle.read {
                     return Err(Errno::BadF.into());
                 }
+                state.live(ino)?;
                 let Body::File(body) = &mut state.node_mut(ino)?.body else {
                     return Err(Errno::BadF.into());
                 };
@@ -774,6 +781,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
             if !handle.write {
                 return Err(Errno::BadF.into());
             }
+            state.live(ino)?;
             let append = handle.append;
             self.copy_up(state, ino, false)?;
             let now = self.now();
@@ -838,6 +846,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
         let file = self
             .run(|state| {
                 Self::handle(state, ino, fh)?;
+                state.live(ino)?;
                 Self::settle(state, ino)?;
                 Ok(match &state.node(ino)?.body {
                     Body::File(FileBody {
@@ -868,7 +877,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
 
     async fn opendir(&self, ino: u64) -> Result<u64, Errno> {
         self.run(|state| {
-            state.ensure(ino)?;
+            state.ensure_live(ino)?;
             let listing: Arc<[(Name, u64, Kind)]> = state.entries(ino)?.into();
             let fh = state.next_fh;
             state.next_fh += 1;
@@ -913,8 +922,11 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
     }
 
     async fn fsyncdir(&self, ino: u64, fh: u64, _datasync: bool) -> Result<(), Errno> {
-        self.run(|state| Self::handle(state, ino, fh).map(|_| ()))
-            .await?;
+        self.run(|state| {
+            Self::handle(state, ino, fh)?;
+            state.live(ino)
+        })
+        .await?;
         self.overlay
             .persist(Durability::Disk)
             .await
@@ -935,7 +947,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
 
     async fn statfs(&self, ino: u64) -> Result<StatFs, Errno> {
         self.run(|state| {
-            state.ensure(ino)?;
+            state.ensure_live(ino)?;
             Ok(StatFs {
                 block_size: 4096,
                 blocks: 1 << 30,

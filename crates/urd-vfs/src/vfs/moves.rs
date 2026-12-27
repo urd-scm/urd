@@ -1012,6 +1012,13 @@ impl<E: Env, O: Overlay<File = FileOf<E>>> Walk<'_, E, O> {
     /// Takes the inode `ino` out of the tree: its number is given no more, and its memory
     /// goes once nothing holds it.
     fn kill(&mut self, ino: u64) -> Result<(), Stop> {
+        if self.state.uncounted {
+            // No kernel holds the inodes below it, which nothing else would drop: they go
+            // first, but those a handle holds, which answer `ESTALE`.
+            for child in self.state.loaded_children(ino) {
+                self.kill(child)?;
+            }
+        }
         let node = self.state.node_mut(ino)?;
         // A directory that showed entries shows none now, to a handle still open on it.
         let had_entries = match &node.body {
