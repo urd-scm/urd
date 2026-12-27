@@ -156,6 +156,15 @@ pub trait System: Send + Sync {
     /// The system's, or `EIO` if the table can't be read.
     fn mounts(&self) -> Result<Vec<MountEntry>, Errno>;
 
+    /// The filesystem `fd` lies on, as its superblock says (`fstatfs`): one syscall, where
+    /// the mount table is read whole. Asked only of files on a block device's filesystem,
+    /// which no user's server answers for.
+    ///
+    /// # Errors
+    ///
+    /// The system's.
+    fn filesystem(&self, fd: &Self::Fd) -> Result<Filesystem, Errno>;
+
     /// The TCP sockets that listen on `port`.
     ///
     /// # Errors
@@ -272,6 +281,15 @@ pub const FORBIDDEN: &[&str] = &[
 pub const LOCAL_FILESYSTEMS: &[&str] = &[
     "bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "tmpfs", "xfs", "zfs",
 ];
+
+/// The filesystem a file lies on, as [`System::filesystem`] tells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Filesystem {
+    /// One of [`LOCAL_FILESYSTEMS`].
+    Local(&'static str),
+    /// Another, named for a person.
+    Other(String),
+}
 
 /// The type a FUSE mount of the helper shows.
 pub const FUSE_TYPE: &str = "fuse.urd";
@@ -831,11 +849,32 @@ impl<S: System> Helper<S> {
             .sys
             .identify(file)
             .map_err(|e| failed(e, "identifying the file"))?;
-        let mounts = self
-            .sys
-            .mounts()
-            .map_err(|e| failed(e, "reading the mount table"))?;
-        check_local(&mounts, &ident, &"the file")?;
+        if ident.dev.0 == 0 {
+            // An anonymous device: tmpfs or btrfs, or a FUSE or NFS mount a user's server
+            // may stand behind, which is never asked anything: the kernel's table says.
+            let mounts = self
+                .sys
+                .mounts()
+                .map_err(|e| failed(e, "reading the mount table"))?;
+            check_local(&mounts, &ident, &"the file")?;
+        } else {
+            // A filesystem on a block device, whose superblock no user's server answers for
+            // (only root mounts FUSE on a block device): one statfs, at each first open of a
+            // file the daemon passes through, where the table would be read whole.
+            match self
+                .sys
+                .filesystem(file)
+                .map_err(|e| failed(e, "reading the file's filesystem"))?
+            {
+                Filesystem::Local(_) => {}
+                Filesystem::Other(name) => {
+                    return Err(refuse(
+                        Refusal::FileSystem,
+                        format!("the file is on {name}, not on a local filesystem"),
+                    ));
+                }
+            }
+        }
         let stat = self
             .sys
             .stat(file)

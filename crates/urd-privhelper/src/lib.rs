@@ -83,7 +83,11 @@
 //!   filesystem, an object is identified by `statx` with no attribute asked and
 //!   `AT_STATX_DONT_SYNC` (its mount id, device, whether it is a mount root), its
 //!   filesystem by the kernel's table, and its attributes are read only on local
-//!   filesystems. The one exception is the NFS mount itself, during which the kernel talks
+//!   filesystems. A backing file on a block device's filesystem (its device has a major
+//!   number) is known by its superblock's magic instead (`fstatfs`), as reading the whole
+//!   table at each registration costs more than the rest of it: no server `U` runs stands
+//!   behind such a filesystem, as only root mounts FUSE on a block device, and FUSE's and
+//!   NFS's own magics are not local ones. The one exception is the NFS mount itself, during which the kernel talks
 //!   to the server (a hard mount): a server that stalls holds that connection's thread,
 //!   which the connection limits bound.
 //! - *Passthrough's credentials.* For each open passed through, the kernel opens the
