@@ -95,6 +95,8 @@ jobs:
       # Apart, after the others, whatever they gave: a daemon killed under its mount.
       - name: A daemon killed under its NFS mount
         if: success() || failure()
+        # A process left waiting on a mount whose server is gone may never end.
+        timeout-minutes: 15
         run: cargo test --release -p urd-node --test nfs crash -- --nocapture --test-threads=1
         env:
           URD_NFS_MOUNT_TESTS: required
