@@ -16,7 +16,9 @@
 //!   through `sudo -n` too.
 //! - `URD_PRIVHELPER_RESTART`: a command that restarts the helper, to check it remembers
 //!   its mounts.
-//! - `URD_PRIVHELPER_UNFSD`: an NFS server (`unfsd` of unfs3) to run as this user and mount.
+//!
+//! The NFS server the helper mounts is the test's own ([`nfs`]): the least of NFS version 3
+//! and its MOUNT protocol that the kernel's client needs to mount it and read one file.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -498,11 +500,6 @@ fn the_helper_remembers_its_mounts_across_a_restart() {
 #[test]
 fn nfs_mounts_of_the_user_s_server() {
     let Some(mut c) = client() else { return };
-    let Ok(unfsd) = std::env::var("URD_PRIVHELPER_UNFSD") else {
-        assert!(!required(), "URD_PRIVHELPER_UNFSD is required");
-        eprintln!("skipped: URD_PRIVHELPER_UNFSD is not set");
-        return;
-    };
     let dir = scratch("nfs");
     let mnt = dir.join("mnt");
     fs::create_dir(&mnt).unwrap();
@@ -535,52 +532,243 @@ fn nfs_mounts_of_the_user_s_server() {
         let _ = theirs.kill();
         let _ = theirs.wait();
     }
-    // This user's own server, exporting `/` read-only.
-    let exports = dir.join("exports");
-    fs::write(&exports, "/ (ro,insecure)\n").unwrap();
-    let port = {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        free.local_addr().unwrap().port()
-    };
-    let mut server = Command::new(&unfsd)
-        .args(["-d", "-s", "-p", "-t", "-l", "127.0.0.1"])
-        .arg("-n")
-        .arg(port.to_string())
-        .arg("-m")
-        .arg(port.to_string())
-        .arg("-e")
-        .arg(&exports)
-        .spawn()
-        .unwrap();
-    let mut listening = false;
-    for _ in 0..100 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            listening = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(listening, "unfsd listens on {port}");
-    let mounted = c.mount_nfs(port, &mnt);
-    if let Err(e) = &mounted {
-        let _ = server.kill();
-        panic!("mount-nfs: {e}");
-    }
-    let hostname = fs::read("/etc/hostname").unwrap();
-    assert_eq!(fs::read(mnt.join("etc/hostname")).unwrap(), hostname);
+    // This user's own server, on the loopback.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    nfs::serve(listener, uid(), gid());
+    c.mount_nfs(port, &mnt).unwrap();
+    assert_eq!(fs::read(mnt.join(nfs::FILE)).unwrap(), nfs::CONTENT);
     let m = mount_at(&mnt).unwrap();
     assert_eq!(m.fstype, "nfs");
+    assert_eq!(m.source, b"127.0.0.1:/");
     assert!(m.has_option("nosuid") && m.has_option("nodev"), "{m:?}");
     let super_options = String::from_utf8_lossy(&m.super_options).into_owned();
-    assert!(super_options.contains("vers=3"), "{super_options}");
-    assert!(
-        super_options.contains(&format!("port={port}")),
-        "{super_options}"
-    );
+    let options: Vec<&str> = super_options.split(',').collect();
+    for expected in ["vers=3", "hard", "proto=tcp", &format!("port={port}")] {
+        assert!(options.contains(&expected), "{expected}: {super_options}");
+    }
+    // Not twice at one place.
+    assert_eq!(refusal(c.mount_nfs(port, &mnt)), Refusal::MountRoot);
     c.unmount(&mnt).unwrap();
     assert!(mount_at(&mnt).is_none());
-    let _ = server.kill();
-    let _ = server.wait();
     // Still a folder of this user's.
     assert_eq!(fs::read_dir(&mnt).unwrap().count(), 0);
+}
+
+/// The test's NFS server: NFS version 3 and MOUNT version 3 over TCP on one port, serving a
+/// root folder that holds one file, [`FILE`], to whoever asks. It answers every call (a
+/// procedure it doesn't know with `PROC_UNAVAIL`), so that the kernel's hard mount never
+/// waits on it.
+mod nfs {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+
+    /// The file in the root folder.
+    pub(crate) const FILE: &str = "hello";
+    /// What it holds.
+    pub(crate) const CONTENT: &[u8] = b"served by the user's own NFS server\n";
+
+    const MOUNT_PROGRAM: u32 = 100_005;
+    const NFS_PROGRAM: u32 = 100_003;
+    const ROOT: [u8; 8] = *b"urd-root";
+    const HELLO: [u8; 8] = *b"urd-file";
+
+    /// Serves every connection to `listener`, each on a thread, with files owned by `uid`
+    /// and `gid`.
+    pub(crate) fn serve(listener: TcpListener, uid: u32, gid: u32) {
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let _ = connection(stream, uid, gid);
+                });
+            }
+        });
+    }
+
+    fn connection(mut stream: TcpStream, uid: u32, gid: u32) -> std::io::Result<()> {
+        loop {
+            // One record: fragments, the last one marked.
+            let mut record = Vec::new();
+            loop {
+                let mut mark = [0u8; 4];
+                stream.read_exact(&mut mark)?;
+                let mark = u32::from_be_bytes(mark);
+                let mut fragment = vec![0u8; (mark & 0x7fff_ffff) as usize];
+                stream.read_exact(&mut fragment)?;
+                record.extend_from_slice(&fragment);
+                if mark & 0x8000_0000 != 0 {
+                    break;
+                }
+            }
+            let reply = call(&record, uid, gid);
+            let mut out = (0x8000_0000 | u32::try_from(reply.len()).unwrap())
+                .to_be_bytes()
+                .to_vec();
+            out.extend_from_slice(&reply);
+            stream.write_all(&out)?;
+        }
+    }
+
+    /// XDR, read.
+    struct In<'a>(&'a [u8]);
+
+    impl In<'_> {
+        fn u32(&mut self) -> u32 {
+            let (head, rest) = self.0.split_at(4.min(self.0.len()));
+            self.0 = rest;
+            u32::from_be_bytes(head.try_into().unwrap_or([0; 4]))
+        }
+
+        fn opaque(&mut self) -> Vec<u8> {
+            let len = self.u32() as usize;
+            let padded = len.div_ceil(4) * 4;
+            let (head, rest) = self.0.split_at(padded.min(self.0.len()));
+            self.0 = rest;
+            head[..len.min(head.len())].to_vec()
+        }
+    }
+
+    /// XDR, written.
+    #[derive(Default)]
+    struct Out(Vec<u8>);
+
+    impl Out {
+        fn u32(&mut self, v: u32) -> &mut Out {
+            self.0.extend_from_slice(&v.to_be_bytes());
+            self
+        }
+
+        fn u64(&mut self, v: u64) -> &mut Out {
+            self.0.extend_from_slice(&v.to_be_bytes());
+            self
+        }
+
+        fn opaque(&mut self, bytes: &[u8]) -> &mut Out {
+            self.u32(u32::try_from(bytes.len()).unwrap());
+            self.0.extend_from_slice(bytes);
+            self.0.resize(self.0.len().div_ceil(4) * 4, 0);
+            self
+        }
+
+        /// `fattr3` of the object with handle `fh`.
+        fn attr(&mut self, fh: &[u8], uid: u32, gid: u32) -> &mut Out {
+            let (kind, mode, nlink, size, id) = if fh == HELLO {
+                (1, 0o644, 1, CONTENT.len() as u64, 2)
+            } else {
+                (2, 0o755, 2, 4096, 1)
+            };
+            self.u32(kind).u32(mode).u32(nlink).u32(uid).u32(gid);
+            self.u64(size)
+                .u64(size)
+                .u32(0)
+                .u32(0)
+                .u64(0x00d0_0d00)
+                .u64(id);
+            // atime, mtime, ctime.
+            for _ in 0..3 {
+                self.u32(1_700_000_000).u32(0);
+            }
+            self
+        }
+
+        /// `post_op_attr` holding the attributes of `fh`.
+        fn post_op(&mut self, fh: &[u8], uid: u32, gid: u32) -> &mut Out {
+            self.u32(1).attr(fh, uid, gid)
+        }
+    }
+
+    /// Answers one call.
+    fn call(record: &[u8], uid: u32, gid: u32) -> Vec<u8> {
+        let mut r = In(record);
+        let xid = r.u32();
+        let (_call, _rpcvers, program, version, procedure) =
+            (r.u32(), r.u32(), r.u32(), r.u32(), r.u32());
+        // Credentials and verifier: anyone may ask.
+        let _ = (r.u32(), r.opaque(), r.u32(), r.opaque());
+        let mut out = Out::default();
+        // A reply, accepted, with no verifier.
+        out.u32(xid).u32(1).u32(0).u32(0).u32(0);
+        if program != MOUNT_PROGRAM && program != NFS_PROGRAM {
+            out.u32(1); // PROG_UNAVAIL
+            return out.0;
+        }
+        if version != 3 {
+            out.u32(2).u32(3).u32(3); // PROG_MISMATCH, 3 to 3
+            return out.0;
+        }
+        match (program, procedure) {
+            // NULL, and MOUNT's UMNT: nothing to answer.
+            (_, 0) | (MOUNT_PROGRAM, 3) => {
+                out.u32(0);
+            }
+            // MNT: the root's handle, AUTH_SYS.
+            (MOUNT_PROGRAM, 1) => {
+                out.u32(0).u32(0).opaque(&ROOT).u32(1).u32(1);
+            }
+            // GETATTR.
+            (NFS_PROGRAM, 1) => {
+                let fh = r.opaque();
+                out.u32(0).u32(0).attr(&fh, uid, gid);
+            }
+            // LOOKUP.
+            (NFS_PROGRAM, 3) => {
+                let dir = r.opaque();
+                let name = r.opaque();
+                if dir == ROOT && name == FILE.as_bytes() {
+                    out.u32(0).u32(0).opaque(&HELLO);
+                    out.post_op(&HELLO, uid, gid).post_op(&ROOT, uid, gid);
+                } else {
+                    out.u32(0).u32(2).post_op(&dir, uid, gid); // NFS3ERR_NOENT
+                }
+            }
+            // ACCESS: whatever is asked.
+            (NFS_PROGRAM, 4) => {
+                let fh = r.opaque();
+                let access = r.u32();
+                out.u32(0).u32(0).post_op(&fh, uid, gid).u32(access);
+            }
+            // READ.
+            (NFS_PROGRAM, 6) => {
+                let fh = r.opaque();
+                let offset = (u64::from(r.u32()) << 32) | u64::from(r.u32());
+                let count = r.u32() as usize;
+                let start = usize::try_from(offset)
+                    .unwrap_or(usize::MAX)
+                    .min(CONTENT.len());
+                let end = start.saturating_add(count).min(CONTENT.len());
+                let data = &CONTENT[start..end];
+                out.u32(0).u32(0).post_op(&fh, uid, gid);
+                out.u32(u32::try_from(data.len()).unwrap())
+                    .u32(u32::from(end == CONTENT.len()))
+                    .opaque(data);
+            }
+            // FSSTAT.
+            (NFS_PROGRAM, 18) => {
+                let fh = r.opaque();
+                out.u32(0).u32(0).post_op(&fh, uid, gid);
+                out.u64(1 << 30).u64(1 << 29).u64(1 << 29);
+                out.u64(1000).u64(500).u64(500).u32(0);
+            }
+            // FSINFO.
+            (NFS_PROGRAM, 19) => {
+                let fh = r.opaque();
+                out.u32(0).u32(0).post_op(&fh, uid, gid);
+                out.u32(1 << 20).u32(1 << 20).u32(4096); // rtmax, rtpref, rtmult
+                out.u32(1 << 20).u32(1 << 20).u32(4096); // wtmax, wtpref, wtmult
+                out.u32(4096).u64(u64::MAX >> 1).u32(0).u32(1); // dtpref, maxfilesize, delta
+                out.u32(0x1b); // link, symlink, homogeneous, cansettime
+            }
+            // PATHCONF.
+            (NFS_PROGRAM, 20) => {
+                let fh = r.opaque();
+                out.u32(0).u32(0).post_op(&fh, uid, gid);
+                out.u32(1).u32(255).u32(1).u32(1).u32(0).u32(1);
+            }
+            _ => {
+                out.u32(3); // PROC_UNAVAIL
+            }
+        }
+        out.0
+    }
 }

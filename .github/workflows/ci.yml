@@ -108,13 +108,12 @@ jobs:
   privhelper:
     name: privileged helper (linux, root)
     runs-on: ubuntu-latest
+    # A hard NFS mount whose server stopped answering would wait for ever.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # unfs3: an NFS server a user can run, for the test that mounts NFS through the helper.
-      - name: Install unfs3
-        run: sudo apt-get update && sudo apt-get install -y unfs3
       - name: Build the helper and its tests
         run: |
           cargo build -p urd-privhelper --bin urd-privhelper
@@ -147,7 +146,6 @@ jobs:
               URD_PRIVHELPER_TEST_DIR=/tmp/urd-privhelper-tests/work \
               URD_PRIVHELPER_OTHER_USER=urdother \
               URD_PRIVHELPER_RESTART="sudo -n systemctl restart urd-privhelper.service" \
-              URD_PRIVHELPER_UNFSD="$(command -v unfsd || echo /usr/sbin/unfsd)" \
             /tmp/urd-privhelper-tests/root --test-threads=1 --nocapture
       - name: The helper's log
         if: always()
