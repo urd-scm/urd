@@ -215,14 +215,14 @@ fn writes_commits_and_changes_of_attributes_answer_with_their_attributes() {
                 &fh,
                 Set {
                     mode: Some(0o640),
-                    mtime: Some((1_000_000, 5)),
+                    mtime: Some((100_000, 500)),
                     ..Set::default()
                 },
             )
             .await
             .unwrap();
         let attr = attr.unwrap();
-        assert_eq!((status, attr.mode, attr.mtime), (0, 0o640, (1_000_000, 5)));
+        assert_eq!((status, attr.mode, attr.mtime), (0, 0o640, (100_000, 500)));
         let (status, _) = client
             .setattr(
                 &fh,

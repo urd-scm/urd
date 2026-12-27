@@ -987,3 +987,30 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Server<E, S, O> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_verifier_is_kept_in_whole_hundreds_of_nanoseconds_and_two_verifiers_differ() {
+        let nanos = |verifier: u64| {
+            verifier_time(verifier.to_be_bytes())
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        };
+        // What a file system that keeps hundreds of nanoseconds, as NTFS, keeps whole.
+        for verifier in [0, 1, 77, 78, 99, u64::from(u32::MAX), u64::MAX] {
+            assert_eq!(nanos(verifier) % 100, 0, "{verifier}");
+        }
+        assert_ne!(
+            verifier_time(77u64.to_be_bytes()),
+            verifier_time(78u64.to_be_bytes())
+        );
+        assert_ne!(
+            verifier_time((1u64 << 32).to_be_bytes()),
+            verifier_time(0u64.to_be_bytes())
+        );
+    }
+}
