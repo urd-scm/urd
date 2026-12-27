@@ -61,7 +61,8 @@ impl ChildDaemon {
         let child = Self(child);
         loop {
             match out.next() {
-                Some(line) if line.as_deref().is_ok_and(|line| line == READY) => break,
+                // After the name of the test, on its line.
+                Some(line) if line.as_deref().is_ok_and(|line| line.ends_with(READY)) => break,
                 Some(line) => drop(line.unwrap()),
                 None => panic!("the child's daemon ended before it served"),
             }

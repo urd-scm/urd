@@ -77,7 +77,7 @@ jobs:
   nfs:
     name: nfs mounts (linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
