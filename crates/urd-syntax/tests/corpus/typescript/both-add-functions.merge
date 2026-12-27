@@ -1,0 +1,34 @@
+@@@ base
+export function start(): void {
+  run();
+}
+@@@ ours
+export function start(): void {
+  run();
+}
+
+export function stop(): void {
+  halt();
+}
+@@@ theirs
+export function start(): void {
+  run();
+}
+
+function restart(): void {
+  stop();
+  start();
+}
+@@@ merged
+export function start(): void {
+  run();
+}
+
+export function stop(): void {
+  halt();
+}
+
+function restart(): void {
+  stop();
+  start();
+}

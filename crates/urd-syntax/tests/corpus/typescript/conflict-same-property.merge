@@ -1,0 +1,14 @@
+@@@ base
+const limits = {
+  max: 10,
+};
+@@@ ours
+const limits = {
+  max: 20,
+};
+@@@ theirs
+const limits = {
+  max: 50,
+};
+@@@ conflicts
+BothChanged | pair max

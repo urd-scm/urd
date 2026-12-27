@@ -1,0 +1,20 @@
+@@@ base
+import { readFile } from "fs";
+
+readFile("a");
+@@@ ours
+import { readFile } from "fs";
+import { join } from "path";
+
+readFile("a");
+@@@ theirs
+import { readFile } from "fs";
+import { EventEmitter } from "events";
+
+readFile("a");
+@@@ merged
+import { readFile } from "fs";
+import { join } from "path";
+import { EventEmitter } from "events";
+
+readFile("a");

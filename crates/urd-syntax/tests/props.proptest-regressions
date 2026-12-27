@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1567e8e54008261af1a85094d564889940fc23fdb856d9e463ed3a8f420b234e # shrinks to statements = [1, 2]
+cc f0dc2e29dd21e23098687ee6556bd7d952acb8300d1dde373a98b97607d00482 # shrinks to case = ModuleCase { fates: [(Keep, Keep)], moved: None, ours_added: [None], theirs_added: [None] }

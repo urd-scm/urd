@@ -1,0 +1,195 @@
+//! Three-way merge of source files by their syntax trees.
+//!
+//! A line merge sees two edits on neighbouring lines as a conflict, even when one side adds
+//! a method at the end of a class and the other adds another method at the same place, or
+//! one side changes the first argument of a call and the other its second. This crate
+//! parses the three versions of a file (the *base* and the two sides, *ours* and
+//! *theirs*) with a tree-sitter grammar and merges them node by node, so that changes to
+//! different nodes combine and only changes to one node in two ways conflict.
+//!
+//! It knows only bytes: bytes go in, a [`Merged`] comes out. It reads no file. The bytes
+//! may come from anyone, so every function here accepts any input, never panics, and always
+//! ends: a file too large, or a merge that needs too much work, is [`NotHandled`].
+//!
+//! # The result
+//!
+//! [`merge`]`(language, base, ours, theirs)` answers one of three things:
+//!
+//! - [`Merged::Clean`]: the merged file. It parses without error with the same grammar,
+//!   and it holds every change of each side (see *Safety* below).
+//! - [`Merged::Conflicts`]: the merged file cut into resolved text and [`Conflict`]s that
+//!   are left, each with the path of its node in the tree and its [`ConflictKind`].
+//! - [`Merged::NotHandled`]: the merge is not for this crate, and the caller falls back to
+//!   the line merge. The [`NotHandled`] says why: a language unknown or not built, an
+//!   input that doesn't parse, a file too large, a result that would not parse.
+//!
+//! [`merge_path`] finds the language from the path first (see [`Language::from_path`]).
+//!
+//! # The algorithm
+//!
+//! Each node of the three trees is merged with its counterparts:
+//!
+//! 1. If both sides hold the same text, or one side holds the base's text, the merge takes
+//!    the text that changed, whole. Nothing below that node is looked at.
+//! 2. Otherwise both sides changed it. A node that has no named children, or whose kind is
+//!    *atomic* (comments, strings, and the kinds a [`Table`] lists), or whose kind differs
+//!    between the three versions, is a [`ConflictKind::BothChanged`] conflict.
+//! 3. Otherwise its named children (the *elements* of the node) are merged as a list.
+//!
+//! ## Merging a list of elements
+//!
+//! The elements of the base are matched with the elements of each side, in stages: first
+//! the longest common subsequence of identical elements (same kind, same text); then an
+//! identical element found once on each side at another place (a move); then elements of
+//! one kind with the same *key*, wherever they are (a function with the same name, a pair
+//! with the same key: see [`Table`]); then, between the elements matched so far, elements
+//! of one kind that look alike (most of their named tokens in common), in order.
+//!
+//! Each base element is then kept, changed or deleted by each side. Deleted by one side
+//! and changed by the other is a conflict ([`ConflictKind::ChangedDeleted`] or
+//! [`ConflictKind::DeletedChanged`]); changed by both is merged as a node, recursively.
+//! Elements of a side that match nothing in the base are *added* by that side.
+//!
+//! The order of the result is the base's, or the order of the side that moved elements
+//! (an element edited by the other side follows the move). Both sides moving elements in
+//! different ways is a [`ConflictKind::BothMoved`] conflict, unless the list's order does
+//! not matter. An element added by a side goes after the element it follows on that side.
+//! When both sides add elements at the same place:
+//!
+//! - in a list whose order does not matter (the [`Table`]'s `unordered` kinds, such as the
+//!   items of a Rust module or the members of a class), or when every added element is of
+//!   a kind that may stand in any order (the `free` kinds, such as function definitions
+//!   and imports), both go in: ours first, then theirs;
+//! - otherwise they conflict ([`ConflictKind::BothAdded`]), unless they are the same.
+//!
+//! An element with a key added by both sides identically goes in once. Both sides adding
+//! (or renaming to) two different elements with one key is a [`ConflictKind::SameKey`]
+//! conflict: two functions with one name would not build.
+//!
+//! ## Text
+//!
+//! The merged text is copied from the inputs, never printed again: elements come whole
+//! from the side the merge took them from, and the text between two elements (spaces,
+//! separators such as commas, keywords and operators) comes from an input in which these
+//! two elements stand next to each other, merged three ways when all three have it. Two
+//! elements that stand next to each other in no input (two elements added by different
+//! sides at one place) are separated by the text that precedes the second one on its
+//! side, or by another separator of the same list, or by the [`Table`]'s separator for
+//! the list's kind.
+//!
+//! # Safety
+//!
+//! - An input that the grammar can't parse without errors is [`NotHandled`], and so is a
+//!   result that doesn't parse without errors.
+//! - A clean result never drops a side's change. Counting the tokens of each version
+//!   (comments and strings count as one token each), the result's count of each token
+//!   differs from the base's by the sum of the two sides' differences, or, where both
+//!   sides added (or both removed) that token, by at least the larger and at most the sum
+//!   of the two. A merge that breaks this rule is [`NotHandled`].
+//! - Each input is at most [`Limits::max_bytes`] long, and the merge stops past
+//!   [`Limits::max_work`] steps.
+//!
+//! # Languages
+//!
+//! Each [`Language`] is plain data: a grammar handle (behind a cargo feature named after
+//! the language, all on by default), the names and extensions it is known by, and a
+//! [`Table`] of node kinds that the algorithm reads. [`merge_with`] takes any tree-sitter
+//! grammar and any table, so a grammar loaded some other way can bring its own.
+
+mod diff;
+mod language;
+mod merge;
+mod table;
+mod tables;
+
+pub use language::Language;
+pub use merge::{Chunk, Conflict, ConflictKind, Conflicted, Merged, NotHandled, Segment, Side};
+pub use table::Table;
+
+/// The bounds of one merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The largest input, in bytes. A larger base, ours or theirs is
+    /// [`NotHandled::TooLarge`].
+    pub max_bytes: usize,
+    /// The most steps the merge may take (one step for each element of a list it merges,
+    /// each element it compares, each step of a diff). Past it, the merge is
+    /// [`NotHandled::TooMuchWork`].
+    pub max_work: u64,
+}
+
+impl Default for Limits {
+    /// 4 MiB per input and 20 million steps: a few hundred milliseconds at worst.
+    fn default() -> Self {
+        Self {
+            max_bytes: 4 << 20,
+            max_work: 20_000_000,
+        }
+    }
+}
+
+/// Merges `ours` and `theirs`, two versions of `base`, as source files in `language`.
+///
+/// See the [crate documentation](crate) for what it answers.
+pub fn merge(language: Language, base: &[u8], ours: &[u8], theirs: &[u8]) -> Merged {
+    match language.grammar() {
+        Some(grammar) => merge_with(
+            &grammar,
+            language.table(),
+            base,
+            ours,
+            theirs,
+            &Limits::default(),
+        ),
+        None => trivial(base, ours, theirs)
+            .unwrap_or(Merged::NotHandled(NotHandled::LanguageNotBuilt(language))),
+    }
+}
+
+/// Merges `ours` and `theirs`, two versions of `base`, as source files of the language
+/// that `path` names (see [`Language::from_path`]).
+///
+/// When the path could name several languages (a `.h` file may be C, C++ or Objective-C),
+/// each is tried in turn and the first whose grammar parses the three inputs answers. A
+/// path that names no language is [`NotHandled::UnknownLanguage`].
+pub fn merge_path(path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> Merged {
+    let candidates = Language::candidates_for_path(path);
+    let mut last = None;
+    for &language in candidates {
+        match merge(language, base, ours, theirs) {
+            Merged::NotHandled(
+                why @ (NotHandled::Unparsable(_) | NotHandled::LanguageNotBuilt(_)),
+            ) => {
+                last.get_or_insert(why);
+            }
+            merged => return merged,
+        }
+    }
+    trivial(base, ours, theirs).unwrap_or(Merged::NotHandled(
+        last.unwrap_or(NotHandled::UnknownLanguage),
+    ))
+}
+
+/// Merges `ours` and `theirs`, two versions of `base`, with any tree-sitter grammar and
+/// any table, within `limits`.
+pub fn merge_with(
+    grammar: &tree_sitter::Language,
+    table: &Table<'_>,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    limits: &Limits,
+) -> Merged {
+    merge::merge(grammar, table, base, ours, theirs, limits)
+}
+
+/// The merges that need no grammar: both sides the same, or one side unchanged.
+fn trivial(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Merged> {
+    if ours == theirs || base == theirs {
+        Some(Merged::Clean(ours.to_vec()))
+    } else if base == ours {
+        Some(Merged::Clean(theirs.to_vec()))
+    } else {
+        None
+    }
+}

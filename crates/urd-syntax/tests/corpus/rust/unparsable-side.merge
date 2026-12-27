@@ -1,0 +1,9 @@
+@@@ base
+fn a() {}
+@@@ ours
+fn a() {
+@@@ theirs
+fn a() {}
+
+fn b() {}
+@@@ not handled Unparsable(Ours)

@@ -1,0 +1,48 @@
+@@@ base
+export class Cart {
+  private items: string[] = [];
+
+  add(item: string): void {
+    this.items.push(item);
+  }
+}
+@@@ ours
+export class Cart {
+  private items: string[] = [];
+
+  add(item: string): void {
+    this.items.push(item);
+  }
+
+  clear(): void {
+    this.items = [];
+  }
+}
+@@@ theirs
+export class Cart {
+  private items: string[] = [];
+
+  add(item: string): void {
+    this.items.push(item);
+  }
+
+  get size(): number {
+    return this.items.length;
+  }
+}
+@@@ merged
+export class Cart {
+  private items: string[] = [];
+
+  add(item: string): void {
+    this.items.push(item);
+  }
+
+  clear(): void {
+    this.items = [];
+  }
+
+  get size(): number {
+    return this.items.length;
+  }
+}

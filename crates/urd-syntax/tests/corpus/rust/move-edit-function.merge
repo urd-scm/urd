@@ -1,0 +1,48 @@
+@@@ base
+fn first() -> u32 {
+    1
+}
+
+fn second(x: u32) -> u32 {
+    x + 2
+}
+
+fn third() -> u32 {
+    3
+}
+@@@ ours
+fn first() -> u32 {
+    1
+}
+
+fn third() -> u32 {
+    3
+}
+
+fn second(x: u32) -> u32 {
+    x + 2
+}
+@@@ theirs
+fn first() -> u32 {
+    1
+}
+
+fn second(x: u32) -> u32 {
+    x * 2 + 2
+}
+
+fn third() -> u32 {
+    3
+}
+@@@ merged
+fn first() -> u32 {
+    1
+}
+
+fn third() -> u32 {
+    3
+}
+
+fn second(x: u32) -> u32 {
+    x * 2 + 2
+}

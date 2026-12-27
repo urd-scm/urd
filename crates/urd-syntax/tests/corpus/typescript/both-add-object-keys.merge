@@ -1,0 +1,24 @@
+@@@ base
+const defaults = {
+  retries: 3,
+  timeout: 1000,
+};
+@@@ ours
+const defaults = {
+  retries: 3,
+  timeout: 1000,
+  verbose: false,
+};
+@@@ theirs
+const defaults = {
+  retries: 3,
+  timeout: 1000,
+  backoff: 2,
+};
+@@@ merged
+const defaults = {
+  retries: 3,
+  timeout: 1000,
+  verbose: false,
+  backoff: 2,
+};

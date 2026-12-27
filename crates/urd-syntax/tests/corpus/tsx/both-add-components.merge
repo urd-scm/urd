@@ -1,0 +1,32 @@
+@@@ base
+export function Title(): JSX.Element {
+  return <h1>Title</h1>;
+}
+@@@ ours
+export function Title(): JSX.Element {
+  return <h1>Title</h1>;
+}
+
+export function Footer(): JSX.Element {
+  return <footer>Bye</footer>;
+}
+@@@ theirs
+export function Title(): JSX.Element {
+  return <h1>Title</h1>;
+}
+
+export function Header(): JSX.Element {
+  return <header>Hi</header>;
+}
+@@@ merged
+export function Title(): JSX.Element {
+  return <h1>Title</h1>;
+}
+
+export function Footer(): JSX.Element {
+  return <footer>Bye</footer>;
+}
+
+export function Header(): JSX.Element {
+  return <header>Hi</header>;
+}

@@ -1,0 +1,32 @@
+@@@ base
+function Item(props: { label: string }) {
+  return <li>{props.label}</li>;
+}
+
+function List() {
+  return <ul></ul>;
+}
+@@@ ours
+function List() {
+  return <ul></ul>;
+}
+
+function Item(props: { label: string }) {
+  return <li>{props.label}</li>;
+}
+@@@ theirs
+function Item(props: { label: string }) {
+  return <li className="item">{props.label}</li>;
+}
+
+function List() {
+  return <ul></ul>;
+}
+@@@ merged
+function List() {
+  return <ul></ul>;
+}
+
+function Item(props: { label: string }) {
+  return <li className="item">{props.label}</li>;
+}

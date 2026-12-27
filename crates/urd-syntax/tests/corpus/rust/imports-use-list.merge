@@ -1,0 +1,8 @@
+@@@ base
+use std::{fmt, io};
+@@@ ours
+use std::{fmt, fs, io};
+@@@ theirs
+use std::{env, fmt, io};
+@@@ merged
+use std::{env, fmt, fs, io};

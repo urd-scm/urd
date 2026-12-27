@@ -1,0 +1,32 @@
+@@@ base
+class Greeter {
+  greet(name: string): string {
+    return "Hello " + name;
+  }
+
+  constructor(private prefix: string) {}
+}
+@@@ ours
+class Greeter {
+  constructor(private prefix: string) {}
+
+  greet(name: string): string {
+    return "Hello " + name;
+  }
+}
+@@@ theirs
+class Greeter {
+  greet(name: string): string {
+    return this.prefix + name;
+  }
+
+  constructor(private prefix: string) {}
+}
+@@@ merged
+class Greeter {
+  constructor(private prefix: string) {}
+
+  greet(name: string): string {
+    return this.prefix + name;
+  }
+}

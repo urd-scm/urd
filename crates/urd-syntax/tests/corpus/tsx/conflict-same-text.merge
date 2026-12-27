@@ -1,0 +1,8 @@
+@@@ base
+const label = <span>Save</span>;
+@@@ ours
+const label = <span>Save all</span>;
+@@@ theirs
+const label = <span>Store</span>;
+@@@ conflicts
+BothChanged | jsx_element

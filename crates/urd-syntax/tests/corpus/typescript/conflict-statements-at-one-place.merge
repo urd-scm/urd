@@ -1,0 +1,19 @@
+@@@ base
+function main(): void {
+  init();
+  run();
+}
+@@@ ours
+function main(): void {
+  init();
+  log("ready");
+  run();
+}
+@@@ theirs
+function main(): void {
+  init();
+  check();
+  run();
+}
+@@@ conflicts
+BothAdded | function_declaration main

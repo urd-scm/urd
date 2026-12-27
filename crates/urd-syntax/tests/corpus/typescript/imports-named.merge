@@ -1,0 +1,8 @@
+@@@ base
+import { a, b } from "./letters";
+@@@ ours
+import { a, b, c } from "./letters";
+@@@ theirs
+import { a, b, d } from "./letters";
+@@@ merged
+import { a, b, c, d } from "./letters";
