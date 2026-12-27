@@ -290,3 +290,18 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// The rule `union` invents no line either: what it settles is lines of the sides.
+    #[test]
+    fn union_invents_nothing((base, ours, theirs) in three_files()) {
+        let (attributes, errors) = urd_text::Attributes::parse(b"* union\n");
+        prop_assert!(errors.is_empty());
+        let ladder = Ladder { attributes: Some(&attributes), ..Ladder::default() };
+        let resolution = ladder.resolve("f", &base, &ours, &theirs).unwrap();
+        let out = resolution.render(&LABELS).unwrap();
+        prop_assert!(invents_nothing(&out, [&base, &ours, &theirs]));
+    }
+}
