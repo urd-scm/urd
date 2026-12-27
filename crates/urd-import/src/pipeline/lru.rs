@@ -1,6 +1,7 @@
 //! Maps that hold at most a number of entries, letting go of those used longest ago:
 //! exactly ([`Lru`]), or about ([`Recent`]), at a lookup's cost.
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::mem;
 
@@ -80,7 +81,10 @@ impl<K: Ord, V: Clone> Recent<K, V> {
     }
 
     /// The value of `key`, if it is held; it is then in the new half.
-    pub(crate) fn get(&mut self, key: &K) -> Option<V> {
+    pub(crate) fn get<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
         if let Some(value) = self.new.get(key) {
             return Some(value.clone());
         }

@@ -6,12 +6,16 @@
 //! it: its id is kept by the id of Urd's directory, a bounded number of them, and a later
 //! changeset that holds it reads nothing of it. Only the directories where a changeset's
 //! tree differs from those met before are listed: the root, and those its changes are in.
+//! Of those, a file whose contents the directory held the last time it was walked has the
+//! git blob id it had then, and was written or found then: it is neither looked up nor
+//! offered again, so a directory of many files costs its listing, and what changed in it.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::ops::Bound;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use urd_derive::{Kept, KeptDamage};
 use urd_engine::{ContentInfo, Error, MAX_ITEMS, MAX_LISTING, RepoApi};
@@ -163,6 +167,10 @@ impl Candidate {
     }
 }
 
+/// The contents of the files of a directory as the walk last listed them, with their git
+/// blob ids, in the order of the contents.
+type Listed = Arc<Vec<(ContentId, Oid)>>;
+
 /// The ids of directories and contents kept from one changeset to the next.
 pub(crate) struct Trees {
     /// Git's id of each directory of Urd with nothing kept below it, met and written (or
@@ -170,16 +178,22 @@ pub(crate) struct Trees {
     dirs: Recent<TreeId, Oid>,
     /// The git blob id of contents met, a bounded number.
     blobs: Recent<ContentId, Option<Oid>>,
+    /// The contents of the files of the directories walked last, by path, a bounded number:
+    /// contents found there again have the same git blob id, and were written or found
+    /// then.
+    files: Recent<Vec<u8>, Listed>,
     /// The regions whose contents are read, besides the public namespace.
     regions: Vec<RegionId>,
 }
 
 impl Trees {
-    /// Caches of at most `limit` directories and as many contents.
+    /// Caches of at most `limit` directories and as many contents, and of the files of a
+    /// sixteenth as many directories.
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             dirs: Recent::new(limit),
             blobs: Recent::new(limit),
+            files: Recent::new(limit / 16),
             regions: Vec::new(),
         }
     }
@@ -263,19 +277,12 @@ fn directory<'a, A: RepoApi>(
             return Ok(id);
         }
         let mut made: Vec<Made> = Vec::new();
-        // The names of Urd's directory, and whether each is a directory: only where entries
-        // kept outside it may clash with them.
-        let outside = walk.tracked.outside.range(below(&path)).next().is_some();
-        let mut names: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
         if let Some(tree) = tree {
             let (files, dirs) = listed(walk.api, tree).await?;
-            files_of(walk, &path, files, outside.then_some(&mut names), &mut made).await?;
+            files_of(walk, &path, files, &mut made).await?;
             for (name, inner) in dirs {
                 let name = name.into_string().into_bytes();
                 let path_of = child(&path, &name);
-                if outside {
-                    names.insert(name.clone(), true);
-                }
                 let id = directory(walk, path_of.clone(), Some(inner)).await?;
                 made.push(Made {
                     mode: walk.tracked.mode(&path_of, EntryKind::Directory),
@@ -285,7 +292,7 @@ fn directory<'a, A: RepoApi>(
                 });
             }
         }
-        for name in kept_here(walk, &path, &names, &mut made)? {
+        for name in kept_here(walk, &path, &mut made)? {
             let path_of = child(&path, &name);
             let id = directory(walk, path_of.clone(), None).await?;
             made.push(Made {
@@ -313,20 +320,29 @@ fn directory<'a, A: RepoApi>(
     })
 }
 
-/// The entries of the files `files` of the directory at `path`, to `made`, their names to
-/// `names` if given, and their contents as candidates, but those known.
+/// The entries of the files `files` of the directory at `path`, to `made`, and their
+/// contents as candidates: but those known, and those the directory held the last time it
+/// was walked.
 async fn files_of<A: RepoApi>(
     walk: &mut Walk<'_, A>,
     path: &[u8],
     files: Vec<File>,
-    mut names: Option<&mut BTreeMap<Vec<u8>, bool>>,
     made: &mut Vec<Made>,
 ) -> Result<(), ExportError> {
-    let ids = blob_ids(walk.api, walk.trees, &files).await?;
+    let last = walk.trees.files.get(path);
+    let same = same_as_last(last.as_deref().map(Vec::as_slice), &files);
+    let missing: Vec<ContentId> = files
+        .iter()
+        .zip(&same)
+        .filter(|(_, same)| same.is_none())
+        .map(|((_, content, _, _), _)| *content)
+        .collect();
+    let mut ids = blob_ids(walk.api, walk.trees, &missing).await?.into_iter();
     let modes = !walk.tracked.modes.is_empty();
-    for ((name, content, kind, size), id) in files.into_iter().zip(ids) {
+    let mut listed = Vec::with_capacity(files.len());
+    for ((name, content, kind, size), same) in files.into_iter().zip(same) {
         let name = name.into_string().into_bytes();
-        let Some(id) = id else {
+        let Some(id) = same.or_else(|| ids.next().flatten()) else {
             return Err(damaged(
                 walk.at,
                 format!(
@@ -335,16 +351,14 @@ async fn files_of<A: RepoApi>(
                 ),
             ));
         };
+        listed.push((content, id));
         let kind = entry_kind(kind);
-        if let Some(names) = names.as_deref_mut() {
-            names.insert(name.clone(), false);
-        }
         let written = if modes {
             walk.tracked.mode(&child(path, &name), kind)
         } else {
             Cow::Borrowed(kind.mode())
         };
-        if !walk.known.contains(&id) {
+        if same.is_none() && !walk.known.contains(&id) {
             walk.candidates.push(Candidate::Blob {
                 id,
                 content,
@@ -359,25 +373,57 @@ async fn files_of<A: RepoApi>(
             dir: false,
         });
     }
+    listed.sort_unstable_by_key(|(content, _)| *content);
+    listed.dedup_by_key(|(content, _)| *content);
+    walk.trees.files.insert(path.to_vec(), Arc::new(listed));
     Ok(())
 }
 
-/// The entries kept outside Urd's tree in the directory at `path`, whose names in Urd's
-/// tree are `names`, to `made`, and their objects as candidates; gives the names of the
+/// For each of `files`, its git blob id if `last`, the contents of the files of the same
+/// directory listed before, holds its contents.
+fn same_as_last(last: Option<&[(ContentId, Oid)]>, files: &[File]) -> Vec<Option<Oid>> {
+    let Some(last) = last else {
+        return vec![None; files.len()];
+    };
+    files
+        .iter()
+        .map(|(_, content, _, _)| {
+            let at = last.binary_search_by(|(held, _)| held.cmp(content)).ok()?;
+            Some(last[at].1)
+        })
+        .collect()
+}
+
+/// The entries kept outside Urd's tree in the directory at `path`, whose entries of Urd's
+/// tree are in `made`, to `made`, and their objects as candidates; gives the names of the
 /// directories that only entries kept below them make.
 fn kept_here<A>(
     walk: &mut Walk<'_, A>,
     path: &[u8],
-    names: &BTreeMap<Vec<u8>, bool>,
     made: &mut Vec<Made>,
 ) -> Result<BTreeSet<Vec<u8>>, ExportError> {
     let skip = if path.is_empty() { 0 } else { path.len() + 1 };
     let mut only: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for (whole, mode, id) in walk.tracked.outside.range(below(path)).map(|(_, v)| v) {
+    let mut outside = walk.tracked.outside.range(below(path)).peekable();
+    if outside.peek().is_none() {
+        return Ok(only);
+    }
+    // The names of Urd's directory, and whether each is a directory, in order.
+    let mut names: Vec<(&[u8], bool)> = made
+        .iter()
+        .map(|made| (made.name.as_slice(), made.dir))
+        .collect();
+    names.sort_unstable();
+    let get = |name: &[u8]| {
+        let at = names.binary_search_by(|(held, _)| (*held).cmp(name)).ok()?;
+        Some(names[at].1)
+    };
+    let mut kept = Vec::new();
+    for (whole, mode, id) in outside.map(|(_, v)| v) {
         let rest = &whole[skip..];
         if let Some(slash) = rest.iter().position(|&b| b == b'/') {
             let first = &rest[..slash];
-            match names.get(first) {
+            match get(first) {
                 // Below a directory of Urd's tree: its walk made it.
                 Some(true) => {}
                 Some(false) => return Err(clash(walk.at, whole)),
@@ -387,7 +433,7 @@ fn kept_here<A>(
             }
             continue;
         }
-        if names.contains_key(rest) {
+        if get(rest).is_some() {
             return Err(clash(walk.at, whole));
         }
         let kind = mode_kind(mode.as_bytes());
@@ -405,13 +451,14 @@ fn kept_here<A>(
                 kind,
             });
         }
-        made.push(Made {
+        kept.push(Made {
             dir: kind == Some(EntryKind::Directory),
             mode: Cow::Owned(mode.as_bytes().to_vec()),
             name: rest.to_vec(),
             id: *id,
         });
     }
+    made.extend(kept);
     Ok(only)
 }
 
@@ -466,22 +513,22 @@ async fn listed<A: RepoApi>(
     }
 }
 
-/// The git blob ids of the contents of `files`, in their order: from those kept, else
-/// read, a page at a time.
+/// The git blob ids of `contents`, in their order: from those kept, else read, a page at a
+/// time.
 async fn blob_ids<A: RepoApi>(
     api: &A,
     trees: &mut Trees,
-    files: &[File],
+    contents: &[ContentId],
 ) -> Result<Vec<Option<Oid>>, ExportError> {
-    let mut ids: Vec<Option<Option<Oid>>> = files
+    let mut ids: Vec<Option<Option<Oid>>> = contents
         .iter()
-        .map(|(_, content, _, _)| trees.blobs.get(content))
+        .map(|content| trees.blobs.get(content))
         .collect();
-    let missing: Vec<ContentId> = files
+    let missing: Vec<ContentId> = contents
         .iter()
         .zip(&ids)
         .filter(|(_, id)| id.is_none())
-        .map(|((_, content, _, _), _)| *content)
+        .map(|(content, _)| *content)
         .collect();
     let mut found = Vec::with_capacity(missing.len());
     for chunk in missing.chunks(MAX_ITEMS) {

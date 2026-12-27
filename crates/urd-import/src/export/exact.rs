@@ -58,10 +58,14 @@
 //!   asked of it. So the set of objects written is bounded in memory, and the rest of it is
 //!   on disk, in the target's packs.
 //! - Git's ids of up to 65,536 directories and as many contents, for the trees of later
-//!   changesets.
+//!   changesets; and, for up to 4,096 directories walked last, the contents of their files
+//!   with their git ids: a file whose contents are found there again is neither looked up
+//!   nor offered again.
 //! - The last tree and the last content written at each path, as the bases of deltas: at
 //!   most 16 MiB of trees and 64 MiB of contents, those written longest ago let go of
 //!   first.
+//! - The contents a changeset writes, read ahead of their entries, all of a window at the
+//!   same time: up to 256 of them and 64 MiB, or one larger content alone.
 //! - The objects of up to 16 jobs of about a megabyte each, being made into entries on
 //!   blocking threads, and a megabyte of entries before they go to the file.
 //!
@@ -91,6 +95,7 @@ use self::bases::Bases;
 use self::pack::{Object, PackFile};
 use self::target::{Present, Target, by_name};
 use self::trees::{Candidate, Tracked, Trees, git_blobs_in, read_in};
+use super::contents::{WINDOW, WINDOW_ITEMS};
 use super::form::{CommitForm, tag_layers};
 use super::order::{Scope, sha1};
 use super::predict::{form_error, outside_id};
@@ -350,6 +355,7 @@ pub async fn to_git<E: Env, A: RepoApi>(
         present: None,
         empty_written: false,
         pack: None,
+        ahead: BTreeMap::new(),
         tree_bases: Bases::new(TREE_BASES),
         blob_bases: Bases::new(BLOB_BASES),
         report: GitReport {
@@ -986,6 +992,8 @@ struct Out<'e, E: Env> {
     empty_written: bool,
     /// The pack being written.
     pack: Option<PackFile<'e, E>>,
+    /// The contents read ahead of their entries, not written yet: `None` for one missing.
+    ahead: BTreeMap<ContentId, Option<Vec<u8>>>,
     /// The last tree, and the last content, written at each path in the pack being
     /// written: the bases of deltas.
     tree_bases: Bases,
@@ -1038,6 +1046,10 @@ impl<E: Env> Out<'_, E> {
             });
         }
         let contents = self.outside_contents(api, &new).await?;
+        // The contents of the new blobs, in the order they are written, read a window at a
+        // time: the store is not left idle between them.
+        let blobs = contents_of(&new);
+        let mut unread = blobs.as_slice();
         for candidate in new {
             let id = candidate.id();
             match candidate {
@@ -1047,22 +1059,13 @@ impl<E: Env> Out<'_, E> {
                     path,
                     ..
                 } => {
+                    if !self.ahead.contains_key(&content) {
+                        unread = self.read_ahead(api, unread).await?;
+                    }
                     self.blob(api, changeset, id, content, size, Some(&path))
                         .await?;
                 }
-                Candidate::Tree { bytes, path, .. } => {
-                    let bytes = Arc::new(bytes);
-                    let base = self.tree_bases.next(&path, id, &bytes);
-                    self.object(
-                        Kind::Tree,
-                        Object::Made {
-                            kind: Kind::Tree,
-                            bytes,
-                            base,
-                        },
-                    )
-                    .await?;
-                }
+                Candidate::Tree { bytes, path, .. } => self.tree(id, bytes, &path).await?,
                 Candidate::Commit { bytes, .. } => self.add(Kind::Commit, bytes).await?,
                 Candidate::Tag { bytes, .. } => self.add(Kind::Tag, bytes).await?,
                 Candidate::Outside {
@@ -1097,6 +1100,54 @@ impl<E: Env> Out<'_, E> {
             self.give().await?;
         }
         Ok(())
+    }
+
+    /// Writes the tree `id` of bytes `bytes`, as a delta of the last tree written at its
+    /// path `path` if that is worth it.
+    async fn tree(&mut self, id: Oid, bytes: Vec<u8>, path: &[u8]) -> Result<(), ExportError> {
+        let bytes = Arc::new(bytes);
+        let base = self.tree_bases.next(path, id, &bytes);
+        self.object(
+            Kind::Tree,
+            Object::Made {
+                kind: Kind::Tree,
+                bytes,
+                base,
+            },
+        )
+        .await
+    }
+
+    /// Reads the first contents of `unread`, all at the same time: up to [`WINDOW_ITEMS`]
+    /// of them and [`WINDOW`] bytes, or the first alone if it is larger. Gives the others.
+    async fn read_ahead<'u, A: RepoApi>(
+        &mut self,
+        api: &A,
+        unread: &'u [(ContentId, u64)],
+    ) -> Result<&'u [(ContentId, u64)], ExportError> {
+        let mut bytes = 0;
+        let count = unread
+            .iter()
+            .take(WINDOW_ITEMS)
+            .take_while(|(_, size)| {
+                bytes += size;
+                bytes <= WINDOW
+            })
+            .count()
+            .max(1)
+            .min(unread.len());
+        let (window, rest) = unread.split_at(count);
+        let regions = &self.regions;
+        let read = join_all(
+            window
+                .iter()
+                .map(|(content, _)| read_in(api, regions, *content)),
+        )
+        .await;
+        for ((content, _), read) in window.iter().zip(read) {
+            self.ahead.insert(*content, read?);
+        }
+        Ok(rest)
     }
 
     /// The contents of the files kept outside Urd's tree among `candidates`, by their git
@@ -1145,7 +1196,11 @@ impl<E: Env> Out<'_, E> {
         size: Option<u64>,
         path: Option<&[u8]>,
     ) -> Result<(), ExportError> {
-        let Some(bytes) = read_in(api, &self.regions, content).await? else {
+        let read = match self.ahead.remove(&content) {
+            Some(read) => read,
+            None => read_in(api, &self.regions, content).await?,
+        };
+        let Some(bytes) = read else {
             return Err(ExportError::Damaged {
                 changeset,
                 what: format!("the content {content} is missing"),
@@ -1252,6 +1307,18 @@ impl<E: Env> Out<'_, E> {
         pack.remove().await;
         first.unwrap_or(error)
     }
+}
+
+/// The contents of the blobs among `candidates`, in their order, with their sizes (0 if
+/// unknown).
+fn contents_of(candidates: &[Candidate]) -> Vec<(ContentId, u64)> {
+    candidates
+        .iter()
+        .filter_map(|candidate| match candidate {
+            Candidate::Blob { content, size, .. } => Some((*content, size.unwrap_or(0))),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The kind of object `candidate` is.
