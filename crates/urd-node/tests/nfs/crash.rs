@@ -2,6 +2,10 @@
 //! stays, a call made meanwhile waits, and the daemon started again takes the mount on the
 //! same port. Nothing it answered is lost: changes of names and attributes, files closed or
 //! synced; what the client had written and not yet seen committed it sends again.
+//!
+//! Both children are started before a file is opened on the mount: a process started
+//! while no daemon serves would wait for good, as its start closes the files it was handed,
+//! and the client sends what it holds of them first.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,14 +27,16 @@ use crate::support::{
 /// What the child prints once its daemon serves.
 const READY: &str = "urd-nfs-test-daemon-ready";
 
-/// The daemon of the crash test, in the child process it starts: serves the folder that
-/// `URD_NFS_TEST_DAEMON` names until killed.
+/// The daemon of the crash test, in the child process it starts: once a line comes on its
+/// standard input, serves the folder that `URD_NFS_TEST_DAEMON` names until killed.
 #[test]
 #[ignore = "the daemon of the crash test, which starts it in a child process"]
 fn daemon_of_a_child() {
     let Some(dir) = std::env::var_os("URD_NFS_TEST_DAEMON") else {
         return;
     };
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
     runtime().block_on(async {
         let _daemon = Daemon::start(Path::new(&dir)).await;
         println!("{READY}");
@@ -40,11 +46,14 @@ fn daemon_of_a_child() {
 }
 
 /// A daemon in a child process, killed when dropped.
-struct ChildDaemon(Child);
+struct ChildDaemon {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+}
 
 impl ChildDaemon {
-    /// A daemon on the folder `dir`, in a child process, once it serves.
-    fn start(dir: &Path) -> Self {
+    /// A child process for a daemon on the folder `dir`, which waits for [`start`](Self::start).
+    fn spawn(dir: &Path) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -54,6 +63,7 @@ impl ChildDaemon {
                 "--test-threads=1",
             ])
             .env("URD_NFS_TEST_DAEMON", dir)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -66,30 +76,37 @@ impl ChildDaemon {
                 drop(sent.send(line));
             }
         });
-        let child = Self(child);
+        Self { child, lines }
+    }
+
+    /// Starts its daemon, and waits until it serves.
+    fn start(mut self) -> Self {
+        let mut input = self.child.stdin.take().unwrap();
+        input.write_all(b"start\n").unwrap();
+        drop(input);
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
                 // After the name of the test, on its line.
-                Ok(line) if line.ends_with(READY) => break,
+                Ok(line) if line.ends_with(READY) => return self,
                 Ok(_) => {}
                 Err(error) => panic!("the child's daemon did not serve: {error}"),
             }
         }
-        child
     }
 
     /// Kills it, as a crash would, and waits for its end.
     fn kill(mut self) {
-        self.0.kill().unwrap();
-        self.0.wait().unwrap();
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
     }
 }
 
 impl Drop for ChildDaemon {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -135,7 +152,8 @@ fn a_daemon_killed_under_its_hard_nfs_mount_loses_nothing_it_answered() {
     let up = rt.block_on(Upstream::start(&kept));
     let node = scratch.path("node");
     step("the first daemon starts");
-    let child = ChildDaemon::start(&node);
+    let (first, second) = (ChildDaemon::spawn(&node), ChildDaemon::spawn(&node));
+    let child = first.start();
     let control = control_of(&rt, &node);
     let top = scratch.path("wc");
     step("mounting");
@@ -177,8 +195,11 @@ fn a_daemon_killed_under_its_hard_nfs_mount_loses_nothing_it_answered() {
 
     // Started again: the mount is taken as it is, on the same port.
     step("the second daemon starts");
-    let child = ChildDaemon::start(&node);
+    let child = second.start();
     let control = control_of(&rt, &node);
+    // Held from here, so that a failure closes them before it kills the daemon: a file
+    // closed under a hard mount whose server is gone waits for good.
+    let (mut synced, dirty) = (synced, dirty);
     step("the write that waited ends");
     assert_eq!(
         waiting.recv_timeout(Duration::from_secs(120)).unwrap(),
