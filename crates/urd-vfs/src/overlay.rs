@@ -181,6 +181,18 @@ pub enum StateOp {
     HighWater(u64),
 }
 
+/// What a change made durable outlives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Durability {
+    /// A crash of the daemon: the change is in the operating system, which writes it to the
+    /// disk in its own time. A power cut may lose it, with everything after it. For the
+    /// replies of a mount whose kernel outlives the daemon but not the machine, as a client
+    /// of NFS on the same machine.
+    Process,
+    /// A power cut: the change is on the disk. For a program's `fsync`.
+    Disk,
+}
+
 /// The whole state of an overlay, as it was found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -236,6 +248,17 @@ pub trait Overlay: Send + Sync + 'static {
     ///
     /// If the disk or the store fails.
     fn sync(&self) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Makes every group applied before durable to `level`, with the files the overlay made,
+    /// as [`sync`](Self::sync) does: by default, a sync, which is durable to both.
+    ///
+    /// # Errors
+    ///
+    /// If the disk or the store fails.
+    fn persist(&self, level: Durability) -> impl Future<Output = io::Result<()>> + Send {
+        let _ = level;
+        self.sync()
+    }
 
     /// Makes the empty file numbered `ino` (an inode's own number, or one given to a file),
     /// or empties the one there.

@@ -297,6 +297,20 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         Ok(())
     }
 
+    /// Makes every change recorded so far durable to `level`: the records that lag behind
+    /// their inodes (the copies of files of the base, the times that writes changed), then
+    /// the overlay's state, through its log if it keeps one, where a [`sync`](Self::sync)
+    /// makes the whole store durable. For the replies of a mount that must outlive the
+    /// daemon, and a program's sync.
+    ///
+    /// # Errors
+    ///
+    /// If the disk or the overlay fails.
+    pub async fn persist(&self, level: crate::overlay::Durability) -> Result<(), VfsError> {
+        let _ = level;
+        self.sync().await
+    }
+
     /// The token of now: what [`since`](Self::since) takes to give the changes after it.
     pub fn token(&self) -> JournalToken {
         self.lock().journal.token()

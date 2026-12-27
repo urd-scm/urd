@@ -119,7 +119,9 @@ pub use conflict::{Conflict, ConflictKind, MoveLabels, MoveReport};
 pub use error::{Errno, VfsError};
 pub use journal::{JournalEntry, JournalKind, JournalToken, ParseTokenError, Since};
 pub use log::LOG_FILES;
-pub use overlay::{NodeRecord, NodeWhat, Overlay, PinRecord, Snapshot, StateOp, WorkspaceRecord};
+pub use overlay::{
+    Durability, NodeRecord, NodeWhat, Overlay, PinRecord, Snapshot, StateOp, WorkspaceRecord,
+};
 pub use request::{
     Attr, DirEntry, Entry, Kind, OpenFlags, Opened, ROOT, RenameFlags, RequestFs, SetAttr, StatFs,
     TimeSet,

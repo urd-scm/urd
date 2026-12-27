@@ -1,6 +1,7 @@
 //! What the core costs: a lookup and a getattr answered from memory, the status of a
-//! workspace over a base of 100,000 files with 100 changed, and a move of that base to one
-//! that differs in 100 files. Run by hand, built for release:
+//! workspace over a base of 100,000 files with 100 changed, a move of that base to one
+//! that differs in 100 files, and 2,600 changes of names and modes each made durable before
+//! the next. Run by hand, built for release:
 //!
 //! ```text
 //! cargo test --release -p urd-vfs --test speed -- --ignored --nocapture --test-threads 1
@@ -9,8 +10,9 @@
 //! It prints each measure against its budget: a lookup or a getattr of an inode in memory,
 //! polled once as a backend polls it, within 2 µs; a status within 5 ms, once its files'
 //! hashes are known; a move within 5 ms with no file changed in the workspace, within
-//! 20 ms with 100 changed of which 10 are merged. It measures, and fails only if a call
-//! fails: timings on a shared machine vary too much for a verdict.
+//! 20 ms with 100 changed of which 10 are merged; the 2,600 changes within 400 ms, on the
+//! disk of the build's folder. It measures, and fails only if a call fails: timings on a
+//! shared machine vary too much for a verdict.
 
 #![allow(
     clippy::unwrap_used,
@@ -28,10 +30,15 @@ mod support;
 
 use std::time::Duration;
 
-use support::{BaseItem, MemVfs, Place, build_base, now, runtime};
+use support::{BaseItem, MemVfs, Place, build_base, now, remove_tree, runtime, scratch_dir};
 use tokio::time::Instant;
+use urd_env::RealEnv;
+use urd_meta::LocalMeta;
 use urd_types::id::TreeId;
-use urd_vfs::{MemSource, MoveLabels, OpenFlags, Options, ROOT, RequestFs};
+use urd_vfs::{
+    Durability, FileCache, MemSource, MoveLabels, OpenFlags, Options, ROOT, RenameFlags, RequestFs,
+    SetAttr, StoreOverlay, Vfs,
+};
 
 fn verdict(within: bool) -> &'static str {
     if within { "within" } else { "OVER" }
@@ -380,4 +387,107 @@ fn a_move_over_a_hundred_thousand_files_differing_in_a_hundred_within_budget() {
         );
     });
     place.remove();
+}
+
+/// How each change is made durable before the next.
+#[derive(Clone, Copy, Debug)]
+enum Durable {
+    /// A sync of the whole overlay, as an `fsyncdir` makes.
+    Sync,
+    /// Through the overlay's log.
+    Persist(Durability),
+}
+
+/// 2,600 changes of names and modes in a workspace whose state is in a store on the disk,
+/// each made durable as `durable` says before the next: the time of all.
+fn changes_made_durable(durable: Durable) -> Duration {
+    const FILES: usize = 1300;
+    let source = MemSource::new();
+    let items: Vec<(String, BaseItem)> = (0..FILES)
+        .map(|n| {
+            let path = format!("d/f{n:04}");
+            let data = path.as_bytes().to_vec();
+            (path, BaseItem::File { exec: false, data })
+        })
+        .collect();
+    let (base, _) = build_base(&source, &items);
+    let env = RealEnv::new();
+    let dir = scratch_dir(&env, "speed-durable");
+    let took = runtime().block_on(async {
+        let overlay = StoreOverlay::open_local(env.clone(), &dir.join("ws"))
+            .await
+            .unwrap();
+        let overlay = match durable {
+            Durable::Sync => overlay,
+            Durable::Persist(_) => overlay.logged().await.unwrap(),
+        };
+        let cache = FileCache::open(env.clone(), &dir.join("cache"))
+            .await
+            .unwrap();
+        let vfs = Vfs::open(
+            env.clone(),
+            source,
+            overlay,
+            cache,
+            base,
+            Options::default(),
+        )
+        .await
+        .unwrap();
+        let d = vfs.lookup(ROOT, b"d").await.unwrap().attr.ino;
+        let start = Instant::now();
+        for n in 0..FILES {
+            let (from, to) = (format!("f{n:04}"), format!("g{n:04}"));
+            vfs.rename(d, from.as_bytes(), d, to.as_bytes(), RenameFlags::default())
+                .await
+                .unwrap();
+            make_durable(&vfs, durable).await;
+            let ino = vfs.lookup(d, to.as_bytes()).await.unwrap().attr.ino;
+            let mode = SetAttr {
+                perm: Some(0o600),
+                ..SetAttr::default()
+            };
+            vfs.setattr(ino, None, mode).await.unwrap();
+            make_durable(&vfs, durable).await;
+        }
+        let took = start.elapsed();
+        vfs.sync().await.unwrap();
+        vfs.overlay().close().await.unwrap();
+        took
+    });
+    remove_tree(&env, &dir);
+    took
+}
+
+/// A workspace whose state is in a store on the disk.
+type DiskVfs = Vfs<RealEnv, MemSource, StoreOverlay<RealEnv, LocalMeta<RealEnv>>>;
+
+async fn make_durable(vfs: &DiskVfs, durable: Durable) {
+    match durable {
+        Durable::Sync => vfs.sync().await.unwrap(),
+        Durable::Persist(level) => vfs.persist(level).await.unwrap(),
+    }
+}
+
+#[test]
+#[ignore = "a measure, run by hand in release"]
+fn name_and_mode_changes_each_made_durable_before_the_next_within_budget() {
+    for durable in [
+        Durable::Persist(Durability::Process),
+        Durable::Persist(Durability::Disk),
+        Durable::Sync,
+    ] {
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            times.push(changes_made_durable(durable));
+        }
+        let at = median(times);
+        println!(
+            "2,600 changes of names and modes, each made durable by {durable:?}: {:.0} ms, \
+             {:.0} µs each, median of 3 ({} 400 ms)",
+            millis(at),
+            micros(at) / 2600.0,
+            verdict(at <= Duration::from_millis(400)),
+        );
+    }
 }
