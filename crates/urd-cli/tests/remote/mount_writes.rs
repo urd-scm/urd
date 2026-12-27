@@ -599,9 +599,12 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
         );
         ok(&env, &m, &vars, &["commit", "-m", "theirs"]).await;
         let synced = doc(&ok(&env, &v, &vars, &["sync", "--json"]).await);
+        // A formatter not allowed is skipped, and the steps after it go on: the syntax
+        // trees of `f.h` settle it, with their change, as ours only spaced it again.
         let resolved = serde_json::json!([
             {"path": "CHANGES", "step": "union", "hunks": 1},
             {"path": "f.c", "step": "format", "hunks": 1},
+            {"path": "f.h", "step": "syntax", "hunks": 1},
         ]);
         assert_eq!(synced["resolved"], resolved, "{synced}");
         let regenerated = serde_json::json!([
@@ -624,7 +627,7 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
         let markers = |path: &str| (Value::from(path), Value::from("markers"));
         assert_eq!(
             conflicts,
-            [markers("f.h"), markers("plain.txt"), markers("stolen.txt")],
+            [markers("plain.txt"), markers("stolen.txt")],
             "{synced}"
         );
         assert!(read(&v.join("stolen.txt")).await.starts_with(b"<<<<<<<"));
@@ -633,11 +636,11 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
             read(&v.join("f.c")).await,
             b"{\n        x;\n        y2;\n}\n"
         );
+        assert_eq!(read(&v.join("f.h")).await, b"{\n\tx;\n\ty2;\n}\n");
         assert_eq!(read(&v.join("gen.txt")).await, b"made again\n");
 
         // The person settles the conflicts left, and commits: the daemon learns how.
         put(&v.join("plain.txt"), b"p\nQ1\nQ2\nr\n").await;
-        put(&v.join("f.h"), b"{\n        x;\n        y2;\n}\n").await;
         put(&v.join("stolen.txt"), b"mine\n").await;
         ok(&env, &v, &vars, &["commit", "-m", "settled"]).await;
         // The same conflict, in the same file, is settled as the person did; in another
