@@ -62,6 +62,9 @@ struct FakeState {
     moved: Option<Vec<u8>>,
     /// Mounting fails with this.
     mount_error: Option<Errno>,
+    /// While an NFS mount is made, the listeners on this port become these (the caller's
+    /// server stopped and another took its port, or another user's started beside it).
+    listeners_during_mount: Option<(u16, Vec<Listener>)>,
     state_file: Option<Vec<u8>>,
     /// The calls that act: mounts, binds, detaches, registrations.
     calls: Vec<String>,
@@ -404,6 +407,9 @@ impl System for Fake {
             return Err(Errno::BADF);
         };
         let id = s.new_mount(None, p, NFS_TYPE)?;
+        if let Some((port, listeners)) = s.listeners_during_mount.take() {
+            s.listeners.insert(port, listeners);
+        }
         s.calls.push(format!(
             "mount-nfs {} port={port} id={id}",
             String::from_utf8_lossy(p)
@@ -1196,6 +1202,52 @@ fn nfs_ports_are_checked() {
         Refusal::FileSystem
     );
     assert_eq!(fake.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn an_nfs_port_that_changes_hands_during_the_mount_is_undone() {
+    let (fake, h) = helper();
+    let conn = h.connect(ME).unwrap();
+    let at = path("/home/me/wc");
+    let undone = |fake: &Fake, refusal: Refusal, port: u16, during: Vec<Listener>| {
+        fake.s().calls.clear();
+        fake.s().listeners_during_mount = Some((port, during));
+        assert_eq!(refused(h.mount_nfs(&conn, port, &at)), refusal);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].starts_with("mount-nfs /home/me/wc"), "{calls:?}");
+        assert!(calls[1].starts_with("detach"), "{calls:?}");
+        assert!(fake.mount_at("/home/me/wc").is_none());
+        assert_eq!(h.records(), Vec::<Record>::new());
+    };
+    // The caller's server stopped and another user's took its port.
+    fake.listen(20490, true, 1000);
+    let theirs = Listener {
+        loopback: true,
+        uid: 1001,
+    };
+    undone(&fake, Refusal::PortOwner, 20490, vec![theirs]);
+    // Another user's server started beside the caller's, on another address.
+    fake.listen(20491, true, 1000);
+    let mine = Listener {
+        loopback: true,
+        uid: 1000,
+    };
+    let theirs_too = Listener {
+        loopback: false,
+        uid: 1001,
+    };
+    undone(&fake, Refusal::PortOwner, 20491, vec![mine, theirs_too]);
+    // Nothing listens on the port any more.
+    fake.listen(20492, true, 1000);
+    undone(&fake, Refusal::Port, 20492, Vec::new());
+    // A port that stays the caller's is mounted.
+    fake.listen(20493, true, 1000);
+    fake.s().calls.clear();
+    fake.s().listeners_during_mount = Some((20493, vec![mine]));
+    h.mount_nfs(&conn, 20493, &at).unwrap();
+    assert_eq!(h.records().len(), 1);
+    assert_eq!(fake.calls().len(), 1, "{:?}", fake.calls());
 }
 
 #[test]

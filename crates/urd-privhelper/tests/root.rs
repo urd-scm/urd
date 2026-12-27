@@ -533,10 +533,13 @@ fn nfs_mounts_of_the_user_s_server() {
         let _ = theirs.kill();
         let _ = theirs.wait();
     }
-    // This user's own server, on the loopback.
+    // This user's own server, on the loopback, which takes connections only from the
+    // reserved ports only root binds, as Urd's server does: this user's own connection is
+    // closed unanswered, and the kernel's client must connect from one of them.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     nfs::serve(listener, uid(), gid());
+    nfs::assert_unreserved_refused(port);
     c.mount_nfs(port, &mnt).unwrap();
     assert_eq!(fs::read(mnt.join(nfs::FILE)).unwrap(), nfs::CONTENT);
     let m = mount_at(&mnt).unwrap();
@@ -548,6 +551,7 @@ fn nfs_mounts_of_the_user_s_server() {
     for expected in ["vers=3", "hard", "proto=tcp", &format!("port={port}")] {
         assert!(options.contains(&expected), "{expected}: {super_options}");
     }
+    assert!(!options.contains(&"noresvport"), "{super_options}");
     // Not twice at one place.
     assert_eq!(refusal(c.mount_nfs(port, &mnt)), Refusal::MountRoot);
     c.unmount(&mnt).unwrap();
@@ -557,9 +561,10 @@ fn nfs_mounts_of_the_user_s_server() {
 }
 
 /// The test's NFS server: NFS version 3 and MOUNT version 3 over TCP on one port, serving a
-/// root folder that holds one file, [`FILE`], to whoever asks. It answers every call (a
-/// procedure it doesn't know with `PROC_UNAVAIL`), so that the kernel's hard mount never
-/// waits on it.
+/// root folder that holds one file, [`FILE`], to whoever connects from a reserved port
+/// (below 1024, which only root binds; the kernel's client connects from one unless told
+/// `noresvport`). It answers every call (a procedure it doesn't know with `PROC_UNAVAIL`),
+/// so that the kernel's hard mount never waits on it.
 mod nfs {
     use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
@@ -574,17 +579,48 @@ mod nfs {
     const ROOT: [u8; 8] = *b"urd-root";
     const HELLO: [u8; 8] = *b"urd-file";
 
-    /// Serves every connection to `listener`, each on a thread, with files owned by `uid`
-    /// and `gid`.
+    /// Serves every connection to `listener` from a reserved port, each on a thread, with
+    /// files owned by `uid` and `gid`; closes the others at once.
     pub(crate) fn serve(listener: TcpListener, uid: u32, gid: u32) {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
+                if !stream.peer_addr().is_ok_and(|peer| peer.port() < 1024) {
+                    drop(stream);
+                    continue;
+                }
                 std::thread::spawn(move || {
                     let _ = connection(stream, uid, gid);
                 });
             }
         });
+    }
+
+    /// Checks the server on `port` closes, unanswered, a connection of this process's,
+    /// which comes from a port anyone may bind.
+    pub(crate) fn assert_unreserved_refused(port: u16) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert!(stream.local_addr().unwrap().port() >= 1024);
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        // A call of NFS's NULL procedure, in one record, with no credentials.
+        let mut call = Vec::new();
+        for word in [1u32, 0, 2, NFS_PROGRAM, 3, 0, 0, 0, 0, 0] {
+            call.extend_from_slice(&word.to_be_bytes());
+        }
+        let mark = 0x8000_0000 | u32::try_from(call.len()).unwrap();
+        let _ = stream.write_all(&[mark.to_be_bytes().as_slice(), &call].concat());
+        let mut answer = [0u8; 4];
+        match stream.read(&mut answer) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            other => panic!("the server answered a connection from a port anyone binds: {other:?}"),
+        }
     }
 
     fn connection(mut stream: TcpStream, uid: u32, gid: u32) -> std::io::Result<()> {
