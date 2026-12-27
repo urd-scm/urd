@@ -15,8 +15,9 @@
 //!
 //! [`merge`]`(language, base, ours, theirs)` answers one of three things:
 //!
-//! - [`Merged::Clean`]: the merged file. It parses without error with the same grammar,
-//!   and it holds every change of each side (see *Safety* below).
+//! - [`Merged::Clean`]: the merged file. It parses with the same grammar without an error
+//!   that no side has (without error at all when the inputs have none: see *Parse
+//!   errors* below), and it holds every change of each side (see *Safety* below).
 //! - [`Merged::Conflicts`]: the merged file cut into resolved text and [`Conflict`]s that
 //!   are left, each with the path of its node in the tree and its [`ConflictKind`].
 //! - [`Merged::NotHandled`]: the merge is not for this crate, and the caller falls back to
@@ -64,9 +65,11 @@
 //! - otherwise they conflict ([`ConflictKind::BothAdded`]).
 //!
 //! An element with a key added by both sides identically, even at different places, goes
-//! in once. Both sides adding
-//! (or renaming to) two different elements with one key is a [`ConflictKind::SameKey`]
-//! conflict: two functions with one name would not build.
+//! in once. Both sides adding (or renaming to) two different elements with one key is a
+//! [`ConflictKind::SameKey`] conflict: two functions with one name would not build. An
+//! element without a key added by both sides identically at different places goes in once
+//! where order does not matter; elsewhere it is a [`ConflictKind::BothAdded`] conflict,
+//! since which place is right is not known, and twice would repeat it.
 //!
 //! ## Text
 //!
@@ -82,8 +85,8 @@
 //!
 //! # Safety
 //!
-//! - An input that the grammar can't parse without errors is [`NotHandled`], and so is a
-//!   result that doesn't parse without errors.
+//! - A result that has a parse error no side has is [`NotHandled::ResultUnparsable`] (see
+//!   *Parse errors* below: when the inputs parse without error, the result must too).
 //! - A clean result never drops a side's change: the algorithm takes every element a side
 //!   added and every change a side made, and leaves a conflict where it can't. The result
 //!   is checked once more, token by token (a token is a word, a run of letters, digits and
@@ -93,6 +96,19 @@
 //!   repeated. A result that fails this check is [`NotHandled::ChangeLost`].
 //! - Each input is at most [`Limits::max_bytes`] long, and the merge stops past
 //!   [`Limits::max_work`] steps.
+//!
+//! # Parse errors
+//!
+//! A grammar may fail on parts of a file that its compiler takes: in C, a macro after a
+//! parameter (`int flags UNUSED`) or used as a loop (`for_each_item(item, list) { ... }`).
+//! The parser marks such a part as an error and parses the rest. An input may have
+//! errors in up to [`Limits::max_unparsed`] thousandths of its length; with more, it is
+//! [`NotHandled::Unparsable`]. The merge leaves errors alone: an error node is taken whole
+//! from the side that changed it and is a conflict if both did, and a token the parser
+//! supposed is no element. The result may have parse errors only where a side has them:
+//! each error of the result, told by its kind, its text and the whole line it starts
+//! on, must be found as many times among the errors of ours and theirs together. So
+//! the merge adds no error of its own.
 //!
 //! # Languages
 //!
@@ -122,14 +138,20 @@ pub struct Limits {
     /// each element it compares, each step of a diff). Past it, the merge is
     /// [`NotHandled::TooMuchWork`].
     pub max_work: u64,
+    /// How much of an input may lie in parse errors, in thousandths of its length (a
+    /// missing token counts one byte): an input with more is [`NotHandled::Unparsable`].
+    /// 0 turns away any input with an error. See *Parse errors* in the crate documentation.
+    pub max_unparsed: u16,
 }
 
 impl Default for Limits {
-    /// 4 MiB per input and 20 million steps: a few hundred milliseconds at worst.
+    /// 4 MiB per input, 20 million steps (a few hundred milliseconds at worst), and a
+    /// tenth of an input in parse errors.
     fn default() -> Self {
         Self {
             max_bytes: 4 << 20,
             max_work: 20_000_000,
+            max_unparsed: 100,
         }
     }
 }
@@ -156,24 +178,42 @@ pub fn merge(language: Language, base: &[u8], ours: &[u8], theirs: &[u8]) -> Mer
 /// that `path` names (see [`Language::from_path`]).
 ///
 /// When the path could name several languages (a `.h` file may be C, C++ or Objective-C),
-/// each is tried in turn and the first whose grammar parses the three inputs answers. A
-/// path that names no language is [`NotHandled::UnknownLanguage`].
+/// each is tried in turn and the first whose grammar parses the three inputs without
+/// error answers; if none does, the first that parses them within
+/// [`Limits::max_unparsed`]. A path that names no language is
+/// [`NotHandled::UnknownLanguage`].
 pub fn merge_path(path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> Merged {
+    if let Some(merged) = trivial(base, ours, theirs) {
+        return merged;
+    }
     let candidates = Language::candidates_for_path(path);
+    let strict = Limits {
+        max_unparsed: 0,
+        ..Limits::default()
+    };
+    let passes: &[Limits] = if candidates.len() > 1 {
+        &[strict, Limits::default()]
+    } else {
+        &[Limits::default()]
+    };
     let mut last = None;
-    for &language in candidates {
-        match merge(language, base, ours, theirs) {
-            Merged::NotHandled(
-                why @ (NotHandled::Unparsable(_) | NotHandled::LanguageNotBuilt(_)),
-            ) => {
-                last.get_or_insert(why);
+    for limits in passes {
+        for &language in candidates {
+            let merged = match language.grammar() {
+                Some(grammar) => merge_with(&grammar, language.table(), base, ours, theirs, limits),
+                None => Merged::NotHandled(NotHandled::LanguageNotBuilt(language)),
+            };
+            match merged {
+                Merged::NotHandled(
+                    why @ (NotHandled::Unparsable(_) | NotHandled::LanguageNotBuilt(_)),
+                ) => {
+                    last.get_or_insert(why);
+                }
+                merged => return merged,
             }
-            merged => return merged,
         }
     }
-    trivial(base, ours, theirs).unwrap_or(Merged::NotHandled(
-        last.unwrap_or(NotHandled::UnknownLanguage),
-    ))
+    Merged::NotHandled(last.unwrap_or(NotHandled::UnknownLanguage))
 }
 
 /// Merges `ours` and `theirs`, two versions of `base`, with any tree-sitter grammar and

@@ -58,7 +58,9 @@ pub(crate) fn merge(
             Some(base) => parse_after(&mut parser, base, texts[0], text, &mut work),
         }
         .ok_or(NotHandled::Unparsable(side))?;
-        if tree.root_node().has_error() {
+        if tree.root_node().has_error()
+            && unparsed(&tree, &mut work) * 1000 > text.len() * usize::from(limits.max_unparsed)
+        {
             return Err(NotHandled::Unparsable(side));
         }
         trees.push(tree);
@@ -93,10 +95,87 @@ pub(crate) fn merge(
     let tree = parse_after(&mut parser, &trees[1], texts[1], &result, &mut merger.work)
         .ok_or(NotHandled::ResultUnparsable)?;
     if tree.root_node().has_error() {
-        return Err(NotHandled::ResultUnparsable);
+        // Only errors that a side has too, the same on the same line: none the merge made.
+        let mut sides = BTreeMap::new();
+        for at in [1, 2] {
+            errors(&trees[at], texts[at], &mut sides, &mut merger.work);
+        }
+        let mut in_result = BTreeMap::new();
+        errors(&tree, &result, &mut in_result, &mut merger.work);
+        if in_result
+            .iter()
+            .any(|(error, count)| sides.get(error).is_none_or(|sides| sides < count))
+        {
+            return Err(NotHandled::ResultUnparsable);
+        }
     }
     merger.check_changes_kept(&trees, &tree, &result)?;
     Ok(Merged::Clean(result))
+}
+
+/// The nodes of a tree that the grammar couldn't parse, outermost first: an `ERROR` node,
+/// or a token the parser had to suppose (a missing node, of no length), with nothing
+/// below them.
+fn for_each_error<'t>(tree: &'t Tree, work: &mut u64, mut each: impl FnMut(Node<'t>)) {
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        *work += 1;
+        let error = node.is_error() || node.is_missing();
+        if error {
+            each(node);
+        }
+        // Into the node, if errors lie below; else on to the next one.
+        if !error && node.has_error() && cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.node() == root {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+        }
+    }
+}
+
+/// How many bytes of a parsed text lie in errors, a missing node counting one.
+fn unparsed(tree: &Tree, work: &mut u64) -> usize {
+    let mut bytes = 0;
+    for_each_error(tree, work, |node| {
+        bytes += (node.end_byte() - node.start_byte()).max(1);
+    });
+    bytes
+}
+
+/// Counts the errors of a parsed text, each told by its kind (the token missing, or
+/// `ERROR`), its text and the line it starts on.
+fn errors(
+    tree: &Tree,
+    text: &[u8],
+    counts: &mut BTreeMap<(u16, Vec<u8>, Vec<u8>), usize>,
+    work: &mut u64,
+) {
+    for_each_error(tree, work, |node| {
+        let (start, end) = (node.start_byte(), node.end_byte().max(node.start_byte()));
+        let line_start = text[..start]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let line_end = text[start..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(text.len(), |length| start + length);
+        let key = (
+            node.kind_id(),
+            text[start..end].to_vec(),
+            text[line_start..line_end].to_vec(),
+        );
+        *counts.entry(key).or_insert(0) += 1;
+    });
 }
 
 /// A text without its spaces.
@@ -607,6 +686,7 @@ impl<'n> Merger<'_, '_> {
         } else if nodes[1].kind_id() != kind
             || nodes[2].kind_id() != kind
             || Kinds::get(&self.kinds.atomic, kind)
+            || nodes.iter().any(Node::is_error)
         {
             out.push(self.conflict(ConflictKind::BothChanged, ranges));
             Ok(())
@@ -667,7 +747,7 @@ impl<'n> Merger<'_, '_> {
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
-                if child.is_named() {
+                if child.is_named() && !child.is_missing() {
                     // The spaces that end a node (a line comment may hold its line
                     // break) go to the text after it, where every side has them.
                     let start = child.start_byte();
@@ -1157,6 +1237,46 @@ impl<'n> Merger<'_, '_> {
                     twinned[j] = true;
                     dropped[k] = true;
                 }
+            }
+        }
+        // The same element without a key added by both sides at different places: once
+        // where order doesn't matter; elsewhere, where it belongs is not known.
+        let mut added_ours: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for group in &groups[0] {
+            for &j in group {
+                if !twinned[j] && ours.elements[j].key.is_none() {
+                    added_ours.entry(ours.elements[j].hash).or_default().push(j);
+                }
+            }
+        }
+        for group in &groups[1] {
+            for &k in group {
+                let element = &theirs.elements[k];
+                if dropped[k] || element.key.is_some() {
+                    continue;
+                }
+                let Some(candidates) = added_ours.get(&element.hash) else {
+                    continue;
+                };
+                let Some(&j) = candidates
+                    .iter()
+                    .find(|&&j| !twinned[j] && self.same_text(ours, j, theirs, k))
+                else {
+                    continue;
+                };
+                if !unordered {
+                    out.push(self.conflict(
+                        ConflictKind::BothAdded,
+                        &[
+                            base.start..base.end,
+                            ours.start..ours.end,
+                            theirs.start..theirs.end,
+                        ],
+                    ));
+                    return Ok(());
+                }
+                twinned[j] = true;
+                dropped[k] = true;
             }
         }
         let mut same_key: Vec<Option<usize>> = vec![None; no];

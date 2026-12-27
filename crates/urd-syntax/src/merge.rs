@@ -5,7 +5,8 @@ use crate::{Language, Limits, Table};
 /// The result of a merge: see the [crate documentation](crate).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Merged {
-    /// The merged file: it parses without error, and holds each side's changes.
+    /// The merged file: it parses without an error that no side has, and holds each side's
+    /// changes.
     Clean(Vec<u8>),
     /// The merged file with the conflicts that are left.
     Conflicts(Conflicted),
@@ -134,9 +135,10 @@ pub enum NotHandled {
     TooLarge,
     /// The merge needed more than [`Limits::max_work`] steps.
     TooMuchWork,
-    /// The grammar can't parse this input without errors.
+    /// The grammar can't parse this input, or finds errors in more of it than
+    /// [`Limits::max_unparsed`] allows.
     Unparsable(Side),
-    /// The merged file would not parse without errors.
+    /// The merged file would have a parse error that no side has.
     ResultUnparsable,
     /// The merged file would not hold each side's changes (see the crate documentation).
     ChangeLost,
