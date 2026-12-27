@@ -967,6 +967,49 @@ impl<S: System> Helper<S> {
                 format!("port {port} is privileged: a user's server listens on 1024 or above"),
             ));
         }
+        self.port_is_caller_s(caller, port)?;
+        let at = self.open_owned_folder(caller, mountpoint, true)?;
+        self.reserve(caller.uid)?;
+        let root = match self.sys.mount_nfs(&at, port) {
+            Ok(root) => root,
+            Err(e) => {
+                self.settle(caller.uid, None);
+                return Err(failed(e, "mounting NFS"));
+            }
+        };
+        let record = self
+            .landed(&root, caller.uid, Kind::Nfs, Landing::At(mountpoint))
+            .and_then(|record| {
+                // The port may have changed hands while the kernel mounted: the caller's
+                // server stopped, another user's took the port, and the kernel mounted that
+                // one. Then the mount is undone.
+                match self.port_is_caller_s(caller, port) {
+                    Ok(()) => Ok(record),
+                    Err(answer) => {
+                        if let Err(e) = self.sys.detach(&root) {
+                            self.note(format!(
+                                "an nfs mount of uid {} at {mountpoint} whose port changed \
+                                 hands couldn't be undone ({e:?})",
+                                caller.uid
+                            ));
+                        }
+                        Err(match answer {
+                            Answer::Refused(reason, detail) => Answer::Refused(
+                                reason,
+                                format!("{detail} since the mount began: it was undone"),
+                            ),
+                            other => other,
+                        })
+                    }
+                }
+            });
+        self.settle(caller.uid, record.as_ref().ok().cloned());
+        record.map(|_| ())
+    }
+
+    /// Checks every socket that listens on `port` is the caller's, and one of them takes
+    /// connections to 127.0.0.1.
+    fn port_is_caller_s(&self, caller: Caller, port: u16) -> Result<(), Answer> {
         let listeners = self
             .sys
             .listeners(port)
@@ -986,18 +1029,7 @@ impl<S: System> Helper<S> {
                 ),
             ));
         }
-        let at = self.open_owned_folder(caller, mountpoint, true)?;
-        self.reserve(caller.uid)?;
-        let root = match self.sys.mount_nfs(&at, port) {
-            Ok(root) => root,
-            Err(e) => {
-                self.settle(caller.uid, None);
-                return Err(failed(e, "mounting NFS"));
-            }
-        };
-        let record = self.landed(&root, caller.uid, Kind::Nfs, Landing::At(mountpoint));
-        self.settle(caller.uid, record.as_ref().ok().cloned());
-        record.map(|_| ())
+        Ok(())
     }
 
     /// `unmount`: detaches the mount whose root `root` is, which the helper made for the
