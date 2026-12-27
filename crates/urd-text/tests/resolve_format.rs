@@ -269,8 +269,10 @@ fn a_file_the_syntax_tree_merge_does_not_handle_goes_on_by_lines() {
 fn the_syntax_tree_merge_is_not_asked_when_nothing_is_left_or_a_command_regenerates() {
     let syntax = Syntax::new("merged\n");
     let attributes = attributes("*.rs union\nCargo.lock regenerate cargo generate-lockfile\n");
+    let commands = Reindent::default();
     let ladder = Ladder {
         attributes: Some(&attributes),
+        commands: Some(&commands),
         syntax: Some(&syntax),
         ..Ladder::default()
     };

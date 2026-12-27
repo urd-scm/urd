@@ -8,8 +8,8 @@
 )]
 
 use urd_text::{
-    ATTRIBUTES_FILE, AttributeError, Attributes, Command, Ladder, MergeRule, Resolution, Settled,
-    Step, TextError,
+    ATTRIBUTES_FILE, AttributeError, Attributes, Command, Commands, Ladder, MergeRule, Resolution,
+    Settled, Step, TextError,
 };
 
 fn parse(text: &str) -> Attributes {
@@ -308,10 +308,38 @@ fn a_binary_path_is_never_merged_by_lines() {
     assert_eq!(one_side.content(), Some(b"b\n".to_vec()));
 }
 
+/// Commands that allow one program and format nothing.
+struct Allow(&'static str);
+
+impl Commands for Allow {
+    fn allows(&self, command: &Command) -> bool {
+        command.program == self.0
+    }
+
+    fn format(&self, _path: &str, _command: &Command, _input: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+fn regenerate(
+    text: &str,
+    allowed: &'static str,
+    files: (&[u8], &[u8], &[u8]),
+) -> Result<Resolution, TextError> {
+    let attributes = parse(text);
+    let commands = Allow(allowed);
+    Ladder {
+        attributes: Some(&attributes),
+        commands: Some(&commands),
+        ..Ladder::default()
+    }
+    .resolve("Cargo.lock", files.0, files.1, files.2)
+}
+
 #[test]
 fn regenerate_leaves_the_conflicts_to_its_command() {
     let rules = "Cargo.lock regenerate cargo generate-lockfile";
-    let resolution = resolve(rules, "Cargo.lock", "a\nb\n", "a\nb1\n", "a\nb2\n");
+    let resolution = regenerate(rules, "cargo", (b"a\nb\n", b"a\nb1\n", b"a\nb2\n")).unwrap();
     assert_eq!(
         resolution.regenerate(),
         Some(&command("cargo", &["generate-lockfile"]))
@@ -319,22 +347,34 @@ fn regenerate_leaves_the_conflicts_to_its_command() {
     assert_eq!(resolution.conflicts(), 1);
     assert_eq!(resolution.settled(), []);
     // A clean merge needs no command.
-    let clean = resolve(rules, "Cargo.lock", "a\nb\n", "a\nb1\n", "a\nb\n");
+    let clean = regenerate(rules, "cargo", (b"a\nb\n", b"a\nb1\n", b"a\nb\n")).unwrap();
     assert_eq!(clean.regenerate(), None);
     // Nor a conflict that step 1 settles.
-    let realigned = resolve(rules, "Cargo.lock", "a\n", "n\na\n", "n\na2\n");
+    let realigned = regenerate(rules, "cargo", (b"a\n", b"n\na\n", b"n\na2\n")).unwrap();
     assert_eq!(realigned.regenerate(), None);
     assert_eq!(content(&realigned), "n\na2\n");
     // A binary file is left to the command too.
-    let attributes = parse(rules);
-    let binary = Ladder {
-        attributes: Some(&attributes),
-        ..Ladder::default()
-    }
-    .resolve("Cargo.lock", b"b\0", b"o\0", b"t\0")
-    .unwrap();
+    let binary = regenerate(rules, "cargo", (b"b\0", b"o\0", b"t\0")).unwrap();
     assert!(binary.regenerate().is_some());
     assert_eq!(binary.conflicts(), 1);
+}
+
+#[test]
+fn regenerate_applies_only_where_the_commands_allow_its_command() {
+    let rules = "Cargo.lock regenerate cargo generate-lockfile";
+    // Not allowed, the file merges as if it had no rule: its conflicts are left, and the
+    // steps after the rules still run.
+    let denied = regenerate(rules, "other", (b"a\nb\n", b"a\nb1\n", b"a\nb2\n")).unwrap();
+    assert_eq!(denied.regenerate(), None);
+    assert_eq!(denied.conflicts(), 1);
+    assert_eq!(
+        regenerate(rules, "other", (b"b\0", b"o\0", b"t\0")),
+        Err(TextError::NotText)
+    );
+    // Without commands, none may run.
+    let none = resolve(rules, "Cargo.lock", "a\nb\n", "a\nb1\n", "a\nb2\n");
+    assert_eq!(none.regenerate(), None);
+    assert_eq!(none.conflicts(), 1);
 }
 
 #[test]
