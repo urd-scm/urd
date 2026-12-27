@@ -6,7 +6,8 @@ name: Gate
 # - the crash trials with many seeds;
 # - git.git imported, its every commit checked, then exported as a stream and as git's own
 #   objects, beside git's own round trip.
-# Nothing waits on it: what it finds is fixed afterwards.
+# Nothing waits on it: what it finds is fixed afterwards. The mutants of some packages alone,
+# or some mutants alone, run with `packages` or `mutants` and the other checks turned off.
 on:
   workflow_dispatch:
     inputs:
@@ -14,6 +15,26 @@ on:
         description: The commit of the last gate (mutation testing covers what changed since)
         type: string
         required: true
+      packages:
+        description: The packages whose mutants are tested, comma-separated (all if empty)
+        type: string
+        default: ""
+      mutants:
+        description: Only the mutants whose name matches this regular expression (all if empty)
+        type: string
+        default: ""
+      fuzz:
+        description: Fuzz every target
+        type: boolean
+        default: true
+      trials:
+        description: Run the crash trials
+        type: boolean
+        default: true
+      git_git:
+        description: Import and export git.git
+        type: boolean
+        default: true
       fuzz_seconds:
         description: Seconds to fuzz each target
         type: number
@@ -50,7 +71,13 @@ jobs:
         with:
           tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
       - id: slices
-        run: python3 .github/gate/slices.py "${{ inputs.base }}" "$GITHUB_OUTPUT"
+        env:
+          BASE: ${{ inputs.base }}
+          PACKAGES: ${{ inputs.packages }}
+          MUTANTS: ${{ inputs.mutants }}
+        run: |
+          python3 .github/gate/slices.py "$BASE" "$GITHUB_OUTPUT" \
+            --packages "$PACKAGES" --re "$MUTANTS"
 
   mutants:
     name: mutants (${{ matrix.slice.name }})
@@ -85,10 +112,11 @@ jobs:
           tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
       - name: Build the tests once
         env:
+          BASE: ${{ inputs.base }}
           PACKAGE: ${{ matrix.slice.package }}
           ARGS: ${{ matrix.slice.args }}
         run: |
-          git diff "${{ inputs.base }}" HEAD -- crates/ > gate.diff
+          git diff "$BASE" HEAD -- crates/ > gate.diff
           # shellcheck disable=SC2086
           cargo test --no-run --package "$PACKAGE" $ARGS
       - name: Mutate
@@ -96,11 +124,14 @@ jobs:
           FILES: ${{ matrix.slice.files }}
           ARGS: ${{ matrix.slice.args }}
           SHARD: ${{ matrix.slice.shard }}
+          MUTANTS: ${{ inputs.mutants }}
         run: |
           files=(); for f in $FILES; do files+=(--file "$f"); done
           args=(); for a in $ARGS; do args+=(-C "$a"); done
+          re=(); if [ -n "$MUTANTS" ]; then re=(--re "$MUTANTS"); fi
           cargo mutants --in-diff gate.diff --in-place --test-workspace=false --baseline=skip \
-            --timeout 600 --shard "$SHARD" --sharding round-robin "${files[@]}" "${args[@]}"
+            --timeout 600 --shard "$SHARD" --sharding round-robin "${files[@]}" "${args[@]}" \
+            "${re[@]}"
       - name: Summary
         if: always()
         run: |
@@ -126,6 +157,7 @@ jobs:
   fuzz:
     name: fuzz (${{ matrix.target }})
     needs: slices
+    if: inputs.fuzz
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -176,6 +208,7 @@ jobs:
 
   trials:
     name: trial (${{ matrix.package }} ${{ matrix.test }})
+    if: inputs.trials
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
@@ -205,6 +238,7 @@ jobs:
 
   git-git:
     name: git.git
+    if: inputs.git_git
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
