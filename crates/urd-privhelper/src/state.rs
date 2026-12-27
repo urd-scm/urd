@@ -59,8 +59,12 @@ pub struct Record {
 impl Record {
     /// Whether `mounts` still holds this mount.
     pub fn is_live(&self, mounts: &[MountEntry]) -> bool {
-        let _ = mounts;
-        todo!()
+        mounts.iter().any(|m| {
+            m.mnt_id == self.mnt_id
+                && m.dev == self.dev
+                && m.fstype == self.fstype
+                && m.mount_point == self.mount_point
+        })
     }
 }
 
@@ -81,8 +85,26 @@ impl std::error::Error for StateError {}
 
 /// The state file of `records`.
 pub fn encode(records: &[Record]) -> Vec<u8> {
-    let _ = records;
-    todo!()
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for r in records {
+        let _ = write!(
+            out,
+            "1 {} {} {} {} {}:{} {} ",
+            r.uid,
+            r.kind.name(),
+            r.mnt_id,
+            r.parent,
+            r.dev.0,
+            r.dev.1,
+            r.fstype
+        );
+        for b in &r.mount_point {
+            let _ = write!(out, "{b:02x}");
+        }
+        out.push('\n');
+    }
+    out.into_bytes()
 }
 
 /// The records of a state file.
@@ -91,8 +113,77 @@ pub fn encode(records: &[Record]) -> Vec<u8> {
 ///
 /// The first line that doesn't read.
 pub fn decode(bytes: &[u8]) -> Result<Vec<Record>, StateError> {
-    let _ = bytes;
-    todo!()
+    let text = std::str::from_utf8(bytes).map_err(|_| StateError { line: 1 })?;
+    let mut records = Vec::new();
+    let mut rest = text;
+    let mut line = 0;
+    while !rest.is_empty() {
+        line += 1;
+        // Every line ends with a newline, the last one too.
+        let (one, after) = rest.split_once('\n').ok_or(StateError { line })?;
+        records.push(decode_line(one).ok_or(StateError { line })?);
+        rest = after;
+    }
+    Ok(records)
+}
+
+/// Reads one line.
+fn decode_line(line: &str) -> Option<Record> {
+    let mut fields = line.split(' ');
+    let mut next = || fields.next();
+    if next()? != "1" {
+        return None;
+    }
+    let uid = digits(next()?)?;
+    let kind = match next()? {
+        "fuse" => Kind::Fuse,
+        "nfs" => Kind::Nfs,
+        "bind" => Kind::Bind,
+        _ => return None,
+    };
+    let mnt_id = digits(next()?)?;
+    let parent = digits(next()?)?;
+    let (major, minor) = next()?.split_once(':')?;
+    let dev = (digits(major)?, digits(minor)?);
+    let fstype = next()?;
+    if fstype.is_empty()
+        || !fstype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return None;
+    }
+    let hex = next()?.as_bytes();
+    if next().is_some() || hex.len() % 2 != 0 {
+        return None;
+    }
+    let mount_point = hex
+        .chunks(2)
+        .map(|pair| {
+            let s = std::str::from_utf8(pair).ok()?;
+            if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u8::from_str_radix(s, 16).ok()
+        })
+        .collect::<Option<Vec<u8>>>()?;
+    Some(Record {
+        uid,
+        kind,
+        mnt_id,
+        parent,
+        dev,
+        fstype: fstype.to_owned(),
+        mount_point,
+    })
+}
+
+/// A decimal number, digits only.
+fn digits<T: std::str::FromStr>(s: &str) -> Option<T> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 #[cfg(test)]

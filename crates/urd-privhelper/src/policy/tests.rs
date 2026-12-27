@@ -275,10 +275,10 @@ impl FakeState {
         self.detached.extend::<Vec<MountEntry>>(out);
     }
 
-    fn mount_id_of(&self, fd: &FakeFd) -> Result<u64, Errno> {
+    fn mount_id_of(&self, fd: &FakeFd) -> u64 {
         match fd {
-            FakeFd::Path(p) => Ok(self.mount_of(p).mnt_id),
-            FakeFd::Root(id) | FakeFd::Device(id) => Ok(*id),
+            FakeFd::Path(p) => self.mount_of(p).mnt_id,
+            FakeFd::Root(id) | FakeFd::Device(id) => *id,
         }
     }
 }
@@ -286,33 +286,38 @@ impl FakeState {
 impl System for Fake {
     type Fd = FakeFd;
 
-    fn open_folder(&self, path: &CheckedPath) -> Result<FakeFd, Errno> {
+    fn open_root(&self) -> Result<FakeFd, Errno> {
+        self.s().opened.push(b"/".to_vec());
+        Ok(FakeFd::Path(b"/".to_vec()))
+    }
+
+    fn open_child(&self, dir: &FakeFd, name: &[u8]) -> Result<FakeFd, Errno> {
         let mut s = self.s();
-        s.opened.push(path.as_bytes().to_vec());
-        let mut walked = Vec::new();
-        let n = path.components().count();
-        for (i, c) in path.components().enumerate() {
-            walked.push(b'/');
-            walked.extend_from_slice(c);
-            let fstype = s.mount_of(&walked).fstype.clone();
-            if fstype.starts_with("fuse") && s.mount_of(&walked).mount_point != walked {
-                return Err(Errno::ACCES);
-            }
-            if fstype.starts_with("fuse") && s.mount_of(&walked).mount_point == walked {
-                // Root may land on a FUSE mount's root, not go further.
-                if i + 1 == n {
-                    return Ok(FakeFd::Path(walked));
-                }
-                return Err(Errno::ACCES);
-            }
-            match s.nodes.get(&walked) {
-                None => return Err(Errno::NOENT),
-                Some(n) if n.kind == NodeKind::Link => return Err(Errno::LOOP),
-                Some(n) if n.kind != NodeKind::Dir => return Err(Errno::NOTDIR),
-                Some(_) => {}
-            }
+        let FakeFd::Path(p) = dir else {
+            return Err(Errno::BADF);
+        };
+        assert!(!name.is_empty() && !name.contains(&b'/'), "one component");
+        // The walk never looks a name up in a filesystem that isn't local.
+        let fstype = s.mount_of(p).fstype.clone();
+        assert!(
+            LOCAL_FILESYSTEMS.contains(&fstype.as_str()),
+            "a lookup in {fstype}: {}",
+            String::from_utf8_lossy(p)
+        );
+        let mut child = if p == b"/" { Vec::new() } else { p.clone() };
+        child.push(b'/');
+        child.extend_from_slice(name);
+        s.opened.push(child.clone());
+        if s.mount_of(&child).mount_point == child {
+            // A mount on it: the walk lands on the mount's root.
+            return Ok(FakeFd::Path(child));
         }
-        Ok(FakeFd::Path(walked))
+        match s.nodes.get(&child) {
+            None => Err(Errno::NOENT),
+            Some(n) if n.kind == NodeKind::Link => Err(Errno::LOOP),
+            Some(n) if n.kind != NodeKind::Dir => Err(Errno::NOTDIR),
+            Some(_) => Ok(FakeFd::Path(child)),
+        }
     }
 
     fn identify(&self, fd: &FakeFd) -> Result<Ident, Errno> {
@@ -424,7 +429,7 @@ impl System for Fake {
 
     fn detach(&self, root: &FakeFd) -> Result<(), Errno> {
         let mut s = self.s();
-        let id = s.mount_id_of(root)?;
+        let id = s.mount_id_of(root);
         s.remove_mount(id);
         s.calls.push(format!("detach id={id}"));
         Ok(())
@@ -536,7 +541,7 @@ fn mounts_fuse_for_the_caller_with_its_ids() {
     assert_eq!(records[0].mount_point, b"/home/me/wc");
     // Remembered in the state file.
     let saved = fake.s().state_file.clone().unwrap();
-    assert_eq!(crate::state::decode(&saved).unwrap(), records);
+    assert_eq!(state::decode(&saved).unwrap(), records);
     // A second mount, another handle.
     let (handle2, _) = mount(&h, &mut conn, "/home/me/wc2");
     assert_ne!(handle, handle2);
@@ -554,7 +559,7 @@ fn a_mount_point_through_a_link_is_refused() {
         refused(h.mount_fuse(&mut conn, &path("/home/me/link/x"))),
         Refusal::Link
     );
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -573,7 +578,7 @@ fn a_mount_point_that_is_not_a_folder_is_refused() {
         h.mount_fuse(&mut conn, &path("/home/me/missing")),
         Err(Answer::Failed(Errno::NOENT, _))
     ));
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -587,7 +592,7 @@ fn a_mount_point_of_another_user_is_refused() {
             "{other}"
         );
     }
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -598,7 +603,7 @@ fn a_mount_point_that_is_not_empty_is_refused() {
         refused(h.mount_fuse(&mut conn, &path("/home/me/full"))),
         Refusal::NotEmpty
     );
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -632,8 +637,8 @@ fn the_system_s_places_are_refused_before_anything_is_opened() {
             "{place}"
         );
     }
-    assert!(fake.s().opened.is_empty());
-    assert!(fake.calls().is_empty());
+    assert!(fake.s().opened.is_empty(), "{:?}", fake.s().opened);
+    assert_eq!(fake.calls(), Vec::<String>::new());
     // A name that only starts like one is not under it; a folder of /var that isn't the
     // system's is fine.
     assert!(!is_forbidden(&path("/etcetera")));
@@ -654,7 +659,7 @@ fn a_mount_point_on_a_filesystem_the_helper_does_not_act_on_is_refused() {
         refused(h.mount_fuse(&mut conn, &path("/net/x"))),
         Refusal::FileSystem
     );
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -690,7 +695,7 @@ fn a_mount_that_lands_elsewhere_is_undone() {
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls[1].starts_with("detach"), "{calls:?}");
     assert!(fake.mount_at("/home/me/elsewhere").is_none());
-    assert!(h.records().is_empty());
+    assert_eq!(h.records(), Vec::<Record>::new());
     // The same for NFS.
     fake.listen(20490, true, 1000);
     assert_eq!(
@@ -698,7 +703,7 @@ fn a_mount_that_lands_elsewhere_is_undone() {
         Refusal::Moved
     );
     assert!(fake.mount_at("/home/me/elsewhere").is_none());
-    assert!(h.records().is_empty());
+    assert_eq!(h.records(), Vec::<Record>::new());
 }
 
 #[test]
@@ -802,7 +807,7 @@ fn unmounts_the_caller_s_mount_and_only_it() {
     // The caller may.
     h.unmount(&conn, &Fake::fd("/home/me/wc")).unwrap();
     assert!(fake.mount_at("/home/me/wc").is_none());
-    assert!(h.records().is_empty());
+    assert_eq!(h.records(), Vec::<Record>::new());
     assert_eq!(fake.calls().last().unwrap(), &format!("detach id={id}"));
     // Once gone, it is not the helper's any more.
     assert_eq!(
@@ -822,7 +827,7 @@ fn mounts_the_helper_did_not_make_are_not_unmounted() {
             "{other}"
         );
     }
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -844,7 +849,7 @@ fn a_mount_id_given_again_to_another_mount_is_not_the_helper_s() {
         Refusal::NotHelperMount
     );
     assert!(fake.mount_at("/home/you/wc").is_some());
-    assert!(h.records().is_empty());
+    assert_eq!(h.records(), Vec::<Record>::new());
 }
 
 #[test]
@@ -1020,7 +1025,7 @@ fn binds_go_with_their_mount() {
         .unwrap();
     assert_eq!(h.records().len(), 3);
     h.unmount(&conn, &Fake::fd("/home/me/wc")).unwrap();
-    assert!(h.records().is_empty());
+    assert_eq!(h.records(), Vec::<Record>::new());
     assert!(fake.mount_at("/home/me/wc/a").is_none());
 }
 
@@ -1140,7 +1145,7 @@ fn mounts_the_caller_s_nfs_server_of_the_loopback() {
     h.bind(&conn, &path("/home/me/src"), &Fake::fd("/home/me/wc/t"))
         .unwrap();
     h.unmount(&conn, &Fake::fd("/home/me/wc")).unwrap();
-    assert!(h.records().is_empty());
+    assert_eq!(h.records(), Vec::<Record>::new());
 }
 
 #[test]
@@ -1149,9 +1154,12 @@ fn nfs_ports_are_checked() {
     let conn = h.connect(ME).unwrap();
     let at = path("/home/me/wc");
     // A privileged port, even one the caller would listen on.
-    fake.listen(2049, true, 1000);
-    assert_eq!(refused(h.mount_nfs(&conn, 2049, &at)), Refusal::Port);
+    fake.listen(1023, true, 1000);
+    assert_eq!(refused(h.mount_nfs(&conn, 1023, &at)), Refusal::Port);
     assert_eq!(refused(h.mount_nfs(&conn, 0, &at)), Refusal::Port);
+    // The system's own NFS server, on its usual port.
+    fake.listen(2049, true, 0);
+    assert_eq!(refused(h.mount_nfs(&conn, 2049, &at)), Refusal::PortOwner);
     // Nothing listens.
     assert_eq!(refused(h.mount_nfs(&conn, 20490, &at)), Refusal::Port);
     // Another user's server.
@@ -1164,7 +1172,7 @@ fn nfs_ports_are_checked() {
     // The caller's, but not on the loopback.
     fake.listen(20493, false, 1000);
     assert_eq!(refused(h.mount_nfs(&conn, 20493, &at)), Refusal::Port);
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<String>::new());
     // The mount point's checks are those of FUSE.
     fake.listen(20494, true, 1000);
     assert_eq!(
@@ -1187,7 +1195,7 @@ fn nfs_ports_are_checked() {
         refused(h.mount_nfs(&conn, 20494, &path("/net/x"))),
         Refusal::FileSystem
     );
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -1217,9 +1225,9 @@ fn a_restarted_helper_knows_its_mounts_again() {
     );
     h.unmount(&conn, &Fake::fd("/home/me/wc/t")).unwrap();
     h.unmount(&conn, &Fake::fd("/home/me/wc")).unwrap();
-    assert!(h.records().is_empty());
+    assert_eq!(h.records(), Vec::<Record>::new());
     let saved = fake.s().state_file.clone().unwrap();
-    assert!(crate::state::decode(&saved).unwrap().is_empty());
+    assert_eq!(state::decode(&saved).unwrap(), Vec::<Record>::new());
 }
 
 #[test]
@@ -1235,7 +1243,7 @@ fn a_state_file_that_does_not_read_is_ignored() {
         .unwrap()
         .extend_from_slice(b"garbage\n");
     let h = Helper::new(fake.clone(), Limits::default());
-    assert!(h.records().is_empty());
+    assert_eq!(h.records(), Vec::<Record>::new());
     let conn = h.connect(ME).unwrap();
     // Rather than guess, the helper refuses to unmount what it can't vouch for.
     assert_eq!(

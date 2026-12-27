@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Urd's privileged helper on macOS: the shape of its launchd daemon, started on the first
+  connection to its socket.
+
+  NOT YET USEFUL: the helper doesn't run on macOS yet (the program prints so and exits),
+  and Urd works without it there. macOS has no FUSE in its kernel, and no way to mount on
+  a folder by descriptor rather than by path, which the helper's checks need. Installing
+  this file brings nothing for now; it is kept so that the daemon's name, socket and
+  owner are fixed when the helper learns macOS.
+
+  When it does: copy to /Library/LaunchDaemons/ (owned by root:wheel, mode 0644), set the
+  socket's group id below to the group `urd`'s (dscl . -read /Groups/urd PrimaryGroupID),
+  and load it with `sudo launchctl bootstrap system <file>`.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.github.urd-scm.privhelper</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/urd-privhelper</string>
+  </array>
+  <key>UserName</key>
+  <string>root</string>
+  <key>Sockets</key>
+  <dict>
+    <key>Listeners</key>
+    <dict>
+      <key>SockPathName</key>
+      <string>/var/run/urd-privhelper.sock</string>
+      <!-- 0660: root and the members of `urd`. -->
+      <key>SockPathMode</key>
+      <integer>432</integer>
+      <key>SockPathOwner</key>
+      <integer>0</integer>
+      <!-- The group `urd`'s id: change it to this system's. -->
+      <key>SockPathGroup</key>
+      <integer>0</integer>
+    </dict>
+  </dict>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardErrorPath</key>
+  <string>/var/log/urd-privhelper.log</string>
+</dict>
+</plist>

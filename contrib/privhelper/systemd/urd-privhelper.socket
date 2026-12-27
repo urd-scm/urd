@@ -1,0 +1,19 @@
+# Urd's privileged helper: the socket on which the members of the group `urd` ask it for
+# mounts. systemd starts the helper on the first connection.
+#
+# Install: see contrib/privhelper/README.md.
+
+[Unit]
+Description=Urd's privileged helper (socket)
+Documentation=https://github.com/urd-scm/urd/tree/main/contrib/privhelper
+
+[Socket]
+ListenStream=/run/urd-privhelper.sock
+SocketUser=root
+SocketGroup=urd
+SocketMode=0660
+RemoveOnStop=yes
+Accept=no
+
+[Install]
+WantedBy=sockets.target

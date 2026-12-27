@@ -55,10 +55,11 @@
 //! **Attacks, and what stops them:**
 //!
 //! - *Links and dots in paths.* A path is absolute, with no empty, `.` or `..` component
-//!   ([`protocol::CheckedPath`]). It is opened with `openat2` beneath a descriptor of `/`,
-//!   `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_BENEATH`, `O_PATH |
-//!   O_NOFOLLOW`: a link anywhere on the way is refused. Every check is then made on that
-//!   descriptor (owner and type with `statx`, filesystem from its mount, emptiness by
+//!   ([`protocol::CheckedPath`]). It is walked from a descriptor of `/`, one component at a
+//!   time, each opened beneath the one before with `openat2`, `O_PATH | O_DIRECTORY`,
+//!   `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_BENEATH`: a link anywhere on
+//!   the way, the last component included, is refused. Every check is then made on the
+//!   last descriptor (owner and type with `statx`, filesystem from its mount, emptiness by
 //!   listing it) and the mount is made on it (`move_mount` with
 //!   `MOVE_MOUNT_T_EMPTY_PATH`): no path is resolved twice.
 //! - *A folder renamed between the checks and the mount.* `U` can move its folder only to
@@ -72,7 +73,8 @@
 //!   local filesystems ([`policy::LOCAL_FILESYSTEMS`]), by the type the kernel's table
 //!   gives their mount; and a mount point must not have a mount on it already.
 //! - *A helper made to wait on a server `U` runs.* The helper asks no FUSE or NFS server
-//!   anything to check: an object is identified by `statx` with no attribute asked and
+//!   anything to check: a walk never looks a name up in a folder that is not on a local
+//!   filesystem, an object is identified by `statx` with no attribute asked and
 //!   `AT_STATX_DONT_SYNC` (its mount id, device, whether it is a mount root), its
 //!   filesystem by the kernel's table, and its attributes are read only on local
 //!   filesystems. The one exception is the NFS mount itself, during which the kernel talks
@@ -101,15 +103,23 @@
 //! - *Other mount namespaces.* The helper acts in its own mount namespace, which must be
 //!   the system's (the units set no option that makes it a namespace of its own: a mount
 //!   made there would be seen by no one). A caller in another namespace can't make it act
-//!   there: the kernel refuses a descriptor of another namespace as a mount point or a
-//!   bind source.
+//!   there: paths are walked from the helper's own `/`, a descriptor's mount must be one
+//!   the helper's table holds, and the kernel refuses to mount on or unmount through a
+//!   descriptor of another namespace.
 //!
 //! **What remains:** writes through a passed-through file run with root's credentials, so
 //! disk quotas and the blocks reserved for root don't hold for them, and mandatory access
 //! control sees the helper's label. An NFS mount is seen by every user, with the owners
 //! and modes its server (run by `U`) claims, inside a folder of `U` (`nosuid` and `nodev`
 //! keep any privilege out of it). A FUSE mount without `allow_other` hides `U`'s folder
-//! from root and other users, as any FUSE mount of `U`'s does.
+//! from root and other users, as any FUSE mount of `U`'s does. The listeners on an NFS
+//! port are checked before the mount, not during it: if `U`'s server stops and another
+//! user's starts on that port in between, the other user's server is mounted in `U`'s
+//! folder (`nosuid`, `nodev`). A record is live only while the kernel's table holds a
+//! mount with its id, device, type and mount point, so a mount whose folder `U` renames
+//! is forgotten, and only root can unmount it then (or `U`, with `fusermount3 -u`, for a
+//! FUSE mount). Folders are checked to be empty when the mount is made; `U` may fill its
+//! own folder meanwhile, and hides those files from itself.
 //!
 //! # Layout
 //!

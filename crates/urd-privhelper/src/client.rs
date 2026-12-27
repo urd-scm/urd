@@ -8,11 +8,13 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-use crate::protocol::{CheckedPath, DecodeError, PathError, Refusal, Request, Response};
+use rustix::fs::{Mode, OFlags};
+
+use crate::protocol::{CheckedPath, DecodeError, PathError, Refusal, Request, Response, frame};
 
 /// Where the helper listens.
 pub const SOCKET: &str = "/run/urd-privhelper.sock";
@@ -110,7 +112,8 @@ impl Client {
     /// Connects to the helper at [`SOCKET`] (or where [`SOCKET_VAR`] says): `None` if no
     /// helper answers there (no socket, nothing listening, or this user may not connect).
     pub fn connect() -> Option<Client> {
-        todo!()
+        let path = std::env::var_os(SOCKET_VAR).unwrap_or_else(|| SOCKET.into());
+        Client::connect_to(Path::new(&path)).ok()
     }
 
     /// Connects to the helper at `path`.
@@ -119,8 +122,9 @@ impl Client {
     ///
     /// Those of the connection.
     pub fn connect_to(path: &Path) -> io::Result<Client> {
-        let _ = path;
-        todo!()
+        Ok(Client {
+            stream: UnixStream::connect(path)?,
+        })
     }
 
     /// A client on a connected stream.
@@ -139,8 +143,28 @@ impl Client {
         request: &Request,
         fd: Option<BorrowedFd<'_>>,
     ) -> Result<(Response, Option<OwnedFd>), Error> {
-        let _ = (request, fd);
-        todo!()
+        if let Err(e) = wire::send(&self.stream, &frame(&request.encode()), fd) {
+            // A helper that refused the connection answered before closing it: its answer
+            // is still there to read.
+            return wire::receive(&self.stream).map_err(|_| Error::Io(e));
+        }
+        wire::receive(&self.stream)
+    }
+
+    /// Sends `request` and turns an answer other than a success into an [`Error`].
+    fn ask(
+        &mut self,
+        request: &Request,
+        fd: Option<BorrowedFd<'_>>,
+    ) -> Result<(Response, Option<OwnedFd>), Error> {
+        let (response, fd) = self.request(request, fd)?;
+        match response {
+            Response::Refused { reason, detail } => Err(Error::Refused { reason, detail }),
+            Response::Unsupported { detail } => Err(Error::Unsupported(detail)),
+            Response::Failed { errno, detail } => Err(Error::Failed { errno, detail }),
+            Response::Malformed { detail } => Err(Error::Malformed(detail)),
+            response => Ok((response, fd)),
+        }
     }
 
     /// Mounts FUSE at the empty folder `mountpoint`.
@@ -149,8 +173,11 @@ impl Client {
     ///
     /// See [`Error`].
     pub fn mount_fuse(&mut self, mountpoint: &Path) -> Result<FuseMount, Error> {
-        let _ = mountpoint;
-        todo!()
+        let mountpoint = Client::checked(mountpoint)?;
+        match self.ask(&Request::MountFuse { mountpoint }, None)? {
+            (Response::Mounted { handle }, Some(device)) => Ok(FuseMount { handle, device }),
+            _ => Err(unexpected()),
+        }
     }
 
     /// Registers the open regular file `file` as a backing file of the mount `handle`; gives
@@ -160,8 +187,10 @@ impl Client {
     ///
     /// See [`Error`]; [`Error::Unsupported`] on a kernel without passthrough.
     pub fn backing_open(&mut self, handle: u32, file: BorrowedFd<'_>) -> Result<u32, Error> {
-        let _ = (handle, file);
-        todo!()
+        match self.ask(&Request::BackingOpen { handle }, Some(file))? {
+            (Response::BackingOpened { id }, None) => Ok(id),
+            _ => Err(unexpected()),
+        }
     }
 
     /// Unregisters the backing file `id` of the mount `handle`.
@@ -170,8 +199,7 @@ impl Client {
     ///
     /// See [`Error`].
     pub fn backing_close(&mut self, handle: u32, id: u32) -> Result<(), Error> {
-        let _ = (handle, id);
-        todo!()
+        self.done(&Request::BackingClose { handle, id }, None)
     }
 
     /// Binds the folder `source` onto the folder `target`, inside a mount the helper made
@@ -181,8 +209,9 @@ impl Client {
     ///
     /// See [`Error`].
     pub fn bind(&mut self, source: &Path, target: &Path) -> Result<(), Error> {
-        let _ = (source, target);
-        todo!()
+        let source = Client::checked(source)?;
+        let target = open_folder(target)?;
+        self.done(&Request::Bind { source }, Some(target.as_fd()))
     }
 
     /// Mounts this user's NFS server on `port` of 127.0.0.1 at the empty folder
@@ -192,8 +221,8 @@ impl Client {
     ///
     /// See [`Error`].
     pub fn mount_nfs(&mut self, port: u16, mountpoint: &Path) -> Result<(), Error> {
-        let _ = (port, mountpoint);
-        todo!()
+        let mountpoint = Client::checked(mountpoint)?;
+        self.done(&Request::MountNfs { port, mountpoint }, None)
     }
 
     /// Unmounts (lazily) the mount at `mountpoint`, which the helper made for this user.
@@ -203,13 +232,147 @@ impl Client {
     ///
     /// See [`Error`].
     pub fn unmount(&mut self, mountpoint: &Path) -> Result<(), Error> {
-        let _ = mountpoint;
-        todo!()
+        let root = open_folder(mountpoint)?;
+        self.done(&Request::Unmount, Some(root.as_fd()))
+    }
+
+    /// Sends `request`, whose success is [`Response::Done`].
+    fn done(&mut self, request: &Request, fd: Option<BorrowedFd<'_>>) -> Result<(), Error> {
+        match self.ask(request, fd)? {
+            (Response::Done, None) => Ok(()),
+            _ => Err(unexpected()),
+        }
     }
 
     /// The path as the helper takes it.
     fn checked(path: &Path) -> Result<CheckedPath, Error> {
         use std::os::unix::ffi::OsStrExt;
         CheckedPath::new(path.as_os_str().as_bytes()).map_err(Error::Path)
+    }
+}
+
+/// An answer that is a response, but not one to the request.
+fn unexpected() -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the helper's answer doesn't match the request",
+    ))
+}
+
+/// Opens the folder at `path` with this user's rights, to name it to the helper: a
+/// descriptor that only names it on Linux (`O_PATH`), one open for reading elsewhere.
+fn open_folder(path: &Path) -> Result<OwnedFd, Error> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(path, flags, Mode::empty()).map_err(io::Error::from)?)
+}
+
+/// One message each way, with its descriptor.
+mod wire {
+    use std::io::{self, IoSlice, IoSliceMut};
+    use std::mem::MaybeUninit;
+    use std::os::fd::{BorrowedFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    use rustix::io::Errno as Raw;
+    use rustix::net::{
+        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+        SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+    };
+
+    use super::Error;
+    use crate::protocol::{Response, body_len};
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    const SEND: SendFlags = SendFlags::NOSIGNAL;
+    // Rust's programs ignore `SIGPIPE`, which Apple's systems raise without a flag to say
+    // otherwise.
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    const SEND: SendFlags = SendFlags::empty();
+
+    #[cfg(not(target_vendor = "apple"))]
+    const RECV: RecvFlags = RecvFlags::CMSG_CLOEXEC;
+    #[cfg(target_vendor = "apple")]
+    const RECV: RecvFlags = RecvFlags::empty();
+
+    /// Sends `bytes`, with `fd` on the first of them.
+    pub(super) fn send(
+        stream: &UnixStream,
+        bytes: &[u8],
+        fd: Option<BorrowedFd<'_>>,
+    ) -> io::Result<()> {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let fds: Vec<BorrowedFd<'_>> = fd.into_iter().collect();
+        if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(&fds)) {
+            return Err(io::Error::other("no room for the descriptor"));
+        }
+        let mut sent = 0;
+        while sent < bytes.len() {
+            let rest = bytes.get(sent..).unwrap_or_default();
+            match sendmsg(stream, &[IoSlice::new(rest)], &mut control, SEND) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(n) => {
+                    sent += n;
+                    control = SendAncillaryBuffer::new(&mut []);
+                }
+                Err(Raw::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Receives one response, and the descriptor it carries.
+    pub(super) fn receive(stream: &UnixStream) -> Result<(Response, Option<OwnedFd>), Error> {
+        let mut fds = Vec::new();
+        let mut header = [0u8; 4];
+        fill(stream, &mut header, &mut fds)?;
+        let mut body = vec![0u8; body_len(header)?];
+        fill(stream, &mut body, &mut fds)?;
+        let response = Response::decode(&body)?;
+        if fds.len() != response.fds() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the helper's answer came with another number of descriptors than it takes",
+            )));
+        }
+        Ok((response, fds.pop()))
+    }
+
+    fn fill(stream: &UnixStream, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<()> {
+        let mut done = 0;
+        while done < buf.len() {
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let rest = buf.get_mut(done..).unwrap_or_default();
+            let received = match recvmsg(stream, &mut [IoSliceMut::new(rest)], &mut control, RECV) {
+                Ok(r) => r,
+                Err(Raw::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for message in control.drain() {
+                if let RecvAncillaryMessage::ScmRights(received) = message {
+                    for fd in received {
+                        #[cfg(target_vendor = "apple")]
+                        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+                        fds.push(fd);
+                    }
+                }
+            }
+            if received.flags.contains(ReturnFlags::CTRUNC) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the helper sent more descriptors than an answer takes",
+                ));
+            }
+            if received.bytes == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            done += received.bytes;
+        }
+        Ok(())
     }
 }
