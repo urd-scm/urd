@@ -12,7 +12,7 @@
 mod support;
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use support::{Ran, identity, in_sim, mkdir, no_vars, shown, snapshot, urd, write};
 use urd_cli::Exit;
@@ -211,6 +211,8 @@ fn init_in_a_virtual_working_copy_that_is_not_mounted_refuses_and_makes_nothing(
         let mut vars = identity();
         vars.insert("URD_NODE_DIR".to_owned(), OsString::from("/node"));
         let before = snapshot(&env, w).await;
+        // As `init` names a top: in the system's own form.
+        let top = v.components().collect::<PathBuf>().display().to_string();
 
         // At its top and below, from it or named from above: no repository is made under
         // its mount, beside the marker, or in a folder of it.
@@ -228,7 +230,7 @@ fn init_in_a_virtual_working_copy_that_is_not_mounted_refuses_and_makes_nothing(
             assert_eq!(failure["code"], "not-mounted", "{line:?}: {ran:?}");
             assert_eq!(
                 failure["details"],
-                serde_json::json!({"top": "/w/v", "dir": "/node", "error": null}),
+                serde_json::json!({"top": top, "dir": "/node", "error": null}),
                 "{line:?}: {ran:?}"
             );
         }
