@@ -1492,6 +1492,7 @@ impl Harness {
                             .open(entry.attr.ino, OpenFlags::read_only())
                             .await
                             .unwrap();
+                        self.note_backing(entry.attr.ino, &opened);
                         let mut data = Vec::new();
                         loop {
                             let piece = self
@@ -2145,6 +2146,7 @@ impl Harness {
             let Ok(opened) = self.vfs().open(*ino, OpenFlags::read_only()).await else {
                 continue;
             };
+            self.note_backing(*ino, &opened);
             let size = u32::try_from(attr.size).unwrap();
             let now = self.vfs().read(*ino, opened.fh, 0, size).await;
             self.vfs().release(*ino, opened.fh).await.unwrap();
