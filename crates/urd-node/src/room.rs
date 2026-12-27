@@ -738,7 +738,7 @@ mod tests {
         write(fs, &set.join("9f").join("00aa"), 4);
         // Being written, and not a folder of contents: counted, never evicted.
         write(fs, &set.join("tmp").join("0001"), 5);
-        write(fs, &set.join("AB").join("cdef"), 6);
+        write(fs, &set.join("zz").join("cdef"), 6);
         write(fs, &files.join("stray"), 7);
         let found = contents(fs, &files).unwrap();
         let mut kept: Vec<(PathBuf, u64)> = found
