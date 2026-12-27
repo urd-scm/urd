@@ -124,6 +124,7 @@ pub struct NodeOptions {
     trust: Duration,
     cache_limit: u64,
     mounts: bool,
+    mounts_after_a_call: bool,
     tokens_file: Option<PathBuf>,
     token: Option<Token>,
 }
@@ -134,6 +135,7 @@ impl Default for NodeOptions {
             trust: DEFAULT_TRUST,
             cache_limit: DEFAULT_CACHE_LIMIT,
             mounts: false,
+            mounts_after_a_call: false,
             tokens_file: None,
             token: None,
         }
@@ -182,6 +184,16 @@ impl NodeOptions {
     /// Whether the daemon serves virtual working copies.
     pub fn mounts(&self) -> bool {
         self.mounts
+    }
+
+    /// The same options, the working copies the daemon keeps mounted at its start only once
+    /// a call waits for them, if `after`: so that a check can run a command in one while
+    /// the daemon serves and has not mounted it again yet, as for a moment after each start.
+    /// Off by default.
+    #[must_use]
+    pub fn with_mounts_after_a_call(mut self, after: bool) -> Self {
+        self.mounts_after_a_call = after;
+        self
     }
 
     /// The same options, the virtual working copies fetching with the token their user
@@ -345,10 +357,16 @@ impl<E: Env> Node<E> {
         let workspaces = options.mounts.then(|| {
             let tokens =
                 workspace::UserTokens::new(shared.env.clone(), options.tokens_file, options.token);
-            Arc::new(workspace::Workspaces::new(Arc::clone(&shared), dir, tokens))
+            let workspaces = workspace::Workspaces::new(Arc::clone(&shared), dir, tokens);
+            Arc::new(workspaces.mounting_after_a_call(options.mounts_after_a_call))
         });
         #[cfg(not(target_os = "linux"))]
-        let _ = (options.mounts, options.tokens_file, options.token);
+        let _ = (
+            options.mounts,
+            options.mounts_after_a_call,
+            options.tokens_file,
+            options.token,
+        );
         Ok(Self {
             dir: dir.to_path_buf(),
             shared,
