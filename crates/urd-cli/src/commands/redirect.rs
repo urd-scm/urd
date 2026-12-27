@@ -17,6 +17,12 @@
 //! path that is not redirected is refused (`not-redirected`); it keeps the folder, with what
 //! it holds, unless `--discard` says to remove it.
 //!
+//! In a virtual working copy that its daemon keeps and could not mount, each works too, on
+//! the daemon's record alone: a path added shows as its link, and its folder is made, when
+//! the working copy mounts. What it holds can't be looked at meanwhile, so a path is refused
+//! only as `.urd` or for an overlap: the link shows whatever it holds there. Where its daemon
+//! does not run, each is `not-mounted`.
+//!
 //! The answers are the documents `urd.redirect.v1`, of `add` and `remove`, and
 //! `urd.redirections.v1`, of `list`. In a materialized working copy, which is on the local
 //! disk already, each is `not-a-repository`.
@@ -32,7 +38,7 @@ use urd_types::path::RepoPath;
 use crate::commands::commit::named_paths;
 use crate::commands::status::{bad_answer, system_path};
 use crate::context::Context;
-use crate::failure::{Details, Failure};
+use crate::failure::{Code, Details, Failure};
 use crate::mounted::{self, Mounted};
 use crate::output::{Answer, Document};
 use crate::repo::{engine_failure, for_person};
@@ -56,6 +62,9 @@ pub struct Redirected {
     /// The path, for a person in the working directory.
     #[serde(skip)]
     pub shown: PathBuf,
+    /// Whether the working copy is mounted: else the link shows once it is.
+    #[serde(skip)]
+    pub mounted: bool,
 }
 
 impl Document for Redirected {
@@ -66,6 +75,10 @@ impl Answer for Redirected {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let (shown, folder) = (self.shown.display(), self.folder.display());
         match self.action {
+            "added" if !self.mounted => writeln!(
+                out,
+                "redirected {shown}: a link to {folder}, once the working copy is mounted"
+            ),
             "added" => writeln!(out, "redirected {shown}: a link to {folder}"),
             "kept" => writeln!(out, "{shown} is redirected already: a link to {folder}"),
             _ => {
@@ -126,9 +139,10 @@ impl Answer for Redirections {
 ///
 /// # Errors
 ///
-/// `not-a-repository` in a materialized working copy; `usage` for a path outside the
-/// working copy, or its top; `redirect-refused` for a path that may not be redirected;
-/// `no-daemon` if no daemon runs; the daemon's failures.
+/// `not-a-repository` in a materialized working copy; `not-mounted` in a virtual one whose
+/// daemon does not run; `usage` for a path outside the working copy, or its top;
+/// `redirect-refused` for a path that may not be redirected; `no-daemon` if no daemon runs;
+/// the daemon's failures.
 pub async fn add<E: Env>(path: &Path, context: &mut Context<E>) -> Result<Redirected, Failure> {
     let mounted = virtual_one(context).await?;
     let location = Location::of_top(mounted.top.clone());
@@ -175,6 +189,10 @@ pub async fn add<E: Env>(path: &Path, context: &mut Context<E>) -> Result<Redire
         folder: PathBuf::from(&redirection.folder),
         discarded: false,
         shown,
+        mounted: answer
+            .workspace
+            .as_option()
+            .is_none_or(|workspace| workspace.mounted),
     })
 }
 
@@ -182,9 +200,10 @@ pub async fn add<E: Env>(path: &Path, context: &mut Context<E>) -> Result<Redire
 ///
 /// # Errors
 ///
-/// `not-a-repository` in a materialized working copy; `usage` for a path outside the
-/// working copy, or its top; `redirect-refused` for a path that is not redirected;
-/// `no-daemon` if no daemon runs; the daemon's failures.
+/// `not-a-repository` in a materialized working copy; `not-mounted` in a virtual one whose
+/// daemon does not run; `usage` for a path outside the working copy, or its top;
+/// `redirect-refused` for a path that is not redirected; `no-daemon` if no daemon runs; the
+/// daemon's failures.
 pub async fn remove<E: Env>(
     path: &Path,
     discard: bool,
@@ -224,6 +243,10 @@ pub async fn remove<E: Env>(
         folder: PathBuf::from(&redirection.folder),
         discarded: answer.discarded,
         shown,
+        mounted: answer
+            .workspace
+            .as_option()
+            .is_none_or(|workspace| workspace.mounted),
     })
 }
 
@@ -231,8 +254,8 @@ pub async fn remove<E: Env>(
 ///
 /// # Errors
 ///
-/// `not-a-repository` in a materialized working copy; `no-daemon` if no daemon runs; the
-/// daemon's failures.
+/// `not-a-repository` in a materialized working copy; `not-mounted` in a virtual one whose
+/// daemon does not run; `no-daemon` if no daemon runs; the daemon's failures.
 pub async fn list<E: Env>(context: &mut Context<E>) -> Result<Redirections, Failure> {
     let mounted = virtual_one(context).await?;
     let location = Location::of_top(mounted.top.clone());
@@ -261,15 +284,24 @@ pub async fn list<E: Env>(context: &mut Context<E>) -> Result<Redirections, Fail
     })
 }
 
-/// The virtual working copy the working directory is in.
+/// The virtual working copy the working directory is in: mounted, or one its daemon keeps
+/// and could not mount.
 ///
 /// # Errors
 ///
 /// `not-a-repository` in a materialized one, and where there is none; the failures of
 /// [`Context::mounted`].
 async fn virtual_one<E: Env>(context: &mut Context<E>) -> Result<Mounted, Failure> {
-    if let Some(mounted) = context.mounted().await? {
-        return Ok(mounted);
+    match context.mounted().await {
+        Ok(Some(mounted)) => return Ok(mounted),
+        Ok(None) => {}
+        Err(failure) if failure.code == Code::NotMounted => {
+            let location = context.located().await?;
+            return mounted::kept_unmounted(context.env(), &location)
+                .await?
+                .ok_or(failure);
+        }
+        Err(failure) => return Err(failure),
     }
     let top = context.repository().await?.top;
     Err(Failure::new(
