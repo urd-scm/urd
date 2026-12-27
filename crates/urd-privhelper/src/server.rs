@@ -267,8 +267,11 @@ impl<S: System<Fd = OwnedFd> + 'static> Server<S> {
     ) -> Result<(Response, Option<OwnedFd>), Answer> {
         let fd = || fd.ok_or_else(|| Answer::Failed(Errno::BADF, "no descriptor".to_owned()));
         match request {
-            Request::MountFuse { mountpoint } => {
-                let (handle, device) = self.helper.mount_fuse(conn, &mountpoint)?;
+            Request::MountFuse {
+                mountpoint,
+                allow_root,
+            } => {
+                let (handle, device) = self.helper.mount_fuse(conn, &mountpoint, allow_root)?;
                 let copy = rustix::io::fcntl_dupfd_cloexec(device, 0).map_err(|e| {
                     Answer::Failed(Errno(e.raw_os_error()), "copying the device".to_owned())
                 })?;
@@ -357,7 +360,14 @@ fn linger(stream: &UnixStream) {
 /// What the log says of a request's arguments, after its verb.
 fn describe(request: &Request) -> String {
     match request {
-        Request::MountFuse { mountpoint } => format!(" path={mountpoint}"),
+        Request::MountFuse {
+            mountpoint,
+            allow_root: false,
+        } => format!(" path={mountpoint}"),
+        Request::MountFuse {
+            mountpoint,
+            allow_root: true,
+        } => format!(" path={mountpoint} allow-root"),
         Request::MountNfs { port, mountpoint } => format!(" port={port} path={mountpoint}"),
         Request::Bind { source } => format!(" source={source}"),
         Request::BackingOpen { handle } => format!(" handle={handle}"),

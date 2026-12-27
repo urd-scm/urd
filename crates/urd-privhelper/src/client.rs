@@ -132,6 +132,18 @@ impl Client {
         Client { stream }
     }
 
+    /// Bounds the time to send each request and to take its answer (none by default): a
+    /// request that takes longer fails with [`Error::Io`], after which the connection
+    /// can't be used any more (a late answer would be taken for the next one's).
+    ///
+    /// # Errors
+    ///
+    /// Those of the socket.
+    pub fn set_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)?;
+        self.stream.set_write_timeout(timeout)
+    }
+
     /// Sends `request` with `fd` (if its verb takes one) and reads the response, with the
     /// descriptor it carries.
     ///
@@ -167,14 +179,32 @@ impl Client {
         }
     }
 
-    /// Mounts FUSE at the empty folder `mountpoint`.
+    /// Mounts FUSE at the folder `mountpoint`, which only this user may enter.
     ///
     /// # Errors
     ///
     /// See [`Error`].
     pub fn mount_fuse(&mut self, mountpoint: &Path) -> Result<FuseMount, Error> {
+        self.mount_fuse_with(mountpoint, false)
+    }
+
+    /// Mounts FUSE at the folder `mountpoint`, which root may enter too (`allow_other`: the
+    /// daemon refuses every other user's request itself).
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]; [`Refusal::AllowRoot`] unless the administrator allows it.
+    pub fn mount_fuse_allow_root(&mut self, mountpoint: &Path) -> Result<FuseMount, Error> {
+        self.mount_fuse_with(mountpoint, true)
+    }
+
+    fn mount_fuse_with(&mut self, mountpoint: &Path, allow_root: bool) -> Result<FuseMount, Error> {
         let mountpoint = Client::checked(mountpoint)?;
-        match self.ask(&Request::MountFuse { mountpoint }, None)? {
+        let request = Request::MountFuse {
+            mountpoint,
+            allow_root,
+        };
+        match self.ask(&request, None)? {
             (Response::Mounted { handle }, Some(device)) => Ok(FuseMount { handle, device }),
             _ => Err(unexpected()),
         }
@@ -214,8 +244,7 @@ impl Client {
         self.done(&Request::Bind { source }, Some(target.as_fd()))
     }
 
-    /// Mounts this user's NFS server on `port` of 127.0.0.1 at the empty folder
-    /// `mountpoint`.
+    /// Mounts this user's NFS server on `port` of 127.0.0.1 at the folder `mountpoint`.
     ///
     /// # Errors
     ///

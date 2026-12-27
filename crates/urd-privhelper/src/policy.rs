@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub use crate::config::Settings;
 use crate::mountinfo::MountEntry;
 use crate::protocol::{CheckedPath, Refusal};
 use crate::state::{self, Kind, Record};
@@ -148,13 +149,6 @@ pub trait System: Send + Sync {
     /// The system's.
     fn stat(&self, fd: &Self::Fd) -> Result<Stat, Errno>;
 
-    /// Whether the folder `fd` holds nothing but `.` and `..`.
-    ///
-    /// # Errors
-    ///
-    /// The system's.
-    fn is_empty(&self, fd: &Self::Fd) -> Result<bool, Errno>;
-
     /// The mounts of the helper's mount namespace.
     ///
     /// # Errors
@@ -170,12 +164,19 @@ pub trait System: Send + Sync {
     fn listeners(&self, port: u16) -> Result<Vec<Listener>, Errno>;
 
     /// Opens the FUSE device and mounts it on the folder `at`, for `uid` and `gid`, with
-    /// the fixed options; gives the device and the root of the new mount.
+    /// the fixed options, and `allow_other` if asked; gives the device and the root of the
+    /// new mount.
     ///
     /// # Errors
     ///
     /// The system's.
-    fn mount_fuse(&self, at: &Self::Fd, uid: u32, gid: u32) -> Result<(Self::Fd, Self::Fd), Errno>;
+    fn mount_fuse(
+        &self,
+        at: &Self::Fd,
+        uid: u32,
+        gid: u32,
+        allow_other: bool,
+    ) -> Result<(Self::Fd, Self::Fd), Errno>;
 
     /// Mounts the NFS server on `port` of 127.0.0.1 on the folder `at`, with the fixed
     /// options; gives the root of the new mount.
@@ -389,6 +390,7 @@ enum Landing<'a> {
 pub struct Helper<S: System> {
     sys: S,
     limits: Limits,
+    settings: Settings,
     table: Mutex<Table>,
     /// What the log should say that no request's answer does (a state file ignored or not
     /// saved, a mount that couldn't be undone).
@@ -452,12 +454,25 @@ impl<S: System> Helper<S> {
         Helper {
             sys,
             limits,
+            settings: Settings::default(),
             table: Mutex::new(Table {
                 records,
                 pending: BTreeMap::new(),
             }),
             notes: Mutex::new(notes),
         }
+    }
+
+    /// The helper, with what the administrator allows past the fixed options.
+    #[must_use]
+    pub fn with_settings(mut self, settings: Settings) -> Helper<S> {
+        self.settings = settings;
+        self
+    }
+
+    /// What the administrator allows.
+    pub fn settings(&self) -> Settings {
+        self.settings
     }
 
     /// The system.
@@ -575,7 +590,9 @@ impl<S: System> Helper<S> {
     }
 
     /// Opens the folder `path` and checks the caller owns it, on a local filesystem; for a
-    /// mount point, also that nothing is mounted on it and it is empty.
+    /// mount point, also that nothing is mounted on it. A mount point may hold files, as
+    /// with `fusermount3`: the caller's own, which it hides from itself (a daemon keeps a
+    /// marker there, under its mount).
     fn open_owned_folder(
         &self,
         caller: Caller,
@@ -608,14 +625,6 @@ impl<S: System> Helper<S> {
                     stat.uid, caller.uid
                 ),
             ));
-        }
-        if mount_point
-            && !self
-                .sys
-                .is_empty(&fd)
-                .map_err(|e| failed(e, &format!("listing {path}")))?
-        {
-            return Err(refuse(Refusal::NotEmpty, format!("{path} is not empty")));
         }
         Ok(fd)
     }
@@ -732,9 +741,10 @@ impl<S: System> Helper<S> {
         }
     }
 
-    /// `mount-fuse`: mounts FUSE at `mountpoint` for the caller; gives the handle and the
-    /// device, which the response hands over (the helper keeps its own copy until the
-    /// connection ends).
+    /// `mount-fuse`: mounts FUSE at `mountpoint` for the caller, which root may enter too
+    /// if `allow_root` (and the administrator allows it); gives the handle and the device,
+    /// which the response hands over (the helper keeps its own copy until the connection
+    /// ends).
     ///
     /// # Errors
     ///
@@ -743,8 +753,19 @@ impl<S: System> Helper<S> {
         &self,
         conn: &'c mut Connection<S::Fd>,
         mountpoint: &CheckedPath,
+        allow_root: bool,
     ) -> Result<(u32, &'c S::Fd), Answer> {
         let caller = conn.caller;
+        if allow_root && !self.settings.allow_root {
+            return Err(refuse(
+                Refusal::AllowRoot,
+                format!(
+                    "a mount root may enter is asked, and the administrator doesn't allow them \
+                     (allow_root in {})",
+                    crate::config::PATH
+                ),
+            ));
+        }
         let at = self.open_owned_folder(caller, mountpoint, true)?;
         if conn.handles.len() >= self.limits.handles_per_connection {
             return Err(refuse(
@@ -763,7 +784,7 @@ impl<S: System> Helper<S> {
             )
         })?;
         self.reserve(caller.uid)?;
-        let (device, root) = match self.sys.mount_fuse(&at, caller.uid, caller.gid) {
+        let (device, root) = match self.sys.mount_fuse(&at, caller.uid, caller.gid, allow_root) {
             Ok(made) => made,
             Err(e) => {
                 self.settle(caller.uid, None);

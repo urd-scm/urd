@@ -9,6 +9,7 @@
 //! fields the tag names, in order, with nothing after them:
 //!
 //! - an integer is little-endian, of the width its field says;
+//! - a flag is one byte, 0 or 1;
 //! - a path is its length (2 bytes) and its bytes ([`CheckedPath`]);
 //! - a text is its length (2 bytes) and UTF-8, at most [`MAX_TEXT`] bytes.
 //!
@@ -197,12 +198,15 @@ impl Verb {
 /// A request, and the descriptors it comes with ([`Request::fds`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    /// Mounts FUSE at the empty folder `mountpoint`, which the caller owns; the response
-    /// carries the device's descriptor and a handle that names the mount on this
-    /// connection. No descriptor.
+    /// Mounts FUSE at the folder `mountpoint`, which the caller owns; the response carries
+    /// the device's descriptor and a handle that names the mount on this connection. No
+    /// descriptor.
     MountFuse {
         /// Where to mount.
         mountpoint: CheckedPath,
+        /// Whether root may enter the mount too (`allow_other`, which the caller's daemon
+        /// narrows to root): refused unless the administrator allows it.
+        allow_root: bool,
     },
     /// Registers the regular file the descriptor holds open, which the caller owns, as a
     /// backing file of the FUSE mount `handle`; the response gives its id. One descriptor:
@@ -265,7 +269,13 @@ impl Request {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new(self.verb().tag());
         match self {
-            Request::MountFuse { mountpoint } => w.path(mountpoint),
+            Request::MountFuse {
+                mountpoint,
+                allow_root,
+            } => {
+                w.path(mountpoint);
+                w.flag(*allow_root);
+            }
             Request::BackingOpen { handle } => w.u32(*handle),
             Request::BackingClose { handle, id } => {
                 w.u32(*handle);
@@ -291,6 +301,7 @@ impl Request {
         let request = match tag {
             1 => Request::MountFuse {
                 mountpoint: r.path()?,
+                allow_root: r.flag()?,
             },
             2 => Request::BackingOpen { handle: r.u32()? },
             3 => Request::BackingClose {
@@ -321,7 +332,8 @@ pub enum Refusal {
     NotDirectory,
     /// The caller doesn't own the folder or the file.
     NotOwner,
-    /// The mount point is not empty.
+    /// The mount point is not empty. (No longer given: a mount point may hold the caller's
+    /// files, as with `fusermount3`; kept so that the codes after it keep theirs.)
     NotEmpty,
     /// The path lies under a place the helper never mounts on or binds from.
     Forbidden,
@@ -352,11 +364,13 @@ pub enum Refusal {
     UnknownBacking,
     /// The mount didn't land where it was asked (a folder renamed meanwhile): it was undone.
     Moved,
+    /// A FUSE mount root may enter was asked, and the administrator doesn't allow them.
+    AllowRoot,
 }
 
 impl Refusal {
     /// Every refusal, in the order of their codes.
-    pub const ALL: [Refusal; 19] = [
+    pub const ALL: [Refusal; 20] = [
         Refusal::RootCaller,
         Refusal::Link,
         Refusal::NotDirectory,
@@ -376,6 +390,7 @@ impl Refusal {
         Refusal::UnknownHandle,
         Refusal::UnknownBacking,
         Refusal::Moved,
+        Refusal::AllowRoot,
     ];
 
     /// The refusal's code in a body, from 1.
@@ -412,6 +427,7 @@ impl Refusal {
             Refusal::UnknownHandle => "unknown-handle",
             Refusal::UnknownBacking => "unknown-backing",
             Refusal::Moved => "moved",
+            Refusal::AllowRoot => "allow-root",
         }
     }
 }
@@ -543,6 +559,8 @@ pub enum DecodeError {
     Path(PathError),
     /// A text is not UTF-8, or is too long.
     Text,
+    /// A flag is neither 0 nor 1.
+    Flag(u8),
     /// A refusal's code names no refusal.
     Refusal(u16),
     /// A frame's length is under 2 or over [`MAX_FRAME`].
@@ -558,6 +576,7 @@ impl fmt::Display for DecodeError {
             DecodeError::Tag(t) => write!(f, "the tag {t} names nothing"),
             DecodeError::Path(e) => write!(f, "{e}"),
             DecodeError::Text => f.write_str("a text is not UTF-8 or too long"),
+            DecodeError::Flag(b) => write!(f, "a flag of {b}, not 0 or 1"),
             DecodeError::Refusal(c) => write!(f, "the refusal code {c} names nothing"),
             DecodeError::Length(n) => {
                 write!(f, "a frame of {n} bytes (2 to {MAX_FRAME} are taken)")
@@ -601,6 +620,10 @@ impl Writer {
 
     fn u16(&mut self, v: u16) {
         self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn flag(&mut self, v: bool) {
+        self.0.push(u8::from(v));
     }
 
     fn u32(&mut self, v: u32) {
@@ -657,6 +680,14 @@ impl<'a> Reader<'a> {
 
     fn u16(&mut self) -> Result<u16, DecodeError> {
         Ok(u16::from_le_bytes(self.array()?))
+    }
+
+    fn flag(&mut self) -> Result<bool, DecodeError> {
+        match self.array::<1>()? {
+            [0] => Ok(false),
+            [1] => Ok(true),
+            [other] => Err(DecodeError::Flag(other)),
+        }
     }
 
     fn u32(&mut self) -> Result<u32, DecodeError> {
