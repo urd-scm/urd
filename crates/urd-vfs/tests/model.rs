@@ -2364,6 +2364,43 @@ fn a_copy_named_before_a_move_is_not_the_moves() {
     check(&items, &edits, &ops, false, 2, MERGE);
 }
 
+/// A file opened to write, which a move gives the other base's content: the kernel's pages
+/// of it, read again after the move, come from the cache's file, which a write then copies
+/// into the overlay, naming the inode.
+#[test]
+fn a_copy_after_a_move_names_a_file_read_since() {
+    let empty = || BaseItem::File {
+        exec: false,
+        data: Vec::new(),
+    };
+    let items = vec![("a".to_owned(), empty()), ("c/c".to_owned(), empty())];
+    let edits = vec![vec![Edit::Line {
+        file: 1,
+        index: 0,
+        line: b"one\n".to_vec(),
+    }]];
+    let ops = vec![
+        Op::Create {
+            path: "c/c".to_owned(),
+            perm: 0o644,
+            exclusive: false,
+            truncate: false,
+        },
+        Op::Read {
+            h: 0,
+            offset: 0,
+            size: 0,
+        },
+        Op::Move(1),
+        Op::Write {
+            h: 0,
+            offset: 0,
+            data: vec![0],
+        },
+    ];
+    check(&items, &edits, &ops, false, 1 << 20, MERGE);
+}
+
 /// A fixed long run, the same every time.
 #[test]
 fn a_long_fixed_run_answers_as_the_model() {
