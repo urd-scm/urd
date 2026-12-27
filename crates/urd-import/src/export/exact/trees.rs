@@ -25,7 +25,7 @@ use urd_types::tree::Entry;
 
 use crate::export::ExportError;
 use crate::export::tree::{entry_kind, mode_kind};
-use crate::pipeline::lru::Lru;
+use crate::pipeline::lru::Recent;
 
 /// What a changeset keeps outside Urd's tree, by the path of each entry in Urd's order of
 /// paths: so that what is kept below a directory is a range.
@@ -110,6 +110,8 @@ pub(crate) enum Candidate {
         content: ContentId,
         /// Their size, if known.
         size: Option<u64>,
+        /// The path of the file, as git's bytes.
+        path: Vec<u8>,
     },
     /// A tree, with its bytes.
     Tree {
@@ -117,6 +119,8 @@ pub(crate) enum Candidate {
         id: Oid,
         /// Its bytes.
         bytes: Vec<u8>,
+        /// The path of the directory, as git's bytes: empty for the root.
+        path: Vec<u8>,
     },
     /// An entry kept outside Urd's tree, of a kind whose object a repository holds: written
     /// if Urd has it.
@@ -163,9 +167,9 @@ impl Candidate {
 pub(crate) struct Trees {
     /// Git's id of each directory of Urd with nothing kept below it, met and written (or
     /// found in the target): a bounded number, those used last.
-    dirs: Lru<TreeId, Oid>,
+    dirs: Recent<TreeId, Oid>,
     /// The git blob id of contents met, a bounded number.
-    blobs: Lru<ContentId, Option<Oid>>,
+    blobs: Recent<ContentId, Option<Oid>>,
     /// The regions whose contents are read, besides the public namespace.
     regions: Vec<RegionId>,
 }
@@ -174,8 +178,8 @@ impl Trees {
     /// Caches of at most `limit` directories and as many contents.
     pub(crate) fn new(limit: usize) -> Self {
         Self {
-            dirs: Lru::new(limit),
-            blobs: Lru::new(limit),
+            dirs: Recent::new(limit),
+            blobs: Recent::new(limit),
             regions: Vec::new(),
         }
     }
@@ -193,19 +197,22 @@ impl Trees {
 
     /// Git's tree of the changeset `at`, whose root is `root` and which keeps `tracked`:
     /// its id. Each object it names that was not met before goes to `candidates`, each
-    /// after those it names.
+    /// after those it names, but the contents in `known`, which the target or the pack
+    /// being written holds already.
     pub(crate) async fn tree<A: RepoApi>(
         &mut self,
         api: &A,
         at: ChangesetId,
         root: TreeId,
         tracked: &Tracked,
+        known: &BTreeSet<Oid>,
         candidates: &mut Vec<Candidate>,
     ) -> Result<Oid, ExportError> {
         let mut walk = Walk {
             api,
             trees: self,
             tracked,
+            known,
             at,
             candidates,
         };
@@ -218,6 +225,8 @@ struct Walk<'w, A> {
     api: &'w A,
     trees: &'w mut Trees,
     tracked: &'w Tracked,
+    /// The objects the target or the pack being written holds.
+    known: &'w BTreeSet<Oid>,
     at: ChangesetId,
     candidates: &'w mut Vec<Candidate>,
 }
@@ -254,15 +263,19 @@ fn directory<'a, A: RepoApi>(
             return Ok(id);
         }
         let mut made: Vec<Made> = Vec::new();
-        // The names of Urd's directory, and whether each is a directory.
+        // The names of Urd's directory, and whether each is a directory: only where entries
+        // kept outside it may clash with them.
+        let outside = walk.tracked.outside.range(below(&path)).next().is_some();
         let mut names: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
         if let Some(tree) = tree {
             let (files, dirs) = listed(walk.api, tree).await?;
-            files_of(walk, &path, files, &mut names, &mut made).await?;
+            files_of(walk, &path, files, outside.then_some(&mut names), &mut made).await?;
             for (name, inner) in dirs {
                 let name = name.into_string().into_bytes();
                 let path_of = child(&path, &name);
-                names.insert(name.clone(), true);
+                if outside {
+                    names.insert(name.clone(), true);
+                }
                 let id = directory(walk, path_of.clone(), Some(inner)).await?;
                 made.push(Made {
                     mode: walk.tracked.mode(&path_of, EntryKind::Directory),
@@ -292,7 +305,7 @@ fn directory<'a, A: RepoApi>(
                 ),
             )
         })?;
-        walk.candidates.push(Candidate::Tree { id, bytes });
+        walk.candidates.push(Candidate::Tree { id, bytes, path });
         if let Some(tree) = plain {
             walk.trees.dirs.insert(tree, id);
         }
@@ -301,36 +314,46 @@ fn directory<'a, A: RepoApi>(
 }
 
 /// The entries of the files `files` of the directory at `path`, to `made`, their names to
-/// `names`, and their contents as candidates.
+/// `names` if given, and their contents as candidates, but those known.
 async fn files_of<A: RepoApi>(
     walk: &mut Walk<'_, A>,
     path: &[u8],
     files: Vec<File>,
-    names: &mut BTreeMap<Vec<u8>, bool>,
+    mut names: Option<&mut BTreeMap<Vec<u8>, bool>>,
     made: &mut Vec<Made>,
 ) -> Result<(), ExportError> {
     let ids = blob_ids(walk.api, walk.trees, &files).await?;
+    let modes = !walk.tracked.modes.is_empty();
     for ((name, content, kind, size), id) in files.into_iter().zip(ids) {
         let name = name.into_string().into_bytes();
-        let path_of = child(path, &name);
         let Some(id) = id else {
             return Err(damaged(
                 walk.at,
                 format!(
                     "the contents of `{}` have no git blob id",
-                    path_of.escape_ascii()
+                    child(path, &name).escape_ascii()
                 ),
             ));
         };
         let kind = entry_kind(kind);
-        names.insert(name.clone(), false);
-        walk.candidates.push(Candidate::Blob {
-            id,
-            content,
-            size: Some(size),
-        });
+        if let Some(names) = names.as_deref_mut() {
+            names.insert(name.clone(), false);
+        }
+        let written = if modes {
+            walk.tracked.mode(&child(path, &name), kind)
+        } else {
+            Cow::Borrowed(kind.mode())
+        };
+        if !walk.known.contains(&id) {
+            walk.candidates.push(Candidate::Blob {
+                id,
+                content,
+                size: Some(size),
+                path: child(path, &name),
+            });
+        }
         made.push(Made {
-            mode: walk.tracked.mode(&path_of, kind),
+            mode: written,
             name,
             id,
             dir: false,
