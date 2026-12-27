@@ -786,6 +786,85 @@ fn a_bound_of_the_daemon_s_caches_that_says_no_size_says_where() {
 }
 
 #[test]
+fn the_commands_merges_may_run_are_a_key_of_the_user_s_file_alone() {
+    let commands = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+    for (user, expected) in [
+        (None, None),
+        (
+            Some("[merge]\ncommands = [\"rustfmt\", \"cargo\"]\n"),
+            Some(commands(&["rustfmt", "cargo"])),
+        ),
+        (Some("merge.commands = []\n"), Some(Vec::new())),
+    ] {
+        let (config, warnings) = load(user, None, "/w", &[]);
+        let expected = expected.map(|value: Vec<String>| Setting {
+            value,
+            source: Source::File(path(USER)),
+        });
+        assert_eq!(config.unwrap().merge_commands, expected, "{user:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    assert_eq!(config::MERGE_COMMANDS, "merge.commands");
+
+    // A repository's file can't say it: a repository would allow its own commands.
+    let (config, warnings) = load(
+        Some("merge.commands = [\"rustfmt\"]\n"),
+        Some("[merge]\ncommands = [\"sh\"]\nother = 1\n"),
+        "/w",
+        &[],
+    );
+    assert_eq!(
+        config.unwrap().merge_commands.map(|setting| setting.value),
+        Some(commands(&["rustfmt"]))
+    );
+    assert_eq!(
+        warnings,
+        [
+            format!(
+                "{}:3:1: unknown key `merge.other`, ignored",
+                path(REPO).display()
+            ),
+            format!(
+                "{}: `merge.commands` belongs in the user's file: ignored here",
+                path(REPO).display()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_command_merges_may_run_is_named_by_its_program_alone() {
+    for (text, key, at) in [
+        (
+            "[merge]\ncommands = \"rustfmt\"\n",
+            "merge.commands",
+            (2, 12),
+        ),
+        ("[merge]\ncommands = [1]\n", "merge.commands", (2, 13)),
+        ("[merge]\ncommands = [\"\"]\n", "merge.commands", (2, 13)),
+        (
+            "[merge]\ncommands = [\"ok\", \"./fmt\"]\n",
+            "merge.commands",
+            (2, 19),
+        ),
+        (
+            "[merge]\ncommands = [\"a\\\\b\"]\n",
+            "merge.commands",
+            (2, 13),
+        ),
+        ("merge = 1\n", "merge", (1, 9)),
+    ] {
+        let failure = invalid(text.as_bytes());
+        assert_eq!(failure.code, Code::InvalidConfig, "{text:?}");
+        assert_eq!(
+            place(&failure),
+            (Some(at.0), Some(at.1), Some(key.to_owned())),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
 fn parse_is_the_rule_of_one_file() {
     let (settings, warnings) =
         config::parse(Path::new("f.toml"), b"user.name = \"Ann\"\nother = 1\n").unwrap();

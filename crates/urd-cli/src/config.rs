@@ -60,6 +60,9 @@ pub const CHECKOUT_LINKS: &str = "checkout.links";
 /// The key that bounds the caches of the daemon of the machine.
 pub const NODE_CACHE_LIMIT: &str = "node.cache-limit";
 
+/// The key that names the programs the merges may run.
+pub const MERGE_COMMANDS: &str = "merge.commands";
+
 /// The longest name of a remote, in bytes.
 pub const MAX_REMOTE_NAME: usize = 64;
 
@@ -149,6 +152,8 @@ pub struct Config {
     pub checkout_links: Option<Setting<bool>>,
     /// `node.cache-limit`, in bytes, from the user's file.
     pub node_cache_limit: Option<Setting<u64>>,
+    /// `merge.commands`, from the user's file.
+    pub merge_commands: Option<Setting<Vec<String>>>,
     /// The user's file, read or not: where an identity belongs.
     pub user_file: Option<PathBuf>,
 }
@@ -182,6 +187,7 @@ pub async fn load<E: Env>(
         ignore_git: None,
         checkout_links: None,
         node_cache_limit: None,
+        merge_commands: None,
         user_file: user.map(Path::to_path_buf),
     };
     let mut warnings = Vec::new();
