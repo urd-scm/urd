@@ -3,10 +3,12 @@
 //! leaves the working copy on it; a commit the server refuses leaves the mount as it was; a
 //! sync brings what another working copy committed, merging the local changes, with the
 //! clashes in its answer and markers in the files, and the kernel shows the new files at
-//! once, to a file held open too; a switch moves to another workspace or a ref, keeping the
-//! changes; a diff is a materialized clone's, against the head, another changeset, or
-//! between two; and a crash of the daemon during a commit leaves the working copy on the
-//! base the server's head says.
+//! once, to a file held open too; a sync settles what conflicts it can by the repository's
+//! attributes file, the commands the user allows and what it learned from a person's
+//! commit; a switch moves to another workspace or a ref, keeping the changes; a diff is a
+//! materialized clone's, against the head, another changeset, or between two; and a crash
+//! of the daemon during a commit leaves the working copy on the base the server's head
+//! says.
 //!
 //! They mount through the kernel, as the tests of `mounts` do, and are skipped or fail as
 //! those are without `/dev/fuse` and `fusermount3`.
@@ -509,6 +511,119 @@ async fn clash(env: &RealEnv, vars: &Vars, v: &Path, m: &Path) {
     );
     let line = ok(env, v, vars, &["sync"]).await;
     assert!(line.contains("up to date"), "{line}");
+}
+
+/// Writes `files`, each a path under `top` and its text, without the kernel's mount.
+fn write_all(top: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        fs::write(top.join(path), text).unwrap();
+    }
+}
+
+#[test]
+fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_it_learned() {
+    on_mounts("ladder", |env, root, server| async move {
+        let home = root.join("home");
+        let vars = person(&home, false);
+        // `expand` turns tabs into spaces and `cp` copies a file, on every Linux.
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            home.join("config.toml"),
+            "[merge]\ncommands = [\"expand\", \"cp\"]\n",
+        )
+        .unwrap();
+        published(&env, &root.join("a"), &vars, &server, 7).await;
+        let node = root.join("node");
+        let daemon = mounting(&env, &node, &vars).await;
+        // The commands are found on the path of the user who runs them.
+        let search = std::path::PathBuf::from(std::env::var_os("PATH").unwrap());
+        let vars = with(&vars, &[("URD_NODE_DIR", &node), ("PATH", &search)]);
+        let url = server.url();
+        let cloned = doc(&ok(&env, &root, &vars, &["clone", &url, "v", "--json"]).await);
+        let workspace = cloned["workspace"].as_str().unwrap().to_owned();
+        let line = [
+            "clone",
+            &url,
+            "m",
+            "--workspace",
+            &workspace,
+            "--materialized",
+        ];
+        ok(&env, &root, &vars, &line).await;
+        let (v, m) = (root.join("v"), root.join("m"));
+        write_all(
+            &m,
+            &[
+                (
+                    ".urdattributes",
+                    "CHANGES union\n*.c format expand\ngen.txt regenerate cp src.txt gen.txt\n",
+                ),
+                ("CHANGES", "a\nz\n"),
+                ("f.c", "{\n\tx;\n\ty;\n}\n"),
+                ("gen.txt", "g\n"),
+                ("src.txt", "made again\n"),
+                ("plain.txt", "p\nq\nr\n"),
+                ("other.txt", "p\nq\nr\n"),
+            ],
+        );
+        ok(&env, &m, &vars, &["commit", "-m", "the rules"]).await;
+        ok(&env, &v, &vars, &["sync"]).await;
+
+        // Both change each file.
+        put(&v.join("CHANGES"), b"a\nmine\nz\n").await;
+        put(&v.join("f.c"), b"{\n        x;\n        y;\n}\n").await;
+        put(&v.join("gen.txt"), b"mine\n").await;
+        put(&v.join("plain.txt"), b"p\nQ1\nr\n").await;
+        write_all(
+            &m,
+            &[
+                ("CHANGES", "a\ntheirs\nz\n"),
+                ("f.c", "{\n\tx;\n\ty2;\n}\n"),
+                ("gen.txt", "theirs\n"),
+                ("plain.txt", "p\nQ2\nr\n"),
+            ],
+        );
+        ok(&env, &m, &vars, &["commit", "-m", "theirs"]).await;
+        let synced = doc(&ok(&env, &v, &vars, &["sync", "--json"]).await);
+        let resolved = serde_json::json!([
+            {"path": "CHANGES", "step": "union", "hunks": 1},
+            {"path": "f.c", "step": "format", "hunks": 1},
+        ]);
+        assert_eq!(synced["resolved"], resolved, "{synced}");
+        let regenerated = serde_json::json!([
+            {"path": "gen.txt", "command": ["cp", "src.txt", "gen.txt"], "ok": true},
+        ]);
+        assert_eq!(synced["regenerated"], regenerated, "{synced}");
+        let conflicts = synced["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1, "{synced}");
+        assert_eq!(conflicts[0]["path"], "plain.txt");
+        assert_eq!(conflicts[0]["kind"], "markers");
+        assert_eq!(read(&v.join("CHANGES")).await, b"a\nmine\ntheirs\nz\n");
+        assert_eq!(
+            read(&v.join("f.c")).await,
+            b"{\n        x;\n        y2;\n}\n"
+        );
+        assert_eq!(read(&v.join("gen.txt")).await, b"made again\n");
+
+        // The person settles the conflict left, and commits: the daemon learns how.
+        put(&v.join("plain.txt"), b"p\nQ1\nQ2\nr\n").await;
+        ok(&env, &v, &vars, &["commit", "-m", "settled"]).await;
+        // The same conflict, in another file, is settled as the person did.
+        ok(&env, &m, &vars, &["sync"]).await;
+        put(&v.join("other.txt"), b"p\nQ1\nr\n").await;
+        write_all(&m, &[("other.txt", "p\nQ2\nr\n")]);
+        ok(&env, &m, &vars, &["commit", "-m", "the same again"]).await;
+        let text = ok(&env, &v, &vars, &["sync"]).await;
+        assert!(
+            text.contains("other.txt: 1 conflict settled (known)"),
+            "{text}"
+        );
+        assert!(!text.contains("settle each"), "{text}");
+        assert_eq!(read(&v.join("other.txt")).await, b"p\nQ1\nQ2\nr\n");
+
+        ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
+        daemon.stop().await;
+    });
 }
 
 #[test]
