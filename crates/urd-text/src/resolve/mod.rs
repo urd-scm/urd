@@ -98,27 +98,17 @@ pub struct Sides<'a> {
 }
 
 impl Sides<'_> {
-    /// The sides with ours and theirs in the order of their bytes, the smaller first: the
-    /// same conflict met from the other side gives the same value, as a key of known
-    /// resolutions must.
-    #[must_use]
-    pub fn unordered(self) -> Self {
-        if self.ours <= self.theirs {
-            self
-        } else {
-            Self {
-                base: self.base,
-                ours: self.theirs,
-                theirs: self.ours,
-            }
-        }
-    }
-
-    /// The sides with ours and theirs exchanged.
+    /// The sides with ours and theirs exchanged: the same conflict met from the other
+    /// side. A store of known resolutions looks for the sides as they come, then swapped,
+    /// as a person settles a conflict met from the other side in the other order (our
+    /// lines then theirs, say).
     #[must_use]
     pub fn swapped(self) -> Self {
-        let _ = self;
-        self
+        Self {
+            base: self.base,
+            ours: self.theirs,
+            theirs: self.ours,
+        }
     }
 }
 
