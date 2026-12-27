@@ -99,6 +99,42 @@ pub(crate) fn merge(
     Ok(Merged::Clean(result))
 }
 
+/// A text without its spaces.
+fn without_spaces(text: &[u8]) -> Vec<u8> {
+    text.iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect()
+}
+
+/// How much of a text a pattern matches at its start, if it does: `*` stands for the
+/// shortest text on one line that lets the rest match, and at the end of the pattern for
+/// the rest of the line.
+fn starts_like(text: &[u8], pattern: &str) -> Option<usize> {
+    let mut parts = pattern.as_bytes().split(|&byte| byte == b'*');
+    let first = parts.next().unwrap_or_default();
+    let mut at = text.strip_prefix(first).map(|_| first.len())?;
+    let line_end = |from: usize| {
+        text[from..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(text.len(), |length| from + length)
+    };
+    for part in parts {
+        let end = line_end(at);
+        if part.is_empty() {
+            // A `*` at the end of the pattern, or two in a row: the rest of the line.
+            at = end;
+            continue;
+        }
+        let found = text[at..end]
+            .windows(part.len())
+            .position(|window| window == part)?;
+        at += found + part.len();
+    }
+    Some(at)
+}
+
 /// Adds the hashes of the tokens of a text: runs of letters, digits, `_` and bytes past
 /// ASCII, and every other byte that isn't a space, alone.
 fn tokens_of(text: &[u8], tokens: &mut Vec<u64>) {
@@ -220,10 +256,14 @@ fn parse_after(
 struct Kinds<'t> {
     unordered: Vec<bool>,
     free: Vec<bool>,
+    /// For each kind, the kinds of the lists in which it is free.
+    free_in: Vec<Vec<u16>>,
     atomic: Vec<bool>,
     keyed_by_text: Vec<bool>,
+    /// For each kind, the patterns that make an element of that kind free.
+    free_by_text: Vec<&'t [&'t str]>,
     /// For each kind, the paths to the nodes whose text is its key, if the table says.
-    keys: Vec<Option<Vec<Vec<Step>>>>,
+    keys: Vec<Option<Vec<Vec<Step<'t>>>>>,
     separators: Vec<Option<&'t str>>,
     /// The fields that give an element's key by default: its own, then those it goes
     /// through.
@@ -231,21 +271,34 @@ struct Kinds<'t> {
     through_fields: Vec<u16>,
 }
 
-/// A step on the path to a key: a field, or the first named child.
+/// A step on the path to a key: a field, the first named child, or the first named child
+/// of a kind.
 #[derive(Clone, Copy)]
-enum Step {
+enum Step<'t> {
     Field(u16),
     First,
+    Kind(&'t str),
 }
 
 impl<'t> Kinds<'t> {
     fn new(grammar: &tree_sitter::Language, table: &Table<'t>) -> Self {
         let count = grammar.node_kind_count();
+        // The ids of the named kinds of each name (a grammar may give one name to several).
+        let ids_named = |wanted: &str| -> Vec<u16> {
+            (0..count)
+                .filter_map(|id| u16::try_from(id).ok())
+                .filter(|&id| {
+                    grammar.node_kind_is_named(id) && grammar.node_kind_for_id(id) == Some(wanted)
+                })
+                .collect()
+        };
         let mut kinds = Kinds {
             unordered: vec![false; count],
             free: vec![false; count],
+            free_in: vec![Vec::new(); count],
             atomic: vec![false; count],
             keyed_by_text: vec![false; count],
+            free_by_text: vec![&[]; count],
             keys: vec![None; count],
             separators: vec![None; count],
             key_fields: ["name", "key"]
@@ -269,19 +322,31 @@ impl<'t> Kinds<'t> {
             };
             kinds.unordered[id] = table.unordered.contains(&name);
             kinds.free[id] = table.free.contains(&name);
+            for entry in table.free {
+                if let Some((parent, kind)) = entry.split_once('/')
+                    && kind == name
+                {
+                    kinds.free_in[id].extend(ids_named(parent));
+                }
+            }
             kinds.atomic[id] = table.atomic.contains(&name)
                 || ["comment", "string", "heredoc", "regex"]
                     .iter()
                     .any(|part| name.contains(part));
             kinds.keyed_by_text[id] = table.keyed_by_text.contains(&name);
+            if let Some((_, patterns)) = table.free_by_text.iter().find(|(kind, _)| *kind == name) {
+                kinds.free_by_text[id] = patterns;
+            }
             if let Some((_, paths)) = table.keys.iter().find(|(kind, _)| *kind == name) {
-                let paths: Option<Vec<Vec<Step>>> = paths
+                let paths: Option<Vec<Vec<Step<'t>>>> = paths
                     .iter()
                     .map(|path| {
                         path.split('.')
                             .map(|step| {
                                 if step == "@first" {
                                     Some(Step::First)
+                                } else if let Some(kind) = step.strip_prefix(':') {
+                                    Some(Step::Kind(kind))
                                 } else {
                                     grammar
                                         .field_id_for_name(step)
@@ -319,6 +384,8 @@ struct Element<'t> {
     hash: u64,
     /// The hash of its kind and key, if it has a key.
     key: Option<u64>,
+    /// Whether it may stand in any order: its kind is free, or its text makes it free.
+    free: bool,
 }
 
 /// The elements of a node in one version, with the range the node covers there.
@@ -437,11 +504,79 @@ impl<'n> Merger<'_, '_> {
             out.push(Piece::Span(Side::Ours, ours.start, ours.end));
         } else if texts[0] == texts[1] {
             out.push(Piece::Span(Side::Theirs, theirs.start, theirs.end));
+        } else if self.same_but_spacing([(Side::Ours, ours.node), (Side::Theirs, theirs.node)])?
+            || self.same_but_spacing([(Side::Base, base.node), (Side::Theirs, theirs.node)])?
+        {
+            // The same code but for its spaces, or theirs only spaced again: ours.
+            out.push(Piece::Span(Side::Ours, ours.start, ours.end));
+        } else if self.same_but_spacing([(Side::Base, base.node), (Side::Ours, ours.node)])? {
+            out.push(Piece::Span(Side::Theirs, theirs.start, theirs.end));
         } else {
             let ranges = elements.map(|element| element.start..element.end);
             self.both_changed(elements.map(|element| element.node), &ranges, out)?;
         }
         Ok(())
+    }
+
+    /// Whether two nodes hold the same tokens (leaves of the same kinds and texts) in the
+    /// same tree, whatever the spaces between them: a change of layout only.
+    fn same_but_spacing(&mut self, nodes: [(Side, Node<'n>); 2]) -> Result<bool> {
+        let [(side_a, a), (side_b, b)] = nodes;
+        if a.kind_id() != b.kind_id() || a.descendant_count() != b.descendant_count() {
+            return Ok(false);
+        }
+        self.charge(a.descendant_count())?;
+        let (mut cursor_a, mut cursor_b) = (a.walk(), b.walk());
+        loop {
+            let (node_a, node_b) = (cursor_a.node(), cursor_b.node());
+            if node_a.kind_id() != node_b.kind_id() || node_a.child_count() != node_b.child_count()
+            {
+                return Ok(false);
+            }
+            // A leaf, or a node with text of its own between its children (the content of a
+            // string whose quotes are its children): its text must be the same.
+            let whole = node_a.child_count() == 0
+                || self.has_own_text(side_a, node_a)
+                || self.has_own_text(side_b, node_b);
+            if whole && self.node_text(side_a, node_a) != self.node_text(side_b, node_b) {
+                return Ok(false);
+            }
+            // The next node in order, the same steps in both trees.
+            if !whole && cursor_a.goto_first_child() {
+                cursor_b.goto_first_child();
+                continue;
+            }
+            loop {
+                if cursor_a.node() == a {
+                    return Ok(true);
+                }
+                if cursor_a.goto_next_sibling() {
+                    cursor_b.goto_next_sibling();
+                    break;
+                }
+                cursor_a.goto_parent();
+                cursor_b.goto_parent();
+            }
+        }
+    }
+
+    /// Whether a node has text of its own, not spaces, outside its children.
+    fn has_own_text(&self, side: Side, node: Node<'_>) -> bool {
+        let mut at = node.start_byte();
+        let mut cursor = node.walk();
+        let mut gaps = Vec::new();
+        for child in node.children(&mut cursor) {
+            gaps.push((at, child.start_byte()));
+            at = child.end_byte();
+        }
+        gaps.push((at, node.end_byte()));
+        gaps.into_iter().any(|(from, to)| {
+            from < to
+                && self
+                    .text(side, from, to)
+                    .iter()
+                    .any(|byte| !byte.is_ascii_whitespace())
+        })
     }
 
     /// Merges a node both sides changed, covering these ranges of the three texts.
@@ -495,7 +630,11 @@ impl<'n> Merger<'_, '_> {
     /// The segment of the path for a base node: its kind and its key.
     fn segment(&self, node: Node<'_>) -> Segment {
         let name = self.key_text(Side::Base, node).map(|key| {
-            let key = String::from_utf8_lossy(&key).into_owned();
+            // On one line: each run of spaces as one space.
+            let key = String::from_utf8_lossy(&key)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             let mut cut: String = key.chars().take(80).collect();
             if cut.len() < key.len() {
                 cut.push('…');
@@ -525,15 +664,37 @@ impl<'n> Merger<'_, '_> {
                         end -= 1;
                     }
                     let kind = child.kind_id();
+                    let element_text = self.text(side, start, end);
+                    // The shortest match of a pattern that makes it free is its key.
+                    let matched =
+                        self.kinds
+                            .free_by_text
+                            .get(usize::from(kind))
+                            .and_then(|patterns| {
+                                patterns
+                                    .iter()
+                                    .filter_map(|pattern| starts_like(element_text, pattern))
+                                    .min()
+                            });
+                    let by_text = matched.is_some();
+                    let key = match matched {
+                        Some(length) => Some(without_spaces(&element_text[..length])),
+                        None => self.key_text(side, child),
+                    };
                     elements.push(Element {
                         node: child,
                         start,
                         end,
                         kind,
-                        hash: hash(u64::from(kind), self.text(side, start, end)),
-                        key: self
-                            .key_text(side, child)
-                            .map(|key| hash(u64::from(kind) ^ 0x6b65_7973, &key)),
+                        hash: hash(u64::from(kind), element_text),
+                        key: key.map(|key| hash(u64::from(kind) ^ 0x6b65_7973, &key)),
+                        free: by_text
+                            || Kinds::get(&self.kinds.free, kind)
+                            || self
+                                .kinds
+                                .free_in
+                                .get(usize::from(kind))
+                                .is_some_and(|parents| parents.contains(&node.kind_id())),
                     });
                 }
                 if !cursor.goto_next_sibling() {
@@ -553,13 +714,7 @@ impl<'n> Merger<'_, '_> {
     fn key_text(&self, side: Side, node: Node<'_>) -> Option<Vec<u8>> {
         let kind = node.kind_id();
         if Kinds::get(&self.kinds.keyed_by_text, kind) {
-            let text = self.node_text(side, node);
-            return Some(
-                text.iter()
-                    .copied()
-                    .filter(|byte| !byte.is_ascii_whitespace())
-                    .collect(),
-            );
+            return Some(without_spaces(self.node_text(side, node)));
         }
         if let Some(Some(paths)) = self.kinds.keys.get(usize::from(kind)) {
             let mut key: Vec<u8> = Vec::new();
@@ -570,6 +725,11 @@ impl<'n> Merger<'_, '_> {
                     at = at.and_then(|node| match step {
                         Step::Field(field) => node.child_by_field_id(*field),
                         Step::First => node.named_child(0),
+                        Step::Kind(kind) => {
+                            let mut cursor = node.walk();
+                            node.named_children(&mut cursor)
+                                .find(|child| child.kind() == *kind)
+                        }
                     });
                 }
                 if let Some(found) = at {
@@ -863,8 +1023,8 @@ impl<'n> Merger<'_, '_> {
     }
 
     /// Whether an element may stand next to others added at one place.
-    fn is_free(&self, unordered: bool, element: &Element<'_>) -> bool {
-        unordered || element.node.is_extra() || Kinds::get(&self.kinds.free, element.kind)
+    fn is_free(unordered: bool, element: &Element<'_>) -> bool {
+        unordered || element.free || element.node.is_extra()
     }
 
     /// Merges the lists of elements of one node, which both sides changed.
@@ -988,7 +1148,7 @@ impl<'n> Merger<'_, '_> {
         }
         let mut same_key: Vec<Option<usize>> = vec![None; no];
         let introduced =
-            [0, 1].map(|at| self.introduced(base, &lists[at + 1], &matched[at], unordered));
+            [0, 1].map(|at| Self::introduced(base, &lists[at + 1], &matched[at], unordered));
         for (key, ours_origins) in &introduced[0] {
             let Some(theirs_origins) = introduced[1].get(key) else {
                 continue;
@@ -1091,7 +1251,7 @@ impl<'n> Merger<'_, '_> {
                 .iter()
                 .map(|&j| &ours.elements[j])
                 .chain(added_theirs.iter().map(|&k| &theirs.elements[k]))
-                .all(|element| merger.is_free(unordered, element))
+                .all(|element| Self::is_free(unordered, element))
             {
                 items.extend(added_ours.iter().map(|&j| item_of(merger, Side::Ours, j)));
                 items.extend(
@@ -1140,7 +1300,6 @@ impl<'n> Merger<'_, '_> {
     /// added and the base elements it gave another key, among those that may stand next
     /// to others.
     fn introduced(
-        &self,
         base: &List<'_>,
         side: &List<'_>,
         matching: &Matching,
@@ -1154,7 +1313,7 @@ impl<'n> Merger<'_, '_> {
                 Some(i) if Self::renamed(base, i, side, at) => Origin::Renamed(i),
                 Some(_) => continue,
             };
-            if self.is_free(unordered, element) {
+            if Self::is_free(unordered, element) {
                 keys.entry(key).or_default().push(origin);
             }
         }
@@ -1567,7 +1726,7 @@ fn render(texts: &[&[u8]; 3], pieces: Vec<Piece>) -> Vec<Chunk> {
 
 #[cfg(test)]
 mod tests {
-    use super::bounds;
+    use super::{bounds, starts_like};
 
     /// The bounds, by trying every way of keeping and adding.
     fn slowly(base: i64, ours: i64, theirs: i64) -> (i64, i64) {
@@ -1579,6 +1738,24 @@ mod tests {
             }
         }
         (low, ours + theirs)
+    }
+
+    #[test]
+    fn patterns_match_the_start_of_a_text() {
+        assert_eq!(starts_like(b"require 'json'", "require"), Some(7));
+        assert_eq!(starts_like(b"required", "require "), None);
+        assert_eq!(starts_like(b"require 'json'\nx", "require *"), Some(14));
+        let local = b"local json = require('json')";
+        assert_eq!(starts_like(local, "local * = require"), Some(20));
+        assert_eq!(starts_like(local, "local * = require*"), Some(local.len()));
+        assert_eq!(
+            starts_like(b"local json = 1\nx = require('json')", "local * = require"),
+            None
+        );
+        assert_eq!(starts_like(b"local json", "local * = require"), None);
+        assert_eq!(starts_like(b"def parse(text) do", "def *("), Some(10));
+        assert_eq!(starts_like(b"anything", "*"), Some(8));
+        assert_eq!(starts_like(b"", ""), Some(0));
     }
 
     #[test]

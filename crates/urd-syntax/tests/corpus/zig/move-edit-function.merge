@@ -1,0 +1,32 @@
+@@@ base
+fn parse(text: []const u8) !i32 {
+    return std.fmt.parseInt(i32, text, 10);
+}
+
+fn twice(value: i32) i32 {
+    return value * 2;
+}
+@@@ ours
+fn twice(value: i32) i32 {
+    return value * 2;
+}
+
+fn parse(text: []const u8) !i32 {
+    return std.fmt.parseInt(i32, text, 10);
+}
+@@@ theirs
+fn parse(text: []const u8) !i32 {
+    return std.fmt.parseInt(i32, text, 16);
+}
+
+fn twice(value: i32) i32 {
+    return value * 2;
+}
+@@@ merged
+fn twice(value: i32) i32 {
+    return value * 2;
+}
+
+fn parse(text: []const u8) !i32 {
+    return std.fmt.parseInt(i32, text, 16);
+}

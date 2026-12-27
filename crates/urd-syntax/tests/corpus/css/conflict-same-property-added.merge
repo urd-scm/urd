@@ -1,0 +1,16 @@
+@@@ base
+.button {
+  color: white;
+}
+@@@ ours
+.button {
+  color: white;
+  margin: 0;
+}
+@@@ theirs
+.button {
+  color: white;
+  margin: 4px;
+}
+@@@ conflicts
+SameKey | rule_set .button > block

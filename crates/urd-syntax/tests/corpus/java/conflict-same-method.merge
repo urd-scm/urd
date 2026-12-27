@@ -1,0 +1,20 @@
+@@@ base
+public class Limits {
+    int max() {
+        return 10;
+    }
+}
+@@@ ours
+public class Limits {
+    int max() {
+        return 20;
+    }
+}
+@@@ theirs
+public class Limits {
+    int max() {
+        return 30;
+    }
+}
+@@@ conflicts
+BothChanged | return_statement > decimal_integer_literal

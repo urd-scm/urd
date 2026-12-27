@@ -1,0 +1,24 @@
+@@@ base
+[package]
+name = "app"
+@@@ ours
+[package]
+name = "app"
+
+[dependencies]
+serde = "1"
+@@@ theirs
+[package]
+name = "app"
+
+[features]
+default = []
+@@@ merged
+[package]
+name = "app"
+
+[dependencies]
+serde = "1"
+
+[features]
+default = []

@@ -1,0 +1,20 @@
+@@@ base
+local json = require("json")
+
+print(json.encode({}))
+@@@ ours
+local json = require("json")
+local lfs = require("lfs")
+
+print(json.encode({}))
+@@@ theirs
+local json = require("json")
+local socket = require("socket")
+
+print(json.encode({}))
+@@@ merged
+local json = require("json")
+local lfs = require("lfs")
+local socket = require("socket")
+
+print(json.encode({}))

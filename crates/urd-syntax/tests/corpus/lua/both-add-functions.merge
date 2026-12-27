@@ -1,0 +1,48 @@
+@@@ base
+local M = {}
+
+function M.get(key)
+  return M.data[key]
+end
+
+return M
+@@@ ours
+local M = {}
+
+function M.get(key)
+  return M.data[key]
+end
+
+function M.put(key, value)
+  M.data[key] = value
+end
+
+return M
+@@@ theirs
+local M = {}
+
+function M.get(key)
+  return M.data[key]
+end
+
+function M.remove(key)
+  M.data[key] = nil
+end
+
+return M
+@@@ merged
+local M = {}
+
+function M.get(key)
+  return M.data[key]
+end
+
+function M.put(key, value)
+  M.data[key] = value
+end
+
+function M.remove(key)
+  M.data[key] = nil
+end
+
+return M

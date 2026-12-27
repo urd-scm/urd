@@ -1,0 +1,8 @@
+@@@ base
+<a href="/home">Home</a>
+@@@ ours
+<a href="/index">Home</a>
+@@@ theirs
+<a href="/start">Home</a>
+@@@ conflicts
+BothChanged | quoted_attribute_value > attribute_value

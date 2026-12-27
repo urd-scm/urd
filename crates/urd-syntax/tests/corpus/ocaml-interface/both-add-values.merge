@@ -1,0 +1,16 @@
+@@@ base
+val parse : string -> int
+@@@ ours
+val parse : string -> int
+
+val render : int -> string
+@@@ theirs
+val parse : string -> int
+
+val double : int -> int
+@@@ merged
+val parse : string -> int
+
+val render : int -> string
+
+val double : int -> int

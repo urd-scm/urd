@@ -1,0 +1,8 @@
+@@@ base
+version: 1.0.0
+@@@ ours
+version: 1.1.0
+@@@ theirs
+version: 2.0.0
+@@@ conflicts
+BothChanged | plain_scalar > string_scalar

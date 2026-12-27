@@ -1,0 +1,24 @@
+@@@ base
+SETTINGS = {
+    "port": 8080,
+    "host": "localhost",
+}
+@@@ ours
+SETTINGS = {
+    "port": 8080,
+    "host": "localhost",
+    "debug": False,
+}
+@@@ theirs
+SETTINGS = {
+    "port": 8080,
+    "host": "localhost",
+    "timeout": 30,
+}
+@@@ merged
+SETTINGS = {
+    "port": 8080,
+    "host": "localhost",
+    "debug": False,
+    "timeout": 30,
+}

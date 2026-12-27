@@ -20,6 +20,14 @@ fn languages_by_path() {
         ("web/types.d.ts", Some(Language::TypeScript)),
         ("web/app.tsx", Some(Language::Tsx)),
         ("web/app.mts", Some(Language::TypeScript)),
+        ("src/main.c", Some(Language::C)),
+        ("include/store.h", Some(Language::C)),
+        ("src/app.cc", Some(Language::Cpp)),
+        ("Gemfile", Some(Language::Ruby)),
+        ("home/.bashrc", Some(Language::Bash)),
+        ("Cargo.lock", Some(Language::Toml)),
+        ("lib/a.mli", Some(Language::OCamlInterface)),
+        ("lib/a.ml", Some(Language::OCaml)),
         ("README", None),
         ("archive.tar.zz", None),
         (".rs", None),
@@ -38,7 +46,14 @@ fn languages_by_name() {
         Some(Language::TypeScript)
     );
     assert_eq!(Language::from_name("tsx"), Some(Language::Tsx));
+    assert_eq!(Language::from_name("C++"), Some(Language::Cpp));
+    assert_eq!(Language::from_name("c#"), Some(Language::CSharp));
     assert_eq!(Language::from_name("klingon"), None);
+    // A header may be C or C++: both are candidates, C first.
+    assert_eq!(
+        Language::candidates_for_path("include/store.h"),
+        &[Language::C, Language::Cpp]
+    );
     for &language in Language::ALL {
         assert_eq!(Language::from_name(language.name()), Some(language));
         for extension in language.extensions() {
@@ -198,6 +213,24 @@ fn the_table_decides_what_may_stand_in_any_order() {
         merge_with(&grammar, &unordered, BASE, OURS, THEIRS, &Limits::default()),
         Merged::Clean(MERGED.to_vec())
     );
+
+    // Free by their text: both go in; one that the patterns don't name still conflicts.
+    let by_text = Table {
+        free_by_text: &[("function_item", &["fn b", "fn *c("])],
+        ..Table::default()
+    };
+    assert_eq!(
+        merge_with(&grammar, &by_text, BASE, OURS, THEIRS, &Limits::default()),
+        Merged::Clean(MERGED.to_vec())
+    );
+    let only_one = Table {
+        free_by_text: &[("function_item", &["fn b"])],
+        ..Table::default()
+    };
+    assert!(matches!(
+        merge_with(&grammar, &only_one, BASE, OURS, THEIRS, &Limits::default()),
+        Merged::Conflicts(_)
+    ));
 }
 
 /// The chunks of a merge with conflicts rebuild each side's choice: taking ours in every

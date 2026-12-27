@@ -1,0 +1,20 @@
+@@@ base
+open Printf
+
+val main : unit -> unit
+@@@ ours
+open Printf
+open List
+
+val main : unit -> unit
+@@@ theirs
+open Printf
+open String
+
+val main : unit -> unit
+@@@ merged
+open Printf
+open List
+open String
+
+val main : unit -> unit

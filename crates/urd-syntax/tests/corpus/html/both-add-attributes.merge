@@ -1,0 +1,8 @@
+@@@ base
+<input type="text" name="q">
+@@@ ours
+<input type="text" name="q" required>
+@@@ theirs
+<input type="text" name="q" placeholder="Search">
+@@@ merged
+<input type="text" name="q" required placeholder="Search">

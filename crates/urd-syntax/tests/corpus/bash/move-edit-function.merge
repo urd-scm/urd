@@ -1,0 +1,32 @@
+@@@ base
+build() {
+	make all
+}
+
+check() {
+	make test
+}
+@@@ ours
+check() {
+	make test
+}
+
+build() {
+	make all
+}
+@@@ theirs
+build() {
+	make -j4 all
+}
+
+check() {
+	make test
+}
+@@@ merged
+check() {
+	make test
+}
+
+build() {
+	make -j4 all
+}

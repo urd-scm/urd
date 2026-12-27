@@ -1,0 +1,28 @@
+@@@ base
+<?php
+
+use App\Models\User;
+
+echo User::class;
+@@@ ours
+<?php
+
+use App\Models\User;
+use App\Models\Post;
+
+echo User::class;
+@@@ theirs
+<?php
+
+use App\Models\User;
+use App\Services\Mailer;
+
+echo User::class;
+@@@ merged
+<?php
+
+use App\Models\User;
+use App\Models\Post;
+use App\Services\Mailer;
+
+echo User::class;

@@ -1,0 +1,28 @@
+@@@ base
+@import "base.css";
+
+body {
+  margin: 0;
+}
+@@@ ours
+@import "base.css";
+@import "theme.css";
+
+body {
+  margin: 0;
+}
+@@@ theirs
+@import "base.css";
+@import "print.css";
+
+body {
+  margin: 0;
+}
+@@@ merged
+@import "base.css";
+@import "theme.css";
+@import "print.css";
+
+body {
+  margin: 0;
+}

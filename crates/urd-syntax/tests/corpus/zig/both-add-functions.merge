@@ -1,0 +1,40 @@
+@@@ base
+const std = @import("std");
+
+pub fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+@@@ ours
+const std = @import("std");
+
+pub fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+pub fn sub(a: i32, b: i32) i32 {
+    return a - b;
+}
+@@@ theirs
+const std = @import("std");
+
+pub fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+pub fn mul(a: i32, b: i32) i32 {
+    return a * b;
+}
+@@@ merged
+const std = @import("std");
+
+pub fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+pub fn sub(a: i32, b: i32) i32 {
+    return a - b;
+}
+
+pub fn mul(a: i32, b: i32) i32 {
+    return a * b;
+}

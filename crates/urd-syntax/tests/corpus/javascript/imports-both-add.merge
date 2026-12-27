@@ -1,0 +1,28 @@
+@@@ base
+import fs from "node:fs";
+
+export function load(path) {
+  return fs.readFileSync(path, "utf8");
+}
+@@@ ours
+import fs from "node:fs";
+import path from "node:path";
+
+export function load(path) {
+  return fs.readFileSync(path, "utf8");
+}
+@@@ theirs
+import fs from "node:fs";
+import os from "node:os";
+
+export function load(path) {
+  return fs.readFileSync(path, "utf8");
+}
+@@@ merged
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+
+export function load(path) {
+  return fs.readFileSync(path, "utf8");
+}

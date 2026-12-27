@@ -1,0 +1,32 @@
+@@@ base
+def parse(text)
+  Integer(text)
+end
+
+def render(value)
+  value.to_s
+end
+@@@ ours
+def render(value)
+  value.to_s
+end
+
+def parse(text)
+  Integer(text)
+end
+@@@ theirs
+def parse(text)
+  Integer(text.strip)
+end
+
+def render(value)
+  value.to_s
+end
+@@@ merged
+def render(value)
+  value.to_s
+end
+
+def parse(text)
+  Integer(text.strip)
+end

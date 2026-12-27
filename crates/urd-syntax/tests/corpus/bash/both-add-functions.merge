@@ -1,0 +1,40 @@
+@@@ base
+#!/bin/sh
+
+build() {
+	make all
+}
+@@@ ours
+#!/bin/sh
+
+build() {
+	make all
+}
+
+clean() {
+	make clean
+}
+@@@ theirs
+#!/bin/sh
+
+build() {
+	make all
+}
+
+check() {
+	make test
+}
+@@@ merged
+#!/bin/sh
+
+build() {
+	make all
+}
+
+clean() {
+	make clean
+}
+
+check() {
+	make test
+}

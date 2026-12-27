@@ -11,12 +11,64 @@ use crate::tables;
 /// [`NotHandled::LanguageNotBuilt`](crate::NotHandled::LanguageNotBuilt).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Language {
+    /// Shell scripts: Bash, and the POSIX shell.
+    Bash,
+    /// C.
+    C,
+    /// C++.
+    Cpp,
+    /// C#.
+    CSharp,
+    /// CSS.
+    Css,
+    /// Elixir.
+    Elixir,
+    /// Go.
+    Go,
+    /// Haskell.
+    Haskell,
+    /// HTML.
+    Html,
+    /// Java.
+    Java,
+    /// JavaScript, with JSX.
+    JavaScript,
+    /// JSON, with comments.
+    Json,
+    /// Kotlin.
+    Kotlin,
+    /// Lua.
+    Lua,
+    /// Markdown, its blocks.
+    Markdown,
+    /// OCaml.
+    OCaml,
+    /// OCaml interfaces.
+    OCamlInterface,
+    /// PHP, in HTML.
+    Php,
+    /// Python.
+    Python,
+    /// Ruby.
+    Ruby,
     /// Rust.
     Rust,
-    /// TypeScript, without JSX.
-    TypeScript,
+    /// Scala.
+    Scala,
+    /// SQL.
+    Sql,
+    /// Swift.
+    Swift,
+    /// TOML.
+    Toml,
     /// TypeScript with JSX.
     Tsx,
+    /// TypeScript, without JSX.
+    TypeScript,
+    /// YAML.
+    Yaml,
+    /// Zig.
+    Zig,
 }
 
 /// What this crate knows of a language, besides its grammar.
@@ -37,10 +89,223 @@ pub(crate) struct Spec {
 
 impl Language {
     /// Every language, in the order of their names.
-    pub const ALL: &'static [Language] = &[Language::Rust, Language::Tsx, Language::TypeScript];
+    pub const ALL: &'static [Language] = &[
+        Language::Bash,
+        Language::C,
+        Language::Cpp,
+        Language::CSharp,
+        Language::Css,
+        Language::Elixir,
+        Language::Go,
+        Language::Haskell,
+        Language::Html,
+        Language::Java,
+        Language::JavaScript,
+        Language::Json,
+        Language::Kotlin,
+        Language::Lua,
+        Language::Markdown,
+        Language::OCaml,
+        Language::OCamlInterface,
+        Language::Php,
+        Language::Python,
+        Language::Ruby,
+        Language::Rust,
+        Language::Scala,
+        Language::Sql,
+        Language::Swift,
+        Language::Toml,
+        Language::Tsx,
+        Language::TypeScript,
+        Language::Yaml,
+        Language::Zig,
+    ];
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "a table: one entry for each language"
+    )]
     fn spec(self) -> &'static Spec {
         match self {
+            Language::Bash => &Spec {
+                name: "bash",
+                feature: "bash",
+                aliases: &["sh", "shell", "zsh"],
+                extensions: &["sh", "bash", "zsh", "ksh"],
+                file_names: &[
+                    ".bashrc",
+                    ".bash_profile",
+                    ".bash_aliases",
+                    ".bash_logout",
+                    ".profile",
+                    ".zshrc",
+                    ".zprofile",
+                    ".zshenv",
+                    "PKGBUILD",
+                ],
+                table: tables::BASH,
+            },
+            Language::C => &Spec {
+                name: "c",
+                feature: "c",
+                aliases: &[],
+                extensions: &["c"],
+                file_names: &[],
+                table: tables::C,
+            },
+            Language::Cpp => &Spec {
+                name: "cpp",
+                feature: "cpp",
+                aliases: &["c++", "cxx"],
+                extensions: &[
+                    "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++", "ipp", "tpp", "inl",
+                ],
+                file_names: &[],
+                table: tables::CPP,
+            },
+            Language::CSharp => &Spec {
+                name: "csharp",
+                feature: "csharp",
+                aliases: &["c#", "cs"],
+                extensions: &["cs", "csx"],
+                file_names: &[],
+                table: tables::CSHARP,
+            },
+            Language::Css => &Spec {
+                name: "css",
+                feature: "css",
+                aliases: &[],
+                extensions: &["css"],
+                file_names: &[],
+                table: tables::CSS,
+            },
+            Language::Elixir => &Spec {
+                name: "elixir",
+                feature: "elixir",
+                aliases: &["ex"],
+                extensions: &["ex", "exs"],
+                file_names: &[],
+                table: tables::ELIXIR,
+            },
+            Language::Go => &Spec {
+                name: "go",
+                feature: "go",
+                aliases: &["golang"],
+                extensions: &["go"],
+                file_names: &[],
+                table: tables::GO,
+            },
+            Language::Haskell => &Spec {
+                name: "haskell",
+                feature: "haskell",
+                aliases: &["hs"],
+                extensions: &["hs"],
+                file_names: &[],
+                table: tables::HASKELL,
+            },
+            Language::Html => &Spec {
+                name: "html",
+                feature: "html",
+                aliases: &[],
+                extensions: &["html", "htm", "xhtml"],
+                file_names: &[],
+                table: tables::HTML,
+            },
+            Language::Java => &Spec {
+                name: "java",
+                feature: "java",
+                aliases: &[],
+                extensions: &["java"],
+                file_names: &[],
+                table: tables::JAVA,
+            },
+            Language::JavaScript => &Spec {
+                name: "javascript",
+                feature: "javascript",
+                aliases: &["js", "jsx", "node"],
+                extensions: &["js", "mjs", "cjs", "jsx"],
+                file_names: &[],
+                table: tables::JAVASCRIPT,
+            },
+            Language::Json => &Spec {
+                name: "json",
+                feature: "json",
+                aliases: &["jsonc"],
+                extensions: &["json", "jsonc"],
+                file_names: &[".babelrc", ".eslintrc", ".prettierrc"],
+                table: tables::JSON,
+            },
+            Language::Kotlin => &Spec {
+                name: "kotlin",
+                feature: "kotlin",
+                aliases: &["kt"],
+                extensions: &["kt", "kts"],
+                file_names: &[],
+                table: tables::KOTLIN,
+            },
+            Language::Lua => &Spec {
+                name: "lua",
+                feature: "lua",
+                aliases: &[],
+                extensions: &["lua"],
+                file_names: &[],
+                table: tables::LUA,
+            },
+            Language::Markdown => &Spec {
+                name: "markdown",
+                feature: "markdown",
+                aliases: &["md"],
+                extensions: &["md", "markdown", "mkd"],
+                file_names: &[],
+                table: tables::MARKDOWN,
+            },
+            Language::OCaml => &Spec {
+                name: "ocaml",
+                feature: "ocaml",
+                aliases: &["ml"],
+                extensions: &["ml"],
+                file_names: &[],
+                table: tables::OCAML,
+            },
+            Language::OCamlInterface => &Spec {
+                name: "ocaml-interface",
+                feature: "ocaml",
+                aliases: &["mli"],
+                extensions: &["mli"],
+                file_names: &[],
+                table: tables::OCAML_INTERFACE,
+            },
+            Language::Php => &Spec {
+                name: "php",
+                feature: "php",
+                aliases: &[],
+                extensions: &["php", "phtml"],
+                file_names: &[],
+                table: tables::PHP,
+            },
+            Language::Python => &Spec {
+                name: "python",
+                feature: "python",
+                aliases: &["py", "python3"],
+                extensions: &["py", "pyi", "pyw"],
+                file_names: &["SConstruct", "SConscript"],
+                table: tables::PYTHON,
+            },
+            Language::Ruby => &Spec {
+                name: "ruby",
+                feature: "ruby",
+                aliases: &["rb"],
+                extensions: &["rb", "rake", "gemspec", "ru"],
+                file_names: &[
+                    "Rakefile",
+                    "Gemfile",
+                    "Guardfile",
+                    "Podfile",
+                    "Vagrantfile",
+                    "Brewfile",
+                ],
+                table: tables::RUBY,
+            },
             Language::Rust => &Spec {
                 name: "rust",
                 feature: "rust",
@@ -49,13 +314,37 @@ impl Language {
                 file_names: &[],
                 table: tables::RUST,
             },
-            Language::TypeScript => &Spec {
-                name: "typescript",
-                feature: "typescript",
-                aliases: &["ts"],
-                extensions: &["ts", "mts", "cts"],
+            Language::Scala => &Spec {
+                name: "scala",
+                feature: "scala",
+                aliases: &[],
+                extensions: &["scala", "sc", "sbt"],
                 file_names: &[],
-                table: tables::TYPESCRIPT,
+                table: tables::SCALA,
+            },
+            Language::Sql => &Spec {
+                name: "sql",
+                feature: "sql",
+                aliases: &[],
+                extensions: &["sql"],
+                file_names: &[],
+                table: tables::SQL,
+            },
+            Language::Swift => &Spec {
+                name: "swift",
+                feature: "swift",
+                aliases: &[],
+                extensions: &["swift"],
+                file_names: &[],
+                table: tables::SWIFT,
+            },
+            Language::Toml => &Spec {
+                name: "toml",
+                feature: "toml",
+                aliases: &[],
+                extensions: &["toml"],
+                file_names: &["Cargo.lock", "Pipfile", "poetry.lock"],
+                table: tables::TOML,
             },
             Language::Tsx => &Spec {
                 name: "tsx",
@@ -65,18 +354,94 @@ impl Language {
                 file_names: &[],
                 table: tables::TYPESCRIPT,
             },
+            Language::TypeScript => &Spec {
+                name: "typescript",
+                feature: "typescript",
+                aliases: &["ts"],
+                extensions: &["ts", "mts", "cts"],
+                file_names: &[],
+                table: tables::TYPESCRIPT,
+            },
+            Language::Yaml => &Spec {
+                name: "yaml",
+                feature: "yaml",
+                aliases: &["yml"],
+                extensions: &["yaml", "yml"],
+                file_names: &[],
+                table: tables::YAML,
+            },
+            Language::Zig => &Spec {
+                name: "zig",
+                feature: "zig",
+                aliases: &[],
+                extensions: &["zig", "zon"],
+                file_names: &[],
+                table: tables::ZIG,
+            },
         }
     }
 
     /// The grammar, if its feature is on.
     pub fn grammar(self) -> Option<tree_sitter::Language> {
         match self {
+            #[cfg(feature = "bash")]
+            Language::Bash => Some(tree_sitter_bash::LANGUAGE.into()),
+            #[cfg(feature = "c")]
+            Language::C => Some(tree_sitter_c::LANGUAGE.into()),
+            #[cfg(feature = "cpp")]
+            Language::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
+            #[cfg(feature = "csharp")]
+            Language::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
+            #[cfg(feature = "css")]
+            Language::Css => Some(tree_sitter_css::LANGUAGE.into()),
+            #[cfg(feature = "elixir")]
+            Language::Elixir => Some(tree_sitter_elixir::LANGUAGE.into()),
+            #[cfg(feature = "go")]
+            Language::Go => Some(tree_sitter_go::LANGUAGE.into()),
+            #[cfg(feature = "haskell")]
+            Language::Haskell => Some(tree_sitter_haskell::LANGUAGE.into()),
+            #[cfg(feature = "html")]
+            Language::Html => Some(tree_sitter_html::LANGUAGE.into()),
+            #[cfg(feature = "java")]
+            Language::Java => Some(tree_sitter_java::LANGUAGE.into()),
+            #[cfg(feature = "javascript")]
+            Language::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
+            #[cfg(feature = "json")]
+            Language::Json => Some(tree_sitter_json::LANGUAGE.into()),
+            #[cfg(feature = "kotlin")]
+            Language::Kotlin => Some(tree_sitter_kotlin_ng::LANGUAGE.into()),
+            #[cfg(feature = "lua")]
+            Language::Lua => Some(tree_sitter_lua::LANGUAGE.into()),
+            #[cfg(feature = "markdown")]
+            Language::Markdown => Some(tree_sitter_md::LANGUAGE.into()),
+            #[cfg(feature = "ocaml")]
+            Language::OCaml => Some(tree_sitter_ocaml::LANGUAGE_OCAML.into()),
+            #[cfg(feature = "ocaml")]
+            Language::OCamlInterface => Some(tree_sitter_ocaml::LANGUAGE_OCAML_INTERFACE.into()),
+            #[cfg(feature = "php")]
+            Language::Php => Some(tree_sitter_php::LANGUAGE_PHP.into()),
+            #[cfg(feature = "python")]
+            Language::Python => Some(tree_sitter_python::LANGUAGE.into()),
+            #[cfg(feature = "ruby")]
+            Language::Ruby => Some(tree_sitter_ruby::LANGUAGE.into()),
             #[cfg(feature = "rust")]
             Language::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
-            #[cfg(feature = "typescript")]
-            Language::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+            #[cfg(feature = "scala")]
+            Language::Scala => Some(tree_sitter_scala::LANGUAGE.into()),
+            #[cfg(feature = "sql")]
+            Language::Sql => Some(tree_sitter_sequel::LANGUAGE.into()),
+            #[cfg(feature = "swift")]
+            Language::Swift => Some(tree_sitter_swift::LANGUAGE.into()),
+            #[cfg(feature = "toml")]
+            Language::Toml => Some(tree_sitter_toml_ng::LANGUAGE.into()),
             #[cfg(feature = "typescript")]
             Language::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+            #[cfg(feature = "typescript")]
+            Language::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+            #[cfg(feature = "yaml")]
+            Language::Yaml => Some(tree_sitter_yaml::LANGUAGE.into()),
+            #[cfg(feature = "zig")]
+            Language::Zig => Some(tree_sitter_zig::LANGUAGE.into()),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -163,4 +528,4 @@ impl Language {
 }
 
 /// Extensions that several languages use, with the languages to try, most likely first.
-const AMBIGUOUS: &[(&str, &[Language])] = &[];
+const AMBIGUOUS: &[(&str, &[Language])] = &[("h", &[Language::C, Language::Cpp])];

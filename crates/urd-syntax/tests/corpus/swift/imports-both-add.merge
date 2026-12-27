@@ -1,0 +1,20 @@
+@@@ base
+import Foundation
+
+let name = "app"
+@@@ ours
+import Foundation
+import Combine
+
+let name = "app"
+@@@ theirs
+import Foundation
+import SwiftUI
+
+let name = "app"
+@@@ merged
+import Foundation
+import Combine
+import SwiftUI
+
+let name = "app"

@@ -1,0 +1,30 @@
+@@@ base
+services:
+  web:
+    image: nginx
+    ports:
+      - "80:80"
+@@@ ours
+services:
+  web:
+    image: nginx
+    restart: always
+    ports:
+      - "80:80"
+@@@ theirs
+services:
+  web:
+    image: nginx
+    ports:
+      - "80:80"
+    environment:
+      MODE: production
+@@@ merged
+services:
+  web:
+    image: nginx
+    restart: always
+    ports:
+      - "80:80"
+    environment:
+      MODE: production

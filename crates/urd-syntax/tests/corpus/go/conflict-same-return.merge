@@ -1,0 +1,20 @@
+@@@ base
+package limits
+
+func Max() int {
+	return 10
+}
+@@@ ours
+package limits
+
+func Max() int {
+	return 20
+}
+@@@ theirs
+package limits
+
+func Max() int {
+	return 30
+}
+@@@ conflicts
+BothChanged | expression_list > int_literal

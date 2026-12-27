@@ -1,0 +1,32 @@
+@@@ base
+fun parse(text: String): Int = text.toInt()
+
+fun render(value: Int): String = value.toString()
+
+fun main() {
+    println(render(parse("1")))
+}
+@@@ ours
+fun main() {
+    println(render(parse("1")))
+}
+
+fun parse(text: String): Int = text.toInt()
+
+fun render(value: Int): String = value.toString()
+@@@ theirs
+fun parse(text: String): Int = text.trim().toInt()
+
+fun render(value: Int): String = value.toString()
+
+fun main() {
+    println(render(parse("1")))
+}
+@@@ merged
+fun main() {
+    println(render(parse("1")))
+}
+
+fun parse(text: String): Int = text.trim().toInt()
+
+fun render(value: Int): String = value.toString()

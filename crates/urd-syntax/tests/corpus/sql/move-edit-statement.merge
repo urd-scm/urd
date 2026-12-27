@@ -1,0 +1,16 @@
+@@@ base
+CREATE TABLE users (id INTEGER);
+
+CREATE TABLE posts (id INTEGER);
+@@@ ours
+CREATE TABLE posts (id INTEGER);
+
+CREATE TABLE users (id INTEGER);
+@@@ theirs
+CREATE TABLE users (id BIGINT);
+
+CREATE TABLE posts (id INTEGER);
+@@@ merged
+CREATE TABLE posts (id INTEGER);
+
+CREATE TABLE users (id BIGINT);

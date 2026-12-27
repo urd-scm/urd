@@ -1,0 +1,28 @@
+@@@ base
+defmodule App do
+  alias App.Repo
+
+  def run, do: Repo.all()
+end
+@@@ ours
+defmodule App do
+  alias App.Repo
+  alias App.User
+
+  def run, do: Repo.all()
+end
+@@@ theirs
+defmodule App do
+  alias App.Repo
+  import Ecto.Query
+
+  def run, do: Repo.all()
+end
+@@@ merged
+defmodule App do
+  alias App.Repo
+  alias App.User
+  import Ecto.Query
+
+  def run, do: Repo.all()
+end

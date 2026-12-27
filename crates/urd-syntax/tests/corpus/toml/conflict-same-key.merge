@@ -1,0 +1,11 @@
+@@@ base
+[package]
+version = "1.0.0"
+@@@ ours
+[package]
+version = "1.1.0"
+@@@ theirs
+[package]
+version = "2.0.0"
+@@@ conflicts
+BothChanged | pair version > string

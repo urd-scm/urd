@@ -1,0 +1,16 @@
+@@@ base
+fun show(text: String) = println(text)
+@@@ ours
+fun show(text: String) = println(text)
+
+fun show(number: Int) = println(number)
+@@@ theirs
+fun show(text: String) = println(text)
+
+fun show(number: Double) = println(number)
+@@@ merged
+fun show(text: String) = println(text)
+
+fun show(number: Int) = println(number)
+
+fun show(number: Double) = println(number)

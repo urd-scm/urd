@@ -1,0 +1,26 @@
+@@@ base
+public class Limits
+{
+    public int Max()
+    {
+        return 10;
+    }
+}
+@@@ ours
+public class Limits
+{
+    public int Max()
+    {
+        return 20;
+    }
+}
+@@@ theirs
+public class Limits
+{
+    public int Max()
+    {
+        return 30;
+    }
+}
+@@@ conflicts
+BothChanged | return_statement > integer_literal

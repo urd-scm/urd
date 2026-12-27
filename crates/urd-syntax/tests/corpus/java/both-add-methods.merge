@@ -1,0 +1,48 @@
+@@@ base
+public class Counter {
+    private int count;
+
+    public void increment() {
+        count++;
+    }
+}
+@@@ ours
+public class Counter {
+    private int count;
+
+    public void increment() {
+        count++;
+    }
+
+    public void reset() {
+        count = 0;
+    }
+}
+@@@ theirs
+public class Counter {
+    private int count;
+
+    public void increment() {
+        count++;
+    }
+
+    public int get() {
+        return count;
+    }
+}
+@@@ merged
+public class Counter {
+    private int count;
+
+    public void increment() {
+        count++;
+    }
+
+    public void reset() {
+        count = 0;
+    }
+
+    public int get() {
+        return count;
+    }
+}

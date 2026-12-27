@@ -1,0 +1,20 @@
+@@@ base
+. ./lib/common.sh
+
+main "$@"
+@@@ ours
+. ./lib/common.sh
+. ./lib/log.sh
+
+main "$@"
+@@@ theirs
+. ./lib/common.sh
+source ./lib/net.sh
+
+main "$@"
+@@@ merged
+. ./lib/common.sh
+. ./lib/log.sh
+source ./lib/net.sh
+
+main "$@"

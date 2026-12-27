@@ -1,0 +1,14 @@
+@@@ base
+.button {
+  color: white;
+}
+@@@ ours
+.button {
+  color: black;
+}
+@@@ theirs
+.button {
+  color: red;
+}
+@@@ conflicts
+BothChanged | declaration color > plain_value

@@ -1,0 +1,32 @@
+@@@ base
+body {
+  margin: 0;
+}
+@@@ ours
+body {
+  margin: 0;
+}
+
+.header {
+  height: 40px;
+}
+@@@ theirs
+body {
+  margin: 0;
+}
+
+.footer {
+  height: 20px;
+}
+@@@ merged
+body {
+  margin: 0;
+}
+
+.header {
+  height: 40px;
+}
+
+.footer {
+  height: 20px;
+}

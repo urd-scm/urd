@@ -1,0 +1,28 @@
+@@@ base
+int run(int count)
+{
+	int total = 0;
+	int step = 1;
+	return total + step * count;
+}
+@@@ ours
+int run(int count)
+{
+	int total = 10;
+	int step = 1;
+	return total + step * count;
+}
+@@@ theirs
+int run(int count)
+{
+	int total = 0;
+	int step = 2;
+	return total + step * count;
+}
+@@@ merged
+int run(int count)
+{
+	int total = 10;
+	int step = 2;
+	return total + step * count;
+}

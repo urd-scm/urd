@@ -1,0 +1,32 @@
+@@@ base
+class Counter {
+  private var count = 0
+
+  def increment(): Unit = count += 1
+}
+@@@ ours
+class Counter {
+  private var count = 0
+
+  def increment(): Unit = count += 1
+
+  def reset(): Unit = count = 0
+}
+@@@ theirs
+class Counter {
+  private var count = 0
+
+  def increment(): Unit = count += 1
+
+  def get: Int = count
+}
+@@@ merged
+class Counter {
+  private var count = 0
+
+  def increment(): Unit = count += 1
+
+  def reset(): Unit = count = 0
+
+  def get: Int = count
+}

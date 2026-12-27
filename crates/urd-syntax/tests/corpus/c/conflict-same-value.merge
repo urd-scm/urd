@@ -1,0 +1,8 @@
+@@@ base
+#define LIMIT 10
+@@@ ours
+#define LIMIT 20
+@@@ theirs
+#define LIMIT 30
+@@@ conflicts
+BothChanged | preproc_def LIMIT > preproc_arg

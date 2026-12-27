@@ -1,0 +1,14 @@
+@@@ base
+defmodule Limits do
+  def max, do: 10
+end
+@@@ ours
+defmodule Limits do
+  def max, do: 20
+end
+@@@ theirs
+defmodule Limits do
+  def max, do: 30
+end
+@@@ conflicts
+BothChanged | pair do: > integer

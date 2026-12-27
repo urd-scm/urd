@@ -1,0 +1,8 @@
+@@@ base
+let limit = 10
+@@@ ours
+let limit = 20
+@@@ theirs
+let limit = 30
+@@@ conflicts
+BothChanged | let_binding > number

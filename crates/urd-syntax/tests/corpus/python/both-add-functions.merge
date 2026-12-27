@@ -1,0 +1,34 @@
+@@@ base
+def load(path):
+    with open(path) as file:
+        return file.read()
+@@@ ours
+def load(path):
+    with open(path) as file:
+        return file.read()
+
+
+def save(path, text):
+    with open(path, "w") as file:
+        file.write(text)
+@@@ theirs
+def load(path):
+    with open(path) as file:
+        return file.read()
+
+
+def exists(path):
+    return os.path.exists(path)
+@@@ merged
+def load(path):
+    with open(path) as file:
+        return file.read()
+
+
+def save(path, text):
+    with open(path, "w") as file:
+        file.write(text)
+
+
+def exists(path):
+    return os.path.exists(path)

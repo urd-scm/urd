@@ -1,0 +1,24 @@
+@@@ base
+{
+  "name": "app",
+  "version": "1.0.0"
+}
+@@@ ours
+{
+  "name": "app",
+  "version": "1.0.0",
+  "private": true
+}
+@@@ theirs
+{
+  "name": "app",
+  "version": "1.0.0",
+  "license": "MIT"
+}
+@@@ merged
+{
+  "name": "app",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT"
+}

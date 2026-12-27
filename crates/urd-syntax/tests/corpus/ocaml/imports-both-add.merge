@@ -1,0 +1,20 @@
+@@@ base
+open Printf
+
+let main () = printf "hello"
+@@@ ours
+open Printf
+open List
+
+let main () = printf "hello"
+@@@ theirs
+open Printf
+open String
+
+let main () = printf "hello"
+@@@ merged
+open Printf
+open List
+open String
+
+let main () = printf "hello"

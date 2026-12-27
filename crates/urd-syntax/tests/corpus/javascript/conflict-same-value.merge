@@ -1,0 +1,14 @@
+@@@ base
+const config = {
+  port: 8080,
+};
+@@@ ours
+const config = {
+  port: 9090,
+};
+@@@ theirs
+const config = {
+  port: 3000,
+};
+@@@ conflicts
+BothChanged | pair port > number

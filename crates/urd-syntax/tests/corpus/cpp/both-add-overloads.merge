@@ -1,0 +1,16 @@
+@@@ base
+void print(const std::string &text) { std::cout << text; }
+@@@ ours
+void print(const std::string &text) { std::cout << text; }
+
+void print(int number) { std::cout << number; }
+@@@ theirs
+void print(const std::string &text) { std::cout << text; }
+
+void print(double number) { std::cout << number; }
+@@@ merged
+void print(const std::string &text) { std::cout << text; }
+
+void print(int number) { std::cout << number; }
+
+void print(double number) { std::cout << number; }

@@ -1,0 +1,14 @@
+@@@ base
+object Limits {
+  def max: Int = 10
+}
+@@@ ours
+object Limits {
+  def max: Int = 20
+}
+@@@ theirs
+object Limits {
+  def max: Int = 30
+}
+@@@ conflicts
+BothChanged | function_definition max > integer_literal

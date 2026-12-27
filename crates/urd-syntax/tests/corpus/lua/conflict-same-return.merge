@@ -1,0 +1,14 @@
+@@@ base
+local function limit()
+  return 10
+end
+@@@ ours
+local function limit()
+  return 20
+end
+@@@ theirs
+local function limit()
+  return 30
+end
+@@@ conflicts
+BothChanged | expression_list > number

@@ -1,0 +1,24 @@
+@@@ base
+let parse text = int_of_string text
+
+let render value = string_of_int value
+
+let main () = print_endline (render (parse "1"))
+@@@ ours
+let render value = string_of_int value
+
+let parse text = int_of_string text
+
+let main () = print_endline (render (parse "1"))
+@@@ theirs
+let parse text = int_of_string (String.trim text)
+
+let render value = string_of_int value
+
+let main () = print_endline (render (parse "1"))
+@@@ merged
+let render value = string_of_int value
+
+let parse text = int_of_string (String.trim text)
+
+let main () = print_endline (render (parse "1"))

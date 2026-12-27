@@ -1,0 +1,40 @@
+@@@ base
+defmodule Store do
+  def get(key) do
+    Map.get(data(), key)
+  end
+end
+@@@ ours
+defmodule Store do
+  def get(key) do
+    Map.get(data(), key)
+  end
+
+  def put(key, value) do
+    Map.put(data(), key, value)
+  end
+end
+@@@ theirs
+defmodule Store do
+  def get(key) do
+    Map.get(data(), key)
+  end
+
+  def delete(key) do
+    Map.delete(data(), key)
+  end
+end
+@@@ merged
+defmodule Store do
+  def get(key) do
+    Map.get(data(), key)
+  end
+
+  def put(key, value) do
+    Map.put(data(), key, value)
+  end
+
+  def delete(key) do
+    Map.delete(data(), key)
+  end
+end

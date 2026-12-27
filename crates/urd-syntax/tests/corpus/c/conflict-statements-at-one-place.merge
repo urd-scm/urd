@@ -1,0 +1,22 @@
+@@@ base
+int run(void)
+{
+	start();
+	return 0;
+}
+@@@ ours
+int run(void)
+{
+	start();
+	log_start();
+	return 0;
+}
+@@@ theirs
+int run(void)
+{
+	start();
+	check();
+	return 0;
+}
+@@@ conflicts
+BothAdded | function_definition run > compound_statement

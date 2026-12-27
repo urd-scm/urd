@@ -1,0 +1,16 @@
+@@@ base
+name: app
+version: 1.0.0
+main: index.js
+@@@ ours
+main: index.js
+name: app
+version: 1.0.0
+@@@ theirs
+name: app
+version: 1.1.0
+main: index.js
+@@@ merged
+main: index.js
+name: app
+version: 1.1.0

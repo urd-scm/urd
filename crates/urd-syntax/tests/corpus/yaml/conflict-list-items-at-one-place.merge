@@ -1,0 +1,16 @@
+@@@ base
+steps:
+  - build
+  - test
+@@@ ours
+steps:
+  - build
+  - lint
+  - test
+@@@ theirs
+steps:
+  - build
+  - check
+  - test
+@@@ conflicts
+BothAdded | block_node > block_sequence

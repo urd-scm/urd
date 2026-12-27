@@ -1,0 +1,40 @@
+@@@ base
+# Guide
+
+## Install
+
+Run the installer.
+
+## Use
+
+Run the tool.
+@@@ ours
+# Guide
+
+## Install
+
+Run the installer as root.
+
+## Use
+
+Run the tool.
+@@@ theirs
+# Guide
+
+## Install
+
+Run the installer.
+
+## Use
+
+Run the tool with a file.
+@@@ merged
+# Guide
+
+## Install
+
+Run the installer as root.
+
+## Use
+
+Run the tool with a file.

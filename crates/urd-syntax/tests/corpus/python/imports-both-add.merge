@@ -1,0 +1,28 @@
+@@@ base
+import os
+
+
+def home():
+    return os.environ["HOME"]
+@@@ ours
+import os
+import sys
+
+
+def home():
+    return os.environ["HOME"]
+@@@ theirs
+import os
+import json
+
+
+def home():
+    return os.environ["HOME"]
+@@@ merged
+import os
+import sys
+import json
+
+
+def home():
+    return os.environ["HOME"]

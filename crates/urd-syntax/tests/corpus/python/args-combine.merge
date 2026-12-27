@@ -1,0 +1,8 @@
+@@@ base
+result = compute(1, "two", 3.0)
+@@@ ours
+result = compute(10, "two", 3.0)
+@@@ theirs
+result = compute(1, "two", 30.0)
+@@@ merged
+result = compute(10, "two", 30.0)

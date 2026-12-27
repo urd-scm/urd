@@ -1,0 +1,8 @@
+@@@ base
+<a href="/home" class="link" id="home">Home</a>
+@@@ ours
+<a id="home" href="/home" class="link">Home</a>
+@@@ theirs
+<a href="/index" class="link" id="home">Home</a>
+@@@ merged
+<a id="home" href="/index" class="link">Home</a>
