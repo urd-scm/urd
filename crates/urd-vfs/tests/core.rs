@@ -14,6 +14,8 @@ mod support;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use support::{BaseItem, MemVfs, Place, build_base, content, now, poll_once, runtime};
 use urd_env::{Env, File as _, Fs, OpenOptions, RealEnv};
@@ -23,7 +25,7 @@ use urd_types::id::{ContentId, TreeId};
 use urd_types::path::{Name, RepoPath};
 use urd_vfs::{
     Errno, FileCache, Invalidation, JournalKind, Kind, MemSource, OpenFlags, Options, Overlay,
-    ROOT, RenameFlags, RequestFs, SetAttr, Source, StoreOverlay, Vfs,
+    ROOT, RenameFlags, RequestFs, SetAttr, Snapshot, Source, StateOp, StoreOverlay, Vfs, VfsError,
 };
 
 fn file(data: &[u8]) -> BaseItem {
@@ -353,6 +355,140 @@ fn a_copy_while_a_handle_passes_reads_through_names_the_inode_to_invalidate() {
         vfs.write(ino, writing.fh, 0, b"B").await.unwrap();
         // The handle opened before reads the overlay's file now.
         assert_eq!(vfs.read(ino, reading.fh, 0, 16).await.unwrap(), b"Base");
+    });
+    place.remove();
+}
+
+#[test]
+fn a_content_is_let_go_at_the_last_release_and_fetched_again_once_evicted() {
+    let (source, base) = base(&[("f", file(b"base"))]);
+    let place = Place::new("let-go", source.clone(), base, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        let ino = walk(&vfs, "f").await.unwrap();
+        let cached = vfs.cache().path(content(b"base"));
+        let first = vfs.open(ino, OpenFlags::read_only()).await.unwrap();
+        let second = vfs.open(ino, OpenFlags::read_only()).await.unwrap();
+        assert_eq!(source.content_reads(), 1);
+        vfs.release(ino, first.fh).await.unwrap();
+
+        // Evicted while a handle is open: the handle reads on from the file it opened.
+        place.env.fs().remove_file(&cached).unwrap();
+        for _ in 0..2 {
+            assert_eq!(vfs.read(ino, second.fh, 0, 16).await.unwrap(), b"base");
+        }
+        assert_eq!(source.content_reads(), 1);
+        vfs.release(ino, second.fh).await.unwrap();
+
+        // Opened again once the last handle let it go, it is fetched again into the cache.
+        let third = vfs.open(ino, OpenFlags::read_only()).await.unwrap();
+        assert_eq!(
+            source.content_reads(),
+            2,
+            "the content was not fetched again"
+        );
+        assert_eq!(place.env.fs().metadata(&cached).unwrap().len, 4);
+        assert_eq!(vfs.read(ino, third.fh, 0, 16).await.unwrap(), b"base");
+        vfs.release(ino, third.fh).await.unwrap();
+    });
+    place.remove();
+}
+
+/// The overlay of a place, whose first copy finds the file to copy gone: the janitor
+/// evicted it from the cache in the instant between the core's look and the copy.
+struct EvictingOverlay {
+    inner: StoreOverlay<RealEnv, MemMeta>,
+    env: RealEnv,
+    evicted: AtomicBool,
+}
+
+impl Overlay for EvictingOverlay {
+    type File = <StoreOverlay<RealEnv, MemMeta> as Overlay>::File;
+
+    fn load(&self) -> impl Future<Output = Result<Snapshot, VfsError>> + Send {
+        self.inner.load()
+    }
+
+    fn apply(&self, ops: Vec<StateOp>) -> io::Result<()> {
+        self.inner.apply(ops)
+    }
+
+    fn sync(&self) -> impl Future<Output = io::Result<()>> + Send {
+        self.inner.sync()
+    }
+
+    fn create_file(&self, ino: u64) -> io::Result<Self::File> {
+        self.inner.create_file(ino)
+    }
+
+    fn copy_file(&self, ino: u64, from: &Path) -> io::Result<Self::File> {
+        if !self.evicted.swap(true, Ordering::SeqCst) {
+            self.env.fs().remove_file(from)?;
+        }
+        self.inner.copy_file(ino, from)
+    }
+
+    fn open_file(&self, ino: u64) -> io::Result<Self::File> {
+        self.inner.open_file(ino)
+    }
+
+    fn remove_file(&self, ino: u64) -> io::Result<()> {
+        self.inner.remove_file(ino)
+    }
+
+    fn files(&self) -> io::Result<Vec<u64>> {
+        self.inner.files()
+    }
+
+    fn file_path(&self, ino: u64) -> Option<PathBuf> {
+        self.inner.file_path(ino)
+    }
+}
+
+#[test]
+fn a_copy_of_a_content_evicted_in_the_same_instant_fetches_it_again() {
+    let (source, base) = base(&[("f", file(b"base"))]);
+    let place = Place::new("evicted-copy", source.clone(), base, Options::default());
+    runtime().block_on(async {
+        let overlay = EvictingOverlay {
+            inner: StoreOverlay::new(place.env.clone(), &place.dir.join("ws"), place.meta.clone())
+                .await
+                .unwrap(),
+            env: place.env.clone(),
+            evicted: AtomicBool::new(false),
+        };
+        let cache = FileCache::open(place.env.clone(), &place.dir.join("cache"))
+            .await
+            .unwrap();
+        let vfs = Vfs::open(
+            place.env.clone(),
+            source.clone(),
+            overlay,
+            cache,
+            base,
+            Options::default(),
+        )
+        .await
+        .unwrap();
+        let ino = walk(&vfs, "f").await.unwrap();
+        let reading = vfs.open(ino, OpenFlags::read_only()).await.unwrap();
+        assert_eq!(source.content_reads(), 1);
+
+        let writing = vfs.open(ino, OpenFlags::read_write()).await.unwrap();
+        assert!(vfs.overlay().evicted.load(Ordering::SeqCst));
+        assert_eq!(
+            source.content_reads(),
+            2,
+            "the content was not fetched again"
+        );
+        assert_eq!(vfs.read(ino, writing.fh, 0, 16).await.unwrap(), b"base");
+        vfs.write(ino, writing.fh, 0, b"B").await.unwrap();
+        assert_eq!(vfs.read(ino, reading.fh, 0, 16).await.unwrap(), b"Base");
+        vfs.release(ino, writing.fh).await.unwrap();
+        vfs.release(ino, reading.fh).await.unwrap();
+        let status = vfs.status().await.unwrap();
+        let after = status.changes[0].after.as_ref().unwrap();
+        assert_eq!((after.content, after.size), (content(b"Base"), 4));
     });
     place.remove();
 }
