@@ -35,4 +35,5 @@ mod support;
 mod daemon;
 mod invalidate;
 mod model;
+mod redirect;
 mod shown;

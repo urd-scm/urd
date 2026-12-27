@@ -27,17 +27,17 @@ use crate::support::{
     BaseItem, Daemon, Scratch, can_mount, mounted_at, objects, one_at_a_time, runtime,
 };
 
-/// A server upstream, whose repository `mono` holds a tree.
-struct Upstream {
+/// A server upstream, whose repository `mono` holds a tree, and others put later.
+pub(crate) struct Upstream {
     server: Server,
     store: Counting<MemObjects>,
-    root: Hash,
+    pub(crate) root: Hash,
     contents: BTreeSet<Hash>,
     _repo: Repo<RealEnv>,
 }
 
 impl Upstream {
-    async fn start(kept: &BTreeMap<String, BaseItem>) -> Self {
+    pub(crate) async fn start(kept: &BTreeMap<String, BaseItem>) -> Self {
         let env = RealEnv::new();
         let store = Counting::new(MemObjects::new());
         let (root, all) = objects(kept);
@@ -75,7 +75,19 @@ impl Upstream {
             .count()
     }
 
-    fn mount(&self, top: &Path) -> pn::MountRequest {
+    /// Puts the objects of the tree of `kept` in the repository too: its root.
+    pub(crate) async fn put_tree(&self, kept: &BTreeMap<String, BaseItem>) -> Hash {
+        let (root, all) = objects(kept);
+        for object in all {
+            self.store
+                .put(object.ty, object.hash, object.bytes)
+                .await
+                .unwrap();
+        }
+        root.hash()
+    }
+
+    pub(crate) fn mount(&self, top: &Path) -> pn::MountRequest {
         pn::MountRequest {
             url: self.server.url("mono"),
             top: top.to_str().unwrap().to_owned(),
