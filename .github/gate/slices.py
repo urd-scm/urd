@@ -34,7 +34,7 @@ TIMES = {"urd-cli": (300, 30, 10)}
 # The optimization level a package's tests are built with for its mutants: 1 by default, as a
 # little optimization runs tests several times faster for a little more to build. The command
 # line's tests run in seconds, but optimized, its test programs take many minutes to build: as
-# measured on a runner, a mutant of it built in 11 to 50 minutes, and unoptimized in 30 s to 3.
+# measured on a runner, a mutant of it built in 11 to 53 minutes, and unoptimized in 30 s to 3.
 OPT_LEVEL = {"urd-cli": "0"}
 # Packages every file of which has a line in `mutants-tests.txt`, as each of their mutants
 # would otherwise build and run some 40 test programs: a file left out is warned about.

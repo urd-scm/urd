@@ -144,7 +144,6 @@ jobs:
             for kind in caught missed timeout unviable; do
               echo "- $kind: $(wc -l < "$out/$kind.txt" 2>/dev/null || echo 0)"
             done
-            echo "- disk: $(df -h --output=used,avail / | tail -1) used, free"
             for kind in missed timeout; do
               if [ -s "$out/$kind.txt" ]; then
                 echo; echo "$kind:"; echo '```'; cat "$out/$kind.txt"; echo '```'
