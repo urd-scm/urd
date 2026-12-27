@@ -124,6 +124,7 @@ jobs:
       - name: Install the helper, its units and its group
         run: |
           uname -r
+          systemctl --version | head -1
           sudo groupadd --system urd
           sudo usermod -aG urd "$USER"
           sudo useradd --system --gid urd --no-create-home --shell /usr/sbin/nologin urdother

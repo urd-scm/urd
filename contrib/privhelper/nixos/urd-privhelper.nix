@@ -68,7 +68,7 @@ in
         RestrictAddressFamilies = [ "AF_UNIX" ];
         RestrictNamespaces = true;
         RestrictRealtime = true;
-        RestrictSUIDSGID = true;
+        # Not RestrictSUIDSGID: it makes openat2 fail, which the helper opens every path with.
         LockPersonality = true;
         MemoryDenyWriteExecute = true;
         SystemCallArchitectures = "native";
