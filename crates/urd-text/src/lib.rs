@@ -236,7 +236,7 @@ mod render;
 mod resolve;
 mod unified;
 
-pub use attributes::{Attributes, Command, MergeRule, PathRules};
+pub use attributes::{ATTRIBUTES_FILE, AttributeError, Attributes, Command, MergeRule, PathRules};
 pub use diff::{Hunk, diff};
 pub use error::TextError;
 pub use lines::{Lines, MAX_LINES, TEXT_PROBE_LEN, is_text};
