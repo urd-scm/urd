@@ -6,3 +6,7 @@
 # everyone who runs the test benefits from these saved cases.
 cc 1567e8e54008261af1a85094d564889940fc23fdb856d9e463ed3a8f420b234e # shrinks to statements = [1, 2]
 cc f0dc2e29dd21e23098687ee6556bd7d952acb8300d1dde373a98b97607d00482 # shrinks to case = ModuleCase { fates: [(Keep, Keep)], moved: None, ours_added: [None], theirs_added: [None] }
+cc 01ad8aec7bb7c8d8137387fc362be48129cf8fa2911768ab1ca7be613f97dfaa # shrinks to lines = [0], ours_edits = [(0, 17, 2)], theirs_edits = [(0, 17, 2), (0, 17, 0)]
+cc 3e8da301b0006aa4fa8c0cdb45bc899336e8159195de51c30a60ebdb4c5d8b2f # shrinks to lines = [0, 0, 0, 14, 7], ours_edits = [(4, 0, 2)], theirs_edits = [(4, 13, 2)]
+cc 3d6c905ea9b1ffde0833800902a40ec0869be22fe98b5e4c01d2edab481b8115 # shrinks to lines = [0, 0, 0, 0, 0, 0, 0, 0], ours_edits = [(8, 18, 0), (0, 18, 2)], theirs_edits = [(8, 18, 0)]
+cc 71f6babd7b0d9a47cf068e3eed7980f759b907374094b2ccba97a9bc53eaeaab # shrinks to lines = [0, 14, 0, 1, 0, 0, 0, 0], ours_edits = [(3, 0, 1), (3, 11, 2), (9, 13, 2)], theirs_edits = [(2, 2, 2)]

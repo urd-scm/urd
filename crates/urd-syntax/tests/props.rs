@@ -5,8 +5,8 @@
 //!   merge is clean and equals the file made by applying both sets of changes.
 //! - Safety: whatever the two sides do to a file, a clean merge parses and keeps each
 //!   side's changes: counting the words and signs of each version, the result's count of
-//!   each differs from the base's by the sum of the sides' differences, or by at least
-//!   the larger and at most the sum where both sides add (or both remove) it.
+//!   each is one that some way of keeping and adding occurrences gives (see `bounds`):
+//!   what a side adds is there, what neither side touched is there, nothing is repeated.
 //! - Any bytes: the merge never panics.
 
 #![allow(
@@ -269,6 +269,22 @@ fn tokens(text: &[u8]) -> BTreeMap<Vec<u8>, i64> {
     counts
 }
 
+/// The counts of a token a merge that keeps both sides' changes may have, given its counts
+/// in the base and the sides: each side keeps some base occurrences (no more than it has)
+/// and adds the rest; a base occurrence stays if both keep it; what a side adds stays,
+/// once at least for what both add. Found by trying every way, slowly.
+fn bounds(base: i64, ours: i64, theirs: i64) -> (i64, i64) {
+    let mut low = i64::MAX;
+    for kept_ours in 0..=base.min(ours) {
+        for kept_theirs in 0..=base.min(theirs) {
+            let (added_ours, added_theirs) = (ours - kept_ours, theirs - kept_theirs);
+            let kept_both = (kept_ours + kept_theirs - base).max(0);
+            low = low.min(kept_both + added_ours.max(added_theirs));
+        }
+    }
+    (low, ours + theirs)
+}
+
 /// Checks that `merged` keeps the changes of each side (see the module's documentation).
 fn keeps_both_sides(base: &[u8], ours: &[u8], theirs: &[u8], merged: &[u8]) -> Result<(), String> {
     let [base, ours, theirs, merged] = [base, ours, theirs, merged].map(tokens);
@@ -289,13 +305,8 @@ fn keeps_both_sides(base: &[u8], ours: &[u8], theirs: &[u8], merged: &[u8]) -> R
             count(&theirs, token) - from,
             count(&merged, token) - from,
         );
-        let (low, high) = if d_ours >= 0 && d_theirs >= 0 {
-            (d_ours.max(d_theirs), d_ours + d_theirs)
-        } else if d_ours <= 0 && d_theirs <= 0 {
-            (d_ours + d_theirs, d_ours.min(d_theirs))
-        } else {
-            (d_ours + d_theirs, d_ours + d_theirs)
-        };
+        let (low, high) = bounds(from, from + d_ours, from + d_theirs);
+        let (low, high) = (low - from, high - from);
         if d_merged < low || d_merged > high {
             return Err(format!(
                 "token {:?}: ours {d_ours:+}, theirs {d_theirs:+}, merged {d_merged:+}",
@@ -412,10 +423,12 @@ proptest! {
         theirs in prop::collection::vec(prop::sample::select(PIECES.to_vec()), 0..24),
     ) {
         let [base, ours, theirs] = [base, ours, theirs].map(|pieces| pieces.concat().into_bytes());
-        if let Merged::Clean(result) = merge(Language::Rust, &base, &ours, &theirs) {
-            if base != ours && base != theirs && ours != theirs {
-                prop_assert!(parses(&result));
-            }
+        if let Merged::Clean(result) = merge(Language::Rust, &base, &ours, &theirs)
+            && base != ours
+            && base != theirs
+            && ours != theirs
+        {
+            prop_assert!(parses(&result));
         }
     }
 }

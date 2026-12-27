@@ -1,0 +1,20 @@
+@@@ base
+use std::fmt;
+/// Documented.
+use std::io;
+@@@ ours
+use std::fmt;
+// Plain.
+use std::io;
+@@@ theirs
+use std::fmt;
+/// Documented.
+fn one() -> u32 {
+    1
+}
+@@@ merged
+use std::fmt;
+// Plain.
+fn one() -> u32 {
+    1
+}
