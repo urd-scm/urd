@@ -82,13 +82,14 @@ fn ftype_of(kind: Kind) -> u32 {
 }
 
 /// The time an exclusive CREATE keeps its verifier in, as the file's time of content: the
-/// first four bytes as seconds, the last four as nanoseconds.
+/// first four bytes as seconds, the last four as whole hundreds of nanoseconds, which every
+/// file system the core runs on keeps (NTFS keeps no finer).
 fn verifier_time(verifier: [u8; 8]) -> SystemTime {
-    let (seconds, nseconds) = verifier.split_at(4);
+    let (seconds, rest) = verifier.split_at(4);
     let word = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap_or_default());
     system_time(NfsTime {
         seconds: word(seconds),
-        nseconds: word(nseconds) % 1_000_000_000,
+        nseconds: word(rest) % 10_000_000 * 100,
     })
 }
 
