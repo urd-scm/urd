@@ -230,7 +230,7 @@ async fn mounted_document<E: Env>(
     } else {
         let location = Location::of_top(mounted.top.clone());
         let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
-        match mounted_sides(&client, &location, args, head).await? {
+        match Box::pin(mounted_sides(&client, &location, args, head)).await? {
             Sides::Trees { from, to } => {
                 let page = tree_page(&client, &location, from, to, args.after.as_ref(), limit);
                 let (changes, more) = page.await?;
@@ -433,7 +433,7 @@ async fn mounted_text<E: Env>(
         let changes = if args.from.is_none() && args.to.is_none() {
             Against::files(changes)
         } else {
-            match mounted_sides(&client, &location, args, head).await? {
+            match Box::pin(mounted_sides(&client, &location, args, head)).await? {
                 Sides::Trees { from, to } => {
                     let asked = &asked;
                     return write_trees(&client, &location, from, to, asked, parts, &mut warnings)

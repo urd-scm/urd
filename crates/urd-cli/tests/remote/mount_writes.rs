@@ -162,6 +162,68 @@ fn change_again(top: &Path) {
     fs::write(top.join("new").join("later.txt"), b"later\n").unwrap();
 }
 
+/// Changes the files of the virtual working copy `v` and the materialized one `m` again,
+/// as [`change_again`] does, after a commit in each on the changeset `at`, then checks that
+/// a diff against `at`, and between two changesets, is the same in both: a file changed
+/// back to what it was in `at` differs in nothing, one changed since, or only by the commit,
+/// does.
+async fn the_same_diffs_against_changesets(
+    env: &RealEnv,
+    v: &Path,
+    m: &Path,
+    vars: &Vars,
+    at: &str,
+) {
+    let (at_v, at_m) = (v.to_owned(), m.to_owned());
+    blocking(move || {
+        change_again(&at_v);
+        change_again(&at_m);
+    })
+    .await;
+    let lines: [&[&str]; 7] = [
+        &["diff", "--from", at, "--json"],
+        &["diff", "--from", "@~1", "--json"],
+        &["diff", "--from", "@", "--json"],
+        &["diff", "--from", at, "--to", "@", "--json"],
+        &["diff", "--to", at, "--json"],
+        &[
+            "diff", "--from", at, "--after", "dir2", "--limit", "2", "--json",
+        ],
+        &["diff", "--from", "main", "--json"],
+    ];
+    for line in lines {
+        let diff_v = doc(&ok(env, v, vars, line).await);
+        assert_eq!(diff_v, doc(&ok(env, m, vars, line).await), "{line:?}");
+    }
+    let against = doc(&ok(env, v, vars, &["diff", "--from", at, "--json"]).await);
+    assert_eq!(
+        paths(&against),
+        [
+            "dir2/file2.txt",
+            "dir3/file3.txt",
+            "dir4/file4.txt",
+            "link",
+            "new/added.txt",
+            "new/later.txt"
+        ],
+        "{against}"
+    );
+    assert_eq!(against["from"], at, "{against}");
+    assert_eq!(against["to"], Value::Null, "{against}");
+    let lines: [&[&str]; 3] = [
+        &["diff", "--from", at],
+        &["diff", "--from", at, "--to", "@"],
+        &["diff", "--from", "@~1", "--limit", "3"],
+    ];
+    for line in lines {
+        let patch_v = ok(env, v, vars, line).await;
+        assert_eq!(patch_v, ok(env, m, vars, line).await, "{line:?}");
+    }
+    let patch = ok(env, v, vars, &["diff", "--from", at]).await;
+    assert!(patch.contains("+changed since"), "{patch}");
+    assert!(!patch.contains("a/dir1/file1.txt"), "{patch}");
+}
+
 #[test]
 fn the_same_edits_make_the_same_changeset_and_diff_in_a_virtual_and_a_materialized_clone() {
     on_mounts("same", |env, root, server| async move {
@@ -225,58 +287,9 @@ fn the_same_edits_make_the_same_changeset_and_diff_in_a_virtual_and_a_materializ
             b"another text\n"
         );
 
-        // Against the changeset cloned, and between two, the same diff too: a file changed
-        // back to what it was there differs in nothing, one changed since, or only by the
-        // commit, does.
-        let (at_v, at_m) = (v.clone(), m.clone());
-        blocking(move || {
-            change_again(&at_v);
-            change_again(&at_m);
-        })
-        .await;
+        // Against the changeset cloned, and between two, the same diff too.
         let at = cloned_v["at"].as_str().unwrap();
-        let lines: [&[&str]; 7] = [
-            &["diff", "--from", at, "--json"],
-            &["diff", "--from", "@~1", "--json"],
-            &["diff", "--from", "@", "--json"],
-            &["diff", "--from", at, "--to", "@", "--json"],
-            &["diff", "--to", at, "--json"],
-            &[
-                "diff", "--from", at, "--after", "dir2", "--limit", "2", "--json",
-            ],
-            &["diff", "--from", "main", "--json"],
-        ];
-        for line in lines {
-            let diff_v = doc(&ok(&env, &v, &vars, line).await);
-            assert_eq!(diff_v, doc(&ok(&env, &m, &vars, line).await), "{line:?}");
-        }
-        let against = doc(&ok(&env, &v, &vars, &["diff", "--from", at, "--json"]).await);
-        assert_eq!(
-            paths(&against),
-            [
-                "dir2/file2.txt",
-                "dir3/file3.txt",
-                "dir4/file4.txt",
-                "link",
-                "new/added.txt",
-                "new/later.txt"
-            ],
-            "{against}"
-        );
-        assert_eq!(against["from"], at, "{against}");
-        assert_eq!(against["to"], Value::Null, "{against}");
-        let lines: [&[&str]; 3] = [
-            &["diff", "--from", at],
-            &["diff", "--from", at, "--to", "@"],
-            &["diff", "--from", "@~1", "--limit", "3"],
-        ];
-        for line in lines {
-            let patch_v = ok(&env, &v, &vars, line).await;
-            assert_eq!(patch_v, ok(&env, &m, &vars, line).await, "{line:?}");
-        }
-        let patch = ok(&env, &v, &vars, &["diff", "--from", at]).await;
-        assert!(patch.contains("+changed since"), "{patch}");
-        assert!(!patch.contains("a/dir1/file1.txt"), "{patch}");
+        the_same_diffs_against_changesets(&env, &v, &m, &vars, at).await;
         ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
         assert!(!is_mounted(&v));
         daemon.stop().await;
