@@ -89,6 +89,7 @@
 mod commit;
 mod service;
 mod source;
+mod syntax;
 mod tokens;
 
 use std::collections::BTreeMap;
