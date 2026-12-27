@@ -107,6 +107,7 @@ pub(crate) fn build<E: Env, O: Overlay<File = urd_env::FileOf<E>>>(
         ops: Vec::new(),
         broken: false,
         uncounted: options.lookups == Lookups::Uncounted,
+        cookies: BTreeMap::new(),
     };
     // The numbers given before a crash and never recorded are never given again.
     ops.push(StateOp::HighWater(state.high_water));
