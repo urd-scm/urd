@@ -200,3 +200,51 @@ fn in_a_virtual_working_copy_inside_another_that_is_not_mounted_commands_refuse(
         assert_eq!(failure["code"], "io", "{ran:?}");
     });
 }
+
+#[test]
+fn init_in_a_virtual_working_copy_that_is_not_mounted_refuses_and_makes_nothing() {
+    in_sim(|env| async move {
+        let (w, v) = (Path::new("/w"), Path::new("/w/v"));
+        mkdir(&env, w).await;
+        write(&env, &v.join(".urd").join("unmounted"), MARKER.as_bytes()).await;
+        mkdir(&env, &v.join("made-meanwhile")).await;
+        let mut vars = identity();
+        vars.insert("URD_NODE_DIR".to_owned(), OsString::from("/node"));
+        let before = snapshot(&env, w).await;
+
+        // At its top and below, from it or named from above: no repository is made under
+        // its mount, beside the marker, or in a folder of it.
+        let inits: [(&Path, &[&str]); 5] = [
+            (v, &["init", "--json"]),
+            (&v.join("made-meanwhile"), &["init", "--json"]),
+            (w, &["init", "v", "--json"]),
+            (w, &["init", "v/made-meanwhile/deeper", "--json"]),
+            (Path::new("/"), &["init", "/w/v", "--json"]),
+        ];
+        for (cwd, line) in inits {
+            let ran = urd(&env, cwd, &vars, line).await;
+            assert_eq!(ran.exit, Exit::Error, "{line:?}: {ran:?}");
+            let failure: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+            assert_eq!(failure["code"], "not-mounted", "{line:?}: {ran:?}");
+            assert_eq!(
+                failure["details"],
+                serde_json::json!({"top": "/w/v", "dir": "/node", "error": null}),
+                "{line:?}: {ran:?}"
+            );
+        }
+        assert_eq!(snapshot(&env, w).await, before);
+        let ran = urd(&env, v, &vars, &["init"]).await;
+        assert_eq!(ran.exit, Exit::Error, "{ran:?}");
+        assert!(ran.err.contains("not mounted"), "{ran:?}");
+        assert!(ran.err.contains("`urd node`"), "{ran:?}");
+
+        // Around it, and beside it, a repository is made as anywhere.
+        assert_eq!(urd(&env, w, &vars, &["init"]).await.exit, Exit::Ok);
+        let beside = Path::new("/w/beside");
+        mkdir(&env, beside).await;
+        assert_eq!(urd(&env, beside, &vars, &["init"]).await.exit, Exit::Ok);
+        let ran = urd(&env, v, &vars, &["init", "--json"]).await;
+        let failure: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+        assert_eq!(failure["code"], "not-mounted", "{ran:?}");
+    });
+}

@@ -710,11 +710,12 @@ fn a_virtual_working_copy_that_is_not_mounted_refuses_and_leaves_the_working_cop
         daemon.stop().await;
         assert!(!is_mounted(&v));
         let before = snapshot(&env, &outer).await;
-        let lines: [&[&str]; 4] = [
+        let lines: [&[&str]; 5] = [
             &["status", "--json"],
             &["diff", "--json"],
             &["log", "--json"],
             &["commit", "-m", "not here", "--json"],
+            &["init", "--json"],
         ];
         for line in lines {
             let ran = urd(&env, &v, &vars, line).await;
