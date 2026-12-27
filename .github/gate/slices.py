@@ -25,14 +25,13 @@ PER_SLICE = 40
 # Packages whose mutants each take minutes (each builds and runs many slow test programs), and
 # how many of them a slice holds, so that a slice ends well within the job's time limit.
 SLOW = {"urd-cli": 12}
-# How a package's tests are built for its mutants: an optimization level, and whether the
-# build is incremental. A little optimization runs tests several times faster, for a little
-# more to build. The command line's tests run in seconds, but each of its test programs takes
-# minutes to build: unoptimized and incremental, a mutant builds again only what it changed.
-PROFILE = {"urd-cli": {"opt": "0", "incremental": "1"}}
-DEFAULT_PROFILE = {"opt": "1", "incremental": "0"}
-# Packages every file of which has a line in `mutants-tests.txt`: running all their tests
-# for each mutant takes most of an hour, so a file left out is warned about.
+# The optimization level a package's tests are built with for its mutants: 1 by default, as a
+# little optimization runs tests several times faster for a little more to build. The command
+# line's tests run in seconds, but optimized, its test programs take many minutes to build: as
+# measured on a runner, a mutant of it built in 11 to 50 minutes, and unoptimized in 30 s to 3.
+OPT_LEVEL = {"urd-cli": "0"}
+# Packages every file of which has a line in `mutants-tests.txt`, as each of their mutants
+# would otherwise build and run some 40 test programs: a file left out is warned about.
 EVERY_FILE_MAPPED = {"urd-cli"}
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -108,7 +107,6 @@ def main():
     slices = []
     for (package, args), (files, count) in sorted(groups.items()):
         n = max(1, math.ceil(count / SLOW.get(package, PER_SLICE)))
-        profile = PROFILE.get(package, DEFAULT_PROFILE)
         for k in range(n):
             slices.append({
                 "name": f"{package} {k + 1}/{n} ({count})",
@@ -116,8 +114,7 @@ def main():
                 "files": " ".join(sorted(files)),
                 "args": args,
                 "shard": f"{k}/{n}",
-                "opt": profile["opt"],
-                "incremental": profile["incremental"],
+                "opt": OPT_LEVEL.get(package, "1"),
             })
 
     targets = sorted(p.stem for p in pathlib.Path("fuzz/fuzz_targets").glob("*.rs"))

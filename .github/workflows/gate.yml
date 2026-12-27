@@ -92,9 +92,8 @@ jobs:
       matrix:
         slice: ${{ fromJSON(needs.slices.outputs.mutants) }}
     env:
-      # The optimization level and incremental build of the package (slices.py).
+      # The package's optimization level (slices.py).
       CARGO_PROFILE_DEV_OPT_LEVEL: ${{ matrix.slice.opt }}
-      CARGO_INCREMENTAL: ${{ matrix.slice.incremental }}
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
