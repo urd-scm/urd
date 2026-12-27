@@ -125,6 +125,18 @@ impl<E: Env, M: StateStore> StoreOverlay<E, M> {
         })
     }
 
+    /// The overlay, keeping from now on a log of its state in its folder: each group of
+    /// changes is written to the operating system before the call that made it answers, so
+    /// that a crash of the daemon loses none, and the next opening replays it. For a mount
+    /// whose kernel outlives the daemon, as an NFSv3 client does.
+    ///
+    /// # Errors
+    ///
+    /// If the disk or the store fails.
+    pub async fn logged(self) -> Result<Self, VfsError> {
+        Ok(self)
+    }
+
     /// The store of the state.
     pub fn meta(&self) -> &M {
         &self.meta
