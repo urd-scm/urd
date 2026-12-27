@@ -71,6 +71,27 @@ jobs:
           URD_FUSE_MOUNT_TESTS: ${{ runner.os == 'Linux' && 'required' || '' }}
       - run: cargo test --workspace --doc --all-features
 
+  # Working copies served over NFS and mounted by the kernel's client, which takes root:
+  # through sudo, which the hosted machines have without a password. In a release build, for
+  # the measurements beside FUSE.
+  nfs:
+    name: nfs mounts (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # mount.nfs, for the kernel's NFS client; fusermount3, for the FUSE mounts beside.
+      - name: Install nfs-common and fuse3
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3
+      - run: cargo test --release -p urd-node --test nfs -- --nocapture --test-threads=1
+        env:
+          # The tests fail, rather than skip, if they can't mount.
+          URD_NFS_MOUNT_TESTS: required
+          URD_FUSE_MOUNT_TESTS: required
+          URD_NFS_SPEED: "1"
+
   msrv:
     name: msrv (1.99)
     runs-on: ubuntu-latest

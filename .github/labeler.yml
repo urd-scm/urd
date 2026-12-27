@@ -85,6 +85,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-node/**"
 
+"area: nfs":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-nfs/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
