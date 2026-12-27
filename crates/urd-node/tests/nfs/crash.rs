@@ -10,14 +10,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use urd_env::RealEnv;
 use urd_proto::node::v1 as pn;
 
 use crate::support::{
     BaseItem, Daemon, Scratch, Upstream, can_mount, file, mounted_at, nfs_port_at, one_at_a_time,
-    runtime, with_folders,
+    runtime, step, with_folders,
 };
 
 /// What the child prints once its daemon serves.
@@ -57,18 +57,25 @@ impl ChildDaemon {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        // Read on a thread of its own, to the end, so that it never writes to a closed pipe.
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (sent, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines() {
+                let Ok(line) = line else { break };
+                drop(sent.send(line));
+            }
+        });
         let child = Self(child);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            match out.next() {
+            match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 // After the name of the test, on its line.
-                Some(line) if line.as_deref().is_ok_and(|line| line.ends_with(READY)) => break,
-                Some(line) => drop(line.unwrap()),
-                None => panic!("the child's daemon ended before it served"),
+                Ok(line) if line.ends_with(READY) => break,
+                Ok(_) => {}
+                Err(error) => panic!("the child's daemon did not serve: {error}"),
             }
         }
-        // What it prints after is read, so that it never writes to a closed pipe.
-        std::thread::spawn(move || out.for_each(drop));
         child
     }
 
@@ -127,12 +134,15 @@ fn a_daemon_killed_under_its_hard_nfs_mount_loses_nothing_it_answered() {
     let kept = with_folders(kept);
     let up = rt.block_on(Upstream::start(&kept));
     let node = scratch.path("node");
+    step("the first daemon starts");
     let child = ChildDaemon::start(&node);
     let control = control_of(&rt, &node);
     let top = scratch.path("wc");
+    step("mounting");
     let mounted = rt.block_on(control.mount(up.mount(&top))).unwrap();
     let id = mounted.id.clone();
     let port = nfs_port_at(&top).unwrap();
+    step("writing what the daemon answers");
 
     // Answered: changes of names and attributes, a file closed, a file synced and held.
     fs::write(top.join("closed.txt"), b"closed").unwrap();
@@ -149,12 +159,14 @@ fn a_daemon_killed_under_its_hard_nfs_mount_loses_nothing_it_answered() {
     dirty.write_all(&vec![b'd'; 3 << 20]).unwrap();
 
     // Killed: the mount stays, and a call made meanwhile waits for the next daemon.
+    step("killing the daemon");
     child.kill();
     assert_eq!(
         nfs_port_at(&top),
         Some(port),
         "the mount outlives its daemon"
     );
+    step("a write waits");
     let at = top.join("while-away.txt");
     let waiting = on_a_thread(move || fs::write(&at, b"waited").map_err(|error| error.to_string()));
     std::thread::sleep(Duration::from_millis(500));
@@ -164,12 +176,15 @@ fn a_daemon_killed_under_its_hard_nfs_mount_loses_nothing_it_answered() {
     );
 
     // Started again: the mount is taken as it is, on the same port.
+    step("the second daemon starts");
     let child = ChildDaemon::start(&node);
     let control = control_of(&rt, &node);
+    step("the write that waited ends");
     assert_eq!(
         waiting.recv_timeout(Duration::from_secs(120)).unwrap(),
         Ok(())
     );
+    step("reading back");
     assert!(mounted_at(&top));
     assert_eq!(nfs_port_at(&top), Some(port));
     let listed = rt.block_on(control.list()).unwrap();
@@ -206,6 +221,7 @@ fn a_daemon_killed_under_its_hard_nfs_mount_loses_nothing_it_answered() {
     assert!(dirty.len() == 3 << 20 && dirty.iter().all(|byte| *byte == b'd'));
 
     // What the daemon holds says so too.
+    step("the status");
     let status = rt.block_on(control.status(&id, None)).unwrap();
     let mut paths: Vec<&str> = status
         .changes
@@ -227,6 +243,7 @@ fn a_daemon_killed_under_its_hard_nfs_mount_loses_nothing_it_answered() {
         ]
     );
 
+    step("unmounting");
     rt.block_on(control.unmount(pn::UnmountRequest {
         workspace: id,
         discard: true,
