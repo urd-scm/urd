@@ -525,3 +525,44 @@ fn a_call_that_declares_no_length_is_refused_once_its_bytes_pass_the_limit() {
         server.stop().await;
     });
 }
+
+#[test]
+fn a_client_that_sends_its_whole_body_before_it_reads_gets_the_refusal_on_a_connection_not_reset() {
+    run(async {
+        let (_scratch, _dir, server) = served(Limits {
+            request_bytes: 1 << 20,
+            ..Limits::default()
+        })
+        .await;
+        // Two MiB, in chunks of 64 KiB, and the end of the body, before a byte of the answer
+        // is read: the server refuses the call past its MiB, and reads the rest of what comes
+        // before it closes. Had it closed with bytes unread, it would have reset the
+        // connection: the writes after would fail, and on some systems the answer not read
+        // yet would be dropped.
+        let mut stream = chunked(&server).await;
+        let chunk = vec![0x55; 64 << 10];
+        for _ in 0..32 {
+            let size = format!("{:x}\r\n", chunk.len());
+            stream.write_all(size.as_bytes()).await.unwrap();
+            stream.write_all(&chunk).await.unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
+        }
+        stream.write_all(b"0\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            HANG,
+            tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut answer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 429"), "{answer}");
+        assert!(answer.contains("resource_exhausted"), "{answer}");
+        // A reset sent as the server closed would have come by now.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let reset = stream.take_error().unwrap();
+        assert!(reset.is_none(), "{reset:?}");
+        server.stop().await;
+    });
+}
