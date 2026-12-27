@@ -180,6 +180,11 @@ fn access_gives_what_the_kernel_would_for_every_mode_and_class_of_caller() {
 /// on files and directories of its own.
 #[cfg(unix)]
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "what is asked is the kernel of this machine itself, through its files"
+)]
 fn access_for_the_owner_is_what_this_kernel_gives() {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

@@ -9,7 +9,7 @@ use urd_env::{Env, FileOf};
 
 use crate::error::Errno;
 use crate::overlay::Overlay;
-use crate::request::Attr;
+use crate::request::{Attr, Kind};
 use crate::source::Source;
 use crate::vfs::Vfs;
 
@@ -85,11 +85,56 @@ pub struct Caller<'a> {
 }
 
 /// The rights among `want` that `caller` has on an inode of attributes `attr` that belongs
-/// to `owner`.
+/// to `owner`, as the kernel gives them, without access control lists:
+///
+/// - the caller's class picks three bits of the mode: the owner's if it is the owner, else
+///   the group's if its group or one of its groups is the owner's, else the others';
+/// - root (user 0) may read and write anything, and execute a directory, or a file some
+///   class may execute;
+/// - reading asks to read; executing a file, or looking up in a directory, asks to
+///   execute; changing or adding to a file asks to write; changing, adding to or removing
+///   from a directory asks to write and to execute it, as the kernel's server asks.
+///
+/// A backend that maps root to another user does so before.
 #[must_use]
 pub fn access(attr: &Attr, owner: Owner, caller: &Caller<'_>, want: Access) -> Access {
-    let _ = (attr, owner, caller, want);
-    Access::default()
+    let perm = attr.perm;
+    let bits = if caller.uid == owner.uid {
+        perm >> 6
+    } else if caller.gid == owner.gid || caller.groups.contains(&owner.gid) {
+        perm >> 3
+    } else {
+        perm
+    } & 0o7;
+    let root = caller.uid == 0;
+    let read = root || bits & 0o4 != 0;
+    let write = root || bits & 0o2 != 0;
+    let execute = if root {
+        attr.kind == Kind::Dir || perm & 0o111 != 0
+    } else {
+        bits & 0o1 != 0
+    };
+    let rights = match attr.kind {
+        Kind::Dir => [
+            (Access::READ, read),
+            (Access::LOOKUP, execute),
+            (Access::MODIFY, write && execute),
+            (Access::EXTEND, write && execute),
+            (Access::DELETE, write && execute),
+        ],
+        Kind::File | Kind::Symlink => [
+            (Access::READ, read),
+            (Access::MODIFY, write),
+            (Access::EXTEND, write),
+            (Access::EXECUTE, execute),
+            (Access::default(), false),
+        ],
+    };
+    rights
+        .into_iter()
+        .filter(|(_, granted)| *granted)
+        .fold(Access::default(), |out, (right, _)| out | right)
+        & want
 }
 
 impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
@@ -106,7 +151,12 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         caller: &Caller<'_>,
         want: Access,
     ) -> Result<(Attr, Access), Errno> {
-        let attr = self.run(|state| state.attr(ino)).await?;
+        let attr = self
+            .run(|state| {
+                state.ensure_live(ino)?;
+                state.attr(ino)
+            })
+            .await?;
         Ok((attr, access(&attr, owner, caller, want)))
     }
 }
