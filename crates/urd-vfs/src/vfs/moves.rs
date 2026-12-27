@@ -1521,6 +1521,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                         merged,
                         conflicts,
                         token,
+                        changed: Vec::new(),
                     };
                     return Ok((report, retired, used));
                 }

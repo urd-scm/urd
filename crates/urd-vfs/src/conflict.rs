@@ -96,4 +96,10 @@ pub struct MoveReport {
     pub conflicts: Vec<Conflict>,
     /// The token of the journal once the move is in it.
     pub token: JournalToken,
+    /// The paths whose entries the move changed, in the order of their paths, each once:
+    /// a file, a link or an entry of a directory the workspace had in memory by its path,
+    /// a directory it didn't go into for everything below it. The journal names the same,
+    /// as long as it holds them. A daemon whose kernel keeps attributes it never hears are
+    /// stale, as an NFS client, touches each, and every directory above it.
+    pub changed: Vec<RepoPath>,
 }
