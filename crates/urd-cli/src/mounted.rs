@@ -654,7 +654,13 @@ pub fn allowed<E: Env>(env: &E, names: &[String], search: Option<&OsStr>) -> All
     let Some(search) = search else {
         return Allowed::default();
     };
-    let dirs: Vec<PathBuf> = std::env::split_paths(search)
+    // The folders of the path, split as the system splits them; a folder whose name is
+    // not Unicode is never found.
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let dirs: Vec<PathBuf> = search
+        .to_string_lossy()
+        .split(separator)
+        .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .collect();
     let mut found = Vec::new();
