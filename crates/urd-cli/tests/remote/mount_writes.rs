@@ -4,7 +4,8 @@
 //! sync brings what another working copy committed, merging the local changes, with the
 //! clashes in its answer and markers in the files, and the kernel shows the new files at
 //! once, to a file held open too; a switch moves to another workspace or a ref, keeping the
-//! changes; a diff is a materialized clone's; and a crash of the daemon during a commit
+//! changes; a diff is a materialized clone's, against the head, another changeset, or
+//! between two; and a crash of the daemon during a commit
 //! leaves the working copy on the base the server's head says.
 //!
 //! They mount through the kernel, as the tests of `mounts` do, and are skipped or fail as
@@ -144,6 +145,23 @@ async fn head_of(server: &Running, name: &str) -> Option<String> {
         .map(|head| head.to_string())
 }
 
+/// Makes the same changes in the working copy `top` after those of [`change`] were
+/// committed: the file it changed back as it was, the file it added changed, a file
+/// changed, and one added.
+fn change_again(top: &Path) {
+    fs::write(
+        top.join("dir1").join("file1.txt"),
+        b"the file 1\na line of the file, the same in each\n",
+    )
+    .unwrap();
+    fs::write(top.join("new").join("added.txt"), b"added\nchanged since\n").unwrap();
+    let four = top.join("dir4").join("file4.txt");
+    let mut text = fs::read(&four).unwrap();
+    text.extend_from_slice(b"changed since\n");
+    fs::write(&four, text).unwrap();
+    fs::write(top.join("new").join("later.txt"), b"later\n").unwrap();
+}
+
 #[test]
 fn the_same_edits_make_the_same_changeset_and_diff_in_a_virtual_and_a_materialized_clone() {
     on_mounts("same", |env, root, server| async move {
@@ -206,6 +224,59 @@ fn the_same_edits_make_the_same_changeset_and_diff_in_a_virtual_and_a_materializ
             read(&v.join("dir1").join("file1.txt")).await,
             b"another text\n"
         );
+
+        // Against the changeset cloned, and between two, the same diff too: a file changed
+        // back to what it was there differs in nothing, one changed since, or only by the
+        // commit, does.
+        let (at_v, at_m) = (v.clone(), m.clone());
+        blocking(move || {
+            change_again(&at_v);
+            change_again(&at_m);
+        })
+        .await;
+        let at = cloned_v["at"].as_str().unwrap();
+        let lines: [&[&str]; 7] = [
+            &["diff", "--from", at, "--json"],
+            &["diff", "--from", "@~1", "--json"],
+            &["diff", "--from", "@", "--json"],
+            &["diff", "--from", at, "--to", "@", "--json"],
+            &["diff", "--to", at, "--json"],
+            &[
+                "diff", "--from", at, "--after", "dir2", "--limit", "2", "--json",
+            ],
+            &["diff", "--from", "main", "--json"],
+        ];
+        for line in lines {
+            let diff_v = doc(&ok(&env, &v, &vars, line).await);
+            assert_eq!(diff_v, doc(&ok(&env, &m, &vars, line).await), "{line:?}");
+        }
+        let against = doc(&ok(&env, &v, &vars, &["diff", "--from", at, "--json"]).await);
+        assert_eq!(
+            paths(&against),
+            [
+                "dir2/file2.txt",
+                "dir3/file3.txt",
+                "dir4/file4.txt",
+                "link",
+                "new/added.txt",
+                "new/later.txt"
+            ],
+            "{against}"
+        );
+        assert_eq!(against["from"], at, "{against}");
+        assert_eq!(against["to"], Value::Null, "{against}");
+        let lines: [&[&str]; 3] = [
+            &["diff", "--from", at],
+            &["diff", "--from", at, "--to", "@"],
+            &["diff", "--from", "@~1", "--limit", "3"],
+        ];
+        for line in lines {
+            let patch_v = ok(&env, &v, &vars, line).await;
+            assert_eq!(patch_v, ok(&env, &m, &vars, line).await, "{line:?}");
+        }
+        let patch = ok(&env, &v, &vars, &["diff", "--from", at]).await;
+        assert!(patch.contains("+changed since"), "{patch}");
+        assert!(!patch.contains("dir1/file1.txt"), "{patch}");
         ok(&env, &root, &vars, &["unmount", "v"]).await;
         assert!(!is_mounted(&v));
         daemon.stop().await;
