@@ -600,6 +600,19 @@ fn diff(before: &BTreeMap<String, FileInfo>, after: &BTreeMap<String, FileInfo>)
         .collect()
 }
 
+/// Whether the mount's answer `got` to `op` is the refusal passthrough allows: `ETXTBSY`
+/// for an open that writes or truncates, or a truncation, of a file open to read.
+fn busy(op: &Op, got: Option<&Answered>) -> bool {
+    let writes = match op {
+        Op::Open {
+            access, truncate, ..
+        } => !matches!(access, Access::Read) || *truncate,
+        Op::Create { .. } | Op::Truncate { .. } => true,
+        _ => false,
+    };
+    writes && got == Some(&Err(raw(rustix::io::Errno::TXTBSY)))
+}
+
 /// Runs `ops` on a mount of the base `items` and on a model folder that holds it, and
 /// checks each answer, the trees, the status, and the tree once mounted again.
 fn check(items: &[(String, BaseItem)], ops: &[Op]) -> Result<(), TestCaseError> {
@@ -614,6 +627,8 @@ fn check(items: &[(String, BaseItem)], ops: &[Op]) -> Result<(), TestCaseError> 
     let mount_root = scratch.path("mount");
     let rt = runtime();
     let served = rt.block_on(place.serve(&mount_root, ServeOptions::default()));
+    // On a mount the privileged helper made, whose large files are passed through.
+    let passthrough = served.passthrough();
     let mut model = Side::new(model_root.clone());
     let mut mount = Side::new(mount_root.clone());
     prop_assert_eq!(tree(&mount_root), tree(&model_root), "the base, mounted");
@@ -624,8 +639,13 @@ fn check(items: &[(String, BaseItem)], ops: &[Op]) -> Result<(), TestCaseError> 
             model.handles.clear();
             mount.handles.clear();
         }
-        let expected = model.apply(op);
         let got = mount.apply(op);
+        if passthrough && busy(op, got.as_ref()) {
+            // The divergence passthrough allows: a write to a file while it is open to read
+            // is refused, as a running program's file is. The model makes no call.
+            continue;
+        }
+        let expected = model.apply(op);
         prop_assert_eq!(&got, &expected, "step {}: {:?}", step, op);
     }
     model.handles.clear();

@@ -75,7 +75,11 @@ impl Scratch {
         for byte in &env.random_u64().unwrap().to_le_bytes()[..5] {
             write!(name, "{byte:02x}").unwrap();
         }
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        // Where every user can reach it, if the run says (as the job of the privileged helper,
+        // whose checks of another user's access need it).
+        let base = std::env::var_os("URD_MOUNT_TEST_DIR")
+            .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from);
+        let dir = base.join(name);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -95,9 +99,14 @@ impl Drop for Scratch {
             if let Some(point) = line.split(' ').nth(4)
                 && Path::new(point).starts_with(&self.0)
             {
-                let _ = Command::new("fusermount3")
-                    .args(["-u", "-z", "--", point])
-                    .output();
+                // The helper's, through it; else as this user's.
+                let through_helper = urd_privhelper::client::Client::connect()
+                    .is_some_and(|mut client| client.unmount(Path::new(point)).is_ok());
+                if !through_helper {
+                    let _ = Command::new("fusermount3")
+                        .args(["-u", "-z", "--", point])
+                        .output();
+                }
             }
         }
         if fs::remove_dir_all(&self.0).is_err() {
@@ -119,6 +128,29 @@ fn open_up(dir: &Path) {
             open_up(&entry.path());
         }
     }
+}
+
+/// Whether Urd's privileged helper answers here: skips (printing why) or fails where it
+/// can't, as `URD_PRIVHELPER_TESTS=required` asks (as in the helper's CI job).
+pub(crate) fn has_helper() -> bool {
+    if urd_node::helper::HelperLink::connect().is_some() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("URD_PRIVHELPER_TESTS").is_none_or(|v| v != "required"),
+        "the privileged helper is required, but none answers"
+    );
+    eprintln!("skipped: no privileged helper answers");
+    false
+}
+
+/// How many mounts are at `point`, as `/proc/self/mountinfo` says.
+pub(crate) fn mounts_at(point: &Path) -> usize {
+    let info = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let point = point.to_str().unwrap();
+    info.lines()
+        .filter(|line| line.split(' ').nth(4) == Some(point))
+        .count()
 }
 
 /// Whether something is mounted at `point`, as `/proc/self/mountinfo` says.
