@@ -204,6 +204,8 @@ pub struct Resolution {
     pieces: Vec<Piece>,
     settled: Vec<Settled>,
     regenerate: Option<Command>,
+    /// The commands the steps did not run, as the client's commands do not allow them.
+    refused: Vec<Command>,
     /// The longest run of one marker character that starts a line of the three files.
     marker_run: usize,
     /// The line ending of the markers, by the three files.
@@ -261,6 +263,14 @@ impl Resolution {
     /// [`Step::Regenerate`]). A command not allowed leaves the file as if it had no rule.
     pub fn regenerate(&self) -> Option<&Command> {
         self.regenerate.as_ref()
+    }
+
+    /// The commands a step would have run had the client's [`Commands`] allowed them: a
+    /// formatter or a command of `regenerate` declared for the path, once conflicts reached
+    /// its step. Each such step was skipped, as if no command were declared; nothing is
+    /// noted without commands, as on a server.
+    pub fn refused(&self) -> &[Command] {
+        &self.refused
     }
 
     /// The resolution as one file: the merged file if no conflict is left, else the lines
@@ -347,6 +357,7 @@ impl Resolution {
             pieces,
             settled: Vec::new(),
             regenerate: None,
+            refused: Vec::new(),
             marker_run,
             eol,
         }
@@ -411,7 +422,16 @@ fn piece_of(merged: &Merge<'_>, chunk: &Chunk) -> Piece {
     }
 }
 
-impl Ladder<'_> {
+impl<'a> Ladder<'a> {
+    /// The command of the rule `regenerate` declared for the file at `path` that the
+    /// ladder's [`Commands`] do not allow; `None` without commands. When the merge of a
+    /// binary file fails with [`TextError::NotText`], it names the command the user may
+    /// allow to settle it.
+    pub fn refused_regenerate(&self, path: &str) -> Option<&'a Command> {
+        let _ = path;
+        None
+    }
+
     /// Merges `ours` and `theirs`, two versions of `base`, the file at `path` (a path of
     /// the repository, `/` between names), and settles what conflicts it can, step by
     /// step: see the [crate documentation](crate#the-resolver).

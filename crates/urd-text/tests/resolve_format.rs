@@ -122,10 +122,19 @@ fn a_formatter_not_allowed_or_failing_settles_nothing() {
             plain.render(&LABELS).unwrap()
         );
     }
-    // A program not allowed is not run at all.
+    // A program not allowed is not run at all, and the resolution names its command; one
+    // that fails was allowed, and is not named.
     let commands = Reindent::default();
-    resolve("*.rs format deny", &commands, "a.rs");
+    let refused = resolve("*.rs format deny -i 4", &commands, "a.rs");
     assert_eq!(commands.calls.lock().unwrap().len(), 0);
+    assert_eq!(
+        refused.refused(),
+        [Command {
+            program: "deny".to_owned(),
+            args: vec!["-i".to_owned(), "4".to_owned()],
+        }]
+    );
+    assert_eq!(resolve("*.rs format fail", &commands, "a.rs").refused(), []);
 }
 
 #[test]
@@ -134,6 +143,7 @@ fn no_formatter_runs_without_a_rule_commands_or_a_conflict() {
     let resolution = resolve("*.py format reindent", &commands, "a.rs");
     assert_eq!(resolution.conflicts(), 1);
     assert_eq!(commands.calls.lock().unwrap().len(), 0);
+    assert_eq!(resolution.refused(), []);
 
     // Without commands, as on a server, the rule is not followed.
     let attributes = attributes("*.rs format reindent");
@@ -145,8 +155,19 @@ fn no_formatter_runs_without_a_rule_commands_or_a_conflict() {
         .resolve("a.rs", BASE.as_bytes(), OURS.as_bytes(), THEIRS.as_bytes())
         .unwrap();
     assert_eq!(resolution.conflicts(), 1);
+    assert_eq!(resolution.refused(), []);
 
-    // A clean merge formats nothing.
+    // A clean merge formats nothing, and refuses nothing.
+    let denied = self::attributes("*.rs format deny");
+    let ladder = Ladder {
+        attributes: Some(&denied),
+        commands: Some(&commands),
+        ..Ladder::default()
+    };
+    let clean = ladder
+        .resolve("a.rs", BASE.as_bytes(), BASE.as_bytes(), THEIRS.as_bytes())
+        .unwrap();
+    assert_eq!(clean.refused(), []);
     let ladder = Ladder {
         attributes: Some(&attributes),
         commands: Some(&commands),

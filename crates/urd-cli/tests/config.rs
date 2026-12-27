@@ -791,8 +791,12 @@ fn the_commands_merges_may_run_are_a_key_of_the_user_s_file_alone() {
     for (user, expected) in [
         (None, None),
         (
-            Some("[merge]\ncommands = [\"rustfmt\", \"cargo\"]\n"),
-            Some(commands(&["rustfmt", "cargo"])),
+            Some("[merge]\ncommands = [\"rustfmt --edition 2024\", \"cp src.txt gen.txt\"]\n"),
+            Some(commands(&["rustfmt --edition 2024", "cp src.txt gen.txt"])),
+        ),
+        (
+            Some("merge.commands = [\" expand\\t-t 2 \"]\n"),
+            Some(commands(&[" expand\t-t 2 "])),
         ),
         (Some("merge.commands = []\n"), Some(Vec::new())),
     ] {
@@ -833,7 +837,7 @@ fn the_commands_merges_may_run_are_a_key_of_the_user_s_file_alone() {
 }
 
 #[test]
-fn a_command_merges_may_run_is_named_by_its_program_alone() {
+fn a_command_merges_may_run_is_a_program_by_name_and_its_arguments_on_one_line() {
     for (text, key, at) in [
         (
             "[merge]\ncommands = \"rustfmt\"\n",
@@ -843,12 +847,22 @@ fn a_command_merges_may_run_is_named_by_its_program_alone() {
         ("[merge]\ncommands = [1]\n", "merge.commands", (2, 13)),
         ("[merge]\ncommands = [\"\"]\n", "merge.commands", (2, 13)),
         (
-            "[merge]\ncommands = [\"ok\", \"./fmt\"]\n",
+            "[merge]\ncommands = [\" \\t \"]\n",
+            "merge.commands",
+            (2, 13),
+        ),
+        (
+            "[merge]\ncommands = [\"ok\", \"./fmt --check\"]\n",
             "merge.commands",
             (2, 19),
         ),
         (
-            "[merge]\ncommands = [\"a\\\\b\"]\n",
+            "[merge]\ncommands = [\"a\\\\b c\"]\n",
+            "merge.commands",
+            (2, 13),
+        ),
+        (
+            "[merge]\ncommands = [\"fmt\\nrm -rf x\"]\n",
             "merge.commands",
             (2, 13),
         ),
@@ -862,6 +876,35 @@ fn a_command_merges_may_run_is_named_by_its_program_alone() {
             "{text:?}"
         );
     }
+}
+
+/// Each command the user's file allows is its program, found on the path, and its
+/// arguments, exactly: the words of its line.
+#[cfg(unix)]
+#[test]
+fn a_command_allowed_is_its_program_found_on_the_path_and_its_words() {
+    let found = in_sim(|env| async move {
+        write(&env, Path::new("/bin2/fmt"), b"").await;
+        write(&env, Path::new("/bin2/cp"), b"").await;
+        mkdir(&env, Path::new("/bin3/missing")).await;
+        let lines: Vec<String> = ["fmt --x  y", " cp\ta b ", "fmt", "missing z", "./fmt", ""]
+            .map(str::to_owned)
+            .to_vec();
+        let search = std::ffi::OsString::from("relative:/nowhere:/bin3:/bin2");
+        let allowed = urd_cli::mounted::allowed(&env, &lines, Some(&search));
+        allowed
+            .commands()
+            .map(|(command, path)| (command.to_string(), path.to_path_buf()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        found,
+        [
+            ("fmt --x y".to_owned(), PathBuf::from("/bin2/fmt")),
+            ("cp a b".to_owned(), PathBuf::from("/bin2/cp")),
+            ("fmt".to_owned(), PathBuf::from("/bin2/fmt")),
+        ]
+    );
 }
 
 #[test]

@@ -21,8 +21,8 @@ use urd_env::RealEnv;
 use urd_text::{Command, Commands, Known, Learned, Settled, Sides, Step};
 use urd_types::path::RepoPath;
 use urd_vfs::{
-    ConflictKind, Errno, MemSource, Merging, MoveLabels, OpenFlags, Options, ROOT, Regenerate,
-    RequestFs, ResolutionStore, Resolutions, Resolved,
+    ConflictKind, Errno, MemSource, Merging, MoveLabels, OpenFlags, Options, ROOT, Refused,
+    Regenerate, RequestFs, ResolutionStore, Resolutions, Resolved,
 };
 
 fn file(data: &str) -> BaseItem {
@@ -284,14 +284,99 @@ fn a_file_to_regenerate_holds_the_incoming_side_when_its_command_may_run() {
                     }]
                 );
                 assert_eq!(read(&vfs, "Cargo.lock").await, "a\nb2\n");
+                assert_eq!(report.refused, []);
             } else {
                 assert_eq!(kinds, [ConflictKind::Markers]);
                 assert_eq!(report.regenerate, []);
                 assert!(read(&vfs, "Cargo.lock").await.contains("<<<<<<<"));
+                assert_eq!(
+                    report.refused,
+                    [Refused {
+                        path: path("Cargo.lock"),
+                        command: Command {
+                            program: "deny".to_owned(),
+                            args: vec!["generate-lockfile".to_owned()],
+                        },
+                    }]
+                );
             }
         });
         place.remove();
     }
+}
+
+#[test]
+fn a_command_the_client_does_not_allow_is_skipped_and_reported() {
+    let source = MemSource::new();
+    let (a, _) = build_base(
+        &source,
+        &items(&[
+            ("a.rs", "{\n\tx;\n\ty;\n}\n"),
+            ("logo.bin", "b\0"),
+            ("clean.rs", "a\nm\nb\n"),
+        ]),
+    );
+    let (b, _) = build_base(
+        &source,
+        &items(&[
+            (
+                ".urdattributes",
+                "*.rs format deny --tabs\n*.bin regenerate deny logo\n",
+            ),
+            ("a.rs", "{\n\tx;\n\ty2;\n}\n"),
+            ("logo.bin", "t\0"),
+            ("clean.rs", "a\nm\nb2\n"),
+        ]),
+    );
+    let place = Place::new("ladder-refused", source, a, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        rewrite(&vfs, "a.rs", "{\n    x;\n    y;\n}\n").await;
+        rewrite(&vfs, "logo.bin", "o\0").await;
+        rewrite(&vfs, "clean.rs", "a0\nm\nb\n").await;
+        let tabs = Arc::new(Tabs::default());
+        let merging = Merging {
+            commands: Some(tabs.clone()),
+            ..Merging::default()
+        };
+        let report = vfs
+            .move_base_with(b, &MoveLabels::default(), &merging)
+            .await
+            .unwrap();
+        let kinds: Vec<_> = report
+            .conflicts
+            .iter()
+            .map(|c| (c.path.as_str(), c.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("a.rs", ConflictKind::Markers),
+                ("logo.bin", ConflictKind::Binary)
+            ]
+        );
+        let deny = |args: &[&str]| Command {
+            program: "deny".to_owned(),
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+        };
+        // A clean merge reached no command: it refused none.
+        assert_eq!(
+            report.refused,
+            [
+                Refused {
+                    path: path("a.rs"),
+                    command: deny(&["--tabs"]),
+                },
+                Refused {
+                    path: path("logo.bin"),
+                    command: deny(&["logo"]),
+                },
+            ]
+        );
+        assert_eq!(*tabs.formatted.lock().unwrap(), 0);
+        assert_eq!(read(&vfs, "clean.rs").await, "a0\nm\nb2\n");
+    });
+    place.remove();
 }
 
 #[test]

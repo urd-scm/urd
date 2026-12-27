@@ -3900,8 +3900,9 @@ pub struct MoveRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub follows: ::buffa::alloc::string::String,
-    /// The programs the user allows the merges of the move to run on this machine: a
-    /// formatter the repository's attributes declare runs only if its program is here.
+    /// The commands the user allows the merges of the move to run on this machine: a
+    /// formatter the repository's attributes declare runs only if it is here whole, its
+    /// program and every argument.
     ///
     /// Field 7: `commands`
     #[serde(
@@ -4130,8 +4131,9 @@ pub const __MOVE_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buff
     from_json: ::buffa::type_registry::any_from_json::<MoveRequest>,
     is_wkt: false,
 };
-/// A program the user allows the merges to run: its name, as the repository's attributes
-/// write it, and the file the daemon runs for it, found by the command on its path.
+/// A command the user allows the merges to run: its program, by name, as the repository's
+/// attributes write it, the file the daemon runs for it, found by the command line on its
+/// path, and its arguments, exactly.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -4150,6 +4152,13 @@ pub struct AllowedCommand {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub path: ::buffa::alloc::string::String,
+    /// Field 3: `args`
+    #[serde(
+        rename = "args",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub args: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -4159,6 +4168,7 @@ impl ::core::fmt::Debug for AllowedCommand {
         f.debug_struct("AllowedCommand")
             .field("program", &self.program)
             .field("path", &self.path)
+            .field("args", &self.args)
             .finish()
     }
 }
@@ -4195,6 +4205,9 @@ impl ::buffa::Message for AllowedCommand {
         if !self.path.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
         }
+        for v in &self.args {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -4210,6 +4223,9 @@ impl ::buffa::Message for AllowedCommand {
         }
         if !self.path.is_empty() {
             ::buffa::types::put_string_field(2u32, &self.path, buf);
+        }
+        for v in &self.args {
+            ::buffa::types::put_string_field(3u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -4238,6 +4254,17 @@ impl ::buffa::Message for AllowedCommand {
                 )?;
                 ::buffa::types::merge_string(&mut self.path, buf)?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.args.push(__elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -4248,6 +4275,7 @@ impl ::buffa::Message for AllowedCommand {
     fn clear(&mut self) {
         self.program.clear();
         self.path.clear();
+        self.args.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -4278,6 +4306,182 @@ pub const __ALLOWED_COMMAND_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::b
     type_url: "type.googleapis.com/urd.node.v1.AllowedCommand",
     to_json: ::buffa::type_registry::any_to_json::<AllowedCommand>,
     from_json: ::buffa::type_registry::any_from_json::<AllowedCommand>,
+    is_wkt: false,
+};
+/// A command the repository's attributes declare for a file whose conflicts reached its
+/// step, which the user does not allow: the step was skipped.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct RefusedCommand {
+    /// Field 1: `path`
+    #[serde(
+        rename = "path",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub path: ::buffa::alloc::string::String,
+    /// Field 2: `program`
+    #[serde(
+        rename = "program",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub program: ::buffa::alloc::string::String,
+    /// Field 3: `args`
+    #[serde(
+        rename = "args",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub args: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for RefusedCommand {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("RefusedCommand")
+            .field("path", &self.path)
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .finish()
+    }
+}
+impl RefusedCommand {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.RefusedCommand";
+}
+::buffa::impl_default_instance!(RefusedCommand);
+impl ::buffa::MessageName for RefusedCommand {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "RefusedCommand";
+    const FULL_NAME: &'static str = "urd.node.v1.RefusedCommand";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.RefusedCommand";
+}
+impl ::buffa::Message for RefusedCommand {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.path.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+        }
+        if !self.program.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.program) as u64;
+        }
+        for v in &self.args {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.path.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.path, buf);
+        }
+        if !self.program.is_empty() {
+            ::buffa::types::put_string_field(2u32, &self.program, buf);
+        }
+        for v in &self.args {
+            ::buffa::types::put_string_field(3u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.path, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.program, buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.args.push(__elem);
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.path.clear();
+        self.program.clear();
+        self.args.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for RefusedCommand {
+    const PROTO_FQN: &'static str = "urd.node.v1.RefusedCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for RefusedCommand {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __REFUSED_COMMAND_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.RefusedCommand",
+    to_json: ::buffa::type_registry::any_to_json::<RefusedCommand>,
+    from_json: ::buffa::type_registry::any_from_json::<RefusedCommand>,
     is_wkt: false,
 };
 /// How many conflicts of a file a step of the merge settled.
@@ -5095,6 +5299,16 @@ pub struct MoveResponse {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub regenerate: ::buffa::alloc::vec::Vec<Regenerate>,
+    /// The commands the merge did not run, as the user does not allow them.
+    ///
+    /// Field 7: `refused_commands`
+    #[serde(
+        rename = "refusedCommands",
+        alias = "refused_commands",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub refused_commands: ::buffa::alloc::vec::Vec<RefusedCommand>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -5108,6 +5322,7 @@ impl ::core::fmt::Debug for MoveResponse {
             .field("refused", &self.refused)
             .field("resolved", &self.resolved)
             .field("regenerate", &self.regenerate)
+            .field("refused_commands", &self.refused_commands)
             .finish()
     }
 }
@@ -5181,6 +5396,14 @@ impl ::buffa::Message for MoveResponse {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        for v in &self.refused_commands {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -5229,6 +5452,14 @@ impl ::buffa::Message for MoveResponse {
         for v in &self.regenerate {
             ::buffa::types::put_len_delimited_header(
                 6u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        for v in &self.refused_commands {
+            ::buffa::types::put_len_delimited_header(
+                7u32,
                 u64::from(__cache.consume_next()),
                 buf,
             );
@@ -5316,6 +5547,18 @@ impl ::buffa::Message for MoveResponse {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.regenerate.push(elem);
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.refused_commands.push(elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -5330,6 +5573,7 @@ impl ::buffa::Message for MoveResponse {
         self.refused = ::buffa::MessageField::none();
         self.resolved.clear();
         self.regenerate.clear();
+        self.refused_commands.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -12060,8 +12304,9 @@ pub mod __buffa {
             ///
             /// Field 6: `follows`
             pub follows: &'a str,
-            /// The programs the user allows the merges of the move to run on this machine: a
-            /// formatter the repository's attributes declare runs only if its program is here.
+            /// The commands the user allows the merges of the move to run on this machine: a
+            /// formatter the repository's attributes declare runs only if it is here whole, its
+            /// program and every argument.
             ///
             /// Field 7: `commands`
             pub commands: ::buffa::RepeatedView<
@@ -12488,8 +12733,9 @@ pub mod __buffa {
             pub fn follows(&self) -> &'_ str {
                 self.0.reborrow().follows
             }
-            /// The programs the user allows the merges of the move to run on this machine: a
-            /// formatter the repository's attributes declare runs only if its program is here.
+            /// The commands the user allows the merges of the move to run on this machine: a
+            /// formatter the repository's attributes declare runs only if it is here whole, its
+            /// program and every argument.
             ///
             /// Field 7: `commands`
             #[must_use]
@@ -12532,14 +12778,17 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// A program the user allows the merges to run: its name, as the repository's attributes
-        /// write it, and the file the daemon runs for it, found by the command on its path.
+        /// A command the user allows the merges to run: its program, by name, as the repository's
+        /// attributes write it, the file the daemon runs for it, found by the command line on its
+        /// path, and its arguments, exactly.
         #[derive(Clone, Debug, Default)]
         pub struct AllowedCommandView<'a> {
             /// Field 1: `program`
             pub program: &'a str,
             /// Field 2: `path`
             pub path: &'a str,
+            /// Field 3: `args`
+            pub args: ::buffa::RepeatedView<'a, &'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for AllowedCommandView<'a> {
@@ -12592,6 +12841,17 @@ pub mod __buffa {
                         )?;
                         view.path = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::buffa::__private::element_footprint(&__elem),
+                        )?;
+                        view.args.push(__elem);
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -12623,6 +12883,7 @@ pub mod __buffa {
                 ::core::result::Result::Ok(super::super::AllowedCommand {
                     program: self.program.to_string(),
                     path: self.path.to_string(),
+                    args: self.args.iter().map(|s| s.to_string()).collect(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -12645,6 +12906,9 @@ pub mod __buffa {
                 if !self.path.is_empty() {
                     size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
                 }
+                for v in &self.args {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -12661,6 +12925,9 @@ pub mod __buffa {
                 }
                 if !self.path.is_empty() {
                     ::buffa::types::put_string_field(2u32, &self.path, buf);
+                }
+                for v in &self.args {
+                    ::buffa::types::put_string_field(3u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -12688,6 +12955,9 @@ pub mod __buffa {
                 }
                 if !::buffa::json_helpers::skip_if::is_empty_str(self.path) {
                     __map.serialize_entry("path", self.path)?;
+                }
+                if !self.args.is_empty() {
+                    __map.serialize_entry("args", &*self.args)?;
                 }
                 __map.end()
             }
@@ -12794,6 +13064,11 @@ pub mod __buffa {
             pub fn path(&self) -> &'_ str {
                 self.0.reborrow().path
             }
+            /// Field 3: `args`
+            #[must_use]
+            pub fn args(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+                &self.0.reborrow().args
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<AllowedCommandView<'static>>>
         for AllowedCommandOwnedView {
@@ -12818,6 +13093,327 @@ pub mod __buffa {
             type ViewHandle = AllowedCommandOwnedView;
         }
         impl ::serde::Serialize for AllowedCommandOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        /// A command the repository's attributes declare for a file whose conflicts reached its
+        /// step, which the user does not allow: the step was skipped.
+        #[derive(Clone, Debug, Default)]
+        pub struct RefusedCommandView<'a> {
+            /// Field 1: `path`
+            pub path: &'a str,
+            /// Field 2: `program`
+            pub program: &'a str,
+            /// Field 3: `args`
+            pub args: ::buffa::RepeatedView<'a, &'a str>,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for RefusedCommandView<'a> {
+            type Owned = super::super::RefusedCommand;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.path = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.program = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::buffa::__private::element_footprint(&__elem),
+                        )?;
+                        view.args.push(__elem);
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::RefusedCommand,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::RefusedCommand,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::RefusedCommand {
+                    path: self.path.to_string(),
+                    program: self.program.to_string(),
+                    args: self.args.iter().map(|s| s.to_string()).collect(),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for RefusedCommandView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.path.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+                }
+                if !self.program.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.program) as u64;
+                }
+                for v in &self.args {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.path.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.path, buf);
+                }
+                if !self.program.is_empty() {
+                    ::buffa::types::put_string_field(2u32, &self.program, buf);
+                }
+                for v in &self.args {
+                    ::buffa::types::put_string_field(3u32, v, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for RefusedCommandView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.path) {
+                    __map.serialize_entry("path", self.path)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.program) {
+                    __map.serialize_entry("program", self.program)?;
+                }
+                if !self.args.is_empty() {
+                    __map.serialize_entry("args", &*self.args)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for RefusedCommandView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "RefusedCommand";
+            const FULL_NAME: &'static str = "urd.node.v1.RefusedCommand";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.RefusedCommand";
+        }
+        ::buffa::impl_default_view_instance!(RefusedCommandView);
+        ::buffa::impl_view_reborrow!(RefusedCommandView);
+        /** Self-contained, `'static` owned view of a `RefusedCommand` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`RefusedCommandView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`RefusedCommandView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct RefusedCommandOwnedView(
+            ::buffa::OwnedView<RefusedCommandView<'static>>,
+        );
+        impl RefusedCommandOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RefusedCommandOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RefusedCommandOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::RefusedCommand,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RefusedCommandOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`RefusedCommandView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &RefusedCommandView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::RefusedCommand {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// Field 1: `path`
+            #[must_use]
+            pub fn path(&self) -> &'_ str {
+                self.0.reborrow().path
+            }
+            /// Field 2: `program`
+            #[must_use]
+            pub fn program(&self) -> &'_ str {
+                self.0.reborrow().program
+            }
+            /// Field 3: `args`
+            #[must_use]
+            pub fn args(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+                &self.0.reborrow().args
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<RefusedCommandView<'static>>>
+        for RefusedCommandOwnedView {
+            fn from(inner: ::buffa::OwnedView<RefusedCommandView<'static>>) -> Self {
+                RefusedCommandOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<RefusedCommandOwnedView>
+        for ::buffa::OwnedView<RefusedCommandView<'static>> {
+            fn from(wrapper: RefusedCommandOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<RefusedCommandView<'static>>>
+        for RefusedCommandOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<RefusedCommandView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::RefusedCommand {
+            type View<'a> = RefusedCommandView<'a>;
+            type ViewHandle = RefusedCommandOwnedView;
+        }
+        impl ::serde::Serialize for RefusedCommandOwnedView {
             fn serialize<__S: ::serde::Serializer>(
                 &self,
                 __s: __S,
@@ -14292,6 +14888,13 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::RegenerateView<'a>,
             >,
+            /// The commands the merge did not run, as the user does not allow them.
+            ///
+            /// Field 7: `refused_commands`
+            pub refused_commands: ::buffa::RepeatedView<
+                'a,
+                super::super::__buffa::view::RefusedCommandView<'a>,
+            >,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for MoveResponseView<'a> {
@@ -14451,6 +15054,26 @@ pub mod __buffa {
                                 )?,
                             );
                     }
+                    7u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::core::mem::size_of::<
+                                super::super::__buffa::view::RefusedCommandView,
+                            >(),
+                        )?;
+                        view.refused_commands
+                            .push(
+                                <super::super::__buffa::view::RefusedCommandView as ::buffa::MessageView>::decode_view_ctx(
+                                    sub,
+                                    __sub_ctx,
+                                )?,
+                            );
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -14514,6 +15137,11 @@ pub mod __buffa {
                         .iter()
                         .map(|v| v.to_owned_from_source(__buffa_src))
                         .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+                    refused_commands: self
+                        .refused_commands
+                        .iter()
+                        .map(|v| v.to_owned_from_source(__buffa_src))
+                        .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -14564,6 +15192,14 @@ pub mod __buffa {
                             + inner_size as u64;
                 }
                 for v in &self.regenerate {
+                    let __slot = __cache.reserve();
+                    let inner_size = v.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                for v in &self.refused_commands {
                     let __slot = __cache.reserve();
                     let inner_size = v.compute_size(__cache);
                     __cache.set(__slot, inner_size);
@@ -14625,6 +15261,14 @@ pub mod __buffa {
                     );
                     v.write_to(__cache, buf);
                 }
+                for v in &self.refused_commands {
+                    ::buffa::types::put_len_delimited_header(
+                        7u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    v.write_to(__cache, buf);
+                }
                 self.__buffa_unknown_fields.write_to(buf);
             }
         }
@@ -14668,6 +15312,9 @@ pub mod __buffa {
                 }
                 if !self.regenerate.is_empty() {
                     __map.serialize_entry("regenerate", &*self.regenerate)?;
+                }
+                if !self.refused_commands.is_empty() {
+                    __map.serialize_entry("refusedCommands", &*self.refused_commands)?;
                 }
                 __map.end()
             }
@@ -14827,6 +15474,18 @@ pub mod __buffa {
                 super::super::__buffa::view::RegenerateView<'_>,
             > {
                 &self.0.reborrow().regenerate
+            }
+            /// The commands the merge did not run, as the user does not allow them.
+            ///
+            /// Field 7: `refused_commands`
+            #[must_use]
+            pub fn refused_commands(
+                &self,
+            ) -> &::buffa::RepeatedView<
+                '_,
+                super::super::__buffa::view::RefusedCommandView<'_>,
+            > {
+                &self.0.reborrow().refused_commands
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<MoveResponseView<'static>>>
@@ -16535,6 +17194,10 @@ pub use self::__buffa::view::MoveRequestOwnedView;
 pub use self::__buffa::view::AllowedCommandView;
 #[doc(inline)]
 pub use self::__buffa::view::AllowedCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::RefusedCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::RefusedCommandOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::SettledView;
 #[doc(inline)]

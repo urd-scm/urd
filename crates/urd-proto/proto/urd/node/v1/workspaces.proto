@@ -271,16 +271,27 @@ message MoveRequest {
   uint64 version = 5;
   // What it follows there; empty for what it follows now.
   string follows = 6;
-  // The programs the user allows the merges of the move to run on this machine: a
-  // formatter the repository's attributes declare runs only if its program is here.
+  // The commands the user allows the merges of the move to run on this machine: a
+  // formatter the repository's attributes declare runs only if it is here whole, its
+  // program and every argument.
   repeated AllowedCommand commands = 7;
 }
 
-// A program the user allows the merges to run: its name, as the repository's attributes
-// write it, and the file the daemon runs for it, found by the command on its path.
+// A command the user allows the merges to run: its program, by name, as the repository's
+// attributes write it, the file the daemon runs for it, found by the command line on its
+// path, and its arguments, exactly.
 message AllowedCommand {
   string program = 1;
   string path = 2;
+  repeated string args = 3;
+}
+
+// A command the repository's attributes declare for a file whose conflicts reached its
+// step, which the user does not allow: the step was skipped.
+message RefusedCommand {
+  string path = 1;
+  string program = 2;
+  repeated string args = 3;
 }
 
 // How many conflicts of a file a step of the merge settled.
@@ -357,6 +368,8 @@ message MoveResponse {
   // The files to make again by a command, each a conflict of the kind
   // CONFLICT_KIND_REGENERATE.
   repeated Regenerate regenerate = 6;
+  // The commands the merge did not run, as the user does not allow them.
+  repeated RefusedCommand refused_commands = 7;
 }
 
 message RedirectRequest {

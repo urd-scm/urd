@@ -525,11 +525,12 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
     on_mounts("ladder", |env, root, server| async move {
         let home = root.join("home");
         let vars = person(&home, false);
-        // `expand` turns tabs into spaces and `cp` copies a file, on every Linux.
+        // `expand` turns tabs into spaces and `cp` copies a file, on every Linux. Each
+        // command is allowed whole: its program and every argument.
         fs::create_dir_all(&home).unwrap();
         fs::write(
             home.join("config.toml"),
-            "[merge]\ncommands = [\"expand\", \"cp\"]\n",
+            "[merge]\ncommands = [\"expand\", \"cp src.txt gen.txt\"]\n",
         )
         .unwrap();
         published(&env, &root.join("a"), &vars, &server, 7).await;
@@ -556,12 +557,17 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
             &[
                 (
                     ".urdattributes",
-                    "CHANGES union\n*.c format expand\ngen.txt regenerate cp src.txt gen.txt\n",
+                    "CHANGES union\n*.c format expand\n*.h format expand -t2\n\
+                     gen.txt regenerate cp src.txt gen.txt\n\
+                     stolen.txt regenerate cp secret.txt stolen.txt\n",
                 ),
                 ("CHANGES", "a\nz\n"),
                 ("f.c", "{\n\tx;\n\ty;\n}\n"),
+                ("f.h", "{\n\tx;\n\ty;\n}\n"),
                 ("gen.txt", "g\n"),
                 ("src.txt", "made again\n"),
+                ("stolen.txt", "s\n"),
+                ("secret.txt", "secret\n"),
                 ("plain.txt", "p\nq\nr\n"),
                 ("other.txt", "p\nq\nr\n"),
             ],
@@ -572,14 +578,18 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
         // Both change each file.
         put(&v.join("CHANGES"), b"a\nmine\nz\n").await;
         put(&v.join("f.c"), b"{\n        x;\n        y;\n}\n").await;
+        put(&v.join("f.h"), b"{\n        x;\n        y;\n}\n").await;
         put(&v.join("gen.txt"), b"mine\n").await;
+        put(&v.join("stolen.txt"), b"mine\n").await;
         put(&v.join("plain.txt"), b"p\nQ1\nr\n").await;
         write_all(
             &m,
             &[
                 ("CHANGES", "a\ntheirs\nz\n"),
                 ("f.c", "{\n\tx;\n\ty2;\n}\n"),
+                ("f.h", "{\n\tx;\n\ty2;\n}\n"),
                 ("gen.txt", "theirs\n"),
+                ("stolen.txt", "theirs\n"),
                 ("plain.txt", "p\nQ2\nr\n"),
             ],
         );
@@ -594,10 +604,26 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
             {"path": "gen.txt", "command": ["cp", "src.txt", "gen.txt"], "ok": true},
         ]);
         assert_eq!(synced["regenerated"], regenerated, "{synced}");
-        let conflicts = synced["conflicts"].as_array().unwrap();
-        assert_eq!(conflicts.len(), 1, "{synced}");
-        assert_eq!(conflicts[0]["path"], "plain.txt");
-        assert_eq!(conflicts[0]["kind"], "markers");
+        // The same program with one more argument, or with others, is not allowed: the
+        // step is skipped, and the command named for the user to allow it.
+        let refused = serde_json::json!([
+            {"path": "f.h", "command": ["expand", "-t2"]},
+            {"path": "stolen.txt", "command": ["cp", "secret.txt", "stolen.txt"]},
+        ]);
+        assert_eq!(synced["refused"], refused, "{synced}");
+        let conflicts: Vec<_> = synced["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|conflict| (conflict["path"].clone(), conflict["kind"].clone()))
+            .collect();
+        let markers = |path: &str| (Value::from(path), Value::from("markers"));
+        assert_eq!(
+            conflicts,
+            [markers("f.h"), markers("plain.txt"), markers("stolen.txt")],
+            "{synced}"
+        );
+        assert!(read(&v.join("stolen.txt")).await.starts_with(b"<<<<<<<"));
         assert_eq!(read(&v.join("CHANGES")).await, b"a\nmine\ntheirs\nz\n");
         assert_eq!(
             read(&v.join("f.c")).await,
@@ -605,20 +631,37 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
         );
         assert_eq!(read(&v.join("gen.txt")).await, b"made again\n");
 
-        // The person settles the conflict left, and commits: the daemon learns how.
+        // The person settles the conflicts left, and commits: the daemon learns how.
         put(&v.join("plain.txt"), b"p\nQ1\nQ2\nr\n").await;
+        put(&v.join("f.h"), b"{\n        x;\n        y2;\n}\n").await;
+        put(&v.join("stolen.txt"), b"mine\n").await;
         ok(&env, &v, &vars, &["commit", "-m", "settled"]).await;
-        // The same conflict, in another file, is settled as the person did.
+        // The same conflict, in another file, is settled as the person did; a command not
+        // allowed is named to the person.
         ok(&env, &m, &vars, &["sync"]).await;
         put(&v.join("other.txt"), b"p\nQ1\nr\n").await;
-        write_all(&m, &[("other.txt", "p\nQ2\nr\n")]);
+        put(&v.join("stolen.txt"), b"mine again\n").await;
+        write_all(
+            &m,
+            &[
+                ("other.txt", "p\nQ2\nr\n"),
+                ("stolen.txt", "theirs again\n"),
+            ],
+        );
         ok(&env, &m, &vars, &["commit", "-m", "the same again"]).await;
         let text = ok(&env, &v, &vars, &["sync"]).await;
         assert!(
             text.contains("other.txt: 1 conflict settled (known)"),
             "{text}"
         );
-        assert!(!text.contains("settle each"), "{text}");
+        assert!(
+            text.contains(
+                "stolen.txt: `cp secret.txt stolen.txt` not run, \
+                 as `merge.commands` does not allow it"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("1 conflict: settle each"), "{text}");
         assert_eq!(read(&v.join("other.txt")).await, b"p\nQ1\nQ2\nr\n");
 
         ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;

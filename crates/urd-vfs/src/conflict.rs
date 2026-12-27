@@ -108,6 +108,17 @@ pub struct Regenerate {
     pub command: Command,
 }
 
+/// A command the repository's attributes declare for a file whose conflicts reached its
+/// step, which the caller's commands do not allow: the step was skipped, as if no command
+/// were declared (see [`urd_text::Resolution::refused`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Refused {
+    /// The file.
+    pub path: RepoPath,
+    /// The command.
+    pub command: Command,
+}
+
 /// What a move of the base did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoveReport {
@@ -134,6 +145,9 @@ pub struct MoveReport {
     /// The files to make again by a command, in the order of their paths, each a conflict
     /// of the kind [`ConflictKind::Regenerate`].
     pub regenerate: Vec<Regenerate>,
+    /// The commands its merges did not run, as the caller's commands do not allow them, in
+    /// the order of their paths.
+    pub refused: Vec<Refused>,
     /// How many resolutions the move learned: from files the workspace held, settled, that
     /// the tree moved to holds alike, as after a commit, where an earlier move left
     /// conflicts.

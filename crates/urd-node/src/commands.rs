@@ -34,7 +34,6 @@
               outside any simulation"
 )]
 
-use std::collections::BTreeMap;
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -57,24 +56,25 @@ const ERROR_KEPT: usize = 4 << 10;
 /// The longest wait between two looks at whether a command ended.
 const LONGEST_WAIT: Duration = Duration::from_millis(20);
 
-/// The programs the user allows the merges to run: each by its name, and the file that
-/// runs it.
+/// The commands the user allows the merges to run: each a program, by its name, with its
+/// arguments, and the file that runs the program.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Allowed {
-    programs: BTreeMap<String, PathBuf>,
+    commands: Vec<(urd_text::Command, PathBuf)>,
     dir: Option<PathBuf>,
 }
 
 impl Allowed {
-    /// The programs `programs`, each a name and the file that runs it. A name that holds a
-    /// separator of paths, or is empty, and a file not given from the root, are left out.
-    pub fn new(programs: impl IntoIterator<Item = (String, PathBuf)>) -> Self {
-        let programs = programs
+    /// The commands `commands`, each with the file that runs its program. A program whose
+    /// name holds a separator of paths, or is empty, and a file not given from the root,
+    /// are left out.
+    pub fn new(commands: impl IntoIterator<Item = (urd_text::Command, PathBuf)>) -> Self {
+        let commands = commands
             .into_iter()
-            .filter(|(name, path)| is_name(name) && path.is_absolute())
+            .filter(|(command, path)| is_name(&command.program) && path.is_absolute())
             .collect();
         Self {
-            programs,
+            commands,
             dir: None,
         }
     }
@@ -86,21 +86,24 @@ impl Allowed {
         self
     }
 
-    /// The file that runs the program `name`, if it is allowed.
-    pub fn path(&self, name: &str) -> Option<&Path> {
-        self.programs.get(name).map(PathBuf::as_path)
-    }
-
-    /// Each program allowed, by name, and the file that runs it.
-    pub fn programs(&self) -> impl Iterator<Item = (&str, &Path)> {
-        self.programs
+    /// The file that runs the program of `command`, if it is allowed.
+    pub fn path(&self, command: &urd_text::Command) -> Option<&Path> {
+        self.commands
             .iter()
-            .map(|(name, path)| (name.as_str(), path.as_path()))
+            .find(|(allowed, _)| allowed.program == command.program)
+            .map(|(_, path)| path.as_path())
     }
 
-    /// Whether no program is allowed.
+    /// Each command allowed, and the file that runs its program.
+    pub fn commands(&self) -> impl Iterator<Item = (&urd_text::Command, &Path)> {
+        self.commands
+            .iter()
+            .map(|(command, path)| (command, path.as_path()))
+    }
+
+    /// Whether no command is allowed.
     pub fn is_empty(&self) -> bool {
-        self.programs.is_empty()
+        self.commands.is_empty()
     }
 
     /// Runs `command`, if its program is allowed, without input, in the folder given, with
@@ -111,7 +114,7 @@ impl Allowed {
     /// [`io::ErrorKind::PermissionDenied`] if its program is not allowed; if it can't be
     /// started.
     pub fn run(&self, command: &urd_text::Command, limit: Duration) -> io::Result<Ran> {
-        let program = self.path(&command.program).ok_or_else(|| {
+        let program = self.path(command).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} is not a program the user allows", command.program),
@@ -123,11 +126,11 @@ impl Allowed {
 
 impl Commands for Allowed {
     fn allows(&self, command: &urd_text::Command) -> bool {
-        self.path(&command.program).is_some()
+        self.path(command).is_some()
     }
 
     fn format(&self, _path: &str, command: &urd_text::Command, input: &[u8]) -> Option<Vec<u8>> {
-        let program = self.path(&command.program)?;
+        let program = self.path(command)?;
         let ran = run(
             program,
             &command.args,
@@ -301,29 +304,41 @@ mod tests {
     }
 
     #[test]
-    fn a_program_runs_only_if_allowed_by_name() {
-        let Some(cat) = found("cat") else {
+    fn a_command_runs_only_if_allowed_whole_its_program_by_name() {
+        let (Some(cat), Some(sh)) = (found("cat"), found("sh")) else {
             return;
         };
         let allowed = Allowed::new([
-            ("cat".to_owned(), cat.clone()),
-            ("./cat".to_owned(), cat.clone()),
-            ("relative".to_owned(), PathBuf::from("bin/cat")),
+            (command("cat", &[]), cat.clone()),
+            (command("sh", &["-c", "echo allowed"]), sh.clone()),
+            (command("./cat", &[]), cat.clone()),
+            (command("relative", &[]), PathBuf::from("bin/cat")),
         ]);
-        assert_eq!(allowed.programs().count(), 1);
+        assert_eq!(allowed.commands().count(), 2);
+        // An exact match runs.
         assert!(allowed.allows(&command("cat", &[])));
-        assert!(!allowed.allows(&command("./cat", &[])));
-        assert!(!allowed.allows(&command("sh", &[])));
         assert_eq!(
             allowed.format("f", &command("cat", &[]), b"a\tb\n"),
             Some(b"a\tb\n".to_vec())
         );
-        assert_eq!(
-            allowed.format("f", &command("sh", &["-c", "id"]), b""),
-            None
-        );
-        let refused = allowed.run(&command("sh", &[]), FORMAT_LIMIT).unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        let ran = allowed
+            .run(&command("sh", &["-c", "echo allowed"]), FORMAT_LIMIT)
+            .unwrap();
+        assert_eq!(ran.out, b"allowed\n");
+        // The same program with other arguments, or one more, is refused.
+        for refused in [
+            command("sh", &["-c", "id"]),
+            command("sh", &["-c", "echo allowed", "x"]),
+            command("sh", &["-c"]),
+            command("sh", &[]),
+            command("cat", &["/etc/passwd"]),
+            command("./cat", &[]),
+        ] {
+            assert!(!allowed.allows(&refused), "{refused}");
+            assert_eq!(allowed.format("f", &refused, b""), None, "{refused}");
+            let error = allowed.run(&refused, FORMAT_LIMIT).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+        }
     }
 
     #[test]
