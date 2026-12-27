@@ -71,6 +71,46 @@ fn three_files() -> impl Strategy<Value = (Vec<u8>, Vec<u8>, Vec<u8>)> {
         })
 }
 
+/// `picks` with the edits applied one after the other, each line inserted a new one
+/// numbered from `fresh` on.
+fn edited_fresh(picks: &[usize], edits: &[Edit], fresh: &mut usize) -> Vec<usize> {
+    let mut out = picks.to_vec();
+    for (pos, delete, insert) in edits {
+        let pos = pos % (out.len() + 1);
+        let end = (pos + delete).min(out.len());
+        let new: Vec<usize> = insert
+            .iter()
+            .map(|_| {
+                *fresh += 1;
+                *fresh
+            })
+            .collect();
+        out.splice(pos..end, new);
+    }
+    out
+}
+
+/// A base of lines that differ from each other, and two copies of it edited apart, each
+/// line they insert new; some edits are made on both sides alike. No file repeats a line,
+/// so there is one way only to align two of them.
+fn distinct_files() -> impl Strategy<Value = (Vec<u8>, Vec<u8>, Vec<u8>)> {
+    (0usize..24, edits(), edits(), edits()).prop_map(|(len, both, left, right)| {
+        let base: Vec<usize> = (0..len).collect();
+        let mut fresh = 1000;
+        let shared = edited_fresh(&base, &both, &mut fresh);
+        let ours = edited_fresh(&shared, &left, &mut fresh);
+        let theirs = edited_fresh(&shared, &right, &mut fresh);
+        let text = |picks: &[usize]| {
+            picks
+                .iter()
+                .map(|n| format!("line {n}\n"))
+                .collect::<String>()
+                .into_bytes()
+        };
+        (text(&base), text(&ours), text(&theirs))
+    })
+}
+
 /// The lines of `file`.
 fn lines(file: &[u8]) -> impl Iterator<Item = &[u8]> {
     file.split_inclusive(|&b| b == b'\n')
@@ -134,16 +174,16 @@ proptest! {
         }
     }
 
-    /// What step 1 settles holds both sides' changes: merged again with either side, the
-    /// result is clean and is itself.
+    /// What step 1 settles holds both sides' changes: merged again with either side, by
+    /// the line merge and step 1, the result is clean and is itself. That holds of files
+    /// that can be aligned one way only: where lines repeat, the line merge itself may
+    /// align a side with its own merge otherwise than with the base.
     #[test]
-    fn realign_keeps_both_sides((base, ours, theirs) in three_files()) {
+    fn realign_keeps_both_sides((base, ours, theirs) in distinct_files()) {
         let resolution = resolve(&base, &ours, &theirs);
-        if let Some(content) = resolution.content()
-            && resolution.settled().iter().any(|s| s.step == Step::Realign)
-        {
+        if let Some(content) = resolution.content() {
             for side in [&ours, &theirs] {
-                let again = merge(&base, side, &content).unwrap();
+                let again = resolve(&base, side, &content);
                 prop_assert_eq!(again.content(), Some(content.clone()));
             }
         }
