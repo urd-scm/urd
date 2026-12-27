@@ -73,6 +73,8 @@
 //! can take is one no daemon holds, whatever file a daemon that died left, so a client never
 //! waits on a dead daemon's port.
 
+#[cfg(target_os = "linux")]
+mod backend;
 mod control;
 mod flight;
 mod gate;

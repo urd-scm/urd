@@ -76,6 +76,14 @@
 //! copy, or before the next commit or move. A commit whose answer was lost goes on once the
 //! server's head says it took the changeset, and is forgotten if it did not: the working
 //! copy is where the server's head says.
+//!
+//! # Over NFS
+//!
+//! A working copy mounted with the backend `nfs` is served over NFS version 3 on the
+//! loopback rather than FUSE ([`crate::nfs`]): its record keeps the port and the salt of its
+//! file handles. The daemon leaves its mount alone at its start, as the kernel waits for the
+//! server, and takes it again on the same port; after a move, it opens each path the move
+//! changed through the mount. Its paths are not redirected.
 
 mod commit;
 mod service;
@@ -102,8 +110,8 @@ use urd_types::Hash;
 use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::RepoPath;
 use urd_vfs::{
-    FileCache, JournalToken, MoveLabels, MoveReport, Options, Overlay as _, ROOT, RequestFs as _,
-    Status, StoreOverlay, Vfs, VfsError,
+    FileCache, JournalToken, Lookups, MoveLabels, MoveReport, Options, Overlay as _, ROOT,
+    RequestFs as _, Status, StoreOverlay, Vfs, VfsError,
 };
 
 pub(crate) use service::WorkspaceService;
@@ -114,8 +122,9 @@ pub(crate) use tokens::UserTokens;
 pub use crate::place::{FILES_DIR, REDIRECTIONS_DIR};
 
 use crate::Shared;
+use crate::backend::{Notifier, Served};
 use crate::gate::split_url;
-use crate::mount::{Notifier, Redirections, ServeOptions, Served, URD_DIR_NAME};
+use crate::mount::{Redirections, ServeOptions, URD_DIR_NAME};
 use crate::nfs::NfsRecord;
 use crate::place::{REDIRECTIONS_TRASH, remove_tree};
 use commit::{Followed, Prepared};
@@ -589,9 +598,17 @@ impl<E: Env> Workspaces<E> {
             regions,
         );
         let stats = source.stats();
-        let overlay = Overlay::open_local(env.clone(), &self.folder(&record.id).join(OVERLAY_DIR))
-            .await
-            .map_err(|error| format!("its changes: {error}"))?;
+        let mut overlay =
+            Overlay::open_local(env.clone(), &self.folder(&record.id).join(OVERLAY_DIR))
+                .await
+                .map_err(|error| format!("its changes: {error}"))?;
+        if record.nfs.is_some() {
+            // The kernel outlives the daemon: each change is logged before its call answers.
+            overlay = overlay
+                .logged()
+                .await
+                .map_err(|error| format!("its changes: {error}"))?;
+        }
         if record.pending.is_some() {
             // A move under way when the daemon stopped may have moved the changes already:
             // they are opened on the base they hold.
@@ -616,7 +633,15 @@ impl<E: Env> Workspaces<E> {
             overlay,
             cache,
             TreeId::from_hash(root),
-            Options::default(),
+            Options {
+                // An NFS client never says it forgot a lookup.
+                lookups: if record.nfs.is_some() {
+                    Lookups::Uncounted
+                } else {
+                    Lookups::Counted
+                },
+                ..Options::default()
+            },
         )
         .await
         .map_err(|error| {
@@ -636,18 +661,64 @@ impl<E: Env> Workspaces<E> {
         }
         let options = self.serve_options(record, hidden, redirections);
         self.make_folders(&record.id, redirections).await;
-        let (fs, top, marker) = (
-            env.fs().clone(),
-            record.top.clone(),
-            marker(&record.id, &self.dir),
-        );
-        env.blocking(move || mark(&fs, &top, &marker))
-            .await
-            .map_err(|error| format!("marking {}: {error}", record.top.display()))?;
-        let served = Served::new(env, Arc::new(vfs), &record.top, options)
-            .await
-            .map_err(|error| format!("mounting {}: {error}", record.top.display()))?;
+        let served = self.mount_at_top(record, vfs, options).await?;
         Ok((served, stats))
+    }
+
+    /// Mounts `vfs` at the folder of `record`, with `options`, by the backend its record
+    /// names: an NFS mount a daemon before left is taken as it is.
+    async fn mount_at_top(
+        &self,
+        record: &mut Record,
+        vfs: WorkspaceVfs<E>,
+        options: ServeOptions,
+    ) -> Result<Served<E, CacheSource<E>, Overlay<E>>, Failed> {
+        let env = &self.shared.env;
+        // An NFS mount a daemon before left is taken as it is: its marker is under it.
+        let adopt = match record.nfs {
+            Some(nfs) => crate::nfs::prepare(env, &record.top, nfs.port).await,
+            None => false,
+        };
+        if !adopt {
+            let (fs, top, marker) = (
+                env.fs().clone(),
+                record.top.clone(),
+                marker(&record.id, &self.dir),
+            );
+            env.blocking(move || mark(&fs, &top, &marker))
+                .await
+                .map_err(|error| format!("marking {}: {error}", record.top.display()))?;
+        }
+        let mounting = |error: io::Error| format!("mounting {}: {error}", record.top.display());
+        let served = match record.nfs {
+            None => Served::Fuse(
+                crate::mount::Served::new(env, Arc::new(vfs), &record.top, options)
+                    .await
+                    .map_err(mounting)?,
+            ),
+            Some(nfs) => {
+                let started = crate::nfs::Served::start(env, Arc::new(vfs), nfs, adopt, options)
+                    .await
+                    .map_err(mounting)?;
+                if started.port() != nfs.port {
+                    // Durable before the kernel knows the port, for the daemon's next start.
+                    let mut written = record.clone();
+                    written.token = None;
+                    written.nfs = Some(NfsRecord {
+                        port: started.port(),
+                        ..nfs
+                    });
+                    let (fs, folder, saved) =
+                        (env.fs().clone(), self.folder(&record.id), written.clone());
+                    env.blocking(move || write_record(&fs, &folder, &saved))
+                        .await
+                        .map_err(|error| format!("writing the working copy's record: {error}"))?;
+                    record.nfs = written.nfs;
+                }
+                Served::Nfs(started.mount(&record.top, adopt).await.map_err(mounting)?)
+            }
+        };
+        Ok(served)
     }
 
     /// How the working copy of `record` is mounted: it leaves out the folders `hidden`, and
@@ -695,6 +766,15 @@ impl<E: Env> Workspaces<E> {
         }
         let changeset = id_text(&request.changeset, "changeset")?;
         let root_tree = id_text(&request.root_tree, "root_tree")?;
+        let nfs = match request.backend.as_str() {
+            "" | "fuse" => None,
+            "nfs" => Some(NfsRecord::new(env).map_err(unavailable("making a salt"))?),
+            other => {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{other} is no backend: fuse or nfs"
+                )));
+            }
+        };
         let mut kept = self.kept.lock().await;
         if kept.values().any(|kept| kept.record.top == top) {
             return Err(ConnectError::already_exists(format!(
@@ -722,7 +802,7 @@ impl<E: Env> Workspaces<E> {
             version: request.version,
             pending: None,
             redirections: Vec::new(),
-            nfs: None,
+            nfs,
         };
         let (fs, folder, written) = (env.fs().clone(), self.folder(&id), record.clone());
         env.blocking(move || write_record(&fs, &folder, &written))
@@ -792,6 +872,8 @@ impl<E: Env> Workspaces<E> {
             if let Err(error) = vfs.overlay().close().await {
                 tracing::warn!(%id, %error, "a working copy's changes did not close");
             }
+        } else if gone.record.nfs.is_some() {
+            crate::nfs::release(env, &gone.record.top).await;
         } else {
             clean(env, &gone.record.top).await;
         }
@@ -826,6 +908,11 @@ impl<E: Env> Workspaces<E> {
     ) -> Result<pn::RedirectResponse, ConnectError> {
         let (id, busy) = self.lock_of(&request.workspace).await?;
         let _busy = busy.lock().await;
+        if self.record(&id).await?.nfs.is_some() {
+            return Err(ConnectError::failed_precondition(
+                "a working copy served over NFS shows no redirected paths yet",
+            ));
+        }
         let holding = self.holding(&id).await?;
         let path = repo_path(&request.path)?;
         let refused = |refused: pn::Refused| pn::RedirectResponse {
@@ -1211,10 +1298,8 @@ impl<E: Env> Workspaces<E> {
         self.save(&record)
             .await
             .map_err(ConnectError::unavailable)?;
-        self.go(&mut record, &held.vfs, &target)
-            .await
-            .map_err(ConnectError::unavailable)?;
-        tell(&held).await;
+        let report = self.go(&mut record, &held.vfs, &target).await;
+        tell(&held, &report.map_err(ConnectError::unavailable)?).await;
         Ok(pn::CommitResponse {
             changeset: made.id.hash().as_bytes().to_vec(),
             parents: made
@@ -1285,7 +1370,7 @@ impl<E: Env> Workspaces<E> {
             .go(&mut record, &held.vfs, &target)
             .await
             .map_err(ConnectError::unavailable)?;
-        tell(&held).await;
+        tell(&held, &report).await;
         Ok(pn::MoveResponse {
             workspace: buffa::MessageField::some(self.message(&held.id).await?),
             merged: report
@@ -1403,7 +1488,7 @@ impl<E: Env> Workspaces<E> {
         if record.pending.is_some() {
             let finished = self.finish(&mut record, &held.vfs, &held.legacy).await;
             match finished {
-                Ok(Some(_)) => tell(held).await,
+                Ok(Some(report)) => tell(held, &report).await,
                 Ok(None) => {}
                 Err(error) => {
                     return Err(ConnectError::unavailable(format!(
@@ -1642,6 +1727,11 @@ impl<E: Env> Workspaces<E> {
 /// top, until they expire: a name it never looked up is asked instead, which only the
 /// daemon could answer.
 async fn clean<E: Env>(env: &E, top: &Path) {
+    // An NFS mount is never looked into: its server may be gone, and the client waits for
+    // it. Its working copy takes it again, or lets it go.
+    if crate::nfs::is_mounted(env, top).await {
+        return;
+    }
     let probe = match env.random_u64() {
         Ok(random) => top.join(format!(".urd-probe-{random:016x}")),
         Err(error) => {
@@ -1697,6 +1787,7 @@ fn workspace<E: Env>(kept: &Kept<E>) -> pn::Workspace {
             .iter()
             .map(|(path, folder)| redirection(path, folder))
             .collect(),
+        backend: if record.nfs.is_some() { "nfs" } else { "fuse" }.to_owned(),
         ..Default::default()
     }
 }
@@ -1846,10 +1937,10 @@ fn parse_hash(text: &str) -> Result<Hash, ConnectError> {
         .map_err(|_| ConnectError::internal(format!("{text}: no id")))
 }
 
-/// Tells the kernel of the mount of `held` what a move of its base made stale. A failure
-/// is logged.
-async fn tell<E: Env>(held: &Held<E>) {
-    if let Err(error) = held.notifier.tell(true).await {
+/// Tells the kernel of the mount of `held` what the move of its base `report` tells of made
+/// stale. A failure is logged.
+async fn tell<E: Env>(held: &Held<E>, report: &MoveReport) {
+    if let Err(error) = held.notifier.moved(&report.changed).await {
         tracing::warn!(id = %held.id, %error, "the kernel was not told what a move made stale");
     }
 }
