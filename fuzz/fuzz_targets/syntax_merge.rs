@@ -2,8 +2,9 @@
 //!
 //! `merge` must never panic, for any language and any bytes, and what it answers must obey
 //! its laws: when a side is unchanged or both sides agree, the merge is clean and takes
-//! the side that changed; a clean merge parses without error with the language's grammar,
-//! and keeps what each side added: no token (a run of letters, digits and `_`, or any other
+//! the side that changed; a clean merge of inputs that parse without error with the
+//! language's grammar parses without error too, and any clean merge keeps what each side
+//! added: no token (a run of letters, digits and `_`, or any other
 //! byte that isn't a space) appears fewer times than a side has more of it than the base,
 //! nor more times than both sides have together; a merge with conflicts has at least one,
 //! and never two pieces of text in a row.
@@ -43,8 +44,11 @@ fuzz_target!(|bytes: &[u8]| {
     }
     match &merged {
         Merged::Clean(result) => {
+            let inputs_parse = [base, ours, theirs]
+                .into_iter()
+                .all(|input| parses(language, input));
             assert!(
-                parses(language, result),
+                !inputs_parse || parses(language, result),
                 "{}: the clean merge doesn't parse:\n{}",
                 language.name(),
                 String::from_utf8_lossy(result)

@@ -1,0 +1,60 @@
+@@@ base
+static int show(struct repository *repo UNUSED, const char *name)
+{
+	return puts(name);
+}
+
+static int count(int a)
+{
+	return a + 1;
+}
+
+static int twice(int a)
+{
+	return a * 2;
+}
+@@@ ours
+static int show(struct repository *repo UNUSED, const char *name)
+{
+	return puts(name);
+}
+
+static int count(int a)
+{
+	return a + 10;
+}
+
+static int twice(int a)
+{
+	return a * 2;
+}
+@@@ theirs
+static int show(struct repository *repo UNUSED, const char *name)
+{
+	return puts(name);
+}
+
+static int count(int a)
+{
+	return a + 1;
+}
+
+static int twice(int a)
+{
+	return a * 20;
+}
+@@@ merged
+static int show(struct repository *repo UNUSED, const char *name)
+{
+	return puts(name);
+}
+
+static int count(int a)
+{
+	return a + 10;
+}
+
+static int twice(int a)
+{
+	return a * 20;
+}
