@@ -192,8 +192,9 @@
 //!    [`ATTRIBUTES_FILE`]): `union` settles each conflict with both sides' lines
 //!    ([`MergeRule::Union`]); `ours` and `theirs` take that side's whole file; `regenerate`
 //!    leaves the conflicts to a command the caller runs after the merge
-//!    ([`Resolution::regenerate`]), and the steps after it are skipped; `binary` never
-//!    merges the path by lines.
+//!    ([`Resolution::regenerate`]), and the steps after it are skipped, if the client's
+//!    [`Commands`] allow the command (if not, the file merges as if it had no rule);
+//!    `binary` never merges the path by lines.
 //! 4. **Syntax-tree merge** ([`Step::Syntax`]): a [`SyntaxMerge`], if the caller gives one,
 //!    gets the whole files, and its answer is taken if it settles every conflict.
 //! 5. **Known resolutions** ([`Step::Known`]): each conflict left is looked up, by its
