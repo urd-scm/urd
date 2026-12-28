@@ -7,10 +7,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags};
@@ -530,6 +531,119 @@ fn what_a_daemon_that_died_left_mounted_is_unmounted_before_its_working_copy_mou
     assert_eq!(fs::read(one.join("run.sh")).unwrap(), b"#!/bin/sh\n");
     rt.block_on(control.unmount(pn::UnmountRequest {
         workspace: first.id,
+        ..Default::default()
+    }))
+    .unwrap();
+    assert!(!mounted_at(&one));
+    rt.block_on(daemon.stop());
+}
+
+/// What the child prints once its daemon serves.
+const READY: &str = "urd-mount-test-daemon-ready";
+
+/// The daemon of the test of a crash, in the child process it starts: serves the folder that
+/// `URD_MOUNT_TEST_DAEMON` names until killed.
+#[test]
+#[ignore = "the daemon of the test of a crash, which starts it in a child process"]
+fn daemon_of_a_child() {
+    let Some(dir) = std::env::var_os("URD_MOUNT_TEST_DAEMON") else {
+        return;
+    };
+    runtime().block_on(async {
+        let _daemon = Daemon::start(Path::new(&dir)).await;
+        println!("{READY}");
+        std::io::stdout().flush().unwrap();
+        std::future::pending::<()>().await;
+    });
+}
+
+/// A daemon in a child process, killed when dropped.
+struct ChildDaemon(Child);
+
+impl ChildDaemon {
+    /// Starts the daemon of the folder `dir` in a child process, and waits until it serves.
+    fn start(dir: &Path) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::daemon_of_a_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("URD_MOUNT_TEST_DAEMON", dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Read on a thread of its own, to the end, so that it never writes to a closed pipe.
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (sent, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines() {
+                let Ok(line) = line else { break };
+                drop(sent.send(line));
+            }
+        });
+        let child = Self(child);
+        loop {
+            match lines.recv_timeout(Duration::from_secs(120)) {
+                // After the name of the test, on its line.
+                Ok(line) if line.ends_with(READY) => return child,
+                Ok(_) => {}
+                Err(error) => panic!("the child's daemon did not serve: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for ChildDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_daemon_killed_keeps_what_it_made_durable_since_and_its_next_start_mounts_again() {
+    if !can_mount() {
+        return;
+    }
+    let _one = one_at_a_time();
+    let scratch = Scratch::new("killed");
+    let rt = runtime();
+    let up = rt.block_on(Upstream::start(&tree()));
+    let node = scratch.path("node");
+    let child = ChildDaemon::start(&node);
+    let env = RealEnv::new();
+    let found = rt
+        .block_on(urd_node::find(&env, &node))
+        .unwrap()
+        .expect("a daemon");
+    let control = urd_node::control(&env, &found).unwrap();
+    let one = scratch.path("one");
+    let first = rt.block_on(control.mount(up.mount(&one))).unwrap();
+    fs::write(one.join("new.txt"), b"written before the crash\n").unwrap();
+    // The daemon makes its changes durable now and then, without being asked.
+    std::thread::sleep(urd_node::workspace::SYNC_EVERY + Duration::from_secs(2));
+
+    // Killed: what the kernel never looked up, only the daemon could answer.
+    drop(child);
+    assert_eq!(
+        fs::metadata(one.join("never-looked-up"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(rustix::io::Errno::NOTCONN.raw_os_error())
+    );
+    let daemon = rt.block_on(Daemon::start(&node));
+    let control = daemon.control();
+    assert!(rt.block_on(control.list()).unwrap()[0].mounted);
+    assert_eq!(
+        fs::read(one.join("new.txt")).unwrap(),
+        b"written before the crash\n"
+    );
+    rt.block_on(control.unmount(pn::UnmountRequest {
+        workspace: first.id,
+        discard: true,
         ..Default::default()
     }))
     .unwrap();

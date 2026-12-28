@@ -67,5 +67,23 @@ fn a_file_changed_behind_the_kernel_shows_its_new_bytes_once_the_kernel_is_told(
     assert_eq!(fs::metadata(&file).unwrap().len(), 12);
     assert_eq!(fs::read(&file).unwrap(), b"hello, world");
     assert!(served.stats().invalidations.load(Ordering::Relaxed) > 0);
+
+    // A move raises the kernel's epoch, where it has one, though the core names nothing
+    // stale: as it does after what is stale.
+    let notifier = served.notifier();
+    let counted = || served.stats().invalidations.load(Ordering::Relaxed);
+    let before = counted();
+    assert_eq!(rt.block_on(notifier.tell(true)).unwrap(), 0);
+    let raised = counted() - before;
+    assert!(raised <= 1, "{raised}");
+    rt.block_on(async {
+        vfs.notify_changed(&RepoPath::new("notes.txt").unwrap())
+            .await
+            .unwrap();
+    });
+    let before = counted();
+    let sent = rt.block_on(notifier.tell(true)).unwrap();
+    assert!(sent > 0, "the core names what is stale");
+    assert_eq!(counted() - before, sent as u64 + raised);
     rt.block_on(served.unmount()).unwrap();
 }
