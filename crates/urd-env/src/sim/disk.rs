@@ -2027,3 +2027,50 @@ fn resize(image: &mut Vec<u8>, len: u64) -> io::Result<()> {
     image.resize(len, 0);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    use super::{CrashMode, DirSync, Disk, Syncs};
+    use crate::sim::SimRng;
+
+    #[test]
+    fn a_closed_file_only_the_journal_names_is_kept_for_a_crash_that_undoes_its_removal() {
+        // Neither its creation nor its removal was synced, its bytes were: a crash keeps
+        // none, the creation alone, or both. Closed and removed, the file is named by the
+        // journal alone, which must keep it.
+        let mut outcomes = BTreeSet::new();
+        for seed in 0..40 {
+            let syncs = Syncs {
+                dir: DirSync::Journal,
+                file_system: true,
+            };
+            let mut disk = Disk::new(SystemTime::UNIX_EPOCH, Duration::ZERO, true, 1, true, syncs);
+            disk.begin();
+            disk.create_dir_all(Path::new("/d")).unwrap();
+            let synced = disk.sync_dir(Path::new("/")).unwrap();
+            disk.commit(synced);
+            disk.begin();
+            let id = disk.open(Path::new("/d/gone"), true, true, false).unwrap();
+            disk.begin();
+            disk.write_at(id, b"data", 0, None).unwrap();
+            let synced = disk.sync_data(id).unwrap();
+            disk.commit(synced);
+            disk.close(id);
+            disk.begin();
+            disk.remove(Path::new("/d/gone"), false).unwrap();
+            let (mut rng, mut times) = (SimRng::derive(seed, "crash"), SimRng::derive(seed, "t"));
+            disk.crash(&[], &mut rng, &mut times, CrashMode::Prefix);
+            let kept = disk.read_file(Path::new("/d/gone"));
+            assert!(
+                matches!(kept.as_deref(), None | Some(b"data")),
+                "seed {seed}: {kept:?}"
+            );
+            outcomes.insert(kept);
+        }
+        assert_eq!(outcomes.len(), 2, "it sometimes comes back: {outcomes:?}");
+    }
+}
