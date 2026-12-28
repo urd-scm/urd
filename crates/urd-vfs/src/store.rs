@@ -1231,6 +1231,25 @@ mod tests {
     }
 
     #[test]
+    fn a_group_handed_on_just_before_a_close_is_held_and_the_store_answers_no_more() {
+        in_sim(|env| async move {
+            let dir = Path::new("/ws");
+            let overlay = StoreOverlay::open_local(env.clone(), dir)
+                .await
+                .map_err(failed)?;
+            // Handed on, and closed before the store's own task took it.
+            overlay.apply(vec![StateOp::HighWater(9)])?;
+            overlay.close().await?;
+            assert!(overlay.load().await.is_err());
+            let overlay = StoreOverlay::open_local(env.clone(), dir)
+                .await
+                .map_err(failed)?;
+            assert_eq!(overlay.load().await.map_err(failed)?.high_water, 9);
+            Ok(())
+        });
+    }
+
+    #[test]
     fn a_load_replays_the_log_left_in_the_folder_though_none_is_kept() {
         in_sim(|env| async move {
             let logged = mem_overlay(&env).await?.logged().await.map_err(failed)?;
