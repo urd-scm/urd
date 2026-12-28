@@ -5,6 +5,8 @@
 //! helper's without, and `fusermount3`'s. Each is mounted a second time over the caches the
 //! first mount filled, so that its first opens are first opens of inodes whose content is
 //! at hand; rounds go from one mount to the next, so that none is measured first each time.
+//! Last, the first read of files of a few sizes, fresh inodes whose content the cache holds
+//! warm (in the page cache) or cold: where passthrough starts to pay for its registration.
 //! It prints what it measured; it fails only on a wrong byte.
 
 use std::fs;
@@ -26,6 +28,10 @@ const SMALL: usize = 4 << 10;
 const SMALL_FILES: usize = 1000;
 const OPENED: usize = 200;
 const ROUNDS: usize = 5;
+/// The sizes of the files read once, in KiB.
+const SIZES: [usize; 5] = [64, 128, 256, 1024, 4096];
+/// Files of each size: half read warm, half cold.
+const SIZED: usize = 16;
 
 fn pattern(len: usize, seed: u32) -> Vec<u8> {
     (0..len)
@@ -98,6 +104,9 @@ struct Subject {
     small: Duration,
     first_open: Duration,
     later_open: Duration,
+    /// The first read of a file, warm and cold, for each of [`SIZES`].
+    warm: Vec<Duration>,
+    cold_sized: Vec<Duration>,
 }
 
 impl Subject {
@@ -115,6 +124,21 @@ impl Subject {
         (0..OPENED)
             .map(|i| self.top.join(format!("opened/{i}")))
             .collect()
+    }
+
+    fn sized(&self, kib: usize, range: std::ops::Range<usize>) -> Vec<PathBuf> {
+        range
+            .map(|i| self.top.join(format!("sized/{kib}/{i}")))
+            .collect()
+    }
+
+    /// Drops what the page cache holds of the cache's files.
+    fn drop_caches(&self) {
+        let mut cached = Vec::new();
+        files_under(&self.state, &mut cached);
+        for file in &cached {
+            drop_cached(file);
+        }
     }
 
     /// The time a registration with the helper took, on average.
@@ -152,7 +176,27 @@ fn items() -> Vec<(String, BaseItem)> {
             },
         ));
     }
+    for kib in SIZES {
+        for i in 0..SIZED {
+            items.push((
+                format!("sized/{kib}/{i}"),
+                BaseItem::File {
+                    exec: false,
+                    data: pattern(kib << 10, 4 + u32::try_from(i).unwrap()),
+                },
+            ));
+        }
+    }
     items
+}
+
+/// Reads each of `paths` whole, once: the time a file took, on average.
+fn read_each(paths: &[PathBuf], kib: usize) -> Duration {
+    let started = Instant::now();
+    for path in paths {
+        assert_eq!(fs::read(path).unwrap().len(), kib << 10);
+    }
+    started.elapsed() / u32::try_from(paths.len()).unwrap()
 }
 
 #[test]
@@ -205,11 +249,22 @@ fn passthrough_reads_at_the_disk_s_speed() {
             small: Duration::MAX,
             first_open: Duration::MAX,
             later_open: Duration::MAX,
+            warm: Vec::new(),
+            cold_sized: Vec::new(),
         };
         // Everything fetched into the cache by a first mount...
         let filling = rt.block_on(place.serve(&subject.top, options()));
         assert_eq!(fs::read(subject.large()).unwrap(), pattern(LARGE, 1));
-        for path in subject.small().iter().chain(&subject.opened()) {
+        let sized: Vec<PathBuf> = SIZES
+            .iter()
+            .flat_map(|kib| subject.sized(*kib, 0..SIZED))
+            .collect();
+        for path in subject
+            .small()
+            .iter()
+            .chain(&subject.opened())
+            .chain(&sized)
+        {
             fs::read(path).unwrap();
         }
         rt.block_on(filling.unmount()).unwrap();
@@ -247,6 +302,34 @@ fn passthrough_reads_at_the_disk_s_speed() {
             subject.small = subject.small.min(started.elapsed());
         }
     }
+    // First reads of files of each size, fresh inodes: warm (the cache's files are still in
+    // the page cache since the first mount read them), then cold. The mount read first
+    // changes from one size to the next.
+    for subject in &mut subjects {
+        subject.warm = vec![Duration::ZERO; SIZES.len()];
+        subject.cold_sized = vec![Duration::ZERO; SIZES.len()];
+    }
+    for (k, kib) in SIZES.into_iter().enumerate() {
+        for s in 0..subjects.len() {
+            let subject = &mut subjects[(s + k) % 3];
+            let warm = subject.sized(kib, SIZED / 2..SIZED);
+            // In the page cache: the cache's files, not the mount's new inodes.
+            subject.warm[k] = read_each(&warm, kib);
+        }
+    }
+    for (k, kib) in SIZES.into_iter().enumerate() {
+        for subject in &subjects {
+            subject.drop_caches();
+        }
+        for s in 0..subjects.len() {
+            let subject = &mut subjects[(s + k) % 3];
+            // New inodes: nothing of them in the page cache, and no open yet, which would
+            // register them.
+            let cold = subject.sized(kib, 0..SIZED / 2);
+            subject.cold_sized[k] = read_each(&cold, kib);
+        }
+    }
+
     // The large file, read cold.
     let mut disk = Duration::MAX;
     for _ in 0..3 {
@@ -315,6 +398,21 @@ fn passthrough_reads_at_the_disk_s_speed() {
         us(helper.later_open),
         us(daemon.later_open),
     );
+    for (k, kib) in SIZES.into_iter().enumerate() {
+        eprintln!(
+            "first read of a file of {kib} KiB, warm: passthrough {:.1} us ({:+.1} us), helper \
+             without passthrough {:.1} us, fusermount3 {:.1} us; cold: passthrough {:.1} us \
+             ({:+.1} us), helper without passthrough {:.1} us, fusermount3 {:.1} us",
+            us(through.warm[k]),
+            us(through.warm[k]) - us(daemon.warm[k]),
+            us(helper.warm[k]),
+            us(daemon.warm[k]),
+            us(through.cold_sized[k]),
+            us(through.cold_sized[k]) - us(daemon.cold_sized[k]),
+            us(helper.cold_sized[k]),
+            us(daemon.cold_sized[k]),
+        );
+    }
     for subject in &mut subjects {
         if let Some(served) = subject.served.take() {
             rt.block_on(served.unmount()).unwrap();
