@@ -917,7 +917,7 @@ fn a_reply_held_by_the_filesystem_is_answered_from_another_thread() {
     m.state().held = Some(tx);
     let path = m.path("slow");
     let reader = std::thread::spawn(move || fs::read(path));
-    let (reply, entry) = held.recv().unwrap();
+    let (reply, entry) = held.recv_timeout(DEADLINE).unwrap();
     // The other operations go on while the lookup waits.
     fs::write(m.path("other"), b"o").unwrap();
     assert_eq!(fs::read(m.path("other")).unwrap(), b"o");
@@ -945,7 +945,7 @@ fn an_answer_the_kernel_no_longer_waits_for_is_lost() {
     m.state().held = Some(tx);
     let path = m.path("slow");
     let reader = std::thread::spawn(move || fs::read(path));
-    let (reply, entry) = held.recv().unwrap();
+    let (reply, entry) = held.recv_timeout(DEADLINE).unwrap();
     // The lookups from now on are answered at once.
     m.state().held = None;
     match m.connection().resend() {
@@ -1133,9 +1133,28 @@ fn a_mount_fusermount3_refuses_is_an_error() {
     let dir = test_dir("refused");
     let e = Mount::new(&dir.join("not-there"), &MountOptions::new()).unwrap_err();
     assert!(e.to_string().contains("fusermount3"), "{e}");
+    // It gave up before sending anything.
+    assert!(e.to_string().contains("it sent no descriptor"), "{e}");
     let e = Mount::new(&dir, &MountOptions::new().option("a,b")).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn each_option_of_a_mount_is_the_option_fusermount3_takes() {
+    let option = |o: &str| MountOptions::new().option(o);
+    assert_eq!(MountOptions::new().fsname("urd"), option("fsname=urd"));
+    assert_eq!(
+        MountOptions::new().subtype("memfs"),
+        option("subtype=memfs")
+    );
+    assert_eq!(MountOptions::new().read_only(), option("ro"));
+    assert_eq!(
+        MountOptions::new().default_permissions(),
+        option("default_permissions")
+    );
+    assert_eq!(MountOptions::new().allow_other(), option("allow_other"));
+    assert_ne!(MountOptions::new().read_only(), MountOptions::new());
 }
 
 /// A mount no [`Mount`] holds, unmounted lazily when dropped: so that a test that fails
