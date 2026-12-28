@@ -801,7 +801,7 @@ fn a_copy_records_how_far_it_is_once_it_put_what_it_held_and_once_done() {
             progress(2, 2, false)
         };
         let done = progress(2, 2, true);
-        assert_eq!(recording.records(), [put, done.clone(), done]);
+        assert_eq!(recording.records(), [put, done, done]);
     });
 }
 
@@ -854,7 +854,7 @@ fn a_copy_records_how_far_it_is_every_thousand_changesets() {
             copied: 1,
             withdrawing: true,
         };
-        assert_eq!(records[1..], [done.clone(), done]);
+        assert_eq!(records[1..], [done, done]);
     });
 }
 
