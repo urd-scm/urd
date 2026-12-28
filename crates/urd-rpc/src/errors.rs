@@ -33,6 +33,7 @@ use urd_engine::state::{StateError, StateProblem};
 use urd_engine::{
     ChangesetRefusal, Damage, Error, Failure, Refusal, RegionRefusal, Transport, TransportKind,
 };
+use urd_engine::{MergeConflict, MergeConflictKind};
 use urd_meta::{InvalidTxn, MetaError, Part};
 use urd_proto::v1 as pb;
 use urd_proto::v1::error as pe;
@@ -77,7 +78,9 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             | R::ZeroLimit(_)
             | R::TooWide(_)
             | R::TagTooLarge(_)
-            | R::OwnerTooLong(_) => ErrorCode::InvalidArgument,
+            | R::OwnerTooLong(_)
+            | R::NoSuchParent(_)
+            | R::MergeNeedsParent(_) => ErrorCode::InvalidArgument,
             R::UnknownTree(_)
             | R::UnknownChangeset(_)
             | R::RefClash(_)
@@ -91,7 +94,9 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             | R::WorkspaceExists(_)
             | R::NoSuchVersion(_)
             | R::Region(_)
-            | R::Land(_) => ErrorCode::FailedPrecondition,
+            | R::Land(_)
+            | R::CopyFromMissing(_)
+            | R::Conflicts(_) => ErrorCode::FailedPrecondition,
             R::NotOwner(_) | R::NotReader(_) | R::NotWriter(_) => ErrorCode::PermissionDenied,
             R::UnknownRegion(_) => ErrorCode::NotFound,
             R::ChangedDuringCall(_) => ErrorCode::Aborted,
@@ -559,12 +564,97 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         | Refusal::ChangedDuringCall => region_refusal_message(refusal)?,
         Refusal::Attestation(why) => R::Attestation(Box::new(attestation_refused_message(why)?)),
         Refusal::Land(why) => R::Land(Box::new(crate::landing::refused_message(why)?)),
+        Refusal::NoSuchParent { .. }
+        | Refusal::MergeNeedsParent { .. }
+        | Refusal::CopyFromMissing { .. }
+        | Refusal::Conflicts { .. } => made_refusal_message(refusal)?,
         _ => return None,
     };
     Some(pe::Refusal {
         refusal: Some(refusal),
         ..Default::default()
     })
+}
+
+/// A refusal of a changeset the repository makes, for the wire.
+fn made_refusal_message(refusal: &Refusal) -> Option<pe::refusal::Refusal> {
+    use pe::refusal::Refusal as R;
+    Some(match refusal {
+        Refusal::NoSuchParent {
+            changeset,
+            parent,
+            parents,
+        } => R::NoSuchParent(Box::new(pe::NoSuchParent {
+            changeset: id_bytes(*changeset),
+            parent: *parent,
+            parents: *parents,
+            ..Default::default()
+        })),
+        Refusal::MergeNeedsParent { changeset, parents } => {
+            R::MergeNeedsParent(Box::new(pe::MergeNeedsParent {
+                changeset: id_bytes(*changeset),
+                parents: *parents,
+                ..Default::default()
+            }))
+        }
+        Refusal::CopyFromMissing { path, from } => {
+            R::CopyFromMissing(Box::new(pe::CopyFromMissing {
+                path: path.as_str().to_owned(),
+                from: from.as_str().to_owned(),
+                ..Default::default()
+            }))
+        }
+        Refusal::Conflicts { conflicts, more } => R::Conflicts(Box::new(pe::MergeConflicts {
+            conflicts: conflicts
+                .iter()
+                .map(|conflict| {
+                    Some(pe::MergeConflict {
+                        path: conflict.path.as_str().to_owned(),
+                        kind: buffa::EnumValue::Known(conflict_kind_message(conflict.kind)?),
+                        ..Default::default()
+                    })
+                })
+                .collect::<Option<_>>()?,
+            more: *more,
+            ..Default::default()
+        })),
+        _ => return None,
+    })
+}
+
+/// How the sides of a file disagree, for the wire.
+fn conflict_kind_message(kind: MergeConflictKind) -> Option<pe::MergeConflictKind> {
+    use pe::MergeConflictKind as K;
+    Some(match kind {
+        MergeConflictKind::Content => K::MERGE_CONFLICT_KIND_CONTENT,
+        MergeConflictKind::Binary => K::MERGE_CONFLICT_KIND_BINARY,
+        MergeConflictKind::TooLarge => K::MERGE_CONFLICT_KIND_TOO_LARGE,
+        MergeConflictKind::Removed => K::MERGE_CONFLICT_KIND_REMOVED,
+        MergeConflictKind::Kind => K::MERGE_CONFLICT_KIND_KIND,
+        MergeConflictKind::Directory => K::MERGE_CONFLICT_KIND_DIRECTORY,
+        _ => return None,
+    })
+}
+
+/// How the sides of a file disagree, from the wire.
+fn conflict_kind(value: buffa::EnumValue<pe::MergeConflictKind>) -> Read<MergeConflictKind> {
+    use pe::MergeConflictKind as K;
+    match value {
+        buffa::EnumValue::Known(K::MERGE_CONFLICT_KIND_CONTENT) => Ok(MergeConflictKind::Content),
+        buffa::EnumValue::Known(K::MERGE_CONFLICT_KIND_BINARY) => Ok(MergeConflictKind::Binary),
+        buffa::EnumValue::Known(K::MERGE_CONFLICT_KIND_TOO_LARGE) => {
+            Ok(MergeConflictKind::TooLarge)
+        }
+        buffa::EnumValue::Known(K::MERGE_CONFLICT_KIND_REMOVED) => Ok(MergeConflictKind::Removed),
+        buffa::EnumValue::Known(K::MERGE_CONFLICT_KIND_KIND) => Ok(MergeConflictKind::Kind),
+        buffa::EnumValue::Known(K::MERGE_CONFLICT_KIND_DIRECTORY) => {
+            Ok(MergeConflictKind::Directory)
+        }
+        buffa::EnumValue::Known(K::MERGE_CONFLICT_KIND_UNSPECIFIED) => {
+            Err(Bad::new("kind", "not given"))
+        }
+        buffa::EnumValue::Unknown(value) => Err(Bad::new("kind", format!("unknown value {value}"))),
+    }
 }
 
 /// A refusal of a call on a region, or in one, for the wire.
@@ -731,6 +821,7 @@ fn workspace_refusal_message(refusal: &Refusal) -> Option<pe::refusal::Refusal> 
 }
 
 /// A refusal, from the wire.
+#[allow(clippy::too_many_lines, reason = "one refusal after another")]
 fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
     use pe::refusal::Refusal as R;
     Ok(match case(message.refusal.as_ref(), "refusal")? {
@@ -830,6 +921,44 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
         R::ChangedDuringCall(_) => Refusal::ChangedDuringCall,
         R::Attestation(refused) => Refusal::Attestation(attestation_refused(refused)?),
         R::Land(refused) => Refusal::Land(Box::new(crate::landing::refused(refused)?)),
+        refusal @ (R::NoSuchParent(_)
+        | R::MergeNeedsParent(_)
+        | R::CopyFromMissing(_)
+        | R::Conflicts(_)) => made_refusal(refusal)?,
+    })
+}
+
+/// A refusal of a changeset the repository makes, from the wire.
+fn made_refusal(refusal: &pe::refusal::Refusal) -> Read<Refusal> {
+    use pe::refusal::Refusal as R;
+    Ok(match refusal {
+        R::NoSuchParent(no) => Refusal::NoSuchParent {
+            changeset: id(&no.changeset, "changeset")?,
+            parent: no.parent,
+            parents: no.parents,
+        },
+        R::MergeNeedsParent(needs) => Refusal::MergeNeedsParent {
+            changeset: id(&needs.changeset, "changeset")?,
+            parents: needs.parents,
+        },
+        R::CopyFromMissing(missing) => Refusal::CopyFromMissing {
+            path: path(&missing.path)?,
+            from: path(&missing.from)?,
+        },
+        R::Conflicts(conflicts) => Refusal::Conflicts {
+            conflicts: conflicts
+                .conflicts
+                .iter()
+                .map(|conflict| {
+                    Ok(MergeConflict {
+                        path: path(&conflict.path)?,
+                        kind: conflict_kind(conflict.kind)?,
+                    })
+                })
+                .collect::<Read<_>>()?,
+            more: conflicts.more,
+        },
+        _ => return Err(Bad::new("refusal", "not a refusal of a changeset made")),
     })
 }
 

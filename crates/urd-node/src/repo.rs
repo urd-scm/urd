@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use urd_engine::{Applied, CommitFiles, Graft, Revert};
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
     LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, Region, RegionLogPage, RegionMap,
@@ -252,6 +253,18 @@ impl<E: Env> RepoApi for NodeRepo<E> {
                 .create_changesets(workspace, changesets, expected)
                 .await,
         )
+    }
+
+    async fn commit_files(&self, call: CommitFiles) -> Result<Created, Error> {
+        self.written(self.upstream.commit_files(call).await)
+    }
+
+    async fn revert(&self, call: Revert) -> Result<Applied, Error> {
+        self.written(self.upstream.revert(call).await)
+    }
+
+    async fn graft(&self, call: Graft) -> Result<Applied, Error> {
+        self.written(self.upstream.graft(call).await)
     }
 
     async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {

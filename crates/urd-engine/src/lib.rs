@@ -431,6 +431,40 @@
 //! changeset twice differs in nothing, and costs the look that it is known. A node missing
 //! or wrong is damage: of the list ([`Damage::ChangeList`]), or of the comparison, with the
 //! side it was found on ([`Damage::Diff`]).
+//!
+//! # Changesets the repository makes
+//!
+//! A caller with no checkout, a bot or a server's own command, sends what it wants instead
+//! of a changeset, and the repository builds it on the head of the workspace:
+//!
+//! - [`RepoApi::commit_files`] writes, deletes and copies files ([`Edit`]): the bytes of a
+//!   file are sent, at most [`MAX_INLINE_BYTES`] in all, or named by the id of contents
+//!   the repository holds. A workspace not there is made, at the [`Base`] the call names.
+//! - [`RepoApi::revert`] takes the changes of a changeset back: each file it changed goes
+//!   back to its parent's version, against the parent a merge's caller names.
+//! - [`RepoApi::graft`] applies the changes of a changeset again, on another line, as a
+//!   cherry-pick does. The changeset made keeps the author, the author's time, the message
+//!   and the provenance of the one grafted; the repository is its committer
+//!   ([`Engine::with_committer`], the committer of its lands too), and its `extra` names
+//!   the one grafted under [`GRAFT_FROM`]. Its `extra` is not copied: what the keys of an
+//!   import say is true of the commit imported, not of the graft.
+//!
+//! Each is one changeset, created as a batch of one ([Creating
+//! changesets](#creating-changesets)): every check applies, the caller must write each path
+//! it changes, and the head moves only if the workspace is at the version expected. The
+//! changeset's time is the clock's, and its change id is new, derived from the call and the
+//! changeset, so that the same call built again gives the same changeset: a call whose
+//! answer was lost, sent again, finds the workspace at the changeset it made and answers as
+//! the first did.
+//!
+//! A revert or a graft merges each file the changeset changed with the head's version.
+//! A file the head did not change since takes the changeset's side whole. One the head
+//! changed too is merged three ways (the changeset's side against the head, from the base
+//! of the change), with the steps of [`urd_text`]'s resolver that run no command and need
+//! no syntax, by the rules of the head's `.urdattributes`; the answer ([`Applied`]) names
+//! each file merged so, with the steps that settled it. What does not settle is a
+//! [`MergeConflict`]: the call is refused with the first [`MAX_CONFLICTS`] of them, having made
+//! nothing. A version longer than [`MAX_MERGE_LINES`] lines is not merged.
 
 /// Whether the engine `$engine` has the deliberate bug `$bug`: always `false` without the
 /// feature `bugs`.
@@ -461,6 +495,7 @@ mod join;
 pub mod land;
 mod map;
 mod name;
+mod ops;
 mod query;
 mod refs;
 mod region_copy;
@@ -476,6 +511,10 @@ pub use api::{
     MAX_MATCHES, MAX_PAGE, MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag,
     TagChangesetsPage, Tagger, TagsPage, Workspace, WorkspaceInfo, WorkspacesPage,
 };
+pub use api::{
+    Applied, Base, CommitFiles, Contents, Edit, GRAFT_FROM, Graft, MAX_CONFLICTS, MAX_INLINE_BYTES,
+    MAX_MERGE_LINES, MergedFile, Revert,
+};
 pub use attest::{
     About, Attestation, AttestationKind, AttestationLogEntry, AttestationLogPage,
     AttestationRefusal, Attestations, MAX_NOTE, Revoked, Subject,
@@ -487,6 +526,7 @@ pub use error::{
     ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal, RegionRefusal, Transport,
     TransportKind,
 };
+pub use error::{MergeConflict, MergeConflictKind};
 pub use land::{
     Conflict, ConflictKind, LAND_ATTEMPTS, LandAnswer, LandLimits, LandMember, LandMerger,
     LandRefusal, LandRequest, Landed, Lander, MAX_STACK, MergeQuestion, Merged, NoMerger,
@@ -511,3 +551,6 @@ pub use urd_derive::NoGitTree;
 /// The id of a git object, by which [`RepoApi::contents_of_git_blobs`] finds contents:
 /// re-exported from `urd-git`, so that a caller names it through this crate.
 pub use urd_git::oid::Oid;
+/// What a step of the resolver settled in a file a revert or a graft merged, and the step:
+/// re-exported from `urd-text`, so that a caller names them through this crate.
+pub use urd_text::{Settled, Step};

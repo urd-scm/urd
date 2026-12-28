@@ -115,6 +115,13 @@ service Repo {
   // Lands the stack of a workspace onto a ref: rebased onto its head, the ref and the
   // workspace moved in one transaction.
   rpc Land(LandRequest) returns (LandResponse);
+  // Makes one changeset of the files given, on a workspace at the version expected.
+  rpc CommitFiles(CommitFilesRequest) returns (CommitFilesResponse);
+  // Makes one changeset that undoes a changeset, on a workspace at the version expected.
+  rpc Revert(RevertRequest) returns (RevertResponse);
+  // Makes one changeset that applies a changeset's changes, on a workspace at the version
+  // expected.
+  rpc Graft(GraftRequest) returns (GraftResponse);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1054,4 +1061,140 @@ message LandResponse {
   Workspace workspace = 5;
   // Whether nothing landed: the workspace's head was in the ref already.
   bool up_to_date = 6;
+}
+
+// A person: the author of a changeset.
+message Person {
+  // The display name.
+  string name = 1;
+  // The email address.
+  string email = 2;
+}
+
+// Where the changeset of a call that makes its workspace starts.
+message Base {
+  // Which.
+  oneof base {
+    // A known changeset.
+    bytes changeset = 1;
+    // The head of a ref, as it is when the call runs: its name.
+    string ref = 2;
+  }
+}
+
+// The file an edit puts at its path.
+message PutFile {
+  // Its contents.
+  oneof contents {
+    // These bytes, put in the namespace of the path.
+    bytes bytes = 1;
+    // Contents put before, in the namespace of the path: their id.
+    bytes id = 2;
+  }
+  // Its kind.
+  FileKind kind = 3;
+}
+
+// What an edit of `CommitFiles` does at its path.
+message FileEdit {
+  // The path.
+  string path = 1;
+  // Which edit.
+  oneof edit {
+    // The path holds this file.
+    PutFile put = 2;
+    // The path holds no file: the parent's is deleted.
+    Empty delete = 3;
+    // The path holds the file of the parent at this path, recorded as a copy of it.
+    string copy = 4;
+  }
+}
+
+// What `CommitFiles` is given.
+message CommitFilesRequest {
+  // The workspace whose head moves to the changeset.
+  string workspace = 1;
+  // The version it must be at; 0 for a workspace not made yet, which the call makes.
+  uint64 expected = 2;
+  // Where the changeset starts, when the call makes the workspace; absent for none.
+  Base base = 3;
+  // The edits, in the order of paths, each path once.
+  repeated FileEdit edits = 4;
+  // The message.
+  string message = 5;
+  // The author; absent for the caller.
+  Person author = 6;
+}
+
+// What `CommitFiles` answers.
+message CommitFilesResponse {
+  // The head: the changeset made.
+  bytes head = 1;
+  // The version of the workspace with this head.
+  uint64 version = 2;
+}
+
+// What `Revert` is given.
+message RevertRequest {
+  // The workspace whose head moves to the changeset made.
+  string workspace = 1;
+  // The version it must be at; 0 for a workspace not made yet.
+  uint64 expected = 2;
+  // The changeset to undo.
+  bytes changeset = 3;
+  // The parent it is undone against, counted from 1; absent for the first.
+  optional uint32 parent = 4;
+  // The author; absent for the caller.
+  Person author = 5;
+}
+
+// What `Graft` is given.
+message GraftRequest {
+  // The workspace whose head moves to the changeset made.
+  string workspace = 1;
+  // The version it must be at; 0 for a workspace not made yet.
+  uint64 expected = 2;
+  // The changeset whose changes to apply.
+  bytes changeset = 3;
+  // The parent its changes are taken against, counted from 1; absent for the first, which
+  // a merge must name.
+  optional uint32 parent = 4;
+}
+
+// What a step of the resolver settled in a file.
+message SettledStep {
+  // The step, by its word: `re-align`, `format`, `union`, `ours`, `theirs`, `regenerate`,
+  // `syntax` or `known`.
+  string step = 1;
+  // How many conflicts it settled.
+  uint64 hunks = 2;
+}
+
+// A file a revert or a graft merged, as both sides changed it.
+message MergedFile {
+  // Its path.
+  string path = 1;
+  // What each step settled in it, in the order of the steps; none when the line merge was
+  // clean by itself.
+  repeated SettledStep settled = 2;
+}
+
+// What `Revert` answers.
+message RevertResponse {
+  // The head: the changeset made.
+  bytes head = 1;
+  // The version of the workspace with this head.
+  uint64 version = 2;
+  // The files merged, in the order of paths.
+  repeated MergedFile merged = 3;
+}
+
+// What `Graft` answers.
+message GraftResponse {
+  // The head: the changeset made.
+  bytes head = 1;
+  // The version of the workspace with this head.
+  uint64 version = 2;
+  // The files merged, in the order of paths.
+  repeated MergedFile merged = 3;
 }

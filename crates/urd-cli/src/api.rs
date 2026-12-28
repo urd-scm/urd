@@ -8,6 +8,7 @@
 //! The calls that name workspaces to list or show them, as `urd ws` does, take each name
 //! as it is.
 
+use urd_engine::{Applied, CommitFiles, Graft, Revert};
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
     LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, Region, RegionAccess, RegionLogPage,
@@ -590,6 +591,36 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         match self {
             Self::Local(api, _) => api.land(request).await,
             Self::Remote(api) => Box::pin(api.land(request)).await,
+        }
+    }
+
+    async fn commit_files(&self, mut call: CommitFiles) -> Result<Created, Error> {
+        match self {
+            Self::Local(api, followed) => {
+                call.workspace = Self::local_name(&call.workspace, followed).clone();
+                Box::pin(api.commit_files(call)).await
+            }
+            Self::Remote(api) => Box::pin(api.commit_files(call)).await,
+        }
+    }
+
+    async fn revert(&self, mut call: Revert) -> Result<Applied, Error> {
+        match self {
+            Self::Local(api, followed) => {
+                call.workspace = Self::local_name(&call.workspace, followed).clone();
+                Box::pin(api.revert(call)).await
+            }
+            Self::Remote(api) => Box::pin(api.revert(call)).await,
+        }
+    }
+
+    async fn graft(&self, mut call: Graft) -> Result<Applied, Error> {
+        match self {
+            Self::Local(api, followed) => {
+                call.workspace = Self::local_name(&call.workspace, followed).clone();
+                Box::pin(api.graft(call)).await
+            }
+            Self::Remote(api) => Box::pin(api.graft(call)).await,
         }
     }
 }

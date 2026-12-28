@@ -269,6 +269,99 @@ pub enum Refusal {
     /// A land that breaks a rule of lands: see [`LandRefusal`](crate::LandRefusal). Boxed,
     /// as it may name many paths.
     Land(Box<crate::LandRefusal>),
+    /// A revert or a graft against a parent that the changeset does not have: its parents
+    /// are counted from 1.
+    NoSuchParent {
+        /// The changeset.
+        changeset: ChangesetId,
+        /// The parent asked for.
+        parent: u32,
+        /// How many parents it has.
+        parents: u32,
+    },
+    /// A graft of a merge that names no parent: which parent's side its changes are taken
+    /// against is the caller's choice.
+    MergeNeedsParent {
+        /// The merge.
+        changeset: ChangesetId,
+        /// How many parents it has.
+        parents: u32,
+    },
+    /// A copy of a path that is not a file of the parent of the changeset to make.
+    CopyFromMissing {
+        /// The path the copy writes.
+        path: RepoPath,
+        /// The path it copies.
+        from: RepoPath,
+    },
+    /// Files that a revert or a graft merges, and that the merge does not settle: nothing
+    /// was made.
+    Conflicts {
+        /// The files, in the order of paths: at most
+        /// [`MAX_CONFLICTS`](crate::MAX_CONFLICTS).
+        conflicts: Vec<MergeConflict>,
+        /// Whether more follow the last.
+        more: bool,
+    },
+}
+
+/// A file that a revert or a graft does not settle.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MergeConflict {
+    /// Its path.
+    pub path: RepoPath,
+    /// How the sides disagree.
+    pub kind: MergeConflictKind,
+}
+
+/// How the two sides of a file disagree, where a revert or a graft does not settle it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MergeConflictKind {
+    /// Both sides changed lines of the file, and the merge does not settle them.
+    Content,
+    /// Both sides changed a file that is not text, or that the repository's rules merge
+    /// whole.
+    Binary,
+    /// A version of the file has more lines than a repository merges
+    /// ([`MAX_MERGE_LINES`](crate::MAX_MERGE_LINES)).
+    TooLarge,
+    /// One side removed the file, and the other changed it.
+    Removed,
+    /// The sides made the file of different kinds: regular, executable, a link.
+    Kind,
+    /// One side has a directory where the other has the file, or a file where the other
+    /// writes below it.
+    Directory,
+}
+
+impl MergeConflictKind {
+    /// The kind's word, as documents write it: `content`, `binary`, `too-large`, `removed`,
+    /// `kind` or `directory`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Content => "content",
+            Self::Binary => "binary",
+            Self::TooLarge => "too-large",
+            Self::Removed => "removed",
+            Self::Kind => "kind",
+            Self::Directory => "directory",
+        }
+    }
+
+    /// The kind whose word is `word`.
+    pub fn from_word(word: &str) -> Option<Self> {
+        [
+            Self::Content,
+            Self::Binary,
+            Self::TooLarge,
+            Self::Removed,
+            Self::Kind,
+            Self::Directory,
+        ]
+        .into_iter()
+        .find(|kind| kind.word() == word)
+    }
 }
 
 /// Why a change of the regions is refused
@@ -751,6 +844,10 @@ impl fmt::Display for Refusal {
             ),
             Self::Attestation(why) => write!(f, "attestation: {why}"),
             Self::Land(why) => write!(f, "{why}"),
+            Self::NoSuchParent { .. }
+            | Self::MergeNeedsParent { .. }
+            | Self::CopyFromMissing { .. }
+            | Self::Conflicts { .. } => made_text(self, f),
         }
     }
 }
@@ -787,6 +884,43 @@ impl fmt::Display for RegionRefusal {
 impl StdError for RegionRefusal {}
 
 impl StdError for Refusal {}
+
+/// The text of a refusal of a changeset the repository makes.
+fn made_text(refusal: &Refusal, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match refusal {
+        Refusal::NoSuchParent {
+            changeset,
+            parent,
+            parents,
+        } => write!(
+            f,
+            "changeset {changeset} has {parents} parents, counted from 1: no parent {parent}"
+        ),
+        Refusal::MergeNeedsParent { changeset, parents } => write!(
+            f,
+            "changeset {changeset} is a merge of {parents} parents: name the parent whose \
+             side its changes are taken against"
+        ),
+        Refusal::CopyFromMissing { path, from } => write!(
+            f,
+            "`{path}` is copied from `{from}`, which is not a file of the parent"
+        ),
+        Refusal::Conflicts { conflicts, more } => {
+            write!(f, "the merge does not settle ")?;
+            for (index, conflict) in conflicts.iter().enumerate() {
+                if index > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "`{}` ({})", conflict.path, conflict.kind.word())?;
+            }
+            if *more {
+                f.write_str(", and more")?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
 
 /// The text of a refusal of a call on a workspace.
 fn workspace_text(refusal: &Refusal, f: &mut fmt::Formatter<'_>) -> fmt::Result {

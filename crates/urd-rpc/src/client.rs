@@ -29,6 +29,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 use urd_derive::{ContentInfo, NoGitTree};
+use urd_engine::{Applied, CommitFiles, Contents, Edit, Graft, MAX_INLINE_BYTES, Revert};
 use urd_engine::{
     ChangesPage, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing, LogPage,
     MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_RANGE, Oid, Ref, RefName, RefRules,
@@ -1487,6 +1488,67 @@ impl RepoApi for RemoteClient {
             .await?
             .into_owned();
         self::answer(crate::landing::landed(&answer))
+    }
+
+    async fn commit_files(&self, call: CommitFiles) -> Result<Created, Error> {
+        if call.edits.len() > MAX_ITEMS {
+            return Err(too_many(call.edits.len(), MAX_ITEMS));
+        }
+        let inline = call
+            .edits
+            .values()
+            .map(|edit| match edit {
+                Edit::Put {
+                    contents: Contents::Bytes(bytes),
+                    ..
+                } => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                _ => 0,
+            })
+            .fold(0_u64, u64::saturating_add);
+        if inline > MAX_INLINE_BYTES {
+            return Err(Error::Refused(Refusal::TooManyBytes {
+                bytes: inline,
+                max: MAX_INLINE_BYTES,
+            }));
+        }
+        let request = wire::commit_files_message(call);
+        let answer = self
+            .call(
+                self.client
+                    .commit_files_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        Ok(Created {
+            head: self::answer(id(&answer.head, "head"))?,
+            version: answer.version,
+        })
+    }
+
+    async fn revert(&self, call: Revert) -> Result<Applied, Error> {
+        let request = wire::revert_message(&call);
+        let answer = self
+            .call(self.client.revert_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        Ok(Applied {
+            head: self::answer(id(&answer.head, "head"))?,
+            version: answer.version,
+            merged: self::answer(wire::merged(&answer.merged))?,
+        })
+    }
+
+    async fn graft(&self, call: Graft) -> Result<Applied, Error> {
+        let request = wire::graft_message(&call);
+        let answer = self
+            .call(self.client.graft_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        Ok(Applied {
+            head: self::answer(id(&answer.head, "head"))?,
+            version: answer.version,
+            merged: self::answer(wire::merged(&answer.merged))?,
+        })
     }
 }
 

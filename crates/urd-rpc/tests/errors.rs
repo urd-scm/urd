@@ -32,6 +32,7 @@ use urd_engine::{
     Failure, LandRefusal, Moves, Oid, Ref, RefName, RefRules, Refusal, RegionRefusal, RepoApi,
     SourceId, SourceName, Subject, Tag, Transport, TransportKind, Workspace, WorkspaceName,
 };
+use urd_engine::{MergeConflict, MergeConflictKind};
 use urd_env::RealEnv;
 use urd_meta::{InvalidTxn, MetaError, Part};
 use urd_rpc::RemoteCause;
@@ -446,6 +447,37 @@ fn refusals() -> Vec<Refusal> {
             region: region("pay"),
         },
         Refusal::ChangedDuringCall,
+        Refusal::NoSuchParent {
+            changeset: changeset(13),
+            parent: 3,
+            parents: 2,
+        },
+        Refusal::MergeNeedsParent {
+            changeset: changeset(14),
+            parents: 3,
+        },
+        Refusal::CopyFromMissing {
+            path: RepoPath::new("src/b.txt").unwrap(),
+            from: RepoPath::new("src/a.txt").unwrap(),
+        },
+        Refusal::Conflicts {
+            conflicts: [
+                MergeConflictKind::Content,
+                MergeConflictKind::Binary,
+                MergeConflictKind::TooLarge,
+                MergeConflictKind::Removed,
+                MergeConflictKind::Kind,
+                MergeConflictKind::Directory,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(n, kind)| MergeConflict {
+                path: RepoPath::new(format!("f{n}")).unwrap(),
+                kind,
+            })
+            .collect(),
+            more: true,
+        },
     ];
     refusals.extend(region_refusals().into_iter().map(|why| Refusal::Region {
         region: region("ops"),

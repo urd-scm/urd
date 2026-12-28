@@ -552,6 +552,9 @@ handlers! {
     restore_workspace: RestoreWorkspaceRequest => RestoreWorkspaceResponse,
     delete_workspace: DeleteWorkspaceRequest => DeleteWorkspaceResponse,
     land: LandRequest => LandResponse [landed],
+    commit_files: CommitFilesRequest => CommitFilesResponse,
+    revert: RevertRequest => RevertResponse,
+    graft: GraftRequest => GraftResponse,
 }
 
 impl From<Bad> for ConnectError {
@@ -841,6 +844,53 @@ mod calls {
         Ok(pb::CreateChangesetsResponse {
             head: id_bytes(created.head),
             version: created.version,
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn commit_files<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        request: pb::CommitFilesRequest,
+    ) -> Answer<pb::CommitFilesResponse> {
+        let call = wire::commit_files(request)?;
+        owned(repo, who, &call.workspace).await?;
+        let created = repo.commit_files(call).await.map_err(failed)?;
+        Ok(pb::CommitFilesResponse {
+            head: id_bytes(created.head),
+            version: created.version,
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn revert<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        request: pb::RevertRequest,
+    ) -> Answer<pb::RevertResponse> {
+        let call = wire::revert(&request)?;
+        owned(repo, who, &call.workspace).await?;
+        let applied = repo.revert(call).await.map_err(failed)?;
+        Ok(pb::RevertResponse {
+            head: id_bytes(applied.head),
+            version: applied.version,
+            merged: wire::merged_message(&applied.merged),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn graft<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        request: pb::GraftRequest,
+    ) -> Answer<pb::GraftResponse> {
+        let call = wire::graft(&request)?;
+        owned(repo, who, &call.workspace).await?;
+        let applied = repo.graft(call).await.map_err(failed)?;
+        Ok(pb::GraftResponse {
+            head: id_bytes(applied.head),
+            version: applied.version,
+            merged: wire::merged_message(&applied.merged),
             ..Default::default()
         })
     }

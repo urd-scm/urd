@@ -21,6 +21,8 @@ urd-git = { path = "../urd-git" }
 urd-graph = { path = "../urd-graph" }
 urd-meta.workspace = true
 urd-store.workspace = true
+# The three-way merge of the files of a revert or a graft, with its resolver.
+urd-text = { path = "../urd-text" }
 urd-types.workspace = true
 
 [dev-dependencies]
