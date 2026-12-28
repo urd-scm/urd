@@ -30,8 +30,14 @@
 #[path = "../../../urd-rpc/tests/common/mod.rs"]
 mod rpc;
 
+// The kernel's side of a session, on a fake device: requests written as the kernel writes
+// them, and the answers read back.
+#[path = "../../../urd-fuse/tests/kernel/mod.rs"]
+mod kernel;
+
 mod support;
 
+mod adapter;
 mod bind;
 mod daemon;
 mod helper;

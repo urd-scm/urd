@@ -200,7 +200,7 @@ impl Held {
 
     /// Whether the file `path` is open, and when it was last opened or closed, if it was
     /// since the daemon started.
-    fn seen(&self, path: &Path) -> (bool, Option<u64>) {
+    pub(crate) fn seen(&self, path: &Path) -> (bool, Option<u64>) {
         let state = self.state();
         (state.open.contains_key(path), state.used.get(path).copied())
     }
