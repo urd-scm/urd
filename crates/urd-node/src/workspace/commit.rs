@@ -1101,4 +1101,28 @@ mod tests {
         assert_eq!(up.calls("HasContents"), 2);
         crate::place::remove_tree(env.fs(), &dir).unwrap();
     }
+
+    #[tokio::test]
+    async fn the_contents_of_a_commit_fill_a_call_up_to_its_bytes_and_no_further() {
+        let env = RealEnv::new();
+        let dir = scratch(&env, "bytes");
+        let up = Upstream::start().await;
+        let vfs = working_copy(&dir, &[]).await;
+        let half = usize::try_from(MAX_CALL_BYTES / 2).unwrap();
+        write_top(&vfs, "a", &vec![b'a'; half]).await;
+        write_top(&vfs, "b", &vec![b'b'; half]).await;
+        let parent = up.known(&[], "kept", b"kept").await;
+        let Prepared::Made(_) = prepared(&vfs, &up, parent, &[]).await else {
+            panic!("the changes are committed");
+        };
+        assert_eq!(up.calls("PutContents"), 1, "two halves in one call");
+        // The server has those: only the new ones go, a byte more each, a call each.
+        write_top(&vfs, "c", &vec![b'c'; half + 1]).await;
+        write_top(&vfs, "d", &vec![b'd'; half + 1]).await;
+        let Prepared::Made(_) = prepared(&vfs, &up, parent, &[]).await else {
+            panic!("the changes are committed");
+        };
+        assert_eq!(up.calls("PutContents"), 2);
+        crate::place::remove_tree(env.fs(), &dir).unwrap();
+    }
 }

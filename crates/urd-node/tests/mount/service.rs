@@ -200,6 +200,7 @@ fn a_move_merges_the_changes_into_the_new_base_says_what_conflicts_and_tells_the
         ("m.txt".to_owned(), file(b"one\ntwo\nthree\nfour\nfive\n")),
         ("c.txt".to_owned(), file(b"base\n")),
         ("k.txt".to_owned(), file(b"kept\n")),
+        ("gone.txt".to_owned(), file(b"soon gone\n")),
     ]);
     let up = rt.block_on(Upstream::start(&base));
     let node = scratch.path("node");
@@ -211,8 +212,10 @@ fn a_move_merges_the_changes_into_the_new_base_says_what_conflicts_and_tells_the
         ..up.mount(&top)
     };
     let id = rt.block_on(control.mount(request)).unwrap().id;
-    // The kernel keeps what it read of the base.
+    // The kernel keeps what it read of the base, names and attributes long.
     assert_eq!(fs::read(top.join("k.txt")).unwrap(), b"kept\n");
+    assert_eq!(fs::metadata(top.join("k.txt")).unwrap().len(), 5);
+    assert!(fs::metadata(top.join("gone.txt")).unwrap().is_file());
     fs::write(top.join("m.txt"), b"ONE\ntwo\nthree\nfour\nfive\n").unwrap();
     fs::write(top.join("c.txt"), b"local\n").unwrap();
     let mut other = base.clone();
@@ -222,6 +225,7 @@ fn a_move_merges_the_changes_into_the_new_base_says_what_conflicts_and_tells_the
         "k.txt".to_owned(),
         file(b"kept, and changed on the server\n"),
     );
+    other.remove("gone.txt");
     let root = rt.block_on(up.put_tree(&other));
     let request = |from: u8| pn::MoveRequest {
         workspace: id.clone(),
@@ -270,6 +274,11 @@ fn a_move_merges_the_changes_into_the_new_base_says_what_conflicts_and_tells_the
         b"ONE\ntwo\nthree\nfour\nFIVE\n"
     );
     // What the kernel kept of the base is stale: it was told.
+    assert_eq!(fs::metadata(top.join("k.txt")).unwrap().len(), 32);
+    assert_eq!(
+        fs::metadata(top.join("gone.txt")).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
     assert_eq!(
         fs::read(top.join("k.txt")).unwrap(),
         b"kept, and changed on the server\n"
