@@ -499,3 +499,234 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         self.lock().nodes.len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! A workspace in the simulation whose calls must end within a time: a call that loops
+    //! fails here, in the library's own tests, which run before the others.
+
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::io;
+    use std::path::Path;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    use futures_util::FutureExt;
+    use urd_env::Fs as _;
+    use urd_env::sim::{SimBuilder, SimEnv};
+    use urd_meta::MemMeta;
+    use urd_types::changeset::FileKind;
+    use urd_types::tree::Entry;
+
+    use super::*;
+    use crate::request::{OpenFlags, ROOT, RequestFs};
+    use crate::{MemSource, MoveLabels, StoreOverlay};
+
+    type SimVfs = Vfs<SimEnv, MemSource, StoreOverlay<SimEnv, MemMeta>>;
+
+    /// Builds into `source` the tree of the files `files`, each a path and its bytes.
+    fn build(source: &MemSource, files: &[(&str, &[u8])]) -> TreeId {
+        let mut tree = Tree::default();
+        let mut dirs: BTreeMap<&str, Vec<(&str, &[u8])>> = BTreeMap::new();
+        for &(path, bytes) in files {
+            if let Some((dir, rest)) = path.split_once('/') {
+                dirs.entry(dir).or_default().push((rest, bytes));
+            } else {
+                let entry = Entry::File {
+                    content: source.put_content(bytes),
+                    size: bytes.len() as u64,
+                    kind: FileKind::Regular,
+                };
+                tree.entries.insert(Name::new(path).unwrap(), entry);
+            }
+        }
+        for (dir, below) in dirs {
+            let sub = build(source, &below);
+            let node = |hash| source.tree_node(hash).now_or_never().unwrap().unwrap();
+            let rollup = Tree::read(sub, node).unwrap().rollup();
+            let entry = Entry::Dir { tree: sub, rollup };
+            tree.entries.insert(Name::new(dir).unwrap(), entry);
+        }
+        tree.build(|object| source.put_node(object))
+    }
+
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "used as a function of `map_err`"
+    )]
+    fn failed(error: VfsError) -> io::Error {
+        io::Error::other(error.to_string())
+    }
+
+    /// Runs `software` as the one client of a simulation, on a thread of its own, and fails
+    /// if it has not ended within a minute of real time: a call that loops without waiting
+    /// never lets the simulation's time pass.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a thread the test gives up on if it doesn't end"
+    )]
+    fn within_a_minute<Fut>(software: impl FnOnce(SimEnv) -> Fut + Send + 'static)
+    where
+        Fut: Future<Output = io::Result<()>> + 'static,
+    {
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sim = SimBuilder::new(1).build();
+            sim.client("vfs", software).unwrap();
+            let _ = done.send(sim.run().map_err(|error| error.to_string()));
+        });
+        match ended.recv_timeout(Duration::from_secs(60)) {
+            Ok(result) => result.unwrap(),
+            Err(RecvTimeoutError::Timeout) => panic!("the calls did not end within a minute"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the simulation panicked"),
+        }
+    }
+
+    async fn walk(vfs: &SimVfs, path: &str) -> u64 {
+        let mut ino = ROOT;
+        for name in path.split('/') {
+            ino = vfs.lookup(ino, name.as_bytes()).await.unwrap().attr.ino;
+        }
+        ino
+    }
+
+    async fn read(vfs: &SimVfs, ino: u64) -> Vec<u8> {
+        let opened = vfs.open(ino, OpenFlags::read_only()).await.unwrap();
+        let bytes = vfs.read(ino, opened.fh, 0, 1 << 16).await.unwrap();
+        vfs.release(ino, opened.fh).await.unwrap();
+        bytes
+    }
+
+    #[test]
+    fn the_calls_of_a_workspace_and_a_move_of_its_base_end() {
+        let source = MemSource::new();
+        let a = build(
+            &source,
+            &[("d/e/f.txt", b"one"), ("d/g.txt", b"two"), ("top", b"t")],
+        );
+        let b = build(
+            &source,
+            &[
+                ("d/e/f.txt", b"one!"),
+                ("d/g.txt", b"two"),
+                ("new", b"n"),
+                ("top", b"t"),
+            ],
+        );
+        within_a_minute(move |env| async move {
+            let overlay = StoreOverlay::new(env.clone(), Path::new("/ws"), MemMeta::new())
+                .await
+                .map_err(failed)?;
+            let cache = FileCache::open(env.clone(), Path::new("/cache")).await?;
+            let vfs: SimVfs = Vfs::open(env, source, overlay, cache, a, Options::default())
+                .await
+                .map_err(failed)?;
+            let f = walk(&vfs, "d/e/f.txt").await;
+            assert_eq!(read(&vfs, f).await, b"one");
+            let (entry, opened) = vfs
+                .create(ROOT, b"w", 0o644, OpenFlags::read_write())
+                .await
+                .unwrap();
+            vfs.write(entry.attr.ino, opened.fh, 0, b"abc")
+                .await
+                .unwrap();
+            vfs.release(entry.attr.ino, opened.fh).await.unwrap();
+            assert_eq!(vfs.status().await.map_err(failed)?.changes.len(), 1);
+            let report = vfs
+                .move_base(b, &MoveLabels::default())
+                .await
+                .map_err(failed)?;
+            assert_eq!(report.to, b);
+            let f = walk(&vfs, "d/e/f.txt").await;
+            assert_eq!(read(&vfs, f).await, b"one!");
+            assert_eq!(read(&vfs, walk(&vfs, "new").await).await, b"n");
+
+            // A file of the base the overlay can't copy: the write fails, at once.
+            let top = walk(&vfs, "top").await;
+            let blocked = vfs.overlay().file_path(top).unwrap();
+            vfs.env.fs().create_dir_all(&blocked)?;
+            assert_eq!(
+                vfs.open(top, OpenFlags::read_write()).await.err(),
+                Some(Errno::Io)
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_workspace_opened_again_moves_its_base_and_opens_again_on_the_new_one() {
+        let source = MemSource::new();
+        let lines = |last: &str| format!("1\n2\n3\n4\n{last}\n").into_bytes();
+        let (five, changed) = (lines("5"), lines("five"));
+        let a = build(
+            &source,
+            &[
+                ("clash.txt", b"x\n"),
+                ("dir/a", b"a\n"),
+                ("gone.txt", b"gone\n"),
+                ("keep.txt", b"keep\n"),
+                ("merge.txt", &five),
+            ],
+        );
+        let b = build(
+            &source,
+            &[
+                ("clash.txt", b"z\n"),
+                ("dir/a", b"A\n"),
+                ("dir/b", b"b\n"),
+                ("keep.txt", b"kept\n"),
+                ("merge.txt", &changed),
+            ],
+        );
+        within_a_minute(move |env| async move {
+            let meta = MemMeta::new();
+            let open = async |meta: &MemMeta, base: TreeId| {
+                let overlay = StoreOverlay::new(env.clone(), Path::new("/ws"), meta.clone())
+                    .await
+                    .map_err(failed)?;
+                let cache = FileCache::open(env.clone(), Path::new("/cache")).await?;
+                Vfs::open(
+                    env.clone(),
+                    source.clone(),
+                    overlay,
+                    cache,
+                    base,
+                    Options::default(),
+                )
+                .await
+                .map_err(failed)
+            };
+            let vfs: SimVfs = open(&meta, a).await?;
+            for (name, bytes) in [
+                ("merge.txt", b"one\n2\n3\n4\n5\n".to_vec()),
+                ("clash.txt", b"y\n".to_vec()),
+            ] {
+                let ino = walk(&vfs, name).await;
+                let opened = vfs.open(ino, OpenFlags::read_write()).await.unwrap();
+                vfs.write(ino, opened.fh, 0, &bytes).await.unwrap();
+                vfs.release(ino, opened.fh).await.unwrap();
+            }
+            walk(&vfs, "dir/a").await;
+            vfs.sync().await.map_err(failed)?;
+            drop(vfs);
+
+            let vfs: SimVfs = open(&meta, a).await?;
+            let report = vfs
+                .move_base(b, &MoveLabels::default())
+                .await
+                .map_err(failed)?;
+            assert_eq!(report.merged.len(), 1, "{report:?}");
+            assert_eq!(report.conflicts.len(), 1, "{report:?}");
+            assert_eq!(read(&vfs, walk(&vfs, "dir/b").await).await, b"b\n");
+            vfs.sync().await.map_err(failed)?;
+            drop(vfs);
+
+            // The top directory's block numbers the old tree's entries: both trees are read.
+            let vfs: SimVfs = open(&meta, b).await?;
+            assert_eq!(read(&vfs, walk(&vfs, "keep.txt").await).await, b"kept\n");
+            assert_eq!(read(&vfs, walk(&vfs, "dir/b").await).await, b"b\n");
+            Ok(())
+        });
+    }
+}
