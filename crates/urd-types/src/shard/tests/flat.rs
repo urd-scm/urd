@@ -267,9 +267,18 @@ fn a_flat_tree_at_the_flat_limit_to_the_byte_is_flat_whatever_cut_it_holds() {
             continue;
         }
         let bytes = flat_bytes(&entries);
-        assert_eq!(build_tree(params, &entries).objects.last().unwrap().bytes, bytes);
-        assert!(TreeMap::decode_root(&bytes, params).is_ok(), "{count} files");
-        assert!(reference::tree_root(&bytes, params).is_ok(), "{count} files");
+        assert_eq!(
+            build_tree(params, &entries).objects.last().unwrap().bytes,
+            bytes
+        );
+        assert!(
+            TreeMap::decode_root(&bytes, params).is_ok(),
+            "{count} files"
+        );
+        assert!(
+            reference::tree_root(&bytes, params).is_ok(),
+            "{count} files"
+        );
         let one_byte_less = Params {
             flat: size - 1,
             ..params
