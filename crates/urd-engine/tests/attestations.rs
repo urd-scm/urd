@@ -82,7 +82,13 @@ fn an_approval_of_a_change_is_kept_by_its_patch_id_with_its_author_and_time() {
         let ada = as_user(&repo, "ada");
         repo.clock.set(EPOCH_MILLIS + 10);
         let made = ada
-            .attest(work, About::Change, &kind("approval"), Some("looks right"), None)
+            .attest(
+                work,
+                About::Change,
+                &kind("approval"),
+                Some("looks right"),
+                None,
+            )
             .await
             .unwrap();
         let expected = Attestation {
@@ -179,7 +185,13 @@ fn the_same_user_attesting_the_same_kind_again_replaces_it() {
             .unwrap();
         repo.clock.set(EPOCH_MILLIS + 5);
         let again = ada
-            .attest(work, About::Change, &kind("approval"), None, Some(EPOCH_MILLIS + 99))
+            .attest(
+                work,
+                About::Change,
+                &kind("approval"),
+                None,
+                Some(EPOCH_MILLIS + 99),
+            )
             .await
             .unwrap();
         assert_eq!(again.made, EPOCH_MILLIS + 5);
@@ -292,16 +304,25 @@ fn revoking_an_attestation_that_is_not_there_is_refused() {
             })
         };
         assert_eq!(
-            refusal(ada.revoke(work, About::Change, &kind("approval"), "bob").await),
+            refusal(
+                ada.revoke(work, About::Change, &kind("approval"), "bob")
+                    .await
+            ),
             missing("approval", "bob", Subject::Change(patch))
         );
         assert_eq!(
-            refusal(ada.revoke(work, About::Change, &kind("ci/linux"), "ada").await),
+            refusal(
+                ada.revoke(work, About::Change, &kind("ci/linux"), "ada")
+                    .await
+            ),
             missing("ci/linux", "ada", Subject::Change(patch))
         );
         let tree = repo.engine.root_tree(work).await.unwrap();
         assert_eq!(
-            refusal(ada.revoke(work, About::Tree, &kind("approval"), "ada").await),
+            refusal(
+                ada.revoke(work, About::Tree, &kind("approval"), "ada")
+                    .await
+            ),
             missing("approval", "ada", Subject::Tree(tree))
         );
     });
@@ -633,7 +654,10 @@ fn an_implementation_that_keeps_no_attestations_refuses_every_one() {
             bare.attestation_log(None, 10).await.unwrap(),
             AttestationLogPage::default()
         );
-        assert_eq!(refusal(bare.attestation_log(None, 0).await), Refusal::ZeroLimit);
+        assert_eq!(
+            refusal(bare.attestation_log(None, 0).await),
+            Refusal::ZeroLimit
+        );
     });
 }
 
@@ -642,7 +666,9 @@ fn a_kind_has_the_rules_of_a_ref_name() {
     for good in ["approval", "ci/linux", "security-review", "a.b_c-1"] {
         assert_eq!(AttestationKind::new(good).unwrap().as_str(), good);
     }
-    for bad in ["", "Approval", "a//b", "/a", "a/", "a b", "-a", "a..b", "a.lock", "a."] {
+    for bad in [
+        "", "Approval", "a//b", "/a", "a/", "a b", "-a", "a..b", "a.lock", "a.",
+    ] {
         assert!(AttestationKind::new(bad).is_err(), "{bad:?}");
     }
     assert_eq!(AttestationKind::approval().as_str(), "approval");

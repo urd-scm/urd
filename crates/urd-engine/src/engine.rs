@@ -1200,4 +1200,37 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     ) -> Result<FilesPage, Error> {
         crate::query::changed_files(self, from, to, after, limit).await
     }
+
+    async fn attest(
+        &self,
+        of: ChangesetId,
+        about: crate::About,
+        kind: &crate::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<crate::Attestation, Error> {
+        Box::pin(crate::attest::attest(self, of, about, kind, note, expires)).await
+    }
+
+    async fn attestations(&self, of: ChangesetId) -> Result<crate::Attestations, Error> {
+        Box::pin(crate::attest::attestations(self, of)).await
+    }
+
+    async fn revoke(
+        &self,
+        of: ChangesetId,
+        about: crate::About,
+        kind: &crate::AttestationKind,
+        by: &str,
+    ) -> Result<crate::Attestation, Error> {
+        Box::pin(crate::attest::revoke(self, of, about, kind, by)).await
+    }
+
+    async fn attestation_log(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<crate::AttestationLogPage, Error> {
+        crate::attest::log(self, after, limit).await
+    }
 }

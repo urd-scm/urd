@@ -14,7 +14,9 @@ use urd_types::path::RepoPath;
 use urd_types::shard::{DiffError, ReadError};
 
 use crate::state::StateError;
-use crate::{Ref, RefName, SourceId, SourceName, Tag, Workspace, WorkspaceName};
+use crate::{
+    AttestationRefusal, Ref, RefName, SourceId, SourceName, Tag, Workspace, WorkspaceName,
+};
 
 /// Why a call of [`RepoApi`](crate::RepoApi) failed.
 ///
@@ -262,6 +264,8 @@ pub enum Refusal {
     /// history was scanned. Nothing was written that the regions refuse, and the call may be
     /// sent again.
     ChangedDuringCall,
+    /// A call on attestations that breaks a rule of attestations.
+    Attestation(AttestationRefusal),
 }
 
 /// Why a change of the regions is refused
@@ -641,6 +645,7 @@ impl StdError for Error {
 }
 
 impl fmt::Display for Refusal {
+    #[allow(clippy::too_many_lines, reason = "one refusal after another")]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooManyItems { count, max } => {
@@ -741,6 +746,7 @@ impl fmt::Display for Refusal {
             Self::ChangedDuringCall => f.write_str(
                 "the repository changed while the call ran, each time it tried: send it again",
             ),
+            Self::Attestation(why) => write!(f, "attestation: {why}"),
         }
     }
 }

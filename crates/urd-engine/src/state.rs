@@ -23,6 +23,8 @@
 //! | `regionlog/`, then 8 bytes ([`REGION_LOG_PREFIX`]) | one change of a region ([`encode_region_change`]) |
 //! | `regioncopy/<region>` ([`region_copy_key`]) | the copy of the history of a region's folder, while it runs ([`CopyJob`]) |
 //! | `withdrawn/`, then the 32 bytes of a content's id ([`withdrawn_key`]) | the id of the region whose copy withdrew the public copy of the content ([`decode_withdrawn`]) |
+//! | `attest/`, `c` for a change or `t` for a tree, its 32 bytes, the kind, the byte 0, the user ([`attestation_key`]) | the attestation ([`encode_attestation`]) |
+//! | `attestlog/`, then 8 bytes ([`ATTESTATION_LOG_PREFIX`]) | one attestation as a call made or revoked it ([`encode_attestation`]) |
 //!
 //! A workspace's name has no `/` (see [`WorkspaceName`]), so the keys of one workspace
 //! never start with those of another: `wslog/a/` is not a prefix of `wslog/a.b/`. The keys
@@ -69,6 +71,13 @@
 //! region active withdraws them all at once. A put of the content in the public namespace
 //! removes the key: whoever puts the bytes has them.
 //!
+//! The attestations of a subject lie together under its prefix, by kind and then by user: a
+//! kind holds no byte 0, which sorts before every byte a kind holds, and a user no control
+//! character, so the key of one attestation never starts with another's. Making an
+//! attestation again puts its key again; revoking it puts it on the condition of the
+//! version read. Each appends the attestation as it left it to the log, in the same
+//! transaction.
+//!
 //! Values are canonical CBOR (see [`urd_types::cbor`]): maps with small unsigned keys, a
 //! field left out when it has no value; but a key of `withdrawn/` holds the id of its
 //! region as it is, in ASCII. Decoding is strict: bytes that are not canonical,
@@ -81,15 +90,16 @@ use std::fmt;
 use urd_types::Hash;
 use urd_types::cbor::{self, DecodeError, Value};
 use urd_types::changeset::{Person, Timestamp};
-use urd_types::id::{ChangesetId, ContentId};
+use urd_types::id::{ChangesetId, ContentId, PatchId, TreeId};
 
 use urd_store::RegionId;
 use urd_types::path::RepoPath;
 
 use crate::regions::is_user_name;
 use crate::{
-    Annotation, CopyProgress, Moves, RefName, RefRules, Region, RegionChange, RegionMap,
-    RegionState, SourceId, SourceName, Tag, Tagger, WorkspaceName,
+    Annotation, Attestation, AttestationKind, CopyProgress, Moves, RefName, RefRules, Region,
+    RegionChange, RegionMap, RegionState, Revoked, SourceId, SourceName, Subject, Tag, Tagger,
+    WorkspaceName,
 };
 
 /// The key of the format of the engine's state.
@@ -125,6 +135,14 @@ pub const REGION_COPY_PREFIX: &[u8] = b"regioncopy/";
 /// What the key that withdraws the public copy of a content starts with: the 32 bytes of its
 /// id follow ([`withdrawn_key`]).
 pub const WITHDRAWN_PREFIX: &[u8] = b"withdrawn/";
+
+/// What the key of an attestation starts with: the subject, the kind and the user follow
+/// ([`attestation_key`]).
+pub const ATTESTATION_PREFIX: &[u8] = b"attest/";
+
+/// What the key of an entry of the log of attestations starts with: the revision of its
+/// transaction follows, in 8 big-endian bytes.
+pub const ATTESTATION_LOG_PREFIX: &[u8] = b"attestlog/";
 
 /// The value of an entry of the index of changesets: empty. The metadata store takes an
 /// empty value as a value.
@@ -1088,6 +1106,122 @@ pub fn decode_withdrawn(key: &[u8], bytes: &[u8]) -> Result<RegionId, StateError
         })
 }
 
+/// The prefix of the keys of the attestations of `subject`: [`ATTESTATION_PREFIX`], `c` for
+/// a change or `t` for a tree, then the 32 bytes of its id.
+pub fn attestation_prefix(subject: &Subject) -> Vec<u8> {
+    let (tag, hash) = match subject {
+        Subject::Change(patch) => (b'c', patch.hash()),
+        Subject::Tree(tree) => (b't', tree.hash()),
+    };
+    [ATTESTATION_PREFIX, &[tag], hash.as_bytes()].concat()
+}
+
+/// The key of the attestation of `subject` of the kind `kind` by `user`: the prefix of the
+/// subject ([`attestation_prefix`]), the kind, the byte 0, then the user.
+pub fn attestation_key(subject: &Subject, kind: &AttestationKind, user: &str) -> Vec<u8> {
+    [
+        &attestation_prefix(subject)[..],
+        kind.as_str().as_bytes(),
+        &[NAME_END],
+        user.as_bytes(),
+    ]
+    .concat()
+}
+
+/// The bytes of `attestation`, the value of its key and of an entry of the log.
+///
+/// They are the map `{0: about, 1: subject, 2: kind, 3: by, 4: made, 5: expires, 6: note,
+/// 7: revoked by, 8: revoked at}`: what the subject is, `0` a change or `1` a tree; its 32
+/// bytes, the patch id or the tree's id; the kind and the author, texts; the times, in
+/// milliseconds since the Unix epoch, the expiry left out when there is none; the note, a
+/// text left out when there is none; who revoked it and when, both left out while it is not
+/// revoked.
+pub fn encode_attestation(attestation: &Attestation) -> Vec<u8> {
+    let (about, hash) = match attestation.subject {
+        Subject::Change(patch) => (CHANGE, patch.hash()),
+        Subject::Tree(tree) => (TREE, tree.hash()),
+    };
+    let mut fields = vec![
+        (0, Value::Unsigned(about)),
+        (1, Value::Bytes(hash.as_bytes().to_vec())),
+        (2, Value::Text(attestation.kind.as_str().to_owned())),
+        (3, Value::Text(attestation.by.clone())),
+        (4, Value::int(attestation.made)),
+    ];
+    if let Some(expires) = attestation.expires {
+        fields.push((5, Value::int(expires)));
+    }
+    if let Some(note) = &attestation.note {
+        fields.push((6, Value::Text(note.clone())));
+    }
+    if let Some(revoked) = &attestation.revoked {
+        fields.push((7, Value::Text(revoked.by.clone())));
+        fields.push((8, Value::int(revoked.millis)));
+    }
+    encode(&Value::Map(fields))
+}
+
+/// The value of the field of an attestation's subject that says it is a change.
+const CHANGE: u64 = 0;
+
+/// The value of the field of an attestation's subject that says it is a tree.
+const TREE: u64 = 1;
+
+/// The attestation whose bytes, at `key`, are `bytes`: the reverse of
+/// [`encode_attestation`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not exactly what [`encode_attestation`]
+/// writes: a kind or a user that breaks its rules, an empty note, a revocation without its
+/// time or its author.
+pub fn decode_attestation(key: &[u8], bytes: &[u8]) -> Result<Attestation, StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let about = fields.unsigned(0)?;
+    let hash = fields
+        .hash(1)?
+        .ok_or_else(|| fields.error(StateProblem::MissingField(1)))?;
+    let subject = match about {
+        CHANGE => Subject::Change(PatchId::from_hash(hash)),
+        TREE => Subject::Tree(TreeId::from_hash(hash)),
+        _ => return Err(fields.error(StateProblem::Malformed(0))),
+    };
+    let kind = fields
+        .text(2)?
+        .ok_or_else(|| fields.error(StateProblem::MissingField(2)))?;
+    let kind = AttestationKind::new(kind).map_err(|_| fields.error(StateProblem::Malformed(2)))?;
+    let by = fields
+        .text(3)?
+        .ok_or_else(|| fields.error(StateProblem::MissingField(3)))?;
+    if !is_user_name(&by) {
+        return Err(fields.error(StateProblem::Malformed(3)));
+    }
+    let made = fields.millis(4)?;
+    let expires = fields.optional_millis(5)?;
+    let note = fields.text(6)?;
+    if note.as_deref() == Some("") {
+        return Err(fields.error(StateProblem::NotCanonical));
+    }
+    let revoked_by = fields.text(7)?;
+    let revoked_at = fields.optional_millis(8)?;
+    fields.finish()?;
+    let revoked = match (revoked_by, revoked_at) {
+        (None, None) => None,
+        (Some(by), Some(millis)) if is_user_name(&by) => Some(Revoked { by, millis }),
+        (Some(_), Some(_)) => return Err(fields.error(StateProblem::Malformed(7))),
+        _ => return Err(fields.error(StateProblem::Inconsistent)),
+    };
+    Ok(Attestation {
+        subject,
+        kind,
+        by,
+        made,
+        expires,
+        note,
+        revoked,
+    })
+}
+
 /// The copy of the history of the folder of a region, while it runs: what the job has done,
 /// so that it goes on from there after a restart.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1290,6 +1424,18 @@ impl<'a> Fields<'a> {
             None => Ok(None),
             Some(Value::Bytes(bytes)) => match <[u8; Hash::LEN]>::try_from(bytes) {
                 Ok(bytes) => Ok(Some(ChangesetId::from_hash(Hash::from_bytes(bytes)))),
+                Err(_) => Err(self.error(StateProblem::Malformed(n))),
+            },
+            Some(_) => Err(self.error(StateProblem::Malformed(n))),
+        }
+    }
+
+    /// The field `n`, if the map has it, of 32 bytes.
+    fn hash(&mut self, n: u64) -> Result<Option<Hash>, StateError> {
+        match self.take(n) {
+            None => Ok(None),
+            Some(Value::Bytes(bytes)) => match <[u8; Hash::LEN]>::try_from(bytes) {
+                Ok(bytes) => Ok(Some(Hash::from_bytes(bytes))),
                 Err(_) => Err(self.error(StateProblem::Malformed(n))),
             },
             Some(_) => Err(self.error(StateProblem::Malformed(n))),
