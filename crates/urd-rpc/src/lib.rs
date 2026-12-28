@@ -49,6 +49,14 @@
 //! such as the daemon of a machine that keeps refs for its commands
 //! ([`RemoteClient::watch_refs`]), hears of a move about when the mover does.
 //!
+//! # Attestations
+//!
+//! The same server offers `urd.attest.v1.Attestations` too
+//! (`/mono/urd.attest.v1.Attestations/List`): statements of a user about the change of a
+//! changeset, by its patch id, or about its tree, made, listed, revoked and logged. The
+//! author of each is the user the repository acts for, from the caller's token; a caller
+//! revokes its own, and a token that administers the repository any.
+//!
 //! # Connections
 //!
 //! Both sides reach the network through the environment ([`urd_env::Env::net`]): a server
@@ -74,6 +82,7 @@
 //! There are no retries here: a server adds its own layers to the [`router`], and a client
 //! adds its headers with [`RemoteClient::with_headers`].
 
+mod attest;
 mod auth;
 mod client;
 mod errors;

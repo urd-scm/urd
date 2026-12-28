@@ -36,6 +36,7 @@ use tokio::task::JoinSet;
 use urd_engine::state::{encode_tag, tag_key};
 use urd_engine::{Error, RepoApi};
 use urd_env::Listener;
+use urd_proto::attest::v1 as pa;
 use urd_proto::objects::v1 as po;
 use urd_proto::regions::v1 as pr;
 use urd_proto::v1 as pb;
@@ -134,7 +135,10 @@ pub fn router_with<R: Resolve>(resolver: R, options: &ServiceOptions) -> axum::R
             ),
             pr::RegionsServer::from_arc(Arc::clone(&handlers)),
         ),
-        po::ObjectsServer::from_arc(handlers),
+        Chain(
+            po::ObjectsServer::from_arc(Arc::clone(&handlers)),
+            pa::AttestationsServer::from_arc(handlers),
+        ),
     );
     routed(services, options)
 }
@@ -162,9 +166,12 @@ where
                 ),
                 pw::WatchServer::from_arc(Arc::clone(&handlers)),
             ),
-            pr::RegionsServer::from_arc(handlers),
+            pr::RegionsServer::from_arc(Arc::clone(&handlers)),
         ),
-        po::ObjectsServer::from_arc(objects),
+        Chain(
+            po::ObjectsServer::from_arc(objects),
+            pa::AttestationsServer::from_arc(handlers),
+        ),
     );
     routed(services, options)
 }
@@ -335,6 +342,7 @@ fn split_path(uri: &Uri) -> Option<(String, PathAndQuery)> {
         urd_proto::OBJECTS_SERVICE,
         urd_proto::WATCH_SERVICE,
         urd_proto::REGIONS_SERVICE,
+        urd_proto::ATTEST_SERVICE,
     ]
     .iter()
     .filter_map(|service| path.find(&format!("/{service}/")))
