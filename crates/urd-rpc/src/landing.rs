@@ -90,8 +90,8 @@ fn kind_message(kind: &ConflictKind) -> (pe::ConflictKind, Option<String>) {
             pe::ConflictKind::CONFLICT_KIND_CASE,
             Some(other.as_str().to_owned()),
         ),
-        ConflictKind::Reserved => (pe::ConflictKind::CONFLICT_KIND_RESERVED, None),
-        // A kind of a later version is sent as a clash of names, which it is nearest.
+        // A reserved name; and a kind of a later version, sent as the clash of names it is
+        // nearest.
         _ => (pe::ConflictKind::CONFLICT_KIND_RESERVED, None),
     }
 }
