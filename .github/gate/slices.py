@@ -39,7 +39,7 @@ BUDGET = 3 * 3600
 # node, with two programs: 68 s to build and 6 s of tests with the mount's tests, 82 s and
 # 4 s with the node's; with three, 118 s and 10 s; 1.5 to 3.5 min to start. Unoptimized on a
 # laptop, its builds took a fifth to a half as long, its tests as long with the mount's and
-# four to eight times as long with the node's: 15 s a program and 15 s besides.
+# two to eight times as long with the node's: 15 s a program and 15 s besides.
 TIMES = {"urd-cli": (300, 30, 10), "urd-fuse": (60, 5, 1), "urd-node": (300, 15, 15)}
 # The optimization level a package's tests are built with for its mutants: 1 by default, as a
 # little optimization runs tests several times faster for a little more to build. The command
