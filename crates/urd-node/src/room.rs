@@ -830,4 +830,272 @@ mod tests {
         assert_eq!(held.seen(a), (false, None));
         assert!(held.seen(b).0 && held.seen(b).1.is_some());
     }
+
+    #[test]
+    fn the_caches_are_the_folders_in_those_of_their_servers_but_those_being_removed() {
+        let env = urd_env::RealEnv::new();
+        let fs = env.fs();
+        let dir = scratch(&env, "measure");
+        let cache = dir.join(CACHE_DIR);
+        // No folder: nothing.
+        assert!(measure(fs, &cache).unwrap().is_empty());
+        let server = cache.join("0123");
+        write(fs, &server.join("mono").join("objects").join("a"), 10);
+        write(fs, &server.join("mono").join("b"), 5);
+        write_used(fs, &server.join("mono"), 1_234).unwrap();
+        write(fs, &server.join("other").join("c"), 7);
+        // Being removed, or no folder: no cache.
+        write(
+            fs,
+            &server.join(format!("{TRASH_PREFIX}00ff")).join("d"),
+            100,
+        );
+        write(fs, &server.join("stray"), 1_000);
+        write(fs, &cache.join("stray"), 1_000);
+        let mut kept: Vec<(PathBuf, u64, Option<u64>)> = measure(fs, &cache)
+            .unwrap()
+            .into_iter()
+            .map(|kept| (kept.path, kept.bytes, kept.used))
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                (
+                    server.join("mono"),
+                    10 + 5 + "1234\n".len() as u64,
+                    Some(1_234)
+                ),
+                (server.join("other"), 7, None),
+            ]
+        );
+        // A folder that is a file is not one that is gone: the failure is said.
+        assert!(listed(fs, &server.join("stray")).is_err());
+        assert!(measure(fs, &cache.join("stray")).is_err());
+        remove_tree(fs, &dir).unwrap();
+    }
+
+    #[test]
+    fn when_a_cache_was_used_is_written_whole_and_read_back_or_is_none() {
+        let env = urd_env::RealEnv::new();
+        let fs = env.fs();
+        let dir = scratch(&env, "used");
+        assert_eq!(read_used(fs, &dir), None);
+        write_used(fs, &dir, 1_234_567).unwrap();
+        assert_eq!(read_used(fs, &dir), Some(1_234_567));
+        // A shorter time written over a longer one leaves nothing of it.
+        write_used(fs, &dir, 89).unwrap();
+        assert_eq!(read_used(fs, &dir), Some(89));
+        // What is no time is none.
+        let file = fs
+            .open(
+                &dir.join(USED_FILE),
+                &OpenOptions {
+                    truncate: true,
+                    ..OpenOptions::create()
+                },
+            )
+            .unwrap();
+        file.write_all_at(b"soon\n", 0).unwrap();
+        drop(file);
+        assert_eq!(read_used(fs, &dir), None);
+        remove_tree(fs, &dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_the_redirected_paths_take_is_measured_apart_from_the_caches() {
+        let env = urd_env::RealEnv::new();
+        let dir = scratch(&env, "redirected");
+        assert_eq!(redirected_bytes(&env, &dir).await.unwrap(), 0);
+        let redirected = dir.join(REDIRECTIONS_DIR);
+        write(
+            env.fs(),
+            &redirected.join("0123").join("target").join("a"),
+            300,
+        );
+        write(env.fs(), &redirected.join("b"), 20);
+        assert_eq!(redirected_bytes(&env, &dir).await.unwrap(), 320);
+        assert_eq!(usage(&env, &dir).await.unwrap(), Usage::default());
+        remove_tree(env.fs(), &dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fetch_adds_to_the_files_read_once_a_pass_measured_them_and_wakes_the_next() {
+        use futures_util::FutureExt as _;
+        let room = Room::new(100, urd_env::RealEnv::new());
+        let woken = || room.wrote.notified().now_or_never().is_some();
+        assert_eq!(room.files(), None);
+        room.fetched(5);
+        assert_eq!(
+            room.files(),
+            None,
+            "nothing is counted before a pass measured"
+        );
+        assert!(woken());
+        room.set_files((10, 2));
+        assert_eq!(room.files(), Some((10, 2)));
+        room.fetched(5);
+        room.fetched(7);
+        assert_eq!(room.files(), Some((22, 4)));
+        assert!(woken());
+        assert!(!woken(), "one pass follows the writes before it");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_closed_wakes_a_pass_only_while_the_caches_are_over_the_bound() {
+        use futures_util::FutureExt as _;
+        let wake = std::sync::Arc::new(Notify::new());
+        let held = Held::new(urd_env::RealEnv::new(), std::sync::Arc::clone(&wake));
+        let woken = || wake.notified().now_or_never().is_some();
+        let file = Path::new("/f/ab/cd");
+        held.open(file);
+        held.close(file);
+        assert!(!woken(), "under the bound, no pass need follow");
+        held.over.store(true, std::sync::atomic::Ordering::Relaxed);
+        held.open(file);
+        held.open(file);
+        held.close(file);
+        assert!(!woken(), "still open, it can't go");
+        held.close(file);
+        assert!(woken());
+    }
+
+    /// Runs `test` as the one client of a simulation: on a disk and a clock of its own.
+    fn simulated<Fut>(test: impl FnOnce(urd_env::sim::SimEnv) -> Fut)
+    where
+        Fut: Future<Output = io::Result<()>> + 'static,
+    {
+        let mut sim = urd_env::sim::SimBuilder::new(5).build();
+        sim.client("node", test).unwrap();
+        sim.run().unwrap();
+    }
+
+    /// A cache of `bytes` bytes in all, said to be last used at `used`, in the folder of a
+    /// server of the daemon's folder `dir`.
+    fn cache_of<F: Fs>(fs: &F, dir: &Path, name: &str, bytes: usize, used: u64) -> PathBuf {
+        let path = dir.join(CACHE_DIR).join("0123").join(name);
+        fs.create_dir_all(&path).unwrap();
+        write_used(fs, &path, used).unwrap();
+        write(fs, &path.join("objects"), bytes - format!("{used}\n").len());
+        path
+    }
+
+    /// A file read of `bytes` bytes, in the daemon's folder `dir`, written now.
+    fn file_read<F: Fs>(fs: &F, dir: &Path, name: &str, bytes: usize) -> PathBuf {
+        let path = dir.join(FILES_DIR).join("0123").join("ab").join(name);
+        write(fs, &path, bytes);
+        path
+    }
+
+    #[test]
+    fn a_pass_evicts_what_was_used_least_lately_while_all_take_more_than_the_bound() {
+        simulated(|env| async move {
+            let fs = env.fs().clone();
+            let dir = PathBuf::from("/node");
+            let now = || millis(env.now());
+            let there = |path: &Path| fs.metadata(path).is_ok();
+            let over = |origins: &Origins<_>| {
+                origins
+                    .room
+                    .held
+                    .over
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            let old = cache_of(&fs, &dir, "old", 100, now() - 60_000);
+            let new = cache_of(&fs, &dir, "new", 100, now() - 30_000);
+
+            // At the bound, nothing goes.
+            let at = Origins::new(env.clone(), &dir, 200);
+            assert!(!pass(&at).await);
+            assert!(there(&old) && there(&new));
+            let usage = Usage {
+                bytes: 200,
+                caches: 2,
+                files: 0,
+            };
+            assert_eq!(at.room.usage(), usage);
+            assert!(!over(&at));
+
+            // Past it, the one used least lately goes, and only it.
+            let past = Origins::new(env.clone(), &dir, 150);
+            assert!(!pass(&past).await);
+            assert!(!there(&old) && there(&new));
+            let usage = Usage {
+                bytes: 100,
+                caches: 1,
+                files: 0,
+            };
+            assert_eq!(past.room.usage(), usage);
+            assert!(!over(&past));
+            let server = fs.read_dir(new.parent().unwrap())?;
+            assert_eq!(server.len(), 1, "nothing is left of the one evicted");
+
+            // Files read after it: the one fetched long ago goes; the one fetched a moment
+            // ago may be being opened, and is passed over, which a pass comes back for.
+            let long_ago = file_read(&fs, &dir, "long-ago", 40);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let lately = file_read(&fs, &dir, "lately", 50);
+            tokio::time::sleep(PASS_AFTER / 2).await;
+            let tight = Origins::new(env.clone(), &dir, 30);
+            assert!(
+                pass(&tight).await,
+                "over the bound, with a file passed over"
+            );
+            assert!(!there(&new) && !there(&long_ago) && there(&lately));
+            let usage = Usage {
+                bytes: 50,
+                caches: 0,
+                files: 1,
+            };
+            assert_eq!(tight.room.usage(), usage);
+            assert_eq!(tight.room.files(), Some((50, 1)));
+            assert!(over(&tight));
+
+            // Over the bound with nothing left that may go: no pass need come back.
+            let stray = dir.join(FILES_DIR).join("stray");
+            write(&fs, &stray, 70);
+            tokio::time::sleep(PASS_AFTER * 2).await;
+            let stuck = Origins::new(env.clone(), &dir, 10);
+            assert!(!pass(&stuck).await);
+            assert!(!there(&lately) && there(&stray));
+            let usage = Usage {
+                bytes: 70,
+                caches: 0,
+                files: 0,
+            };
+            assert_eq!(stuck.room.usage(), usage);
+            assert!(over(&stuck));
+
+            // A file passed over, then a cache used after it, whose eviction leaves them at
+            // the bound: no pass need come back.
+            let busy = file_read(&fs, &dir, "busy", 30);
+            let later = cache_of(&fs, &dir, "later", 100, now() + 60_000);
+            tokio::time::sleep(PASS_AFTER / 2).await;
+            let exact = Origins::new(env.clone(), &dir, 100);
+            assert!(!pass(&exact).await);
+            assert!(there(&busy) && !there(&later));
+            let usage = Usage {
+                bytes: 100,
+                caches: 0,
+                files: 1,
+            };
+            assert_eq!(exact.room.usage(), usage);
+            assert!(!over(&exact));
+
+            // Known, and under the bound with the caches, the files read are not measured
+            // again: they are as counted.
+            let known = Origins::new(env.clone(), &dir, u64::MAX);
+            known.room.set_files((5, 1));
+            assert!(!pass(&known).await);
+            let usage = Usage {
+                bytes: 5,
+                caches: 0,
+                files: 1,
+            };
+            assert_eq!(known.room.usage(), usage);
+            Ok(())
+        });
+    }
 }

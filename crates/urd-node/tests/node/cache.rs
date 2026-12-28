@@ -612,10 +612,22 @@ fn a_crash_during_an_eviction_leaves_caches_that_open_and_serve() {
         sim.step().unwrap();
         step += 1;
         if fetched.is_none() && seen.borrow().phase >= 2 {
-            fetched = Some(step);
+            fetched = Some((step, sim.elapsed()));
+        }
+        // The cache of `a` goes a pass after the fetch of `b`: one that stays fails here, at
+        // once, rather than once the simulation ends.
+        match fetched {
+            None => assert!(
+                sim.elapsed() < Duration::from_mins(5),
+                "the trees were never fetched"
+            ),
+            Some((_, at)) => assert!(
+                sim.elapsed() < at + Duration::from_secs(30),
+                "the cache of `a` was never evicted"
+            ),
         }
     }
-    let (from, to) = (fetched.unwrap(), step);
+    let (from, to) = (fetched.unwrap().0, step);
     // The eviction closes the cache, renames its folder and removes it within a few steps of
     // its end: a crash at every one of those, and at steps spread over the wait before.
     let near = to.saturating_sub(WINDOW).max(from);

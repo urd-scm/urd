@@ -504,3 +504,120 @@ async fn barriers<E: Env>(cache: Local<E>, dirty: Arc<AtomicBool>, stops: [Arc<S
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt as _;
+    use urd_env::sim::{SimBuilder, SimEnv};
+
+    use super::*;
+
+    /// Runs `test` as the one client of a simulation: on a disk and a clock of its own.
+    fn simulated<Fut>(test: impl FnOnce(SimEnv) -> Fut)
+    where
+        Fut: Future<Output = io::Result<()>> + 'static,
+    {
+        let mut sim = SimBuilder::new(3).build();
+        sim.client("node", test).unwrap();
+        sim.run().unwrap();
+    }
+
+    /// The server of the tests: never called.
+    const SERVER: &str = "http://server:1";
+
+    #[test]
+    fn when_each_opened_cache_was_used_is_given_and_written_once_it_changed() {
+        simulated(|env| async move {
+            let origins = Origins::new(env.clone(), Path::new("/node"), u64::MAX);
+            assert!(origins.used().is_empty());
+            let origin = origins.open(SERVER).await.unwrap();
+            let cache = origin.cache("mono").await.unwrap();
+            let used = cache.used.load(Ordering::Relaxed);
+            assert!(used > 0);
+            assert_eq!(origins.used(), BTreeMap::from([(cache.path.clone(), used)]));
+            assert_eq!(room::read_used(env.fs(), &cache.path), None);
+            origins.save_used().await;
+            assert_eq!(room::read_used(env.fs(), &cache.path), Some(used));
+            cache.used.store(used + 7, Ordering::Relaxed);
+            origins.save_used().await;
+            assert_eq!(room::read_used(env.fs(), &cache.path), Some(used + 7));
+            drop((cache, origin));
+            origins.stop_watches();
+            origins.close().await
+        });
+    }
+
+    #[test]
+    fn a_cache_is_taken_for_its_eviction_only_if_nothing_holds_it_and_it_was_not_used_since() {
+        simulated(|env| async move {
+            let dir = Path::new("/node");
+            let origins = Origins::new(env.clone(), dir, u64::MAX);
+            let origin = origins.open(SERVER).await.unwrap();
+            let other = origins.open("http://other:1").await.unwrap();
+            let cache = origin.cache("mono").await.unwrap();
+            // Another cache of its server, and one of its name on another server.
+            let beside = origin.cache("beside").await.unwrap();
+            let elsewhere = other.cache("mono").await.unwrap();
+            let (path, used) = (cache.path.clone(), cache.used.load(Ordering::Relaxed));
+            assert!(
+                matches!(origins.take_idle(&path, used), Taken::Busy),
+                "held by a call"
+            );
+            drop(cache);
+            assert!(
+                matches!(origins.take_idle(&path, used - 1), Taken::Busy),
+                "used after the pass measured it"
+            );
+            assert!(matches!(
+                origins.take_idle(&dir.join("nowhere"), used),
+                Taken::Closed
+            ));
+            assert!(matches!(
+                origins.take_idle(&path.with_file_name("unknown"), used),
+                Taken::Closed
+            ));
+            match origins.take_idle(&path, used) {
+                Taken::Idle(cache) => {
+                    assert_eq!(cache.path, path);
+                    cache.shut().await;
+                }
+                Taken::Busy | Taken::Closed => panic!("an idle cache is taken"),
+            }
+            assert!(origin.opened("mono").is_none());
+            assert!(origin.opened("beside").is_some() && other.opened("mono").is_some());
+            drop((beside, elsewhere, origin, other));
+            origins.stop_watches();
+            origins.close().await
+        });
+    }
+
+    #[test]
+    fn a_cache_makes_its_writes_durable_until_it_is_shut_for_its_eviction() {
+        simulated(|env| async move {
+            let origins = Origins::new(env.clone(), Path::new("/node"), u64::MAX);
+            let origin = origins.open(SERVER).await.unwrap();
+            let cache = origin.cache("mono").await.unwrap();
+            let woken = || origins.room.wrote.notified().now_or_never().is_some();
+            let _ = woken();
+            cache.wrote();
+            assert!(cache.dirty.load(Ordering::Relaxed));
+            assert!(woken(), "a pass follows a write");
+            tokio::time::sleep(BARRIER_EVERY * 2).await;
+            assert!(
+                !cache.dirty.load(Ordering::Relaxed),
+                "a barrier made the write durable"
+            );
+            Arc::clone(&cache).shut().await;
+            assert!(cache.evicted.is_closed());
+            let barriers = cache
+                .barriers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            assert!(barriers.is_none(), "its barriers ended");
+            drop((cache, origin));
+            origins.stop_watches();
+            origins.close().await
+        });
+    }
+}

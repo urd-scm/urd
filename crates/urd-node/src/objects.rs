@@ -856,7 +856,13 @@ mod tests {
         )
         .await;
         let (_, wait) = joined.waits.into_iter().next().unwrap();
-        let landed = wait.await.unwrap().unwrap().unwrap();
+        // A flight that never lands fails here, at once.
+        let landed = tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the flight lands")
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let (frame, _) = frame::decode(&landed).unwrap();
         assert_eq!(frame.unpack().unwrap().as_ref(), bytes.as_slice());
         drop(cache);
