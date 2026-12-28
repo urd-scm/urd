@@ -252,6 +252,38 @@ fn a_flat_tree_past_the_flat_limit_with_an_early_cut_is_refused() {
 }
 
 #[test]
+fn a_flat_tree_at_the_flat_limit_to_the_byte_is_flat_whatever_cut_it_holds() {
+    // Files whose entries hold a cut before their last, with the flat limit at their size:
+    // they fit, so they are flat, read as such; one byte less, the cut refuses them.
+    let mut fitting = 0;
+    for count in 1..=12 {
+        let entries = files(count);
+        let size = size_of(&entries);
+        let params = Params {
+            flat: size,
+            ..SMALL_FLAT
+        };
+        if size > params.limit || nodes_at_level_zero(params, &entries) < 2 {
+            continue;
+        }
+        let bytes = flat_bytes(&entries);
+        assert_eq!(build_tree(params, &entries).objects.last().unwrap().bytes, bytes);
+        assert!(TreeMap::decode_root(&bytes, params).is_ok(), "{count} files");
+        assert!(reference::tree_root(&bytes, params).is_ok(), "{count} files");
+        let one_byte_less = Params {
+            flat: size - 1,
+            ..params
+        };
+        assert!(matches!(
+            TreeMap::decode_root(&bytes, one_byte_less),
+            Err(ObjectError::Shard(ShardError::EarlyCut { .. }))
+        ));
+        fitting += 1;
+    }
+    assert!(fitting > 0);
+}
+
+#[test]
 fn a_flat_tree_past_the_limit_is_too_large_whatever_the_flat_limit() {
     // Past the limit, a flat tree is refused as too large, as it is with the flat limit at
     // the limit, not for the cut it holds.

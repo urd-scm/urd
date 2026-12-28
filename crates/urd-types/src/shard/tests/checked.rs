@@ -10,7 +10,7 @@ use std::future::{self, Future};
 
 use proptest::prelude::*;
 
-use super::{EntryOf, Map, Store, Subject, file_changes, now, tree_entries};
+use super::{EntryOf, Map, Store, Subject, Watch, file_changes, now, tree_entries};
 use crate::Hash;
 use crate::changeset::FileChangeMap;
 use crate::changeset::FileKind;
@@ -272,6 +272,7 @@ fn read_whole(id: TreeId, fetch: &mut Remembering) -> Tree {
 }
 
 fn compare(before: TreeId, after: TreeId, fetch: &mut Remembering) -> usize {
+    let _watch = Watch::new();
     let mut diff = tree::diff_async(Some(before), Some(after), &mut *fetch);
     let mut items = 0;
     while let Some(item) = now(diff.next()) {

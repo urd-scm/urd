@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::{self, Future};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use proptest::collection::btree_map;
 use proptest::prelude::*;
@@ -55,6 +57,33 @@ const FILE_CHANGES: Params = Params {
     unit: u64::MAX / 200,
     largest_item: 150,
 };
+
+/// How long one comparison of the tests may take: past it, the process ends (see [`Watch`]).
+const COMPARISON_LIMIT: Duration = Duration::from_secs(60);
+
+/// A watch on a comparison, held while it runs: if it is not dropped within
+/// [`COMPARISON_LIMIT`], it ends the process, so that a comparison that never ends fails the
+/// run then, rather than hold it.
+struct Watch {
+    _done: mpsc::Sender<()>,
+}
+
+impl Watch {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the watch runs beside the comparison, which never yields when it loops"
+    )]
+    fn new() -> Self {
+        let (done, watched) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if watched.recv_timeout(COMPARISON_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("a comparison took longer than {COMPARISON_LIMIT:?}");
+                std::process::exit(101);
+            }
+        });
+        Self { _done: done }
+    }
+}
 
 // A map under test, as the tests see it.
 
@@ -1301,6 +1330,7 @@ fn run_diff(
         store,
         asked: Vec::new(),
     };
+    let _watch = Watch::new();
     let mut diff = tree::diff_with(
         TREE,
         before.map(TreeId::from_hash),
@@ -1581,6 +1611,7 @@ fn run_diff_files(
         store,
         asked: Vec::new(),
     };
+    let _watch = Watch::new();
     let mut diff = tree::diff_files_with(TREE, before, after, &mut fetch);
     let mut items = Vec::new();
     while let Some(item) = now(diff.next()) {
@@ -1997,6 +2028,7 @@ fn run_diff_from(
         store,
         asked: Vec::new(),
     };
+    let _watch = Watch::new();
     let mut diff = tree::diff_starting(
         TREE,
         before.map(TreeId::from_hash),
@@ -2096,6 +2128,7 @@ fn run_diff_files_from(
         store,
         asked: Vec::new(),
     };
+    let _watch = Watch::new();
     let mut diff = tree::diff_files_starting(TREE, before, after, start, &mut fetch);
     let mut items = Vec::new();
     while items.len() < take

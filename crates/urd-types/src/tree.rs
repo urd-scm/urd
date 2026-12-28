@@ -1675,7 +1675,135 @@ fn read_rollup(reader: &mut Reader<'_>) -> Result<Rollup, ObjectError> {
 
 #[cfg(test)]
 mod tests {
-    use super::plain_ascii;
+    use super::*;
+
+    /// What `found`, an item as read, says, to compare.
+    fn shown(found: &(Range<usize>, &[u8], Parts)) -> String {
+        let (key, name, parts) = found;
+        let parts = match parts {
+            Parts::Entry(entry) => format!("{entry:?}"),
+            Parts::Pointer {
+                id,
+                totals,
+                entries_size,
+            } => format!("{id:?} {totals:?} {entries_size}"),
+        };
+        format!("{key:?} {} {parts}", String::from_utf8_lossy(name))
+    }
+
+    /// What the quick reader gives for the item at the start of `bytes`, which it reads
+    /// whole, as the full reader does.
+    fn quick(bytes: &[u8]) -> Option<String> {
+        let mut reader = Reader::new(bytes);
+        let found = read_written(&mut reader)?;
+        assert_eq!(reader.remaining(), 0, "{bytes:02x?}");
+        let mut full = Reader::new(bytes);
+        let expected = read_parts(&mut full).unwrap();
+        assert_eq!(full.remaining(), 0);
+        assert_eq!(shown(&found), shown(&expected));
+        Some(shown(&found))
+    }
+
+    #[test]
+    fn the_quick_reader_reads_each_shape_a_tree_writes_as_the_full_reader_does() {
+        let id = Hash::from_bytes([7; 32]);
+        let names = ["a".to_owned(), "n".repeat(23), "n".repeat(24), "n".repeat(255)];
+        // Each size of head an unsigned integer has, at both ends.
+        let values = [
+            0,
+            23,
+            24,
+            0xff,
+            0x100,
+            0xffff,
+            0x1_0000,
+            0xffff_ffff,
+            0x1_0000_0000,
+            u64::MAX,
+        ];
+        let mut read = 0;
+        for name in &names {
+            let name = Name::checked(name.clone());
+            for value in values {
+                let rollup = Rollup {
+                    files: value,
+                    dirs: 1,
+                    bytes: value,
+                };
+                let mut items = Vec::new();
+                for kind in [FileKind::Regular, FileKind::Executable, FileKind::Symlink] {
+                    let entry = Entry::File {
+                        content: ContentId::from_hash(id),
+                        size: value,
+                        kind,
+                    };
+                    items.push((Some(entry), None));
+                }
+                let dir = Entry::Dir {
+                    tree: TreeId::from_hash(id),
+                    rollup,
+                };
+                items.push((Some(dir), None));
+                let pointer = TreePointer {
+                    first: name.clone(),
+                    shard: TreeShardId::from_hash(id),
+                    rollup,
+                    count: value,
+                    entries_size: value,
+                };
+                items.push((None, Some(pointer)));
+                for (entry, pointer) in items {
+                    let mut bytes = Vec::new();
+                    match (entry, pointer) {
+                        (Some(entry), _) => write_entry(&mut bytes, &name, &entry),
+                        (_, Some(pointer)) => TreeMap::write_pointer(&mut bytes, &pointer),
+                        _ => unreachable!(),
+                    }
+                    let found = quick(&bytes);
+                    assert!(found.is_some(), "{bytes:02x?}");
+                    read += 1;
+                }
+            }
+        }
+        assert_eq!(read, names.len() * values.len() * 5);
+    }
+
+    #[test]
+    fn the_quick_reader_leaves_to_the_full_reader_what_a_tree_does_not_write() {
+        // A file of kind 0, `a`, whose size is written as `size`.
+        let file = |name: &[u8], size: &[u8]| {
+            let mut bytes = vec![0x84, 0x60 + u8::try_from(name.len()).unwrap()];
+            bytes.extend_from_slice(name);
+            bytes.extend_from_slice(&[0x00, 0x58, 0x20]);
+            bytes.extend_from_slice(&[7; 32]);
+            bytes.extend_from_slice(size);
+            bytes
+        };
+        assert!(quick(&file(b"a", &[0x17])).is_some());
+        // Names a tree refuses.
+        for name in [&b"."[..], b"..", b"a/b", b"a\0", b"\xc3\xa9"] {
+            let bytes = file(name, &[0x17]);
+            assert!(read_written(&mut Reader::new(&bytes)).is_none(), "{name:?}");
+        }
+        // Heads longer than they need be.
+        for size in [
+            &[0x18, 0x17][..],
+            &[0x19, 0x00, 0xff],
+            &[0x1a, 0x00, 0x00, 0xff, 0xff],
+            &[0x1b, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            let bytes = file(b"a", size);
+            assert!(read_written(&mut Reader::new(&bytes)).is_none(), "{size:02x?}");
+        }
+        let mut long_head = vec![0x84, 0x78, 0x01, b'a', 0x00, 0x58, 0x20];
+        long_head.extend_from_slice(&[7; 32]);
+        long_head.push(0x17);
+        assert!(read_written(&mut Reader::new(&long_head)).is_none());
+        // A file's kind in an item of a directory's shape.
+        let mut wrong_shape = file(b"a", &[0x17]);
+        wrong_shape[0] = 0x86;
+        assert!(read_written(&mut Reader::new(&wrong_shape)).is_none());
+    }
 
     #[test]
     fn a_plain_name_is_one_of_ascii_without_a_slash_or_a_nul() {
