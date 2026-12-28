@@ -442,7 +442,16 @@ where
                 Err(error) => return Some((Err(error), None)),
             };
             match (&space, frame) {
-                (_, None) => part.missing.push(wire::hash_bytes(id)),
+                (_, None) => {
+                    // Named by its first item, missing or not: a part of missing ids alone,
+                    // as answers a call in a region that holds none of them, is of that
+                    // region.
+                    if space.is_none() {
+                        part.region = ns.region().map(|region| region.as_str().to_owned());
+                        space = Some(ns);
+                    }
+                    part.missing.push(wire::hash_bytes(id));
+                }
                 (Some(space), Some(frame)) if *space != ns && !part.frames.is_empty() => {
                     held = Some((id, ns, Some(frame)));
                     return Some((Ok(part), Some((reads, held))));
