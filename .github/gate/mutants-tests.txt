@@ -76,3 +76,7 @@ crates/urd-node/src/workspace/* --lib --test=mount
 crates/urd-node/src/control.rs --lib --test=mount
 crates/urd-node/src/lib.rs --lib --test=node --test=mount
 crates/urd-node/src/* --lib --test=node
+
+# urd-syntax: the workers and their pool, whose tests (and whose requests that test the
+# sandbox) are built only with the feature `sandbox-test`.
+crates/urd-syntax/src/sandbox/* --features=sandbox-test --lib --test=sandbox

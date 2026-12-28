@@ -141,8 +141,23 @@ vhdl = ["dep:tree-sitter-vhdl"]
 xml = ["dep:tree-sitter-xml"]
 yaml = ["dep:tree-sitter-yaml"]
 zig = ["dep:tree-sitter-zig"]
+# For the tests of the sandbox only, never in a program that ships: requests that make a
+# worker try what its filter forbids, run out of time or memory, or answer wrong, and the
+# worker program the tests start.
+sandbox-test = ["rustix/mm", "rustix/net"]
+
+[[bin]]
+name = "urd-syntax-worker"
+path = "src/bin/urd-syntax-worker.rs"
+required-features = ["sandbox-test"]
+
+[[test]]
+name = "sandbox"
+required-features = ["sandbox-test"]
 
 [dependencies]
+# The pool logs what goes wrong with its workers: never the contents of a file.
+tracing.workspace = true
 tree-sitter.workspace = true
 tree-sitter-bash = { workspace = true, optional = true }
 tree-sitter-c = { workspace = true, optional = true }
@@ -206,6 +221,15 @@ tree-sitter-vhdl = { workspace = true, optional = true }
 tree-sitter-xml = { workspace = true, optional = true }
 tree-sitter-yaml = { workspace = true, optional = true }
 tree-sitter-zig = { workspace = true, optional = true }
+# The pool implements the syntax-tree step of its merge ladder.
+urd-text = { path = "../urd-text" }
+
+# The sandbox of the workers, on the systems and processors it is built for: `rustix` closes
+# the descriptors and sets the limits of resources, `seccompiler` builds the filter of
+# system calls and sets it.
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+seccompiler.workspace = true
 
 # Its build script hands the C compiler a flag that Microsoft's refuses: not built with it.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
