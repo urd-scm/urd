@@ -22,6 +22,10 @@
 //! writes. For the methods that write a workspace, [`OWNED`], the guard checks the token for
 //! administration too, and says what it found in the extensions of the call; the handler
 //! reads the workspace's owner and refuses the others. Other calls pay no second check.
+//!
+//! An attestation is revoked by its author, or with a token that administers the
+//! repository: the guard checks a revocation's token for administration in the same way,
+//! and its handler refuses a caller who is neither.
 
 use std::sync::Arc;
 
@@ -47,6 +51,14 @@ const WATCH: &str = urd_proto::WATCH_SERVICE;
 /// The service of regions: their map is read by any reader, and changed and logged by an
 /// admin.
 const REGIONS: &str = urd_proto::REGIONS_SERVICE;
+
+/// The service of attestations: any reader attests, lists, revokes its own and reads the
+/// log; a token that administers the repository revokes any.
+const ATTEST: &str = urd_proto::ATTEST_SERVICE;
+
+/// The methods of the service of attestations whose handler needs to know whether the token
+/// administers the repository: a revocation of another user's attestation is an admin's.
+const ATTEST_ADMINISTERED: &[&str] = &["Revoke"];
 
 /// Every method of every service of a repository, with what it needs: `(service, method,
 /// operation)`. A read gives what the repository holds; a write adds to it or moves what
@@ -108,6 +120,10 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (REGIONS, "Set", Op::Admin),
     (REGIONS, "Remove", Op::Admin),
     (REGIONS, "Log", Op::Admin),
+    (ATTEST, "Attest", Op::Read),
+    (ATTEST, "List", Op::Read),
+    (ATTEST, "Revoke", Op::Read),
+    (ATTEST, "Log", Op::Read),
 ];
 
 /// The methods of the service of a repository that write a workspace, which only its owner
@@ -115,7 +131,8 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
 pub const OWNED: &[&str] = &["CreateChangesets", "RestoreWorkspace", "DeleteWorkspace"];
 
 /// Whether the token of a call administers the repository it names: what a guard leaves in
-/// the extensions of a call of a method of [`OWNED`].
+/// the extensions of a call of a method of [`OWNED`], and of a revocation of an
+/// attestation.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Administers(pub(crate) bool);
 
@@ -197,7 +214,8 @@ impl<E: Env> Interceptor for Guard<E> {
                         "no token allows {service}/{method}, which has no class"
                     ))
                 })?;
-                owned = service == REPO && OWNED.contains(&method);
+                owned = (service == REPO && OWNED.contains(&method))
+                    || (service == ATTEST && ATTEST_ADMINISTERED.contains(&method));
                 let repo = head
                     .extensions()
                     .get::<RepoName>()

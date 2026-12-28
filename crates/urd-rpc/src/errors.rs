@@ -94,6 +94,7 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             R::NotOwner(_) | R::NotReader(_) | R::NotWriter(_) => ErrorCode::PermissionDenied,
             R::UnknownRegion(_) => ErrorCode::NotFound,
             R::ChangedDuringCall(_) => ErrorCode::Aborted,
+            R::Attestation(refused) => attestation_code(refused)?,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
@@ -116,6 +117,19 @@ fn is_not_writer(refused: &pe::ChangesetRefused) -> bool {
 fn is_wrong_argument(refused: &pe::RegionRefused) -> bool {
     use pe::region_refused::Why as W;
     matches!(refused.why, Some(W::BadUser(_) | W::TooLarge(_)))
+}
+
+/// The Connect code of a refused call on attestations: one the repository does not serve,
+/// one for what the call holds, one for who calls, one for what is not there.
+fn attestation_code(refused: &pe::AttestationRefused) -> Option<ErrorCode> {
+    use pe::attestation_refused::Why as W;
+    Some(match refused.why.as_ref()? {
+        W::NotKept(_) => ErrorCode::Unimplemented,
+        W::NoUser(_) | W::BadUser(_) => ErrorCode::FailedPrecondition,
+        W::NoteTooLong(_) => ErrorCode::InvalidArgument,
+        W::Missing(_) => ErrorCode::NotFound,
+        W::NotAuthor(_) => ErrorCode::PermissionDenied,
+    })
 }
 
 /// What a server answers for a call that failed with `error`.
@@ -542,6 +556,7 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         | Refusal::NotWriter { .. }
         | Refusal::Region { .. }
         | Refusal::ChangedDuringCall => region_refusal_message(refusal)?,
+        Refusal::Attestation(why) => R::Attestation(Box::new(attestation_refused_message(why)?)),
         _ => return None,
     };
     Some(pe::Refusal {
@@ -611,6 +626,75 @@ fn region_refused(message: &pe::RegionRefused) -> Read<Refusal> {
     Ok(Refusal::Region {
         region: wire::region(&message.region)?,
         why,
+    })
+}
+
+/// A refused call on attestations, for the wire.
+fn attestation_refused_message(
+    why: &urd_engine::AttestationRefusal,
+) -> Option<pe::AttestationRefused> {
+    use pe::attestation_refused::Why as W;
+    use urd_engine::{AttestationRefusal, Subject};
+    let why = match why {
+        AttestationRefusal::NotKept => W::NotKept(empty()),
+        AttestationRefusal::NoUser => W::NoUser(empty()),
+        AttestationRefusal::BadUser { user } => W::BadUser(user.clone()),
+        AttestationRefusal::NoteTooLong { len, max } => {
+            W::NoteTooLong(Box::new(pe::TooManyItems {
+                count: count(*len),
+                max: count(*max),
+                ..Default::default()
+            }))
+        }
+        AttestationRefusal::Missing { subject, kind, by } => {
+            let (tree, hash) = match subject {
+                Subject::Change(patch) => (false, patch.hash()),
+                Subject::Tree(tree) => (true, tree.hash()),
+            };
+            W::Missing(Box::new(pe::MissingAttestation {
+                tree,
+                subject: hash_bytes(hash),
+                kind: kind.as_str().to_owned(),
+                by: by.clone(),
+                ..Default::default()
+            }))
+        }
+        AttestationRefusal::NotAuthor { by } => W::NotAuthor(by.clone()),
+        _ => return None,
+    };
+    Some(pe::AttestationRefused {
+        why: Some(why),
+        ..Default::default()
+    })
+}
+
+/// A refused call on attestations, from the wire.
+fn attestation_refused(message: &pe::AttestationRefused) -> Read<urd_engine::AttestationRefusal> {
+    use pe::attestation_refused::Why as W;
+    use urd_engine::{AttestationKind, AttestationRefusal, Subject};
+    use urd_types::id::{PatchId, TreeId};
+    Ok(match case(message.why.as_ref(), "why")? {
+        W::NotKept(_) => AttestationRefusal::NotKept,
+        W::NoUser(_) => AttestationRefusal::NoUser,
+        W::BadUser(user) => AttestationRefusal::BadUser { user: user.clone() },
+        W::NoteTooLong(too) => AttestationRefusal::NoteTooLong {
+            len: size(too.count),
+            max: size(too.max),
+        },
+        W::Missing(missing) => {
+            let hash = hash(&missing.subject, "subject")?;
+            AttestationRefusal::Missing {
+                subject: if missing.tree {
+                    Subject::Tree(TreeId::from_hash(hash))
+                } else {
+                    Subject::Change(PatchId::from_hash(hash))
+                },
+                kind: AttestationKind::new(missing.kind.as_str())
+                    .map_err(|error| Bad::new("kind", error))?,
+                by: missing.by.clone(),
+            }
+        }
+        W::NotAuthor(by) => AttestationRefusal::NotAuthor { by: by.clone() },
     })
 }
 
@@ -742,6 +826,7 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
         },
         R::Region(refused) => region_refused(refused)?,
         R::ChangedDuringCall(_) => Refusal::ChangedDuringCall,
+        R::Attestation(refused) => Refusal::Attestation(attestation_refused(refused)?),
     })
 }
 

@@ -1445,6 +1445,39 @@ impl RepoApi for RemoteClient {
             .into_owned();
         self::answer(wire::files(&answer))
     }
+
+    async fn attest(
+        &self,
+        of: ChangesetId,
+        about: urd_engine::About,
+        kind: &urd_engine::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<urd_engine::Attestation, Error> {
+        self.attest_remotely(of, about, kind, note, expires).await
+    }
+
+    async fn attestations(&self, of: ChangesetId) -> Result<urd_engine::Attestations, Error> {
+        self.attestations_remotely(of).await
+    }
+
+    async fn revoke(
+        &self,
+        of: ChangesetId,
+        about: urd_engine::About,
+        kind: &urd_engine::AttestationKind,
+        by: &str,
+    ) -> Result<urd_engine::Attestation, Error> {
+        self.revoke_remotely(of, about, kind, by).await
+    }
+
+    async fn attestation_log(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::AttestationLogPage, Error> {
+        self.attestation_log_remotely(after, limit).await
+    }
 }
 
 /// The workspace a write of one answers with, which it must hold.
