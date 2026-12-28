@@ -17,9 +17,9 @@
 //!
 //! Either way, the changeset comes with the refs and tags at it, read beside it (see
 //! [`names`](crate::names)), and with the attestations of its change and of its tree when it
-//! has any (see [`attest`](crate::commands::attest)): for a person, after the changeset;
-//! for a program, as `attestations`, as `urd attestations` writes them. A repository that
-//! keeps none, as a server of an earlier version, shows none.
+//! has any (see [`attest`]): for a person, after the changeset; for a program, as
+//! `attestations`, as `urd attestations` writes them. A repository that keeps none, as a
+//! server of an earlier version, shows none.
 
 use serde::Serialize;
 use urd_engine::RepoApi;
