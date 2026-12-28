@@ -155,6 +155,10 @@ required-features = ["sandbox-test"]
 name = "sandbox"
 required-features = ["sandbox-test"]
 
+[[test]]
+name = "sandbox_speed"
+required-features = ["sandbox-test"]
+
 [dependencies]
 # The pool logs what goes wrong with its workers: never the contents of a file.
 tracing.workspace = true

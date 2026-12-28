@@ -50,6 +50,8 @@ struct State {
     live: usize,
     /// Why no worker can be started, once that is known.
     unavailable: Option<Unavailable>,
+    /// Whether a worker said it was ready, once.
+    ready: bool,
 }
 
 /// What the pool's handles share.
@@ -189,6 +191,15 @@ impl Inner {
     }
 
     pub(super) fn check(&self) -> Result<(), Unavailable> {
+        {
+            let state = lock(&self.0.state);
+            if let Some(why) = state.unavailable {
+                return Err(why);
+            }
+            if state.ready {
+                return Ok(());
+            }
+        }
         match self.checkout() {
             Ok(worker) => {
                 self.give_back(worker);
@@ -300,7 +311,10 @@ impl Inner {
         }
         drop(state);
         match self.start() {
-            Ok(worker) => Ok(worker),
+            Ok(worker) => {
+                lock(&shared.state).ready = true;
+                Ok(worker)
+            }
             Err(failure) => {
                 let mut state = lock(&shared.state);
                 state.live -= 1;

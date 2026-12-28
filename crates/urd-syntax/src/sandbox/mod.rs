@@ -368,7 +368,8 @@ impl Pool {
         }
     }
 
-    /// Starts a worker if none lives, to know whether workers can run here.
+    /// Whether workers can run here: known once a worker said it was ready, or once a start
+    /// failed for good; else a worker is started to know (and kept for the merges).
     ///
     /// # Errors
     ///
