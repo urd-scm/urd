@@ -22,7 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kernel::{
-    Args, FakeKernel, REQUEST_UNIQUE, i32_at, request, request_from, u16_at, u32_at, u64_at,
+    Args, DEADLINE, FakeKernel, REQUEST_UNIQUE, i32_at, request, request_from, u16_at, u32_at,
+    u64_at, within_deadline,
 };
 use urd_fuse::abi::{fopen, init_flags as f, opcode};
 use urd_fuse::init::{Config, Negotiated};
@@ -72,6 +73,18 @@ fn offered(minor: u32) -> u64 {
     flags
 }
 
+/// [`Session::new`] on `fd`, which reads and answers INIT: within the deadline, so that a
+/// session that never agrees fails the test rather than hangs it.
+fn new_session(fd: OwnedFd, config: &Config) -> std::io::Result<Session> {
+    let config = *config;
+    within_deadline("INIT", move || Session::new(fd, &config))
+}
+
+/// Waits for the workers of `running`, within the deadline.
+fn join(running: urd_fuse::Running) -> std::io::Result<()> {
+    within_deadline("the end of the session", move || running.join())
+}
+
 fn one_thread() -> Config {
     Config {
         threads: std::num::NonZeroUsize::new(1),
@@ -83,7 +96,7 @@ fn one_thread() -> Config {
 fn start(minor: u32, config: &Config) -> (FakeKernel, Session, Vec<u8>) {
     let (kernel, fd) = FakeKernel::new();
     kernel.send(&init_request(7, minor, offered(minor)));
-    let session = Session::new(fd, config).unwrap();
+    let session = new_session(fd, config).unwrap();
     let (error, body) = kernel.reply(INIT_UNIQUE);
     assert_eq!(error, 0);
     (kernel, session, body)
@@ -232,7 +245,7 @@ fn a_request_timeout_is_sent_only_to_a_kernel_that_knows_it() {
 fn a_newer_kernel_is_answered_in_this_crate_s_version() {
     let (kernel, fd) = FakeKernel::new();
     kernel.send(&init_request(7, 50, offered(46)));
-    let session = Session::new(fd, &one_thread()).unwrap();
+    let session = new_session(fd, &one_thread()).unwrap();
     let (_, body) = kernel.reply(INIT_UNIQUE);
     assert_eq!(init_reply(&body).minor, 46);
     assert_eq!(session.negotiated().minor, 46);
@@ -243,7 +256,7 @@ fn a_newer_major_version_is_answered_with_ours_and_a_second_init_agrees() {
     let (kernel, fd) = FakeKernel::new();
     kernel.send(&init_request(8, 0, 0));
     kernel.send(&init_request(7, 46, offered(46)));
-    let session = Session::new(fd, &one_thread()).unwrap();
+    let session = new_session(fd, &one_thread()).unwrap();
     let (error, body) = kernel.reply(INIT_UNIQUE);
     assert_eq!(error, 0);
     assert_eq!((u32_at(&body, 0), u32_at(&body, 4)), (7, 46));
@@ -257,7 +270,7 @@ fn a_newer_major_version_is_answered_with_ours_and_a_second_init_agrees() {
 fn a_kernel_older_than_7_31_is_refused() {
     let (kernel, fd) = FakeKernel::new();
     kernel.send(&init_request(7, 30, offered(31)));
-    assert!(Session::new(fd, &one_thread()).is_err());
+    assert!(new_session(fd, &one_thread()).is_err());
     let (error, body) = kernel.reply(INIT_UNIQUE);
     assert_eq!(error, -rustix::io::Errno::PROTO.raw_os_error());
     assert_eq!(body, Vec::<u8>::new());
@@ -267,7 +280,7 @@ fn a_kernel_older_than_7_31_is_refused() {
 fn a_first_request_that_is_not_init_is_an_error() {
     let (kernel, fd) = FakeKernel::new();
     kernel.send(&request(opcode::STATFS, 1, &Args::new()));
-    assert!(Session::new(fd, &one_thread()).is_err());
+    assert!(new_session(fd, &one_thread()).is_err());
 }
 
 #[test]
@@ -579,7 +592,7 @@ impl Served {
             kernel, running, ..
         } = self;
         drop(kernel);
-        running.join().unwrap();
+        join(running).unwrap();
     }
 }
 
@@ -951,7 +964,7 @@ fn a_held_reply_is_answered_from_another_thread() {
     let s = serve(46, &one_thread());
     s.kernel
         .send(&request(opcode::LOOKUP, 1, Args::new().name("held")));
-    let Held::Entry(reply) = s.held.recv().unwrap() else {
+    let Held::Entry(reply) = s.held.recv_timeout(DEADLINE).unwrap() else {
         panic!("not the lookup");
     };
     assert_eq!(reply.unique(), REQUEST_UNIQUE);
@@ -971,7 +984,7 @@ fn a_held_reply_is_answered_from_another_thread() {
 /// Sends a request the filesystem holds, and returns its reply.
 fn hold(s: &Served, opcode: u32, args: &Args) -> Held {
     s.kernel.send(&request(opcode, 1, args));
-    s.held.recv().unwrap()
+    s.held.recv_timeout(DEADLINE).unwrap()
 }
 
 /// The answers of a lookup, a creation and a listing with attributes, each held.
@@ -1135,5 +1148,5 @@ fn a_session_taken_over_serves_without_a_second_init() {
     assert_eq!(kernel.reply(REQUEST_UNIQUE), (0, entry_bytes()));
     assert_eq!(events.lock().unwrap()[0], Event::Init(46));
     drop(kernel);
-    running.join().unwrap();
+    join(running).unwrap();
 }
