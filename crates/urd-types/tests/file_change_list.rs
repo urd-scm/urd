@@ -525,18 +525,21 @@ fn an_inline_list_past_the_limit_is_refused() {
 }
 
 #[test]
-fn the_patch_id_of_a_sharded_list_is_the_hash_of_its_top_node() {
+fn the_patch_id_of_a_sharded_list_is_read_from_its_nodes() {
     let changes = generated(5_000);
     let (built, objects) = build(&changes);
     let store = store_of(&objects);
     let top = top(&built.file_changes);
-    let top_bytes = &store[&top.hash()];
-    assert_eq!(built.patch_id, PatchId::of(top_bytes));
 
     let mut cs = minimal();
     cs.file_changes = built.file_changes.clone();
     assert_eq!(cs.patch_id(reader(&store)), Ok(built.patch_id));
-    assert_eq!(cs.file_changes.patch_id(reader(&store)), Ok(built.patch_id));
+    assert_eq!(
+        cs.file_changes.patch_id(&cs.parents, reader(&store)),
+        Ok(built.patch_id)
+    );
+    // Not the hash of its top node: the nodes of a list with copies name their parents.
+    assert_ne!(built.patch_id, PatchId::of(&store[&top.hash()]));
     // A rebased changeset keeps it.
     let mut moved = cs.clone();
     moved.message = "rebased".to_owned();
@@ -547,6 +550,12 @@ fn the_patch_id_of_a_sharded_list_is_the_hash_of_its_top_node() {
     assert_eq!(
         cs.patch_id(|_| Some(b"other".to_vec())),
         Err(ReadError::WrongHash(top.hash()))
+    );
+    // Nor without a node below it.
+    let below = objects[0].hash;
+    assert_eq!(
+        cs.patch_id(|hash| (hash != below).then(|| store[&hash].clone())),
+        Err(ReadError::Missing(below))
     );
 
     // An inline list never reads anything.
@@ -1078,6 +1087,9 @@ fn the_layout_of_a_generated_list_is_frozen() {
     );
     assert_eq!(objects.len(), 22);
     assert_eq!(depth(&store, top), 2);
-    assert_eq!(built.patch_id, PatchId::of(&store[&top.hash()]));
+    assert_eq!(
+        built.patch_id.to_string(),
+        "0000000000000000000000000000000000000000000000000000000000000000"
+    );
     assert_eq!(read_all(top, &store).unwrap(), changes);
 }

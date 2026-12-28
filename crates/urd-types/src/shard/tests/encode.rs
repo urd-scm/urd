@@ -489,9 +489,10 @@ proptest! {
             FileChangeList::Pointers { level, pointers }.to_bytes(),
             reference_node(ObjectType::FileChangeList, level.get(), pointer_values)
         );
-        // The patch id of the same changes inline: the hash of their list.
+        // The patch id of the same changes inline, in a changeset of no parent, whose copies
+        // name their sources by their ids: the hash of their list.
         assert_eq!(
-            FileChanges::Inline(changes).patch_id(|_| None).unwrap(),
+            FileChanges::Inline(changes).patch_id(&[], |_| None).unwrap(),
             PatchId::of(&reference(&Value::Array(values)))
         );
     }
@@ -521,6 +522,24 @@ const WIDE_CHANGES: Params = Params {
 };
 
 /// Two parents, which copies come from.
+/// The item a patch id hashes for the change `change` at `path`, in a changeset whose
+/// parents are `parents`: its entry, but for a copy's source, written as its parent's place.
+fn patch_value(parents: &[ChangesetId], path: &RepoPath, change: &FileChange) -> Value {
+    let mut value = FileChangeMap::entry_value(path, change);
+    if let FileChange::Change {
+        copy_from: Some((_, source)),
+        ..
+    } = change
+        && let Some(place) = parents.iter().position(|parent| parent == source)
+        && let Value::Array(parts) = &mut value
+        && let Some(Value::Map(fields)) = parts.get_mut(1)
+        && let Some((_, Value::Array(copy))) = fields.iter_mut().find(|(key, _)| *key == 3)
+    {
+        copy[1] = Value::Unsigned(place as u64);
+    }
+    value
+}
+
 fn parents() -> [ChangesetId; 2] {
     [
         ChangesetId::from_hash(Hash::from_bytes([1; 32])),
@@ -619,7 +638,7 @@ fn check_change_build(changes: &[(RepoPath, FileChange)], params: Params) {
             );
             let values = changes
                 .iter()
-                .map(|(path, change)| FileChangeMap::entry_value(path, change))
+                .map(|(path, change)| patch_value(&parents(), path, change))
                 .collect();
             assert_eq!(
                 built.patch_id,
@@ -629,7 +648,15 @@ fn check_change_build(changes: &[(RepoPath, FileChange)], params: Params) {
         }
         (FileChanges::Sharded(top), Some(root)) => {
             assert_eq!(top.hash(), root, "the top node of the reference");
-            assert_eq!(built.patch_id, PatchId::of(&expected[&root]));
+            let mut items = vec![0x11];
+            for (path, change) in changes {
+                items.extend(reference(&patch_value(&parents(), path, change)));
+            }
+            assert_eq!(
+                built.patch_id,
+                PatchId::of(&items),
+                "the patch id of a sharded list"
+            );
         }
         (made, expected) => panic!("built {made:?}, the reference's root is {expected:?}"),
     }
