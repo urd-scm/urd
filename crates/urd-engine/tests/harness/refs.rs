@@ -584,7 +584,7 @@ pub(super) fn check_named(record: &mut Record, state: &State) {
         let log = state.ref_logs.get(name).map_or(&[][..], Vec::as_slice);
         if !log
             .iter()
-            .any(|(revision, moved)| revision == version && moved.after == *head)
+            .any(|(revision, moved)| revision == version && moved.after() == *head)
         {
             broken.push(format!(
                 "after opening: the answered move of the ref {name} to {head}, at {version}, \

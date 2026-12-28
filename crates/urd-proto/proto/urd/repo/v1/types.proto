@@ -52,6 +52,8 @@ enum Cause {
   CAUSE_RESTORED = 3;
   // The workspace was deleted.
   CAUSE_DELETED = 4;
+  // Its stack landed on a ref: its head and base are the last changeset landed.
+  CAUSE_LANDED = 5;
 }
 
 // One version of a workspace, as its log keeps it: the move that made it.

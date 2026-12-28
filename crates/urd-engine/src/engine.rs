@@ -14,7 +14,7 @@ use urd_env::Env;
 use urd_git::oid::Oid;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
 use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, RegionId, StoreFetch};
-use urd_types::changeset::{Changeset, FileChangeList};
+use urd_types::changeset::{Changeset, FileChangeList, Person};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::{Name, RepoPath};
@@ -25,9 +25,13 @@ use crate::api::unknown_region;
 use crate::bug::Breaks;
 use crate::create::contents_in_regions;
 use crate::join::join_all;
+use crate::land::Landing;
 use crate::state::{
     Cause, FORMAT, FORMAT_KEY, INDEX_VALUE, KNOWN_KEY, Move, REGIONS_KEY, WorkspaceRecord,
     decode_regions, decode_workspace, encode_head, index_key, log_prefix, workspace_key,
+};
+use crate::{
+    LandLimits, LandMember, LandMerger, LandRequest, Landed, Lander,
 };
 use crate::{
     ChangesPage, Created, Damage, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
@@ -71,6 +75,8 @@ pub struct Engine<E, O, M> {
     /// runs the copies ([`Engine::copy_regions`]) is told so.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) breaks: Breaks,
+    /// Who commits what it lands, the bounds of a land, the merger and the lander.
+    pub(crate) landing: Landing<E, O, M>,
 }
 
 /// What [`Engine::init`] found.
@@ -105,6 +111,7 @@ impl<E: Clone, O: Clone, M: Clone> Clone for Engine<E, O, M> {
             checked: self.checked,
             wake: self.wake.clone(),
             breaks: self.breaks,
+            landing: self.landing.clone(),
         }
     }
 }
@@ -126,6 +133,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             checked: false,
             wake: None,
             breaks: Breaks::default(),
+            landing: Landing::default(),
         }
     }
 
@@ -218,6 +226,57 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     pub fn on_region_copy(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
         self.wake = Some(Arc::new(wake));
         self
+    }
+
+    /// The same engine, committing what it lands as `committer`: a server's identity,
+    /// which its configuration names. An engine told none commits as
+    /// [`default_committer`](crate::land::default_committer).
+    #[must_use]
+    pub fn with_committer(mut self, committer: Person) -> Self {
+        self.landing.committer = committer;
+        self
+    }
+
+    /// The same engine, landing only stacks within `limits`.
+    #[must_use]
+    pub fn with_land_limits(mut self, limits: LandLimits) -> Self {
+        self.landing.limits = limits;
+        self
+    }
+
+    /// The same engine, asking `merger` to merge each file that a stack and the ref both
+    /// changed before it refuses a land. An engine given none merges nothing.
+    #[must_use]
+    pub fn with_merger(mut self, merger: Arc<dyn LandMerger>) -> Self {
+        self.landing.merger = merger;
+        self
+    }
+
+    /// The same engine, handing each land to `lander`, which lands them in batches
+    /// ([`land_batch`](Self::land_batch)). An engine given none lands each request alone.
+    /// Clones of it, as those acting for a caller, hand theirs too.
+    #[must_use]
+    pub fn with_lander(mut self, lander: Arc<dyn Lander<E, O, M>>) -> Self {
+        self.landing.lander = Some(lander);
+        self
+    }
+
+    /// Lands `members`, requests onto the ref `onto`, in one transaction: each checked
+    /// against the tip the members before it left, rebased onto it, and the ref moved once
+    /// from its head to the last tip, with each member's log entry, workspace and land
+    /// records. Gives each member its own answer, in their order: a member refused, or whose
+    /// workspace moved, is answered so, and the others land without it. What a
+    /// [`Lander`] calls, with the members it took from its queue; this engine commits and
+    /// bounds the lands, each member's engine checks its caller's rights.
+    ///
+    /// A member that lands onto another ref than `onto` is refused as one whose ref is
+    /// not there.
+    pub async fn land_batch(
+        &self,
+        onto: &RefName,
+        members: Vec<LandMember<E, O, M>>,
+    ) -> Vec<Result<Landed, Error>> {
+        Box::pin(crate::land::land_batch(self, onto, members)).await
     }
 
     /// Tells what runs the copies that a region waits for one.
@@ -1232,5 +1291,20 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         limit: usize,
     ) -> Result<crate::AttestationLogPage, Error> {
         crate::attest::log(self, after, limit).await
+    }
+
+    async fn land(&self, request: LandRequest) -> Result<Landed, Error> {
+        if let Some(lander) = &self.landing.lander {
+            return lander.land(self.clone(), request).await;
+        }
+        let onto = request.onto.clone();
+        let member = LandMember {
+            engine: self.clone(),
+            request,
+        };
+        let mut answers = self.land_batch(&onto, vec![member]).await;
+        answers
+            .pop()
+            .unwrap_or(Err(Error::Refused(Refusal::ChangedDuringCall)))
     }
 }

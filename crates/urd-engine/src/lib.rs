@@ -446,6 +446,7 @@ mod create;
 mod engine;
 mod error;
 mod join;
+pub mod land;
 mod map;
 mod name;
 mod query;
@@ -473,6 +474,10 @@ pub use engine::{Engine, GIT_CACHE_BYTES, Initialised};
 pub use error::{
     ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal, RegionRefusal, Transport,
     TransportKind,
+};
+pub use land::{
+    Conflict, ConflictKind, LAND_ATTEMPTS, LandAnswer, LandLimits, LandMember, LandMerger,
+    LandRefusal, LandRequest, Landed, Lander, MAX_STACK, MergeQuestion, Merged, NoMerger,
 };
 pub use name::{
     InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName,
