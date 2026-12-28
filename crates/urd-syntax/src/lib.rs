@@ -31,7 +31,11 @@
 //! Each node of the three trees is merged with its counterparts:
 //!
 //! 1. If both sides hold the same text, or one side holds the base's text, the merge takes
-//!    the text that changed, whole. Nothing below that node is looked at.
+//!    the text that changed, whole. Nothing below that node is looked at. A side that only
+//!    spaced the node again (the same tokens in the same tree) yields to the other side's
+//!    change, and two sides that made the same change spaced differently give ours; unless
+//!    spaces carry meaning in the language (indentation in Python or YAML: see
+//!    [`Table::layout_sensitive`]), where both are a [`ConflictKind::BothChanged`] conflict.
 //! 2. Otherwise both sides changed it. A node that has no named children, or whose kind is
 //!    *atomic* (comments, strings, and the kinds a [`Table`] lists), or whose kind differs
 //!    between the three versions, is a [`ConflictKind::BothChanged`] conflict.

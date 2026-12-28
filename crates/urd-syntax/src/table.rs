@@ -42,4 +42,13 @@ pub struct Table<'a> {
     /// The text to put between two elements added to a list of this kind when no input
     /// has two elements of that list next to each other.
     pub separators: &'a [(&'a str, &'a str)],
+    /// Whether the spaces between tokens carry meaning in this language: indentation that
+    /// makes blocks (Python, YAML, Haskell), tabs that start a recipe (Makefiles). By
+    /// default a node that one side only spaced again (re-indented, re-wrapped) and the
+    /// other side changed takes the change and drops the new spacing; here that is a
+    /// [`ConflictKind::BothChanged`](crate::ConflictKind::BothChanged) conflict, and so is
+    /// a node both sides changed alike but spaced differently. And the text both sides put
+    /// between two elements where the base had none must be the same on both sides byte
+    /// for byte, not merely the same but for its spaces.
+    pub layout_sensitive: bool,
 }

@@ -103,3 +103,34 @@ fn extensions_and_file_names_are_claimed_once() {
         }
     }
 }
+
+/// The languages in which the spaces between tokens carry meaning: indentation (Python,
+/// YAML, Haskell, F#, Elm, Starlark, Scala's indented syntax, Typst's lists), tabs (the
+/// recipes of a Makefile), indents and blank lines (Markdown), continuation lines (INI files
+/// as Python's configuration parser reads them). A re-indentation there is a change of its
+/// own, never dropped for the other side's change.
+#[test]
+fn the_layout_sensitive_languages_are_those_whose_spaces_carry_meaning() {
+    let marked: Vec<&str> = Language::ALL
+        .iter()
+        .filter(|language| language.table().layout_sensitive)
+        .map(|language| language.name())
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            "elm",
+            "fsharp",
+            "fsharp-signature",
+            "haskell",
+            "ini",
+            "make",
+            "markdown",
+            "python",
+            "scala",
+            "starlark",
+            "typst",
+            "yaml",
+        ]
+    );
+}
