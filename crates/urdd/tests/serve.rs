@@ -597,7 +597,7 @@ fn lands_at_once_through_the_server_each_land_once_committed_as_its_committer() 
             .filter(|(original, made)| original != made)
             .map(|&(_, made)| made)
             .collect();
-        assert!(!rebased.is_empty());
+        assert_ne!(rebased.len(), 0, "some lands were rebased");
         for changeset in repo.changesets(&rebased).await.unwrap() {
             let changeset = changeset.unwrap();
             assert_eq!(changeset.committer, Some(config.committer.clone()));
