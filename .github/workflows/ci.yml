@@ -121,9 +121,11 @@ jobs:
           # Ubuntu keeps unprivileged user namespaces from programs without an AppArmor
           # profile: the sandbox test runs bwrap and unshare -r as the user.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      # The helper as it is installed (a release build); the daemon's mount tests built for
+      # testing, and once more optimized, for what passthrough costs and saves.
       - name: Build the helper and its tests, and the daemon's mount tests
         run: |
-          cargo build -p urd-privhelper --bin urd-privhelper
+          cargo build --release -p urd-privhelper --bin urd-privhelper
           cargo test -p urd-privhelper --test root --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "root" and .executable != null) | .executable' \
             > root-tests
@@ -135,6 +137,10 @@ jobs:
           jq -r 'select(.reason == "compiler-artifact" and .target.name == "nfs" and .executable != null) | .executable' \
             node-tests.json > nfs-tests
           test -s mount-tests && test -s nfs-tests
+          cargo test --release -p urd-node --all-features --test mount --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "mount" and .executable != null) | .executable' \
+            > mount-speed
+          test -s mount-speed
       - name: Install the helper, its units and its group
         run: |
           uname -r
@@ -142,7 +148,7 @@ jobs:
           sudo groupadd --system urd
           sudo usermod -aG urd "$USER"
           sudo useradd --system --gid urd --no-create-home --shell /usr/sbin/nologin urdother
-          sudo install -m 0755 target/debug/urd-privhelper /usr/local/bin/urd-privhelper
+          sudo install -m 0755 target/release/urd-privhelper /usr/local/bin/urd-privhelper
           sudo install -m 0644 contrib/privhelper/systemd/urd-privhelper.socket \
             contrib/privhelper/systemd/urd-privhelper.service /etc/systemd/system/
           sudo systemctl daemon-reload
@@ -164,8 +170,8 @@ jobs:
             /tmp/urd-privhelper-tests/root --test-threads=1 --nocapture
       # The daemon's mount tests, through the helper: every mount of the model test passes
       # large files through, the reads passed through and their backing files, binds of
-      # redirections, a build in a user-namespace sandbox, what passthrough costs, and an
-      # NFS mount's port held for its life.
+      # redirections, a build in a user-namespace sandbox, and an NFS mount's port held for
+      # its life; then, optimized, what passthrough costs and saves.
       - name: Test the daemon's mounts through the helper
         run: |
           mkdir -p -m 0755 /tmp/urd-privhelper-tests/mounts
@@ -176,7 +182,6 @@ jobs:
               URD_PRIVHELPER_TESTS=required \
               URD_FUSE_MOUNT_TESTS=required \
               URD_SANDBOX_TESTS=required \
-              URD_PASSTHROUGH_SPEED=1 \
               URD_MOUNT_TEST_DIR=/tmp/urd-privhelper-tests/mounts \
               URD_PRIVHELPER_OTHER_USER=urdother \
             /tmp/urd-privhelper-tests/mount --test-threads=1 --nocapture
@@ -186,6 +191,14 @@ jobs:
               URD_NFS_MOUNT_TESTS=required \
               URD_MOUNT_TEST_DIR=/tmp/urd-privhelper-tests/mounts \
             /tmp/urd-privhelper-tests/nfs listener --test-threads=1 --nocapture
+          install -m 0755 "$(cat mount-speed)" /tmp/urd-privhelper-tests/mount-speed
+          sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env PATH="$PATH" HOME="$HOME" \
+              URD_PRIVHELPER_TESTS=required \
+              URD_FUSE_MOUNT_TESTS=required \
+              URD_PASSTHROUGH_SPEED=1 \
+              URD_MOUNT_TEST_DIR=/tmp/urd-privhelper-tests/mounts \
+            /tmp/urd-privhelper-tests/mount-speed speed --test-threads=1 --nocapture
       # Then with root let in, as the administrator allows in /etc/urd/privhelper.toml.
       - name: Test root let into a mount
         run: |
