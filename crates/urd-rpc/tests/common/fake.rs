@@ -302,4 +302,7 @@ impl RepoApi for Fails {
     ) -> Result<FilesPage, Error> {
         self.fail().await
     }
+    async fn land(&self, _: urd_engine::LandRequest) -> Result<urd_engine::Landed, Error> {
+        self.fail().await
+    }
 }

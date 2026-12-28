@@ -36,6 +36,7 @@ use urd_engine::{
     SourceName, Tag, TagChangesetsPage, TagsPage, TransportKind, Workspace, WorkspaceInfo,
     WorkspaceName, WorkspacesPage,
 };
+use urd_engine::{LandRequest, Landed};
 use urd_env::{Env, Net};
 use urd_proto::v1 as pb;
 use urd_store::{Namespace, RegionId};
@@ -1477,6 +1478,15 @@ impl RepoApi for RemoteClient {
         limit: usize,
     ) -> Result<urd_engine::AttestationLogPage, Error> {
         self.attestation_log_remotely(after, limit).await
+    }
+
+    async fn land(&self, request: LandRequest) -> Result<Landed, Error> {
+        let request = crate::landing::request_message(&request);
+        let answer = self
+            .call(self.client.land_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(crate::landing::landed(&answer))
     }
 }
 

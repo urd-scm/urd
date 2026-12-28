@@ -112,6 +112,9 @@ service Repo {
   rpc FileChanges(FileChangesRequest) returns (FileChangesResponse);
   // A page of the files that differ between the trees of two changesets.
   rpc ChangedFiles(ChangedFilesRequest) returns (ChangedFilesResponse);
+  // Lands the stack of a workspace onto a ref: rebased onto its head, the ref and the
+  // workspace moved in one transaction.
+  rpc Land(LandRequest) returns (LandResponse);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1011,4 +1014,44 @@ message ChangedFilesResponse {
   repeated FileDiff files = 1;
   // Whether more files follow the last one.
   bool more = 2;
+}
+
+// What `Land` is given.
+message LandRequest {
+  // The workspace whose stack lands.
+  string workspace = 1;
+  // The version it must be at.
+  uint64 expected = 2;
+  // The name of the ref it lands onto.
+  string onto = 3;
+  // Whether the stack lands as one changeset of its net changes.
+  bool squash = 4;
+  // The message of the squashed changeset; absent to join the stack's messages.
+  optional string message = 5;
+}
+
+// A changeset of a stack, and the changeset it became.
+message LandedPair {
+  // The changeset of the stack.
+  bytes original = 1;
+  // The changeset it became: itself, when the stack landed as it was.
+  bytes landed = 2;
+}
+
+// What `Land` answers.
+message LandResponse {
+  // The ref before the transaction that landed the stack; the ref as it is when nothing
+  // landed.
+  Ref before = 1;
+  // The ref after it.
+  Ref after = 2;
+  // Each changeset of the stack, oldest first, and what it became; empty when the stack
+  // was empty.
+  repeated LandedPair landed = 3;
+  // Whether the stack landed squashed.
+  bool squashed = 4;
+  // The workspace after the land.
+  Workspace workspace = 5;
+  // Whether nothing landed: the workspace's head was in the ref already.
+  bool up_to_date = 6;
 }

@@ -1100,6 +1100,10 @@ impl<E: Env> RepoApi for Remote<E> {
     ) -> Result<urd_engine::AttestationLogPage, Error> {
         self.inner.client.attestation_log(after, limit).await
     }
+
+    async fn land(&self, request: urd_engine::LandRequest) -> Result<urd_engine::Landed, Error> {
+        self.inner.client.land(request).await
+    }
 }
 
 #[cfg(test)]

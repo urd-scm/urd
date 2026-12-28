@@ -3,7 +3,9 @@
 //! a client on a server of a second engine, from the same start. Every answer, and every
 //! error, must be the same, naming the same changeset, path and rule.
 //!
-//! Over a real socket of the loopback, then in the simulation of the network.
+//! Over a real socket of the loopback, then in the simulation of the network. The clocks of
+//! both engines stand still at the same time, so that a land rebased on each makes the same
+//! changesets.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,12 +21,12 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Repo, Server, changeset, content, encoded, path, run, write};
+use common::{Frozen, Repo, Server, changeset, content, encoded, path, run, write};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use urd_engine::{
-    Annotation, Moves, RefName, RefRules, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag,
-    Tagger, WorkspaceName,
+    Annotation, LandRequest, Moves, RefName, RefRules, RepoApi, SourceId, SourceIdPrefix,
+    SourceName, Tag, Tagger, WorkspaceName,
 };
 use urd_env::sim::Sim;
 use urd_env::{Env, Net, RealEnv};
@@ -45,6 +47,8 @@ const AFTER: &[&str] = &["a", "c", "d", "f01000", "z"];
 const WORKSPACES: &[&str] = &["default", "w1"];
 /// The names of refs and tags: two of them clash.
 const NAMES: &[&str] = &["main", "dev", "main/x", "v1"];
+/// The ref the start makes, at the first changeset, that most lands go onto.
+const DEV: usize = 1;
 /// The sources of maps.
 const SOURCES: &[&str] = &["git", "hg"];
 /// The contents numbered below `CONTENTS` exist; the first `FIRST` are put at the start.
@@ -194,6 +198,13 @@ enum Op {
         after: Option<usize>,
         limit: usize,
     },
+    Land {
+        ws: usize,
+        onto: usize,
+        squash: bool,
+        message: bool,
+        stale: bool,
+    },
 }
 
 fn pick() -> impl Strategy<Value = Pick> {
@@ -310,6 +321,20 @@ fn op() -> impl Strategy<Value = Op> {
             limit(),
         )
             .prop_map(|(from, to, after, limit)| Op::ChangedFiles { from, to, after, limit }),
+        3 => (
+            0..WORKSPACES.len(),
+            prop_oneof![3 => Just(DEV), 1 => 0..NAMES.len()],
+            any::<bool>(),
+            any::<bool>(),
+            prop::bool::weighted(0.2),
+        )
+            .prop_map(|(ws, onto, squash, message, stale)| Op::Land {
+                ws,
+                onto,
+                squash,
+                message,
+                stale,
+            }),
     ]
 }
 
@@ -663,13 +688,38 @@ async fn apply<A: RepoApi>(repo: &A, op: &Op, known: &Known) -> (String, Vec<Cha
                 .await
             )
         }
+        Op::Land {
+            ws: i,
+            onto,
+            squash,
+            message,
+            stale,
+        } => {
+            let version = repo
+                .workspace(&ws(*i))
+                .await
+                .unwrap()
+                .map_or(0, |workspace| workspace.version);
+            let request = LandRequest {
+                workspace: ws(*i),
+                expected: if *stale { version + 1 } else { version },
+                onto: name(*onto),
+                squash: *squash,
+                message: message.then(|| "landed as one".to_owned()),
+            };
+            let answer = repo.land(request).await;
+            if let Ok(landed) = &answer {
+                made.extend(landed.landed.iter().map(|&(_, made)| made));
+            }
+            format!("{answer:?}")
+        }
     };
     (answer, made)
 }
 
 /// Brings `repo` to the start every run begins at: the first contents, a first changeset,
-/// and a large one whose list of changes is sharded, on the default workspace; and the first
-/// source declared. Gives what the calls know.
+/// and a large one whose list of changes is sharded, on the default workspace; the first
+/// source declared; and the ref [`DEV`] at the first changeset. Gives what the calls know.
 async fn start<A: RepoApi>(repo: &A) -> Known {
     let first: Vec<Vec<u8>> = (0..FIRST).map(content).collect();
     repo.put_contents(first).await.unwrap();
@@ -695,6 +745,9 @@ async fn start<A: RepoApi>(repo: &A) -> Known {
         .await
         .unwrap();
     repo.declare_source(&source(0), Hash::from_bytes([0; 32]))
+        .await
+        .unwrap();
+    repo.make_ref(&name(DEV), root_id, RefRules::default())
         .await
         .unwrap();
     Known {
@@ -739,8 +792,8 @@ fn over_the_loopback_a_remote_repository_answers_as_one_in_process() {
         .run(&ops(), |ops| {
             let outcome = run(async {
                 let env = RealEnv::new();
-                let local = Repo::new(env.clone()).await;
-                let behind = Repo::new(env.clone()).await;
+                let local = Repo::new(Frozen(env.clone())).await;
+                let behind = Repo::new(Frozen(env.clone())).await;
                 let server =
                     Server::start(&env, vec![("team/mono", Arc::clone(&behind.engine))]).await;
                 let remote = server.client(&env, "team/mono");
@@ -768,7 +821,7 @@ fn in_the_simulation_a_remote_repository_answers_as_one_in_process() {
         .run(&(ops(), any::<u64>()), |(ops, seed)| {
             let mut sim = Sim::new(seed);
             sim.host("server", |env| async move {
-                let behind = Repo::new(env.clone()).await;
+                let behind = Repo::new(Frozen(env.clone())).await;
                 let listener = env.net().bind(PORT).await?;
                 let engine = Arc::clone(&behind.engine);
                 let router = urd_rpc::router(move |name: &str| {
@@ -781,7 +834,7 @@ fn in_the_simulation_a_remote_repository_answers_as_one_in_process() {
             sim.client("client", |env| async move {
                 // The server binds its port in its first steps.
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let local = Repo::new(env.clone()).await;
+                let local = Repo::new(Frozen(env.clone())).await;
                 let remote = RemoteClient::new(&env, &format!("http://server:{PORT}/mono"))
                     .map_err(io::Error::other)?
                     .with_timeout(Duration::from_secs(10));

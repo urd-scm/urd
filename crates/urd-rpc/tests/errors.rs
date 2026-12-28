@@ -28,9 +28,9 @@ use urd_derive::{
 };
 use urd_engine::state::{StateError, StateProblem};
 use urd_engine::{
-    AttestationKind, AttestationRefusal, ChangesetRefusal, Damage, Error, Failure, Moves, Oid, Ref,
-    RefName, RefRules, Refusal, RegionRefusal, RepoApi, SourceId, SourceName, Subject, Tag,
-    Transport, TransportKind, Workspace, WorkspaceName,
+    AttestationKind, AttestationRefusal, ChangesetRefusal, Conflict, ConflictKind, Damage, Error,
+    Failure, LandRefusal, Moves, Oid, Ref, RefName, RefRules, Refusal, RegionRefusal, RepoApi,
+    SourceId, SourceName, Subject, Tag, Transport, TransportKind, Workspace, WorkspaceName,
 };
 use urd_env::RealEnv;
 use urd_meta::{InvalidTxn, MetaError, Part};
@@ -246,6 +246,59 @@ fn changeset_refusals() -> Vec<ChangesetRefusal> {
     whys
 }
 
+fn land_refusals() -> Vec<LandRefusal> {
+    vec![
+        LandRefusal::Conflicts(vec![
+            Conflict {
+                path: path("a"),
+                kind: ConflictKind::BothChanged,
+                landed: vec![changeset(30), changeset(31)],
+            },
+            Conflict {
+                path: path("b"),
+                kind: ConflictKind::DeleteChange,
+                landed: vec![changeset(32)],
+            },
+            Conflict {
+                path: path("c/d"),
+                kind: ConflictKind::Nested,
+                landed: Vec::new(),
+            },
+            Conflict {
+                path: path("README.md"),
+                kind: ConflictKind::Case {
+                    other: path("Readme.md"),
+                },
+                landed: vec![changeset(33)],
+            },
+            Conflict {
+                path: path("con.txt"),
+                kind: ConflictKind::Reserved,
+                landed: Vec::new(),
+            },
+        ]),
+        LandRefusal::Conflicts(Vec::new()),
+        LandRefusal::StackHasMerge { id: changeset(34) },
+        LandRefusal::Snapshot { id: changeset(35) },
+        LandRefusal::AlreadyLanded {
+            id: changeset(36),
+            landed: changeset(37),
+        },
+        LandRefusal::FileTooLarge {
+            id: changeset(38),
+            path: path("big.bin"),
+            size: 3 << 30,
+            max: 2 << 30,
+        },
+        LandRefusal::TooManyFiles {
+            count: 1_000_001,
+            max: 1_000_000,
+        },
+        LandRefusal::StackTooLong { len: 401, max: 400 },
+        LandRefusal::Unsupported,
+    ]
+}
+
 fn region(text: &str) -> urd_store::RegionId {
     urd_store::RegionId::new(text).unwrap()
 }
@@ -414,6 +467,11 @@ fn refusals() -> Vec<Refusal> {
                 id: changeset(20),
                 why: Box::new(why),
             }),
+    );
+    refusals.extend(
+        land_refusals()
+            .into_iter()
+            .map(|why| Refusal::Land(Box::new(why))),
     );
     refusals
 }
@@ -887,6 +945,12 @@ fn the_code_of_a_refusal_says_whether_the_caller_or_the_call_is_wrong() {
             why: why.clone(),
         };
         assert_eq!(code(refusal), expected, "{why:?}");
+    }
+    // A land that breaks a rule of lands: what the repository holds says no, a
+    // precondition, whatever the rule.
+    for why in land_refusals() {
+        let refusal = Refusal::Land(Box::new(why.clone()));
+        assert_eq!(code(refusal), ErrorCode::FailedPrecondition, "{why:?}");
     }
 }
 

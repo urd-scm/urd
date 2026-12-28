@@ -29,6 +29,47 @@ use urd_types::id::{ChangesetId, ContentId};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::RepoPath;
 
+/// An environment whose clock stands still at 2026-01-02, and `E` for the rest: two
+/// engines in it make the same changesets of the same land, whenever each lands.
+#[derive(Clone)]
+pub struct Frozen<E>(pub E);
+
+/// When a [`Frozen`] clock stands, in milliseconds since the Unix epoch.
+pub const FROZEN_MILLIS: u64 = 1_767_312_000_000;
+
+impl<E: Env> Env for Frozen<E> {
+    type Fs = E::Fs;
+    type Net = E::Net;
+
+    fn now(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(FROZEN_MILLIS)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> std::io::Result<()> {
+        self.0.fill_random(buf)
+    }
+
+    fn fs(&self) -> &Self::Fs {
+        self.0.fs()
+    }
+
+    fn net(&self) -> &Self::Net {
+        self.0.net()
+    }
+
+    fn boot(&self) -> std::io::Result<urd_env::Boot> {
+        self.0.boot()
+    }
+
+    fn blocking<T, F>(&self, work: F) -> impl Future<Output = T> + Send
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.0.blocking(work)
+    }
+}
+
 /// The engine of the tests: over stores in memory, in any environment.
 pub type MemEngine<E> = Engine<E, MemObjects, MemMeta>;
 

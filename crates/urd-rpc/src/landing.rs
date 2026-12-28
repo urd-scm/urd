@@ -1,0 +1,248 @@
+//! A land on the wire: its request, its answer and its refusals, each way. Every value read
+//! is checked as the engine's own: ids of 32 bytes, names and paths by their rules.
+
+use urd_engine::{Conflict, ConflictKind, LandRefusal, LandRequest, Landed};
+use urd_proto::v1 as pb;
+use urd_proto::v1::error as pe;
+
+use crate::wire::{self, Bad, Read, count, id, id_bytes, size};
+
+/// A request to land, for the wire.
+pub(crate) fn request_message(request: &LandRequest) -> pb::LandRequest {
+    pb::LandRequest {
+        workspace: request.workspace.as_str().to_owned(),
+        expected: request.expected,
+        onto: request.onto.as_str().to_owned(),
+        squash: request.squash,
+        message: request.message.clone(),
+        ..Default::default()
+    }
+}
+
+/// A request to land, from the wire.
+pub(crate) fn request(message: &pb::LandRequest) -> Read<LandRequest> {
+    Ok(LandRequest {
+        workspace: wire::workspace_name(&message.workspace)?,
+        expected: message.expected,
+        onto: wire::ref_name(&message.onto, "onto")?,
+        squash: message.squash,
+        message: message.message.clone(),
+    })
+}
+
+/// What a land did, for the wire.
+pub(crate) fn landed_message(landed: &Landed) -> pb::LandResponse {
+    pb::LandResponse {
+        before: buffa::MessageField::some(wire::ref_message(&landed.before)),
+        after: buffa::MessageField::some(wire::ref_message(&landed.after)),
+        landed: landed
+            .landed
+            .iter()
+            .map(|&(original, made)| pb::LandedPair {
+                original: id_bytes(original),
+                landed: id_bytes(made),
+                ..Default::default()
+            })
+            .collect(),
+        squashed: landed.squashed,
+        workspace: buffa::MessageField::some(wire::workspace_message(&landed.workspace)),
+        up_to_date: landed.up_to_date(),
+        ..Default::default()
+    }
+}
+
+/// What a land did, from the wire.
+pub(crate) fn landed(message: &pb::LandResponse) -> Read<Landed> {
+    let required =
+        |field: Option<&pb::Ref>, what| wire::reference(field.ok_or_else(|| Bad::missing(what))?);
+    let landed = message
+        .landed
+        .iter()
+        .map(|pair| Ok((id(&pair.original, "original")?, id(&pair.landed, "landed")?)))
+        .collect::<Read<Vec<_>>>()?;
+    if message.up_to_date != landed.is_empty() {
+        return Err(Bad::new(
+            "up_to_date",
+            "says otherwise than the changesets landed",
+        ));
+    }
+    Ok(Landed {
+        before: required(message.before.as_option(), "before")?,
+        after: required(message.after.as_option(), "after")?,
+        landed,
+        squashed: message.squashed,
+        workspace: wire::workspace(
+            message
+                .workspace
+                .as_option()
+                .ok_or_else(|| Bad::missing("workspace"))?,
+        )?,
+    })
+}
+
+/// The kind of a conflict, for the wire.
+fn kind_message(kind: &ConflictKind) -> (pe::ConflictKind, Option<String>) {
+    match kind {
+        ConflictKind::BothChanged => (pe::ConflictKind::CONFLICT_KIND_BOTH_CHANGED, None),
+        ConflictKind::DeleteChange => (pe::ConflictKind::CONFLICT_KIND_DELETE_CHANGE, None),
+        ConflictKind::Nested => (pe::ConflictKind::CONFLICT_KIND_NESTED, None),
+        ConflictKind::Case { other } => (
+            pe::ConflictKind::CONFLICT_KIND_CASE,
+            Some(other.as_str().to_owned()),
+        ),
+        ConflictKind::Reserved => (pe::ConflictKind::CONFLICT_KIND_RESERVED, None),
+        // A kind of a later version is sent as a clash of names, which it is nearest.
+        _ => (pe::ConflictKind::CONFLICT_KIND_RESERVED, None),
+    }
+}
+
+/// The kind of a conflict, from the wire.
+fn kind(message: &pe::Conflict) -> Read<ConflictKind> {
+    let path =
+        |text: &str| urd_types::path::RepoPath::new(text).map_err(|error| Bad::new("other", error));
+    Ok(match (message.kind, message.other.as_deref()) {
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_BOTH_CHANGED), None) => {
+            ConflictKind::BothChanged
+        }
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_DELETE_CHANGE), None) => {
+            ConflictKind::DeleteChange
+        }
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_NESTED), None) => {
+            ConflictKind::Nested
+        }
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_CASE), Some(other)) => {
+            ConflictKind::Case {
+                other: path(other)?,
+            }
+        }
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_RESERVED), None) => {
+            ConflictKind::Reserved
+        }
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_UNSPECIFIED), _) => {
+            return Err(Bad::missing("kind"));
+        }
+        (buffa::EnumValue::Unknown(value), _) => {
+            return Err(Bad::new("kind", format!("unknown value {value}")));
+        }
+        (buffa::EnumValue::Known(_), _) => {
+            return Err(Bad::new(
+                "other",
+                "given for a kind that has none, or missing",
+            ));
+        }
+    })
+}
+
+/// Why a land is refused, for the wire; `None` for a refusal of a later version.
+pub(crate) fn refused_message(why: &LandRefusal) -> Option<pe::LandRefused> {
+    use pe::land_refused::Why as W;
+    let why = match why {
+        LandRefusal::Conflicts(conflicts) => W::Conflicts(Box::new(pe::Conflicts {
+            conflicts: conflicts
+                .iter()
+                .map(|conflict| {
+                    let (kind, other) = kind_message(&conflict.kind);
+                    pe::Conflict {
+                        path: conflict.path.as_str().to_owned(),
+                        kind: buffa::EnumValue::Known(kind),
+                        other,
+                        landed: conflict.landed.iter().map(|&id| id_bytes(id)).collect(),
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        })),
+        LandRefusal::StackHasMerge { id } => W::StackHasMerge(id_bytes(*id)),
+        LandRefusal::Snapshot { id } => W::Snapshot(id_bytes(*id)),
+        LandRefusal::AlreadyLanded { id, landed } => {
+            W::AlreadyLanded(Box::new(pe::AlreadyLanded {
+                id: id_bytes(*id),
+                landed: id_bytes(*landed),
+                ..Default::default()
+            }))
+        }
+        LandRefusal::FileTooLarge {
+            id,
+            path,
+            size,
+            max,
+        } => W::FileTooLarge(Box::new(pe::FileTooLarge {
+            id: id_bytes(*id),
+            path: path.as_str().to_owned(),
+            size: *size,
+            max: *max,
+            ..Default::default()
+        })),
+        LandRefusal::TooManyFiles { count, max } => W::TooManyFiles(Box::new(pe::TooManyFiles {
+            count: *count,
+            max: *max,
+            ..Default::default()
+        })),
+        LandRefusal::StackTooLong { len, max } => W::StackTooLong(Box::new(pe::TooManyItems {
+            count: count(*len),
+            max: count(*max),
+            ..Default::default()
+        })),
+        LandRefusal::Unsupported => W::Unsupported(Box::default()),
+        _ => return None,
+    };
+    Some(pe::LandRefused {
+        why: Some(why),
+        ..Default::default()
+    })
+}
+
+/// Why a land is refused, from the wire.
+pub(crate) fn refused(message: &pe::LandRefused) -> Read<LandRefusal> {
+    use pe::land_refused::Why as W;
+    let path = |text: &str, what| {
+        urd_types::path::RepoPath::new(text).map_err(|error| Bad::new(what, error))
+    };
+    Ok(
+        match message.why.as_ref().ok_or_else(|| Bad::missing("why"))? {
+            W::Conflicts(conflicts) => LandRefusal::Conflicts(
+                conflicts
+                    .conflicts
+                    .iter()
+                    .map(|conflict| {
+                        Ok(Conflict {
+                            path: path(&conflict.path, "path")?,
+                            kind: kind(conflict)?,
+                            landed: conflict
+                                .landed
+                                .iter()
+                                .map(|bytes| id(bytes, "landed"))
+                                .collect::<Read<_>>()?,
+                        })
+                    })
+                    .collect::<Read<_>>()?,
+            ),
+            W::StackHasMerge(bytes) => LandRefusal::StackHasMerge {
+                id: id(bytes, "stack_has_merge")?,
+            },
+            W::Snapshot(bytes) => LandRefusal::Snapshot {
+                id: id(bytes, "snapshot")?,
+            },
+            W::AlreadyLanded(already) => LandRefusal::AlreadyLanded {
+                id: id(&already.id, "id")?,
+                landed: id(&already.landed, "landed")?,
+            },
+            W::FileTooLarge(large) => LandRefusal::FileTooLarge {
+                id: id(&large.id, "id")?,
+                path: path(&large.path, "path")?,
+                size: large.size,
+                max: large.max,
+            },
+            W::TooManyFiles(many) => LandRefusal::TooManyFiles {
+                count: many.count,
+                max: many.max,
+            },
+            W::StackTooLong(long) => LandRefusal::StackTooLong {
+                len: size(long.count),
+                max: size(long.max),
+            },
+            W::Unsupported(_) => LandRefusal::Unsupported,
+        },
+    )
+}

@@ -440,6 +440,10 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         self.inner.changed_files(from, to, after, limit).await
     }
 
+    async fn land(&self, request: urd_engine::LandRequest) -> Result<urd_engine::Landed, Error> {
+        self.inner.land(request).await
+    }
+
     async fn caller(&self) -> Result<Option<String>, Error> {
         self.inner.caller().await
     }

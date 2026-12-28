@@ -353,7 +353,7 @@ fn every_method_of_every_service_has_a_class() {
         .iter()
         .filter(|(service, _, _)| *service == urd_proto::SERVICE)
         .count();
-    assert_eq!(repo, 42);
+    assert_eq!(repo, 43);
     // A method that writes a workspace, whose owner it checks, is a write of the service.
     for method in OWNED {
         let class = CLASSES
@@ -415,7 +415,7 @@ fn every_method_of_every_service_has_a_class() {
             .map(|(_, c)| c)
             .collect();
         let writes = [
-            "Put", "Create", "Make", "Move", "Declare", "Map", "Restore", "Delete",
+            "Put", "Create", "Make", "Move", "Declare", "Map", "Restore", "Delete", "Land",
         ]
         .contains(&verb.as_str());
         assert_eq!(

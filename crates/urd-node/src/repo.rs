@@ -599,4 +599,8 @@ impl<E: Env> RepoApi for NodeRepo<E> {
     ) -> Result<urd_engine::AttestationLogPage, Error> {
         self.noted(self.upstream.attestation_log(after, limit).await)
     }
+
+    async fn land(&self, request: urd_engine::LandRequest) -> Result<urd_engine::Landed, Error> {
+        self.written(self.upstream.land(request).await)
+    }
 }
