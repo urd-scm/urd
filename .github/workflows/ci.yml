@@ -4,9 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
-  # macOS every night: its hosted machines are often too scarce to test each push.
+  # macOS twice a day: its hosted machines are often too scarce to test each push. GitHub
+  # starts a scheduled run hours late when it is busy, and by then no macOS machine may be
+  # free, so the evening slot gives a second chance.
   schedule:
     - cron: "17 3 * * *"
+    - cron: "17 21 * * *"
   # The three systems on demand, for a branch before a step's gate.
   workflow_dispatch:
 
