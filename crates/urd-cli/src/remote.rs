@@ -1064,6 +1064,42 @@ impl<E: Env> RepoApi for Remote<E> {
             .changed_files(from, to, after, limit)
             .await
     }
+
+    async fn attest(
+        &self,
+        of: ChangesetId,
+        about: urd_engine::About,
+        kind: &urd_engine::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<urd_engine::Attestation, Error> {
+        self.inner
+            .client
+            .attest(of, about, kind, note, expires)
+            .await
+    }
+
+    async fn attestations(&self, of: ChangesetId) -> Result<urd_engine::Attestations, Error> {
+        self.inner.client.attestations(of).await
+    }
+
+    async fn revoke(
+        &self,
+        of: ChangesetId,
+        about: urd_engine::About,
+        kind: &urd_engine::AttestationKind,
+        by: &str,
+    ) -> Result<urd_engine::Attestation, Error> {
+        self.inner.client.revoke(of, about, kind, by).await
+    }
+
+    async fn attestation_log(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::AttestationLogPage, Error> {
+        self.inner.client.attestation_log(after, limit).await
+    }
 }
 
 #[cfg(test)]
