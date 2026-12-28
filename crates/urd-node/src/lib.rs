@@ -623,3 +623,27 @@ pub fn client<E: Env>(env: &E, found: &Found, upstream: &str) -> Result<RemoteCl
         headers.insert(UPSTREAM_HEADER, origin.clone());
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_options_of_a_daemon_keep_what_each_sets_and_nothing_else() {
+        let token: Token = "own".parse().unwrap();
+        let file = PathBuf::from("/home/ada/.config/urd/tokens.toml");
+        let default = NodeOptions::default();
+        assert!(!default.mounts());
+        assert_eq!(default.tokens_file(), None);
+        let set = NodeOptions::default()
+            .with_mounts(true)
+            .with_cache_limit(1 << 20)
+            .with_tokens_file(file.clone())
+            .with_token(token.clone());
+        assert!(set.mounts());
+        assert_eq!(set.cache_limit(), 1 << 20);
+        assert_eq!(set.tokens_file(), Some(file.as_path()));
+        assert_eq!(set.token, Some(token));
+        assert_eq!(set.trust(), DEFAULT_TRUST);
+    }
+}

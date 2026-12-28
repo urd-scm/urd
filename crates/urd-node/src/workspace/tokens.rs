@@ -188,4 +188,67 @@ mod tests {
         // A record's token that does not read as one is none.
         assert_eq!(choose(None, None, &Legacy::new(Some("not one"))), None);
     }
+
+    /// Runs `test` as the one client of a simulation: on a disk and a clock of its own.
+    fn simulated<Fut>(test: impl FnOnce(urd_env::sim::SimEnv) -> Fut)
+    where
+        Fut: Future<Output = std::io::Result<()>> + 'static,
+    {
+        let mut sim = urd_env::sim::SimBuilder::new(11).build();
+        sim.client("node", test).unwrap();
+        sim.run().unwrap();
+    }
+
+    /// Writes `text` as the whole file `file` of `env`.
+    fn write<E: Env>(env: &E, file: &std::path::Path, text: &str) {
+        use urd_env::{File as _, Fs as _};
+        let options = urd_env::OpenOptions {
+            truncate: true,
+            ..urd_env::OpenOptions::create()
+        };
+        let opened = env.fs().open(file, &options).unwrap();
+        opened.write_all_at(text.as_bytes(), 0).unwrap();
+    }
+
+    /// A file of tokens that keeps `token` for the server of `origin`.
+    fn kept_file(origin: &str, token: &str) -> String {
+        format!("[tokens]\n\"{origin}\" = \"{token}\"\n")
+    }
+
+    #[test]
+    fn the_user_s_file_gives_the_token_of_each_server_read_again_once_a_second_went() {
+        simulated(|env| async move {
+            let file = PathBuf::from("/home/ada/tokens.toml");
+            urd_env::Fs::create_dir_all(env.fs(), file.parent().unwrap()).unwrap();
+            let (forge, other) = ("https://forge.example", "https://other.example");
+            write(&env, &file, &kept_file(forge, "first"));
+            let tokens = UserTokens::new(env.clone(), Some(file.clone()), None);
+            let none = Legacy::new(None);
+            assert_eq!(tokens.token(forge, &none).await, Ok(Some(token("first"))));
+            assert_eq!(tokens.token(other, &none).await, Ok(None));
+
+            // Written again: what was read serves for a second, to the instant.
+            write(&env, &file, &kept_file(forge, "second"));
+            tokio::time::sleep(TOKENS_READ_EVERY / 2).await;
+            assert_eq!(tokens.token(forge, &none).await, Ok(Some(token("first"))));
+            tokio::time::sleep(TOKENS_READ_EVERY / 2).await;
+            assert_eq!(tokens.token(forge, &none).await, Ok(Some(token("second"))));
+
+            // A file that is not one of tokens is a failure that names it, read again a
+            // second later too.
+            write(&env, &file, "[tokens]\n\"https://forge.example\" = 7\n");
+            tokio::time::sleep(TOKENS_READ_EVERY).await;
+            let failed = tokens.token(forge, &none).await.unwrap_err();
+            assert!(
+                failed.starts_with("the file of tokens /home/ada/tokens.toml: "),
+                "{failed}"
+            );
+            assert!(failed.ends_with("is not a string"), "{failed}");
+
+            // The daemon's own token comes first: the file is not read.
+            let own = UserTokens::new(env.clone(), Some(file), Some(token("own")));
+            assert_eq!(own.token(forge, &none).await, Ok(Some(token("own"))));
+            Ok(())
+        });
+    }
 }
