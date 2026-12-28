@@ -1779,12 +1779,65 @@ mod tests {
 
     #[test]
     fn each_error_of_the_core_is_the_kernel_s_own() {
-        assert_eq!(errno(Errno::NoEnt), FuseErrno::ENOENT);
-        assert_eq!(errno(Errno::NotEmpty), FuseErrno::ENOTEMPTY);
-        assert_eq!(
-            errno(Errno::IlSeq).raw(),
-            rustix::io::Errno::ILSEQ.raw_os_error()
-        );
-        assert_eq!(errno(Errno::Loop), FuseErrno::ELOOP);
+        use rustix::io::Errno as Raw;
+        for (error, raw) in [
+            (Errno::Perm, Raw::PERM),
+            (Errno::NoEnt, Raw::NOENT),
+            (Errno::Io, Raw::IO),
+            (Errno::BadF, Raw::BADF),
+            (Errno::Exist, Raw::EXIST),
+            (Errno::NotDir, Raw::NOTDIR),
+            (Errno::IsDir, Raw::ISDIR),
+            (Errno::Inval, Raw::INVAL),
+            (Errno::FBig, Raw::FBIG),
+            (Errno::NoSpc, Raw::NOSPC),
+            (Errno::NameTooLong, Raw::NAMETOOLONG),
+            (Errno::NotEmpty, Raw::NOTEMPTY),
+            (Errno::Loop, Raw::LOOP),
+            (Errno::Stale, Raw::STALE),
+            (Errno::IlSeq, Raw::ILSEQ),
+            (Errno::NotSup, Raw::OPNOTSUPP),
+        ] {
+            assert_eq!(errno(error).raw(), raw.raw_os_error(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn the_kernel_keeps_the_pages_of_a_file_whose_content_is_the_base_s() {
+        let opened = |keep_cache| Opened {
+            fh: 7,
+            keep_cache,
+            backing: None,
+        };
+        assert_eq!(fopen(&opened(true)), urd_fuse::abi::fopen::KEEP_CACHE);
+        assert_eq!(fopen(&opened(false)), 0);
+    }
+
+    #[test]
+    fn the_files_of_the_base_held_open_when_the_mount_ends_are_closed_with_it() {
+        let held = Arc::new(crate::room::Held::new(
+            urd_env::RealEnv::new(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        let (kept, changed) = (PathBuf::from("/files/ab/cdef"), PathBuf::from("/ws/12"));
+        let holds = Holds {
+            held: Some(Arc::clone(&held)),
+            handles: Mutex::default(),
+        };
+        let opened = |fh, keep_cache, path: &Path| Opened {
+            fh,
+            keep_cache,
+            backing: Some(path.to_path_buf()),
+        };
+        holds.opened(&opened(1, true, &kept));
+        holds.opened(&opened(2, true, &kept));
+        // A changed file is not the cache's: never told.
+        holds.opened(&opened(3, false, &changed));
+        assert!(held.seen(&kept).0);
+        assert!(!held.seen(&changed).0);
+        holds.released(1);
+        assert!(held.seen(&kept).0, "one handle holds it still");
+        drop(holds);
+        assert!(!held.seen(&kept).0);
     }
 }

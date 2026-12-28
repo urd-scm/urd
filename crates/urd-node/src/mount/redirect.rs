@@ -401,7 +401,10 @@ mod tests {
         let redirections = Redirections::new(Path::new("/trash"), SystemTime::UNIX_EPOCH);
         assert!(!redirections.any_below());
         assert!(redirections.add(path("target"), PathBuf::from("/out/target")));
-        assert!(!redirections.any_below(), "a link at the top is not below it");
+        assert!(
+            !redirections.any_below(),
+            "a link at the top is not below it"
+        );
         assert!(redirections.add(path("crates/a/target"), PathBuf::from("/out/a")));
         assert!(redirections.any_below());
         assert!(redirections.remove(&path("target")).is_some());
