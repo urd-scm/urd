@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
-use urd_engine::{RefName, WorkspaceName};
+use urd_engine::{AttestationKind, RefName, WorkspaceName};
 use urd_store::RegionId;
 use urd_types::path::RepoPath;
 
@@ -92,6 +92,12 @@ pub enum Command {
     Refs(RefsArgs),
     /// List the tags, each with its changeset, and who made an annotated one, when and why
     Tags(TagsArgs),
+    /// Vouch for a changeset's change, or its tree, as an approval or a pass of CI; or revoke
+    /// such an attestation
+    #[command(after_help = ATTEST_HELP)]
+    Attest(AttestArgs),
+    /// List the attestations of a changeset's change and of its tree
+    Attestations(AttestationsArgs),
     /// Import a history from another system, or check an import again
     #[command(after_help = IMPORT_EXAMPLE)]
     Import(ImportArgs),
@@ -1038,4 +1044,69 @@ pub(crate) fn usage_failure(error: &clap::Error, path: &[String]) -> Failure {
             suggestions,
         },
     )
+}
+
+/// What the help of `urd attest` says after its options.
+const ATTEST_HELP: &str = "\
+An attestation says that its author vouches for a changeset: for its change, which a clean
+rebase keeps, so that an approval holds after one and breaks with any change to the files;
+or, with --tree, for its exact files, as CI says of what it built and ran. Its author is the
+user of the token on a server, the configured name in a local repository. The same author
+attesting the same kind of the same change or tree again replaces the attestation.
+
+--expires takes a span from now (30m, 12h, 7d, 2w) or a time: 2027-01-31 for the start of
+that day in UTC, or 2027-01-31T12:00:00+01:00. Past it, the attestation is listed as
+expired.
+
+On a server, any token that reads the repository attests. An attestation is revoked by its
+author, or with a token that administers the repository: --by names its author. A revoked
+attestation stays, with who revoked it and when.";
+
+/// The arguments of `urd attest`.
+#[derive(Clone, Debug, PartialEq, Eq, Args)]
+pub struct AttestArgs {
+    /// The changeset whose change, or tree, to attest
+    #[arg(value_name = "REVISION")]
+    pub revision: String,
+    /// The kind of attestation: a name such as approval, ci/linux or security-review
+    #[arg(
+        long,
+        value_name = "KIND",
+        value_parser = attestation_kind,
+        default_value = "approval"
+    )]
+    pub kind: AttestationKind,
+    /// Attest the changeset's tree, its exact files, instead of its change
+    #[arg(long)]
+    pub tree: bool,
+    /// What to say of it, at most 4 KiB
+    #[arg(long, value_name = "TEXT", conflicts_with = "revoke")]
+    pub note: Option<String>,
+    /// When it stops holding: a span from now, as 7d, or a time, as 2027-01-31
+    #[arg(
+        long,
+        value_name = "WHEN",
+        value_parser = crate::commands::attest::Expiry::parse,
+        conflicts_with = "revoke"
+    )]
+    pub expires: Option<crate::commands::attest::Expiry>,
+    /// Revoke the attestation of this kind instead: it stays, marked revoked
+    #[arg(long)]
+    pub revoke: bool,
+    /// With --revoke, the author of the attestation, if not the caller
+    #[arg(long, value_name = "USER", requires = "revoke")]
+    pub by: Option<String>,
+}
+
+/// The arguments of `urd attestations`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct AttestationsArgs {
+    /// The changeset: @ if none is given
+    #[arg(value_name = "REVISION")]
+    pub revision: Option<String>,
+}
+
+/// The kind of an attestation.
+fn attestation_kind(text: &str) -> Result<AttestationKind, String> {
+    AttestationKind::new(text).map_err(|error| format!("not a kind of attestation: {error}"))
 }

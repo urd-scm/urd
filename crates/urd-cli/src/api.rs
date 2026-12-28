@@ -540,6 +540,51 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
             Self::Remote(api) => Box::pin(api.changed_files(from, to, after, limit)).await,
         }
     }
+
+    async fn attest(
+        &self,
+        of: ChangesetId,
+        about: urd_engine::About,
+        kind: &urd_engine::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<urd_engine::Attestation, Error> {
+        match self {
+            Self::Local(api, _) => api.attest(of, about, kind, note, expires).await,
+            Self::Remote(api) => Box::pin(api.attest(of, about, kind, note, expires)).await,
+        }
+    }
+
+    async fn attestations(&self, of: ChangesetId) -> Result<urd_engine::Attestations, Error> {
+        match self {
+            Self::Local(api, _) => api.attestations(of).await,
+            Self::Remote(api) => Box::pin(api.attestations(of)).await,
+        }
+    }
+
+    async fn revoke(
+        &self,
+        of: ChangesetId,
+        about: urd_engine::About,
+        kind: &urd_engine::AttestationKind,
+        by: &str,
+    ) -> Result<urd_engine::Attestation, Error> {
+        match self {
+            Self::Local(api, _) => api.revoke(of, about, kind, by).await,
+            Self::Remote(api) => Box::pin(api.revoke(of, about, kind, by)).await,
+        }
+    }
+
+    async fn attestation_log(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::AttestationLogPage, Error> {
+        match self {
+            Self::Local(api, _) => api.attestation_log(after, limit).await,
+            Self::Remote(api) => Box::pin(api.attestation_log(after, limit)).await,
+        }
+    }
 }
 
 #[cfg(test)]

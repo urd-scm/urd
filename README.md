@@ -147,6 +147,8 @@ $ urd undo                      # put the workspace back before its last move
 $ urd promote main @            # move a ref forward to a changeset that descends from it
 $ urd redirect add target       # a build's output on the local disk, outside the mount
 $ urd region set payments --folder services/payments --write ada,bob
+$ urd attest @                  # approve the change of a changeset: a clean rebase keeps it
+$ urd attestations @            # who vouches for its change and its tree
 ```
 
 ### Merges

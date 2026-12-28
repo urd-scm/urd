@@ -5,6 +5,7 @@
 //! everything, or `--limit` items when given, asked of the engine [`PERSON_PAGE`] at a
 //! time.
 
+pub mod attest;
 pub mod cat;
 pub mod clone;
 pub mod commit;

@@ -16,7 +16,10 @@
 //! from an earlier one: the patch alone, from that path on.
 //!
 //! Either way, the changeset comes with the refs and tags at it, read beside it (see
-//! [`names`](crate::names)).
+//! [`names`](crate::names)), and with the attestations of its change and of its tree when it
+//! has any (see [`attest`](crate::commands::attest)): for a person, after the changeset;
+//! for a program, as `attestations`, as `urd attestations` writes them. A repository that
+//! keeps none, as a server of an earlier version, shows none.
 
 use serde::Serialize;
 use urd_engine::RepoApi;
@@ -26,6 +29,7 @@ use urd_types::id::ChangesetId;
 
 use crate::changeset::{self, ChangesetEntry, Shown};
 use crate::cli::ShowArgs;
+use crate::commands::attest::{self, AttestationsEntry};
 use crate::commands::commit::short;
 use crate::commands::diff::{self, Asked};
 use crate::commands::document_limit;
@@ -47,6 +51,9 @@ pub struct Show {
     pub changes: Vec<ChangeEntry>,
     /// Whether more files follow the last one.
     pub more: bool,
+    /// The attestations of its change and of its tree, if it has any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attestations: Option<AttestationsEntry>,
 }
 
 impl Document for Show {
@@ -77,9 +84,10 @@ pub async fn text<E: Env>(
     parts: &mut Parts<'_>,
 ) -> Result<(), Stop> {
     let location = context.repository().await?;
+    let offset = context.utc_offset().unwrap_or(0);
     let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let mut warnings = Vec::new();
-    let written = write(&repo.engine, &location, args, parts, &mut warnings).await;
+    let written = write(&repo.engine, &location, args, parts, &mut warnings, offset).await;
     repo.close(context).await;
     for warning in warnings {
         context.warn(warning);
@@ -99,24 +107,29 @@ pub async fn page<A: RepoApi>(
 ) -> Result<Show, Failure> {
     let ((id, changeset), names) = named(api, location, args).await?;
     let first = changeset.parents.first().copied();
-    let (changes, more) = diff::tree_page(
-        api,
-        location,
-        first,
-        id,
-        args.after.as_ref(),
-        document_limit(args.limit),
-    )
-    .await?;
+    let (page, attestations) = tokio::join!(
+        diff::tree_page(
+            api,
+            location,
+            first,
+            id,
+            args.after.as_ref(),
+            document_limit(args.limit),
+        ),
+        attest::of_changeset(api, id, location)
+    );
+    let (changes, more) = page?;
     Ok(Show {
         changeset: ChangesetEntry::of(id, &changeset, &names),
         changes,
         more,
+        attestations: attestations?.filter(|listed| !listed.is_empty()),
     })
 }
 
-/// Writes the changeset that `args` names and its patch, read through `api`, to `parts`;
-/// warnings go to `warnings`.
+/// Writes the changeset that `args` names, its attestations and its patch, read through
+/// `api`, to `parts`, the times of the attestations at `offset` minutes from UTC; warnings
+/// go to `warnings`.
 ///
 /// # Errors
 ///
@@ -127,6 +140,7 @@ pub async fn write<A: RepoApi>(
     args: &ShowArgs,
     parts: &mut Parts<'_>,
     warnings: &mut Vec<String>,
+    offset: i16,
 ) -> Result<(), Stop> {
     let ((id, changeset), names) = named(api, location, args).await?;
     if args.after.is_none() {
@@ -135,6 +149,11 @@ pub async fn write<A: RepoApi>(
             imported: true,
         };
         parts.write(|out| changeset::write_text(id, &changeset, shown, out))?;
+        if let Some(listed) = attest::of_changeset(api, id, location).await?
+            && !listed.is_empty()
+        {
+            parts.write(|out| writeln!(out, "{}", listed.text(offset)))?;
+        }
     }
     let asked = Asked {
         after: args.after.as_ref(),
