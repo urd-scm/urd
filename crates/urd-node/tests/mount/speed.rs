@@ -28,6 +28,8 @@ const SMALL: usize = 4 << 10;
 const SMALL_FILES: usize = 1000;
 const OPENED: usize = 200;
 const ROUNDS: usize = 5;
+/// First opens go from one mount to the next by batches of this many files.
+const BATCH: usize = 40;
 /// The sizes of the files read once, in KiB.
 const SIZES: [usize; 5] = [64, 128, 256, 1024, 4096];
 /// Files of each size: half read warm, half cold.
@@ -102,7 +104,9 @@ struct Subject {
     served: Option<Served<RealEnv, MemSource, StoreOverlay<RealEnv, MemMeta>>>,
     cold: Duration,
     small: Duration,
+    /// The median of the first opens, and their mean.
     first_open: Duration,
+    first_open_mean: Duration,
     later_open: Duration,
     /// The first read of a file, warm and cold, for each of [`SIZES`].
     warm: Vec<Duration>,
@@ -248,6 +252,7 @@ fn passthrough_reads_at_the_disk_s_speed() {
             cold: Duration::MAX,
             small: Duration::MAX,
             first_open: Duration::MAX,
+            first_open_mean: Duration::MAX,
             later_open: Duration::MAX,
             warm: Vec::new(),
             cold_sized: Vec::new(),
@@ -273,13 +278,31 @@ fn passthrough_reads_at_the_disk_s_speed() {
         subjects.push(subject);
     }
 
-    // First opens of inodes looked up before, whose content is in the cache.
-    for subject in &mut subjects {
-        let opened = subject.opened();
-        for path in &opened {
+    // First opens of inodes looked up before, whose content is in the cache, each timed, by
+    // batches that go from one mount to the next; the files stay open until all are.
+    for subject in &subjects {
+        for path in &subject.opened() {
             fs::metadata(path).unwrap();
         }
-        subject.first_open = open_each(&opened);
+    }
+    let mut firsts: Vec<Vec<Duration>> = vec![Vec::new(); subjects.len()];
+    let mut held: Vec<Vec<fs::File>> = (0..subjects.len()).map(|_| Vec::new()).collect();
+    for (b, start) in (0..OPENED).step_by(BATCH).enumerate() {
+        for s in 0..subjects.len() {
+            let i = (s + b) % subjects.len();
+            for path in &subjects[i].opened()[start..start + BATCH] {
+                let started = Instant::now();
+                held[i].push(fs::File::open(path).unwrap());
+                firsts[i].push(started.elapsed());
+            }
+        }
+    }
+    drop(held);
+    for (subject, mut times) in subjects.iter_mut().zip(firsts) {
+        times.sort();
+        subject.first_open = times[times.len() / 2];
+        subject.first_open_mean =
+            times.iter().sum::<Duration>() / u32::try_from(times.len()).unwrap();
     }
     for _ in 0..ROUNDS {
         for subject in &mut subjects {
@@ -330,11 +353,22 @@ fn passthrough_reads_at_the_disk_s_speed() {
         }
     }
 
-    // The large file, read cold.
+    // The large file, read cold; beside it, the same read of a file written on the disk, and
+    // of the cache's file that passthrough reads (the same bytes, laid out as the cache
+    // wrote them).
+    let mut cached = Vec::new();
+    files_under(&subjects[0].state, &mut cached);
+    let backing = cached
+        .into_iter()
+        .max_by_key(|path| fs::metadata(path).unwrap().len())
+        .unwrap();
     let mut disk = Duration::MAX;
+    let mut cache_file = Duration::MAX;
     for _ in 0..3 {
         drop_cached(&plain);
         disk = disk.min(read_whole(&plain, LARGE));
+        drop_cached(&backing);
+        cache_file = cache_file.min(read_whole(&backing, LARGE));
         for subject in &mut subjects {
             let mut cached = Vec::new();
             files_under(&subject.state, &mut cached);
@@ -362,14 +396,20 @@ fn passthrough_reads_at_the_disk_s_speed() {
     };
     let ratio = |a: Duration, b: Duration| a.as_secs_f64() / b.as_secs_f64();
     eprintln!(
-        "cold read of 256 MiB: disk {:.0} ms, passthrough {:.0} ms ({:.2}x the disk), \
-         helper without passthrough {:.0} ms ({:.2}x), fusermount3 {:.0} ms ({:.2}x)",
+        "cold read of 256 MiB: a file of the disk {:.0} ms, the cache's file read directly \
+         {:.0} ms; passthrough {:.0} ms ({:.2}x the cache's file, {:.2}x the file of the disk), \
+         helper without passthrough {:.0} ms ({:.2}x, {:.2}x), fusermount3 {:.0} ms ({:.2}x, \
+         {:.2}x)",
         ms(disk),
+        ms(cache_file),
         ms(through.cold),
+        ratio(through.cold, cache_file),
         ratio(through.cold, disk),
         ms(helper.cold),
+        ratio(helper.cold, cache_file),
         ratio(helper.cold, disk),
         ms(daemon.cold),
+        ratio(daemon.cold, cache_file),
         ratio(daemon.cold, disk),
     );
     eprintln!(
@@ -382,13 +422,18 @@ fn passthrough_reads_at_the_disk_s_speed() {
         ms(daemon.small),
     );
     eprintln!(
-        "first open of an inode of 128 KiB: passthrough {:.1} us ({:+.1} us; the registration \
-         with the helper {:.1} us), helper without passthrough {:.1} us, fusermount3 {:.1} us",
+        "first open of an inode of 128 KiB, median (mean): passthrough {:.1} us ({:.1} us), \
+         {:+.1} us ({:+.1} us), the registration with the helper {:.1} us on average; helper \
+         without passthrough {:.1} us ({:.1} us), fusermount3 {:.1} us ({:.1} us)",
         us(through.first_open),
+        us(through.first_open_mean),
         us(through.first_open) - us(daemon.first_open),
+        us(through.first_open_mean) - us(daemon.first_open_mean),
         through.register().map_or(f64::NAN, us),
         us(helper.first_open),
+        us(helper.first_open_mean),
         us(daemon.first_open),
+        us(daemon.first_open_mean),
     );
     eprintln!(
         "a later open: passthrough {:.1} us ({:+.1} us), helper without passthrough {:.1} us, \
