@@ -135,6 +135,24 @@ jobs:
           cargo mutants --in-diff gate.diff --in-place --test-workspace=false --baseline=skip \
             --timeout 600 --shard "$SHARD" --sharding round-robin "${files[@]}" "${args[@]}" \
             "${re[@]}"
+      # A mutant that stops a FUSE session from answering can leave a test's process waiting
+      # in its own mount, unkillable, and the mount live under target/: whatever walks the
+      # build's folder then waits as well (the cache's last step did, until the job's limit).
+      # Aborting every FUSE connection of the runner ends both.
+      - name: Abort the FUSE mounts tests left
+        if: always()
+        timeout-minutes: 5
+        run: |
+          if ! mountpoint -q /sys/fs/fuse/connections; then
+            sudo mount -t fusectl fusectl /sys/fs/fuse/connections || true
+          fi
+          for abort in /sys/fs/fuse/connections/*/abort; do
+            if [ -e "$abort" ]; then echo 1 | sudo tee "$abort" > /dev/null; fi
+          done
+          awk '$3 == "fuse" || $3 ~ /^fuse\./ { print $2 }' /proc/self/mounts | while read -r point; do
+            echo "unmounting $point"
+            sudo umount --lazy "$point" || true
+          done
       - name: Summary
         if: always()
         run: |
