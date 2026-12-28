@@ -125,6 +125,7 @@ mod diff;
 mod language;
 mod merge;
 mod merger;
+pub mod sandbox;
 mod table;
 mod tables;
 
@@ -190,6 +191,29 @@ pub fn merge_path(path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> Merged
     if let Some(merged) = trivial(base, ours, theirs) {
         return merged;
     }
+    by_path(
+        path,
+        |language, limits| match language.grammar() {
+            Some(grammar) => merge_with(&grammar, language.table(), base, ours, theirs, limits),
+            None => Merged::NotHandled(NotHandled::LanguageNotBuilt(language)),
+        },
+        |merged| match merged {
+            Merged::NotHandled(why) => Some(*why),
+            _ => None,
+        },
+    )
+    .unwrap_or_else(Merged::NotHandled)
+}
+
+/// The candidates of [`merge_path`] tried in turn: `merge` merges as one language within
+/// limits, and `not_handled` says why an answer is not handled, if it is not. The first
+/// answer that is neither a language not built nor an input that doesn't parse answers;
+/// else the reason of the first that is.
+fn by_path<T>(
+    path: &str,
+    mut merge: impl FnMut(Language, &Limits) -> T,
+    not_handled: impl Fn(&T) -> Option<NotHandled>,
+) -> Result<T, NotHandled> {
     let candidates = Language::candidates_for_path(path);
     let strict = Limits {
         max_unparsed: 0,
@@ -203,21 +227,16 @@ pub fn merge_path(path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> Merged
     let mut last = None;
     for limits in passes {
         for &language in candidates {
-            let merged = match language.grammar() {
-                Some(grammar) => merge_with(&grammar, language.table(), base, ours, theirs, limits),
-                None => Merged::NotHandled(NotHandled::LanguageNotBuilt(language)),
-            };
-            match merged {
-                Merged::NotHandled(
-                    why @ (NotHandled::Unparsable(_) | NotHandled::LanguageNotBuilt(_)),
-                ) => {
+            let answer = merge(language, limits);
+            match not_handled(&answer) {
+                Some(why @ (NotHandled::Unparsable(_) | NotHandled::LanguageNotBuilt(_))) => {
                     last.get_or_insert(why);
                 }
-                merged => return merged,
+                _ => return Ok(answer),
             }
         }
     }
-    Merged::NotHandled(last.unwrap_or(NotHandled::UnknownLanguage))
+    Err(last.unwrap_or(NotHandled::UnknownLanguage))
 }
 
 /// Merges `ours` and `theirs`, two versions of `base`, with any tree-sitter grammar and

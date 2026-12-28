@@ -2,8 +2,9 @@
 # `urd-types`, the tree that `urd-derive` makes of changes, the merge of `urd-text`, the
 # merge by syntax trees of `urd-syntax`, the readers of git's objects in `urd-git`, the
 # import of a stream by `urd-import`, the parser of FUSE requests in `urd-fuse`, the parser
-# of calls of NFS in `urd-nfs`, and the parser of the privileged helper's requests in
-# `urd-privhelper`, run with `cargo fuzz` (libFuzzer). See README.md.
+# of calls of NFS in `urd-nfs`, the parser of the privileged helper's requests in
+# `urd-privhelper`, and the frames between a pool of syntax workers and its workers in
+# `urd-syntax`, run with `cargo fuzz` (libFuzzer). See README.md.
 #
 # This crate builds only with a nightly toolchain, so it is a workspace of its own (the empty
 # `[workspace]` table below): it never joins the stable build, the lints or `cargo deny` of
@@ -236,6 +237,20 @@ bench = false
 [[bin]]
 name = "privhelper_request"
 path = "fuzz_targets/privhelper_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "syntax_request"
+path = "fuzz_targets/syntax_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "syntax_answer"
+path = "fuzz_targets/syntax_answer.rs"
 test = false
 doc = false
 bench = false

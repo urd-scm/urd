@@ -27,6 +27,12 @@ its callers, as root, in `urd-privhelper` (and of its responses): a body it take
 exactly one message, encodes back to its bytes, and carries only paths the helper takes.
 Its seeds are message bodies, without the 4 bytes of a frame's length.
 
+`syntax_request` and `syntax_answer` fuzz the frames between a pool of syntax workers and
+its workers, in `urd-syntax`: the requests a worker reads, and the answers and the hello
+the pool reads of a worker that a crafted file may have taken over. A body either side
+takes is exactly one frame, within its bounds, and encodes back to its bytes. Their seeds
+are bodies too.
+
 This directory is a cargo workspace of its own, because it builds only with a nightly
 toolchain. The CI job in `.github/workflows/fuzz.yml` pins the nightly it uses.
 

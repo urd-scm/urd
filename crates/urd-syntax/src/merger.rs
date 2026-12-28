@@ -214,9 +214,14 @@ fn starts_like(text: &[u8], pattern: &str) -> Option<usize> {
     Some(at)
 }
 
-/// Adds the hashes of the tokens of a text: runs of letters, digits, `_` and bytes past
-/// ASCII, and every other byte that isn't a space, alone.
+/// Adds the hashes of the tokens of a text (see [`for_each_token`]).
 fn tokens_of(text: &[u8], tokens: &mut Vec<u64>) {
+    for_each_token(text, |token| tokens.push(hash(2, token)));
+}
+
+/// Calls `each` with every token of a text, in order: runs of letters, digits, `_` and
+/// bytes past ASCII, and every other byte that isn't a space, alone.
+pub(crate) fn for_each_token(text: &[u8], mut each: impl FnMut(&[u8])) {
     let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii();
     let mut at = 0;
     while at < text.len() {
@@ -232,7 +237,7 @@ fn tokens_of(text: &[u8], tokens: &mut Vec<u64>) {
                 at += 1;
             }
         }
-        tokens.push(hash(2, &text[start..at]));
+        each(&text[start..at]);
     }
 }
 
