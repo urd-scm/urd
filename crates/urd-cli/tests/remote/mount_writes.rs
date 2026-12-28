@@ -1174,3 +1174,45 @@ fn mount_speed_of_writes_a_new_workspace_a_status_a_commit_and_a_sync() {
         daemon.stop().await;
     });
 }
+
+#[test]
+fn a_land_from_a_mount_rebases_its_stack_and_the_kernel_reads_the_work_of_the_ref_at_once() {
+    on_mounts("land", |env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 14).await;
+        let node = root.join("node");
+        let daemon = mounting(&env, &node, &vars).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        let url = server.url();
+        ok(&env, &root, &vars, &["clone", &url, "v"]).await;
+        ok(&env, &root, &vars, &["clone", &url, "m", "--materialized"]).await;
+        let (v, m) = (root.join("v"), root.join("m"));
+        let file1 = v.join("dir1").join("file1.txt");
+        let old1 = read(&file1).await;
+
+        // The materialized one lands first.
+        fs::write(m.join("dir1").join("file1.txt"), b"from m\n").unwrap();
+        ok(&env, &m, &vars, &["commit", "-m", "from m"]).await;
+        ok(&env, &m, &vars, &["land"]).await;
+
+        // The mount commits work of its own, then lands: rebased onto it.
+        put(&v.join("dir2").join("file2.txt"), b"from v\n").await;
+        ok(&env, &v, &vars, &["commit", "-m", "from v"]).await;
+        let landed = doc(&ok(&env, &v, &vars, &["land", "--json"]).await);
+        assert_eq!(landed["schema"], "urd.land.v1", "{landed}");
+        assert_eq!(landed["action"], "landed", "{landed}");
+        let pairs = landed["landed"].as_array().unwrap();
+        assert_eq!(pairs.len(), 1, "{landed}");
+        assert_ne!(pairs[0]["original"], pairs[0]["landed"], "{landed}");
+        assert_eq!(landed["to"], pairs[0]["landed"], "{landed}");
+        assert_eq!(landed["conflicts"], Value::Array(Vec::new()), "{landed}");
+        // At once: the file the other landed, and its own.
+        assert_ne!(old1, b"from m\n");
+        assert_eq!(read(&file1).await, b"from m\n");
+        assert_eq!(read(&v.join("dir2").join("file2.txt")).await, b"from v\n");
+        let after = status(&env, &v, &vars).await;
+        assert_eq!(paths(&after), Vec::<String>::new(), "{after}");
+        ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
+        daemon.stop().await;
+    });
+}
