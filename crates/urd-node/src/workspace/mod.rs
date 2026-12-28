@@ -2496,4 +2496,211 @@ mod tests {
         let again: Record = serde_json::from_value(written).unwrap();
         assert_eq!(again.nfs, record.nfs, "the salt whole, past 2^53");
     }
+
+    /// A new, empty folder in the system's temporary folder, named after `what`.
+    fn scratch(env: &urd_env::RealEnv, what: &str) -> PathBuf {
+        let name = format!("urd-workspace-{what}-{:016x}", env.random_u64().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        env.fs().create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Gives `path` the permission bits `mode`.
+    fn chmod(path: &Path, mode: u32) {
+        rustix::fs::chmod(path, rustix::fs::Mode::from_raw_mode(mode)).unwrap();
+    }
+
+    /// The permission bits of `path`.
+    fn mode_of(path: &Path) -> u32 {
+        rustix::fs::stat(path).unwrap().st_mode & 0o777
+    }
+
+    #[test]
+    fn an_id_is_given_as_its_bytes_and_text_that_is_none_as_none() {
+        let hash = Hash::from_bytes([7; Hash::LEN]);
+        assert_eq!(hex_bytes(&hash.to_string()), [7; Hash::LEN]);
+        assert_eq!(hex_bytes("not an id"), Vec::<u8>::new());
+        assert_eq!(hex_bytes(""), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn the_contents_read_are_shared_by_the_working_copies_of_a_repository_with_its_regions() {
+        let regions =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.to_owned()).collect() };
+        let key = files_key("https://a.example", "mono", &regions(&["hr", "ops"]));
+        assert_eq!(key.len(), 16);
+        assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()), "{key}");
+        assert_eq!(
+            files_key("https://a.example", "mono", &regions(&["ops", "hr", "ops"])),
+            key
+        );
+        for other in [
+            files_key("https://b.example", "mono", &regions(&["hr", "ops"])),
+            files_key("https://a.example", "other", &regions(&["hr", "ops"])),
+            files_key("https://a.example", "mono", &regions(&["hr"])),
+            files_key("https://a.example", "mono", &[]),
+        ] {
+            assert_ne!(other, key);
+        }
+    }
+
+    #[test]
+    fn a_working_copy_is_mounted_at_an_empty_folder_made_if_it_is_missing() {
+        let env = urd_env::RealEnv::new();
+        let fs = env.fs();
+        let dir = scratch(&env, "empty");
+        let top = dir.join("a").join("top");
+        empty_folder(fs, &top).unwrap();
+        assert!(fs.read_dir(&top).unwrap().is_empty());
+        empty_folder(fs, &top).unwrap();
+        fs.create_dir_all(&top.join("x")).unwrap();
+        let full = empty_folder(fs, &top).unwrap_err();
+        assert!(full.to_string().contains("is not empty"), "{full}");
+        // A file is no folder: said, with where.
+        let file = dir.join("file");
+        drop(fs.open(&file, &OpenOptions::create_new()).unwrap());
+        let refused = empty_folder(fs, &file).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::NotADirectory, "{refused}");
+        assert!(
+            refused.to_string().starts_with(&file.display().to_string()),
+            "{refused}"
+        );
+        remove_tree(fs, &dir).unwrap();
+    }
+
+    #[test]
+    fn a_marker_is_written_once_and_again_only_when_it_differs() {
+        let env = urd_env::RealEnv::new();
+        let fs = env.fs();
+        let dir = scratch(&env, "mark");
+        let top = dir.join("top");
+        let urd = top.join(URD_DIR_NAME);
+        let at = urd.join(UNMOUNTED_FILE);
+        // No folder: not made again.
+        let missing = mark(fs, &top, b"one\n").unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        fs.create_dir_all(&top).unwrap();
+        mark(fs, &top, b"one\n").unwrap();
+        assert_eq!(read(fs, &at), b"one\n");
+        // The same again is not written: in a folder it can't write in, it is there.
+        chmod(&urd, 0o555);
+        let same = mark(fs, &top, b"one\n");
+        chmod(&urd, 0o755);
+        same.unwrap();
+        // Another is written in its place.
+        mark(fs, &top, b"another\n").unwrap();
+        assert_eq!(read(fs, &at), b"another\n");
+        // A draft a crash left goes first; one that is a folder is said.
+        let draft = urd.join(format!("{UNMOUNTED_FILE}.draft"));
+        drop(fs.open(&draft, &OpenOptions::create_new()).unwrap());
+        mark(fs, &top, b"one\n").unwrap();
+        assert_eq!(read(fs, &at), b"one\n");
+        assert!(fs.metadata(&draft).is_err());
+        fs.create_dir_all(&draft).unwrap();
+        let folder = mark(fs, &top, b"two\n").unwrap_err();
+        assert_eq!(folder.kind(), io::ErrorKind::IsADirectory, "{folder}");
+        fs.remove_dir(&draft).unwrap();
+        // Where `.urd` is a file, the failure is the system's.
+        let other = dir.join("other");
+        fs.create_dir_all(&other).unwrap();
+        drop(
+            fs.open(&other.join(URD_DIR_NAME), &OpenOptions::create_new())
+                .unwrap(),
+        );
+        let file = mark(fs, &other, b"one\n").unwrap_err();
+        assert_eq!(file.kind(), io::ErrorKind::NotADirectory, "{file}");
+        remove_tree(fs, &dir).unwrap();
+    }
+
+    #[test]
+    fn a_marker_removed_takes_urd_with_it_if_nothing_else_is_left_there() {
+        let env = urd_env::RealEnv::new();
+        let fs = env.fs();
+        let dir = scratch(&env, "unmark");
+        let top = dir.join("top");
+        let urd = top.join(URD_DIR_NAME);
+        fs.create_dir_all(&top).unwrap();
+        // None: nothing to do.
+        unmark(fs, &top).unwrap();
+        mark(fs, &top, b"one\n").unwrap();
+        unmark(fs, &top).unwrap();
+        assert!(fs.read_dir(&top).unwrap().is_empty());
+        // Something else in `.urd` stays, and `.urd` with it.
+        mark(fs, &top, b"one\n").unwrap();
+        drop(
+            fs.open(&urd.join("mine"), &OpenOptions::create_new())
+                .unwrap(),
+        );
+        unmark(fs, &top).unwrap();
+        assert_eq!(fs.read_dir(&urd).unwrap().len(), 1);
+        fs.remove_file(&urd.join("mine")).unwrap();
+        // What can't be removed is said: a marker that is a folder, `.urd` in a folder
+        // that can't be written.
+        fs.create_dir_all(&urd.join(UNMOUNTED_FILE).join("x"))
+            .unwrap();
+        assert!(unmark(fs, &top).is_err());
+        remove_tree(fs, &urd).unwrap();
+        mark(fs, &top, b"one\n").unwrap();
+        chmod(&top, 0o555);
+        let locked = unmark(fs, &top);
+        chmod(&top, 0o755);
+        assert_eq!(locked.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        remove_tree(fs, &dir).unwrap();
+    }
+
+    #[test]
+    fn a_record_is_its_owner_s_alone_and_a_draft_left_is_replaced() {
+        let env = urd_env::RealEnv::new();
+        let fs = env.fs();
+        let dir = scratch(&env, "record");
+        let folder = dir.join("workspaces").join("0123456789abcdef");
+        let text = r#"{"schema":"urd.workspace.v1","id":"0123456789abcdef","top":"/w",
+            "url":"http://127.0.0.1:1/mono","changeset":"aa","root_tree":"bb",
+            "follows":"ref main","hidden":[],"regions":[]}"#;
+        let record: Record = serde_json::from_str(text).unwrap();
+        write_record(fs, &folder, &record).unwrap();
+        let path = folder.join(RECORD_FILE);
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(read_record(fs, &path).unwrap().id, record.id);
+        // A draft a crash left goes first; one that is a folder is said.
+        let draft = folder.join(format!("{RECORD_FILE}.draft"));
+        drop(fs.open(&draft, &OpenOptions::create_new()).unwrap());
+        write_record(fs, &folder, &record).unwrap();
+        fs.create_dir_all(&draft).unwrap();
+        let refused = write_record(fs, &folder, &record).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::IsADirectory, "{refused}");
+        remove_tree(fs, &dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_is_removed_whole_and_one_missing_is_nothing_to_remove() {
+        let env = urd_env::RealEnv::new();
+        let fs = env.fs();
+        let dir = scratch(&env, "remove");
+        let gone = dir.join("gone");
+        fs.create_dir_all(&gone.join("a").join("b")).unwrap();
+        drop(
+            fs.open(&gone.join("a").join("f"), &OpenOptions::create_new())
+                .unwrap(),
+        );
+        remove_all(fs, &gone).unwrap();
+        assert!(fs.read_dir(&dir).unwrap().is_empty());
+        remove_all(fs, &gone).unwrap();
+        // A file is no folder: said.
+        let file = dir.join("file");
+        drop(fs.open(&file, &OpenOptions::create_new()).unwrap());
+        assert_eq!(
+            remove_all(fs, &file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        remove_tree(fs, &dir).unwrap();
+    }
+
+    /// The bytes of the file `path`.
+    fn read<F: Fs>(fs: &F, path: &Path) -> Vec<u8> {
+        let file = fs.open(path, &OpenOptions::read_only()).unwrap();
+        let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    }
 }
