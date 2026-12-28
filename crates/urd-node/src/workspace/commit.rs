@@ -548,6 +548,7 @@ mod tests {
     struct Upstream {
         engine: Arc<MemEngine>,
         client: RemoteClient,
+        url: String,
         calls: Arc<Mutex<BTreeMap<String, usize>>>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
     }
@@ -588,10 +589,12 @@ mod tests {
             tokio::spawn(urd_rpc::serve(listener, router, async move {
                 drop(stopped.await);
             }));
-            let client = RemoteClient::new(&env, &format!("http://127.0.0.1:{port}/mono")).unwrap();
+            let url = format!("http://127.0.0.1:{port}/mono");
+            let client = RemoteClient::new(&env, &url).unwrap();
             Self {
                 engine,
                 client,
+                url,
                 calls,
                 stop: Some(stop),
             }
@@ -895,7 +898,7 @@ mod tests {
     }
 
     /// A working copy in the folder `dir`, on a base of `files`, its state in memory.
-    async fn working_copy(dir: &Path, files: &[(&str, &[u8])]) -> MemVfs {
+    async fn working_copy(dir: &Path, files: &[(&str, &[u8])]) -> Arc<MemVfs> {
         let env = RealEnv::new();
         let source = MemSource::new();
         let mut tree = Tree::default();
@@ -916,9 +919,11 @@ mod tests {
         let cache = FileCache::open(env.clone(), &dir.join("cache"))
             .await
             .unwrap();
-        Vfs::open(env, source, overlay, cache, base, Options::default())
-            .await
-            .unwrap()
+        Arc::new(
+            Vfs::open(env, source, overlay, cache, base, Options::default())
+                .await
+                .unwrap(),
+        )
     }
 
     /// Writes `bytes` in the file `name` of the top of `vfs`, made if it is not there.
@@ -960,19 +965,56 @@ mod tests {
         }
     }
 
+    /// The end of `work`, run on a thread of its own: a test waits a minute for it, and
+    /// fails if it never ends, though it never gives its thread back.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "work that never yields must not hold the test's runtime, which would never end"
+    )]
+    async fn ending<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> T {
+        let (sent, got) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            drop(sent.send(runtime.block_on(work)));
+        });
+        tokio::time::timeout(Duration::from_secs(60), got)
+            .await
+            .expect("the work ends within a minute")
+            .unwrap()
+    }
+
     /// What `prepare` made of `vfs`'s changes at `paths`, within a time a commit takes.
     async fn prepared(
-        vfs: &MemVfs,
+        vfs: &Arc<MemVfs>,
         up: &Upstream,
         parent: ChangesetId,
         paths: &[&str],
     ) -> Prepared {
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            prepare(vfs, &up.client, parent, &request(paths)),
-        )
+        let (vfs, url, request) = (Arc::clone(vfs), up.url.clone(), request(paths));
+        ending(async move {
+            let client = RemoteClient::new(&RealEnv::new(), &url).unwrap();
+            prepare(&vfs, &client, parent, &request).await
+        })
         .await
-        .expect("a commit reads its files within a minute")
+        .unwrap()
+    }
+
+    /// What `put_contents` made of `changes` of `vfs`, within a time a commit takes.
+    async fn put_read(
+        vfs: &Arc<MemVfs>,
+        up: &Upstream,
+        changes: Vec<urd_wc::Change>,
+        access: &RegionAccess,
+    ) -> Option<pn::Refused> {
+        let (vfs, url, access) = (Arc::clone(vfs), up.url.clone(), access.clone());
+        ending(async move {
+            let client = RemoteClient::new(&RealEnv::new(), &url).unwrap();
+            put_contents(&vfs, &client, &changes, &access).await
+        })
+        .await
         .unwrap()
     }
 
@@ -1056,10 +1098,8 @@ mod tests {
         };
         let access = RegionAccess::of(RegionMap::new(), None);
         for at in ["a", "gone"] {
-            let changes = [added(at, b"what the status said")];
-            let refusal = put_contents(&vfs, &up.client, &changes, &access)
-                .await
-                .unwrap();
+            let changes = vec![added(at, b"what the status said")];
+            let refusal = put_read(&vfs, &up, changes, &access).await;
             assert_eq!(
                 refusal,
                 Some(pn::Refused {
@@ -1071,13 +1111,8 @@ mod tests {
             );
         }
         assert_eq!(up.calls("PutContents"), 0);
-        let changes = [added("a", b"what it holds")];
-        assert_eq!(
-            put_contents(&vfs, &up.client, &changes, &access)
-                .await
-                .unwrap(),
-            None
-        );
+        let changes = vec![added("a", b"what it holds")];
+        assert_eq!(put_read(&vfs, &up, changes, &access).await, None);
         assert_eq!(up.calls("PutContents"), 1);
         crate::place::remove_tree(env.fs(), &dir).unwrap();
     }
