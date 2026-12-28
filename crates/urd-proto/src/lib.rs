@@ -22,6 +22,9 @@
 //!   log of every change.
 //! - `urd.node.v1.Workspaces`, the virtual working copies of a machine's daemon: mounted,
 //!   unmounted, listed, and the status of each, asked of the daemon by its own user.
+//! - `urd.attest.v1.Attestations`, the attestations of a repository: statements of a user
+//!   about the change of a changeset, by its patch id, or about its tree, made, listed and
+//!   revoked, with the log of every one.
 //!
 //! They say what goes over the wire and nothing of how a repository answers: the crate that
 //! serves a repository converts between these messages and the repository's own values,
@@ -49,10 +52,15 @@
 //! - `watch.rs`: the watch of refs and its messages, in the package `urd.watch.v1`.
 //! - `regions.rs`: the service of regions and its messages, in the package
 //!   `urd.regions.v1`.
+//! - `node.rs`: the service of a daemon's virtual working copies and its messages, in the
+//!   package `urd.node.v1`.
+//! - `attest.rs`: the service of attestations and its messages, in the package
+//!   `urd.attest.v1`.
 //!
 //! The first two are of the package `urd.repo.v1`: the first is [`v1`], the second
 //! [`v1::error`]. The third is [`view::v1`], the fourth [`objects::v1`], the fifth
-//! [`watch::v1`], the sixth [`regions::v1`].
+//! [`watch::v1`], the sixth [`regions::v1`], the seventh [`node::v1`], the eighth
+//! [`attest::v1`].
 
 /// The package `urd.repo.v1`: the service and its messages.
 #[allow(
@@ -160,6 +168,23 @@ pub mod node {
     }
 }
 
+/// The package `urd.attest.v1`: the attestations of a repository.
+pub mod attest {
+    /// The package `urd.attest.v1`: the service of attestations and its messages.
+    #[allow(
+        missing_docs,
+        unreachable_pub,
+        unused_qualifications,
+        non_camel_case_types,
+        clippy::all,
+        clippy::pedantic,
+        reason = "generated code"
+    )]
+    pub mod v1 {
+        include!("generated/attest.rs");
+    }
+}
+
 /// The name of the service, as it appears in the path of a call.
 pub const SERVICE: &str = "urd.repo.v1.Repo";
 
@@ -178,6 +203,9 @@ pub const REGIONS_SERVICE: &str = "urd.regions.v1.Regions";
 /// The name of the service of a daemon's virtual working copies, as it appears in the path
 /// of a call.
 pub const WORKSPACES_SERVICE: &str = "urd.node.v1.Workspaces";
+
+/// The name of the service of attestations, as it appears in the path of a call.
+pub const ATTEST_SERVICE: &str = "urd.attest.v1.Attestations";
 
 /// The full name of the message every failed call carries as the detail of its error.
 pub const ERROR_DETAIL: &str = "urd.repo.v1.RepoError";

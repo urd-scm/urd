@@ -125,7 +125,43 @@ message Refusal {
     // history was scanned. Nothing was written that the regions refuse, and the call may be
     // sent again. Its code is `aborted`.
     Empty changed_during_call = 27;
+    // A call on attestations that breaks a rule of attestations. A number apart from the
+    // others, so that the refusals added beside it keep theirs.
+    AttestationRefused attestation = 40;
   }
+}
+
+// A call on attestations that breaks a rule of attestations.
+message AttestationRefused {
+  // Which rule.
+  oneof why {
+    // The repository keeps no attestations. Its code is `unimplemented`.
+    Empty not_kept = 1;
+    // The call has no author: the server checks no token. Its code is `failed_precondition`.
+    Empty no_user = 2;
+    // The author's name breaks the rules of a user: the name.
+    string bad_user = 3;
+    // A note longer than a note may be: its length in bytes, and the most it may be.
+    TooManyItems note_too_long = 4;
+    // No attestation of that kind by that user of that subject: nothing to revoke. Its code
+    // is `not_found`.
+    MissingAttestation missing = 5;
+    // A revocation of another user's attestation by a token that does not administer the
+    // repository: the attestation's author. Its code is `permission_denied`.
+    string not_author = 6;
+  }
+}
+
+// An attestation that is not there.
+message MissingAttestation {
+  // Whether its subject is a tree; else a change, by its patch id.
+  bool tree = 1;
+  // The 32 bytes of the patch id or of the tree's id.
+  bytes subject = 2;
+  // The kind.
+  string kind = 3;
+  // The author named.
+  string by = 4;
 }
 
 // A change of the regions that breaks a rule of regions.

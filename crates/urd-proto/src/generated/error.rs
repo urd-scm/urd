@@ -1471,6 +1471,14 @@ impl ::buffa::Message for Refusal {
                         += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::refusal::Refusal::Attestation(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -1666,6 +1674,14 @@ impl ::buffa::Message for Refusal {
                 __buffa::oneof::refusal::Refusal::ChangedDuringCall(x) => {
                     ::buffa::types::put_len_delimited_header(
                         27u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::refusal::Refusal::Attestation(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        40u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -2172,6 +2188,26 @@ impl ::buffa::Message for Refusal {
                     );
                 }
             }
+            40u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::Attestation(ref mut existing),
+                ) = self.refusal
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.refusal = ::core::option::Option::Some(
+                        __buffa::oneof::refusal::Refusal::Attestation(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2198,6 +2234,441 @@ pub mod refusal {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::refusal::Refusal;
+}
+/// A call on attestations that breaks a rule of attestations.
+#[derive(Clone, PartialEq, Default)]
+pub struct AttestationRefused {
+    pub why: ::core::option::Option<__buffa::oneof::attestation_refused::Why>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AttestationRefused {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AttestationRefused").field("why", &self.why).finish()
+    }
+}
+impl AttestationRefused {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.AttestationRefused";
+}
+::buffa::impl_default_instance!(AttestationRefused);
+impl ::buffa::MessageName for AttestationRefused {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "AttestationRefused";
+    const FULL_NAME: &'static str = "urd.repo.v1.AttestationRefused";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.AttestationRefused";
+}
+impl ::buffa::Message for AttestationRefused {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.why {
+            match v {
+                __buffa::oneof::attestation_refused::Why::NotKept(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attestation_refused::Why::NoUser(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attestation_refused::Why::BadUser(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
+                __buffa::oneof::attestation_refused::Why::NoteTooLong(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attestation_refused::Why::Missing(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attestation_refused::Why::NotAuthor(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.why {
+            match v {
+                __buffa::oneof::attestation_refused::Why::NotKept(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attestation_refused::Why::NoUser(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attestation_refused::Why::BadUser(x) => {
+                    ::buffa::types::put_string_field(3u32, x, buf);
+                }
+                __buffa::oneof::attestation_refused::Why::NoteTooLong(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        4u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attestation_refused::Why::Missing(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        5u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attestation_refused::Why::NotAuthor(x) => {
+                    ::buffa::types::put_string_field(6u32, x, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attestation_refused::Why::NotKept(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attestation_refused::Why::NotKept(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attestation_refused::Why::NoUser(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attestation_refused::Why::NoUser(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::attestation_refused::Why::BadUser(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attestation_refused::Why::NoteTooLong(
+                        ref mut existing,
+                    ),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attestation_refused::Why::NoteTooLong(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attestation_refused::Why::Missing(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attestation_refused::Why::Missing(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::attestation_refused::Why::NotAuthor(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.why = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AttestationRefused {
+    const PROTO_FQN: &'static str = "urd.repo.v1.AttestationRefused";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod attestation_refused {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::attestation_refused::Why;
+}
+/// An attestation that is not there.
+#[derive(Clone, PartialEq, Default)]
+pub struct MissingAttestation {
+    /// Whether its subject is a tree; else a change, by its patch id.
+    ///
+    /// Field 1: `tree`
+    pub tree: bool,
+    /// The 32 bytes of the patch id or of the tree's id.
+    ///
+    /// Field 2: `subject`
+    pub subject: ::buffa::alloc::vec::Vec<u8>,
+    /// The kind.
+    ///
+    /// Field 3: `kind`
+    pub kind: ::buffa::alloc::string::String,
+    /// The author named.
+    ///
+    /// Field 4: `by`
+    pub by: ::buffa::alloc::string::String,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for MissingAttestation {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("MissingAttestation")
+            .field("tree", &self.tree)
+            .field("subject", &self.subject)
+            .field("kind", &self.kind)
+            .field("by", &self.by)
+            .finish()
+    }
+}
+impl MissingAttestation {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.MissingAttestation";
+}
+::buffa::impl_default_instance!(MissingAttestation);
+impl ::buffa::MessageName for MissingAttestation {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "MissingAttestation";
+    const FULL_NAME: &'static str = "urd.repo.v1.MissingAttestation";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.MissingAttestation";
+}
+impl ::buffa::Message for MissingAttestation {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.tree {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if !self.subject.is_empty() {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(&self.subject) as u64;
+        }
+        if !self.kind.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.kind) as u64;
+        }
+        if !self.by.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.by) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.tree {
+            ::buffa::types::put_bool_field(1u32, self.tree, buf);
+        }
+        if !self.subject.is_empty() {
+            ::buffa::types::put_shared_bytes_field(2u32, &self.subject, buf);
+        }
+        if !self.kind.is_empty() {
+            ::buffa::types::put_string_field(3u32, &self.kind, buf);
+        }
+        if !self.by.is_empty() {
+            ::buffa::types::put_string_field(4u32, &self.by, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.tree = ::buffa::types::decode_bool(buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(&mut self.subject, buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.kind, buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.by, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.tree = false;
+        self.subject.clear();
+        self.kind.clear();
+        self.by.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for MissingAttestation {
+    const PROTO_FQN: &'static str = "urd.repo.v1.MissingAttestation";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
 }
 /// A change of the regions that breaks a rule of regions.
 #[derive(Clone, PartialEq, Default)]
@@ -15074,6 +15545,9 @@ pub mod __buffa {
                 NotWriter(::buffa::alloc::string::String),
                 Region(::buffa::alloc::boxed::Box<super::super::super::RegionRefused>),
                 ChangedDuringCall(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                Attestation(
+                    ::buffa::alloc::boxed::Box<super::super::super::AttestationRefused>,
+                ),
             }
             impl ::buffa::Oneof for Refusal {}
             impl From<super::super::super::TooManyBytes> for Refusal {
@@ -15227,6 +15701,58 @@ pub mod __buffa {
             for ::core::option::Option<Refusal> {
                 fn from(v: super::super::super::RegionRefused) -> Self {
                     Self::Some(Refusal::from(v))
+                }
+            }
+            impl From<super::super::super::AttestationRefused> for Refusal {
+                fn from(v: super::super::super::AttestationRefused) -> Self {
+                    Self::Attestation(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::AttestationRefused>
+            for ::core::option::Option<Refusal> {
+                fn from(v: super::super::super::AttestationRefused) -> Self {
+                    Self::Some(Refusal::from(v))
+                }
+            }
+        }
+        pub mod attestation_refused {
+            #[allow(unused_imports)]
+            use super::*;
+            /// Which rule.
+            #[derive(Clone, PartialEq, Debug)]
+            pub enum Why {
+                NotKept(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                NoUser(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                BadUser(::buffa::alloc::string::String),
+                NoteTooLong(
+                    ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
+                ),
+                Missing(
+                    ::buffa::alloc::boxed::Box<super::super::super::MissingAttestation>,
+                ),
+                NotAuthor(::buffa::alloc::string::String),
+            }
+            impl ::buffa::Oneof for Why {}
+            impl From<super::super::super::TooManyItems> for Why {
+                fn from(v: super::super::super::TooManyItems) -> Self {
+                    Self::NoteTooLong(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::TooManyItems>
+            for ::core::option::Option<Why> {
+                fn from(v: super::super::super::TooManyItems) -> Self {
+                    Self::Some(Why::from(v))
+                }
+            }
+            impl From<super::super::super::MissingAttestation> for Why {
+                fn from(v: super::super::super::MissingAttestation) -> Self {
+                    Self::Missing(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::MissingAttestation>
+            for ::core::option::Option<Why> {
+                fn from(v: super::super::super::MissingAttestation) -> Self {
+                    Self::Some(Why::from(v))
                 }
             }
         }

@@ -1,0 +1,152 @@
+// The attestations of a repository: statements of a user about a change or a tree, such as
+// an approval of a change or a pass of CI on a tree, and the log of every one made and
+// revoked.
+//
+// A repository is named by the path of the URL before the service, as for
+// `urd.repo.v1.Repo`: the attestations of a changeset of the repository `mono` of
+// `https://host` are listed with `POST https://host/mono/urd.attest.v1.Attestations/List`.
+//
+// A change is named by its patch id: what a changeset does to its files, which a clean
+// rebase keeps, so that an approval made before a rebase holds after it and any change to
+// the files breaks it. A tree is named by its id. A request names both by a changeset, and
+// the server finds its patch id or its tree.
+//
+// The author of an attestation is the user of the caller's token (its `user` fact), which
+// the server stamps: no request names it. Any token that reads the repository attests,
+// lists and reads the log; the author of an attestation revokes it, and so does a token
+// that administers the repository. Whether an attestation counts is for the rules of a ref
+// to say.
+//
+// A failed call carries a `urd.repo.v1.RepoError` as the detail of its error, as the calls
+// of `urd.repo.v1.Repo` do.
+
+syntax = "proto3";
+
+package urd.attest.v1;
+
+// The attestations of a repository.
+service Attestations {
+  // Attests the change or the tree of a changeset, for the caller. The same user attesting
+  // the same kind of the same subject again replaces the attestation. Needs `read`.
+  rpc Attest(AttestRequest) returns (AttestResponse);
+  // The attestations of the change and of the tree of a changeset. Needs `read`.
+  rpc List(ListRequest) returns (ListResponse);
+  // Revokes an attestation: it is kept, with who revoked it and when. Needs `read`, and to
+  // be its author or a token that administers the repository.
+  rpc Revoke(RevokeRequest) returns (RevokeResponse);
+  // A page of the log of attestations, the oldest first. Needs `read`.
+  rpc Log(LogRequest) returns (LogResponse);
+}
+
+// Which subject of a changeset a request names.
+enum About {
+  // Its change, by its patch id.
+  ABOUT_CHANGE = 0;
+  // Its tree.
+  ABOUT_TREE = 1;
+}
+
+// An attestation. Times are milliseconds since the Unix epoch, by the server's clock.
+message Attestation {
+  // What it is about: a change, by its patch id, or a tree.
+  About about = 1;
+  // The 32 bytes of the patch id or of the tree's id.
+  bytes subject = 2;
+  // Its kind: a name with the rules of a ref's name, such as `approval` or `ci/linux`.
+  string kind = 3;
+  // Who made it: the user of the token that made it.
+  string by = 4;
+  // When it was made, or last made again.
+  int64 made = 5;
+  // When it stops holding; absent if it never does.
+  optional int64 expires = 6;
+  // What its author says of it, at most 4,096 bytes; absent if nothing.
+  optional string note = 7;
+  // Who revoked it; absent while it is not revoked.
+  optional string revoked_by = 8;
+  // When it was revoked; absent while it is not revoked.
+  optional int64 revoked_at = 9;
+}
+
+// An attestation to make.
+message AttestRequest {
+  // The 32 bytes of the id of a changeset the repository knows.
+  bytes changeset = 1;
+  // Its change or its tree.
+  About about = 2;
+  // The kind.
+  string kind = 3;
+  // What the author says of it, at most 4,096 bytes; absent or empty for nothing.
+  optional string note = 4;
+  // When it stops holding, in milliseconds since the Unix epoch; absent if it never does.
+  optional int64 expires = 5;
+}
+
+// The attestation as the repository keeps it.
+message AttestResponse {
+  // The attestation.
+  Attestation attestation = 1;
+}
+
+// The attestations of a changeset.
+message ListRequest {
+  // The 32 bytes of the id of a changeset the repository knows.
+  bytes changeset = 1;
+}
+
+// The attestations of a changeset, revoked and expired ones included, each list by kind,
+// then by user.
+message ListResponse {
+  // The 32 bytes of its patch id.
+  bytes patch = 1;
+  // The 32 bytes of the id of its tree.
+  bytes tree = 2;
+  // The attestations of its change.
+  repeated Attestation of_change = 3;
+  // The attestations of its tree.
+  repeated Attestation of_tree = 4;
+  // When they were read, by the server's clock: what an expiry is measured against.
+  int64 now = 5;
+}
+
+// An attestation to revoke.
+message RevokeRequest {
+  // The 32 bytes of the id of a changeset the repository knows.
+  bytes changeset = 1;
+  // Its change or its tree.
+  About about = 2;
+  // The kind.
+  string kind = 3;
+  // Its author.
+  string by = 4;
+}
+
+// The attestation as the repository keeps it, revoked.
+message RevokeResponse {
+  // The attestation.
+  Attestation attestation = 1;
+}
+
+// A page of the log.
+message LogRequest {
+  // The sequence of the entry after which the page starts; absent to start at the first.
+  optional uint64 after = 1;
+  // The most entries the page holds: at least 1, cut to the largest page.
+  uint64 limit = 2;
+}
+
+// One entry of the log: an attestation as a call made or revoked it.
+message LogEntry {
+  // Its place in the log: the entries of the log grow with it.
+  uint64 sequence = 1;
+  // The attestation as the call left it: revoked, for a revocation.
+  Attestation attestation = 2;
+}
+
+// A page of the log.
+message LogResponse {
+  // The entries, the oldest first.
+  repeated LogEntry entries = 1;
+  // Whether more follow: ask again after the sequence of the last.
+  bool more = 2;
+}
