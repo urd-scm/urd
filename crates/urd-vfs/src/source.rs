@@ -221,4 +221,17 @@ mod tests {
             other => panic!("the root's other bytes are refused, not {other:?}"),
         }
     }
+
+    #[test]
+    fn a_source_in_memory_counts_each_node_it_is_asked_for() {
+        let source = MemSource::new();
+        let (id, tree) = directory(&source);
+        assert_eq!(source.node_reads(), 0);
+        let checked = Mutex::new(CheckedNodes::new(64));
+        assert_eq!(read(id, &source, &checked).unwrap(), tree);
+        let once = source.node_reads();
+        assert!(once > 1, "a sharded tree is more than one node: {once}");
+        read(id, &source, &checked).unwrap();
+        assert_eq!(source.node_reads(), 2 * once);
+    }
 }
