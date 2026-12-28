@@ -909,7 +909,57 @@ fn decode_node(value: &[u8]) -> Result<NodeRecord, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use urd_env::File as _;
+    use urd_env::sim::{DirSync, SimBuilder, SimEnv};
+
     use super::*;
+
+    /// Runs `software` as the one client of a simulation, to its end.
+    fn in_sim<Fut: Future<Output = io::Result<()>> + 'static>(
+        software: impl FnOnce(SimEnv) -> Fut,
+    ) {
+        let mut sim = SimBuilder::new(1).build();
+        sim.client("store", software).unwrap();
+        sim.run().unwrap();
+    }
+
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "used as a function of `map_err`"
+    )]
+    fn failed(error: VfsError) -> io::Error {
+        io::Error::other(error.to_string())
+    }
+
+    /// An overlay in `/ws` over a store of its own, in memory.
+    async fn mem_overlay(env: &SimEnv) -> io::Result<StoreOverlay<SimEnv, MemMeta>> {
+        StoreOverlay::new(env.clone(), Path::new("/ws"), MemMeta::new())
+            .await
+            .map_err(failed)
+    }
+
+    /// Writes to the log in `/ws` the record after `after`, in its second file if `second`,
+    /// whose group sets the high mark to `mark`.
+    async fn write_record(env: &SimEnv, after: u64, second: bool, mark: u64) -> io::Result<()> {
+        let log = Log::open(env.clone(), Path::new("/ws"), after).await?;
+        if second {
+            log.switch();
+        }
+        log.append(
+            |seq| vec![encode_op(&StateOp::HighWater(mark)), log_seq_write(seq)],
+            |_| Ok(()),
+        )
+    }
+
+    /// The number of the last record of the log whose group the store holds.
+    async fn held<M: StateStore>(overlay: &StoreOverlay<SimEnv, M>) -> Option<u64> {
+        let read = overlay.meta().get(LOG_KEY).await.unwrap();
+        read.value
+            .map(|entry| decode_log_seq(&entry.value).unwrap())
+    }
 
     fn record(what: NodeWhat) -> NodeRecord {
         NodeRecord {
@@ -1114,6 +1164,168 @@ mod tests {
             value.push(0);
             let refused = decode_record(&mut Snapshot::default(), &key, &value);
             assert!(refused.is_err(), "{op:?} with a byte more");
+        }
+    }
+
+    #[test]
+    fn the_files_of_the_overlay_are_listed_made_empty_and_removed_after_a_sync() {
+        in_sim(|env| async move {
+            let overlay = mem_overlay(&env).await?;
+            assert_eq!(overlay.files()?, [0_u64; 0]);
+            overlay.create_file(5)?.write_all_at(b"abc", 0)?;
+            overlay.create_file(7)?;
+            let listed = |overlay: &StoreOverlay<SimEnv, MemMeta>| {
+                let mut files = overlay.files().unwrap();
+                files.sort_unstable();
+                files
+            };
+            assert_eq!(listed(&overlay), [5, 7]);
+            // Made again, a file is empty.
+            assert_eq!(overlay.create_file(5)?.len()?, 0);
+
+            overlay.remove_file(5)?;
+            assert_eq!(listed(&overlay), [5, 7], "removed only after a sync");
+            overlay.sync().await?;
+            assert_eq!(listed(&overlay), [7]);
+            // A file gone already is no failure; something else than a file is.
+            overlay.remove_file(9)?;
+            overlay.sync().await?;
+            env.fs().create_dir_all(Path::new("/ws/files/11"))?;
+            overlay.remove_file(11)?;
+            assert!(overlay.sync().await.is_err());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_group_larger_than_a_transaction_may_be_is_held_whole() {
+        in_sim(|env| async move {
+            let overlay = mem_overlay(&env).await?;
+            let limits = Limits::default();
+            // Values of the most bytes a value may have, more of them than a transaction
+            // may hold.
+            let target_len = limits.max_value_len - 32;
+            let count = limits.max_txn_bytes / limits.max_value_len + 1;
+            let ops: Vec<StateOp> = (0..count)
+                .map(|n| {
+                    let target = vec![u8::try_from(n).unwrap(); target_len];
+                    StateOp::Node(10 + n as u64, record(NodeWhat::Symlink { target }))
+                })
+                .collect();
+            let Write::Put(_, value) = encode_op(&ops[0]) else {
+                panic!("a node is a put");
+            };
+            assert_eq!(value.len(), limits.max_value_len);
+            overlay.apply(ops)?;
+            let snapshot = overlay.load().await.map_err(failed)?;
+            assert_eq!(snapshot.nodes.len(), count);
+            for n in 0..count {
+                let target = vec![u8::try_from(n).unwrap(); target_len];
+                assert_eq!(
+                    snapshot.nodes[&(10 + n as u64)].what,
+                    NodeWhat::Symlink { target }
+                );
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_load_replays_the_log_left_in_the_folder_though_none_is_kept() {
+        in_sim(|env| async move {
+            let logged = mem_overlay(&env).await?.logged().await.map_err(failed)?;
+            logged.apply(vec![StateOp::HighWater(77)])?;
+            // Another store, which lacks the group; the log is in the folder.
+            let plain = mem_overlay(&env).await?;
+            assert_eq!(plain.load().await.map_err(failed)?.high_water, 77);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn records_past_a_gap_in_the_log_are_not_replayed_and_their_numbers_not_given_again() {
+        in_sim(|env| async move {
+            env.fs().create_dir_all(Path::new("/ws"))?;
+            write_record(&env, 0, false, 77).await?;
+            write_record(&env, 3, true, 99).await?;
+            let overlay = mem_overlay(&env).await?.logged().await.map_err(failed)?;
+            assert_eq!(overlay.load().await.map_err(failed)?.high_water, 77);
+            assert_eq!(held(&overlay).await, Some(4));
+            overlay.apply(vec![StateOp::HighWater(100)])?;
+            assert_eq!(held(&overlay).await, Some(5));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn records_replayed_into_the_store_are_made_durable_at_once() {
+        in_sim(|env| async move {
+            let dir = Path::new("/ws");
+            let barriers = |overlay: &StoreOverlay<SimEnv, LocalMeta<SimEnv>>| {
+                overlay.meta().activity().barriers_asked
+            };
+            // Nothing to replay: no barrier.
+            let quiet = StoreOverlay::open_local(env.clone(), dir)
+                .await
+                .map_err(failed)?;
+            let before = barriers(&quiet);
+            let quiet = quiet.logged().await.map_err(failed)?;
+            assert_eq!(barriers(&quiet), before);
+            quiet.close().await?;
+
+            write_record(&env, 0, false, 77).await?;
+            let overlay = StoreOverlay::open_local(env.clone(), dir)
+                .await
+                .map_err(failed)?;
+            let before = barriers(&overlay);
+            let overlay = overlay.logged().await.map_err(failed)?;
+            assert_eq!(barriers(&overlay), before + 1);
+            assert_eq!(overlay.load().await.map_err(failed)?.high_water, 77);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_store_whose_number_of_the_log_is_not_one_is_corrupt() {
+        in_sim(|env| async move {
+            let overlay = mem_overlay(&env).await?;
+            overlay.submit(vec![Write::Put(LOG_KEY.to_vec(), vec![VERSION, 1, 2])])?;
+            assert!(matches!(overlay.load().await, Err(VfsError::Corrupt(_))));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn the_folders_an_overlay_makes_outlive_a_power_cut() {
+        for seed in 0..16 {
+            let mut sim = SimBuilder::new(seed).dir_sync(DirSync::Own).build();
+            let done = Rc::new(Cell::new(false));
+            let made = Rc::clone(&done);
+            sim.host("h", move |env| {
+                let made = Rc::clone(&made);
+                async move {
+                    if !made.get() {
+                        let dir = Path::new("/a/b/ws");
+                        let overlay = StoreOverlay::new(env.clone(), dir, MemMeta::new())
+                            .await
+                            .map_err(failed)?;
+                        overlay.create_file(1)?;
+                        overlay.sync().await?;
+                        made.set(true);
+                    }
+                    future::pending::<io::Result<()>>().await
+                }
+            })
+            .unwrap();
+            while !done.get() {
+                sim.step().unwrap();
+            }
+            sim.crash("h").unwrap();
+            let file = sim.read_file("h", Path::new("/a/b/ws/files/1")).unwrap();
+            assert!(
+                file.is_some(),
+                "seed {seed}: the file of the overlay is gone"
+            );
         }
     }
 }

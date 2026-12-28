@@ -100,3 +100,45 @@ impl<E: Env> FileCache<E> {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use urd_env::sim::{SimBuilder, SimEnv};
+
+    use super::*;
+
+    /// Runs `software` as the one client of a simulation, to its end.
+    fn in_sim<Fut: Future<Output = io::Result<()>> + 'static>(
+        software: impl FnOnce(SimEnv) -> Fut,
+    ) {
+        let mut sim = SimBuilder::new(1).build();
+        sim.client("cache", software).unwrap();
+        sim.run().unwrap();
+    }
+
+    #[test]
+    fn a_content_put_opens_with_its_bytes_and_one_missing_opens_as_none() {
+        in_sim(|env| async move {
+            let cache = FileCache::open(env.clone(), Path::new("/cache")).await?;
+            let id = ContentId::of(b"bytes");
+            assert!(cache.open_content(id)?.is_none());
+            let wrong = cache.put(id, b"other".to_vec()).await.unwrap_err();
+            assert_eq!(wrong.kind(), io::ErrorKind::InvalidData);
+            assert!(cache.open_content(id)?.is_none());
+            cache.put(id, b"bytes".to_vec()).await?;
+            let file = cache.open_content(id)?.expect("the content put");
+            let mut bytes = vec![0; 5];
+            file.read_exact_at(&mut bytes, 0)?;
+            assert_eq!(bytes, b"bytes");
+            assert_eq!(file.len()?, 5);
+
+            // Something else than a file at a content's name is a failure, not a lack.
+            let odd = ContentId::of(b"odd");
+            env.fs().create_dir_all(&cache.path(odd))?;
+            assert!(cache.open_content(odd).is_err());
+            Ok(())
+        });
+    }
+}
