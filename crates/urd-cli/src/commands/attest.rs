@@ -221,10 +221,10 @@ impl AttestationEntry {
 }
 
 /// The width of the kinds and of the authors of `entries`, for their columns.
-fn widths<'a>(entries: impl Iterator<Item = &'a AttestationEntry> + Clone) -> (usize, usize) {
+fn widths(entries: &[&AttestationEntry]) -> (usize, usize) {
     let width = |column: fn(&AttestationEntry) -> &str| {
         entries
-            .clone()
+            .iter()
             .map(|entry| column(entry).chars().count())
             .max()
             .unwrap_or(0)
@@ -254,7 +254,10 @@ impl Document for Attested {
 impl Answer for Attested {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let attestation = &self.attestation;
-        let changeset = self.changeset.get(..SHORT_ID_DIGITS).unwrap_or(&self.changeset);
+        let changeset = self
+            .changeset
+            .get(..SHORT_ID_DIGITS)
+            .unwrap_or(&self.changeset);
         let subject = attestation
             .subject
             .get(..SHORT_ID_DIGITS)
@@ -482,7 +485,8 @@ impl AttestationsEntry {
     /// The text for a person: the attestations of the change, then those of the tree, each
     /// under its subject; nothing if there are none.
     pub fn text(&self, offset: i16) -> String {
-        let widths = widths(self.of_change.iter().chain(&self.of_tree));
+        let all: Vec<&AttestationEntry> = self.of_change.iter().chain(&self.of_tree).collect();
+        let widths = widths(&all);
         let mut text = String::new();
         for (what, id, list) in [
             ("change", &self.patch, &self.of_change),
@@ -521,7 +525,10 @@ impl Document for Listed {
 impl Answer for Listed {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         if self.attestations.is_empty() {
-            let changeset = self.changeset.get(..SHORT_ID_DIGITS).unwrap_or(&self.changeset);
+            let changeset = self
+                .changeset
+                .get(..SHORT_ID_DIGITS)
+                .unwrap_or(&self.changeset);
             return writeln!(
                 out,
                 "no attestations of the change or of the tree of {changeset}"

@@ -94,7 +94,10 @@ fn an_attestation_on_a_server_is_the_token_users_and_revoked_by_them_or_an_admin
         ];
         let revoked = doc(&ok(&env, &p, &grace, &revoke).await);
         assert_eq!(revoked["attestation"]["by"], "ci", "{revoked}");
-        assert_eq!(revoked["attestation"]["revoked"]["by"], "grace", "{revoked}");
+        assert_eq!(
+            revoked["attestation"]["revoked"]["by"], "grace",
+            "{revoked}"
+        );
         let listed = doc(&ok(&env, &p, &bob, &["attestations", "--json"]).await);
         assert_eq!(listed["of_change"][0]["state"], "revoked", "{listed}");
         assert_eq!(listed["of_tree"][0]["state"], "revoked", "{listed}");

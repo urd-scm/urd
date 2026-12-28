@@ -146,7 +146,7 @@ fn an_approval_is_made_listed_shown_and_revoked_by_the_configured_name() {
                 .map(timeless)
                 .collect()
         };
-        assert_eq!(of("of_change"), [approval.clone()]);
+        assert_eq!(of("of_change"), std::slice::from_ref(&approval));
         assert_eq!(of("of_tree").len(), 1);
         assert_eq!(of("of_tree")[0]["kind"], "ci/linux");
         let shown = text(&env, &["attestations"]).await;

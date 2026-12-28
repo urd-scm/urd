@@ -111,15 +111,22 @@ fn the_list_of_a_changeset_with_twenty_attestations() {
         // The engine over a repository on the disk, as the server holds it.
         let scratch = Scratch::new();
         let env = RealEnv::new();
-        let local = Local::init(env.clone(), &scratch.dir.join("on-disk"), LocalOptions::default())
-            .await
-            .unwrap();
+        let local = Local::init(
+            env.clone(),
+            &scratch.dir.join("on-disk"),
+            LocalOptions::default(),
+        )
+        .await
+        .unwrap();
         let meta = local.meta().clone();
         let (engine, _) = Engine::init(env.clone(), local, meta).await.unwrap();
         let engine = engine.acting_for("ada");
         let (head, _) = commit(&engine, None, 1, "f", b"x\n", 1).await;
         attested(&engine, head, "ada").await;
-        report("engine, repository on the disk", &lists(&engine, head).await);
+        report(
+            "engine, repository on the disk",
+            &lists(&engine, head).await,
+        );
 
         // The server, over the loopback, its author the token's user.
         let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
