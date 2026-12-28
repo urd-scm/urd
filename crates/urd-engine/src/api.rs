@@ -1520,6 +1520,43 @@ pub trait RepoApi: Send + Sync {
             Ok(crate::AttestationLogPage::default())
         })
     }
+
+    /// Lands the stack of a workspace onto a ref, as `request` says: rebases it onto the
+    /// ref's head, and moves the ref and the workspace to the last changeset it made, in
+    /// one transaction (see [`land`](crate::land)).
+    ///
+    /// The stack is the workspace's first-parent chain from its head down to the first
+    /// changeset in the ref. Each path it changes is checked against what landed on the ref
+    /// since its base, by the entries of the two trees there, reading no contents; each
+    /// changeset is checked as [`create_changesets`](Self::create_changesets) checks one,
+    /// against the regions as they are; then the transaction, on the conditions of the
+    /// versions of the ref and of the workspace. Lost to another land, it checks again
+    /// against the new head, at most [`LAND_ATTEMPTS`](crate::LAND_ATTEMPTS) times. An
+    /// empty stack moves nothing ([`Landed::up_to_date`](crate::Landed::up_to_date)).
+    ///
+    /// **Sent twice**: when the workspace is no longer at `expected` because this land moved
+    /// it, the answer is the same.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Land`](crate::Refusal::Land) for a conflict, a merge or a snapshot in the
+    /// stack, a changeset landed already, or a bound passed;
+    /// [`Refusal::Changeset`](crate::Refusal::Changeset), naming the changeset of the
+    /// stack, for a check of a creation that fails (a path the caller does not write);
+    /// [`Error::Moved`] if the workspace is not at `expected`; [`Error::RefMoved`] with
+    /// none if there is no such ref; [`Refusal::ChangedDuringCall`](crate::Refusal::ChangedDuringCall)
+    /// if the ref kept moving under it; [`Error::Failed`] if a store fails. The default
+    /// refuses every land ([`LandRefusal::Unsupported`](crate::LandRefusal::Unsupported)):
+    /// an implementation that does not land.
+    fn land(
+        &self,
+        request: crate::LandRequest,
+    ) -> impl Future<Output = Result<crate::Landed, Error>> + Send {
+        let _ = request;
+        std::future::ready(Err(Error::Refused(Refusal::Land(Box::new(
+            crate::LandRefusal::Unsupported,
+        )))))
+    }
 }
 
 /// The refusal of a call on attestations by an implementation that keeps none.

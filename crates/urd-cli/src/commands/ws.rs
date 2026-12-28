@@ -484,7 +484,7 @@ pub async fn show<E: Env>(
 pub struct LogEntryDoc {
     /// The version.
     pub version: u64,
-    /// Why the head moved: `made`, `created`, `restored` or `deleted`.
+    /// Why the head moved: `made`, `created`, `restored`, `deleted` or `landed`.
     pub cause: &'static str,
     /// The head before, if any.
     pub before: Option<String>,
@@ -516,6 +516,7 @@ impl LogEntryDoc {
             Cause::Created => ("created", None),
             Cause::Restored { version } => ("restored", Some(*version)),
             Cause::Deleted => ("deleted", None),
+            Cause::Landed => ("landed", None),
         };
         Self {
             version: entry.version,

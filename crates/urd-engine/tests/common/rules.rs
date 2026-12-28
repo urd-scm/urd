@@ -9,10 +9,10 @@ use urd_derive::{
     StoredRecords, alias_key, content_info, decode_alias, derived, info_key,
 };
 use urd_engine::state::{
-    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, KNOWN_KEY, LOG_PREFIX, MAP_PREFIX, Move, NAME_END,
-    OWNER_PREFIX, REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX, RefCause, RefMove, SOURCE_PREFIX,
-    TAG_DIR_PREFIX, TAG_PREFIX, WORKSPACE_PREFIX, decode_declaration, decode_mapped, decode_ref,
-    decode_tag, decode_workspace,
+    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, KNOWN_KEY, LANDED_PREFIX, LOG_PREFIX, MAP_PREFIX,
+    Move, NAME_END, OWNER_PREFIX, REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX, RefCause,
+    RefLogEntry, SOURCE_PREFIX, TAG_DIR_PREFIX, TAG_PREFIX, WORKSPACE_PREFIX,
+    decode_declaration, decode_landed, decode_mapped, decode_ref, decode_tag, decode_workspace,
 };
 use urd_engine::{Moves, Oid, RefName, RefRules, Tag};
 use urd_meta::{APPEND_SUFFIX_LEN, Entry, KeyRange, MetaBackend, MetaError};
@@ -83,7 +83,9 @@ pub struct State {
     /// Each ref by name: its head, its rules and its version.
     pub refs: BTreeMap<String, (ChangesetId, RefRules, u64)>,
     /// The log of each ref by name: the revision of each entry, and the entry.
-    pub ref_logs: BTreeMap<String, Vec<(u64, RefMove)>>,
+    pub ref_logs: BTreeMap<String, Vec<(u64, RefLogEntry)>>,
+    /// The records of landed changesets: each changeset of a stack, and what it became.
+    pub landed: BTreeMap<ChangesetId, ChangesetId>,
     /// The directories of refs.
     pub ref_dirs: BTreeSet<String>,
     /// Each tag by name.
@@ -240,12 +242,16 @@ fn read_named(state: &mut State, key: &[u8], entry: &Entry) -> Result<bool, Prob
                 entry.version
             )));
         }
-        let moved = RefMove::decode(key, &entry.value).map_err(decoded)?;
+        let moved = RefLogEntry::decode(key, &entry.value).map_err(decoded)?;
         state
             .ref_logs
             .entry(name_of(name)?)
             .or_default()
             .push((revision, moved));
+    } else if let Some(rest) = key.strip_prefix(LANDED_PREFIX) {
+        let original = id(rest).ok_or_else(|| broken(format!("{shown}: not an id")))?;
+        let landed = decode_landed(key, &entry.value).map_err(decoded)?;
+        state.landed.insert(original, landed);
     } else if let Some(dir) = key.strip_prefix(REF_DIR_PREFIX) {
         empty(&shown, &entry.value)?;
         state.ref_dirs.insert(text(dir)?);
@@ -416,22 +422,55 @@ pub async fn check_refs<O: ObjectBackend>(
             .get(name)
             .ok_or_else(|| broken(format!("the ref {name} has no log")))?;
         let mut at = None;
+        let mut last_revision = None;
         for (revision, moved) in log {
-            let cause = if at.is_none() {
-                RefCause::Made
-            } else {
-                RefCause::Moved
+            let fits = match moved {
+                RefLogEntry::Move(moved) => {
+                    let cause = if at.is_none() {
+                        RefCause::Made
+                    } else {
+                        RefCause::Moved
+                    };
+                    moved.cause == cause
+                }
+                RefLogEntry::Land(land) => {
+                    at.is_some()
+                        && last_revision == Some(land.previous)
+                        && !land.lands.is_empty()
+                        && land
+                            .lands
+                            .iter()
+                            .rev()
+                            .find_map(|one| one.pairs.last())
+                            .is_some_and(|&(_, last)| last == land.after)
+                }
             };
-            if moved.before != at || moved.cause != cause {
+            if moved.before() != at || !fits {
                 return Err(broken(format!(
                     "the log of the ref {name} breaks at {revision}: {moved:?} after {at:?}"
                 )));
             }
-            if let (Some(before), Moves::Forward) = (moved.before, rules.moves) {
+            if let RefLogEntry::Land(land) = moved {
+                for one in &land.lands {
+                    for (original, landed) in &one.pairs {
+                        if state.landed.get(original) != Some(landed) {
+                            return Err(broken(format!(
+                                "the ref {name} landed {original} as {landed} at {revision}, \
+                                 and its record says {:?}",
+                                state.landed.get(original)
+                            )));
+                        }
+                        named.insert(*landed);
+                    }
+                }
+            }
+            last_revision = Some(*revision);
+            let moved_after = moved.after();
+            if let (Some(before), Moves::Forward) = (moved.before(), rules.moves) {
                 let forward = urd_graph::stored::is_ancestor(
                     StoredRecords::new(objects),
                     before,
-                    moved.after,
+                    moved_after,
                 )
                 .await
                 .map_err(|e| match e {
@@ -442,12 +481,12 @@ pub async fn check_refs<O: ObjectBackend>(
                     return Err(broken(format!(
                         "the ref {name} moves only forward, and moved from {before} to {} at \
                          {revision}",
-                        moved.after
+                        moved_after
                     )));
                 }
             }
-            at = Some(moved.after);
-            named.insert(moved.after);
+            at = Some(moved_after);
+            named.insert(moved_after);
         }
         if at != Some(head) {
             return Err(broken(format!(
@@ -461,6 +500,25 @@ pub async fn check_refs<O: ObjectBackend>(
             )));
         }
         named.insert(head);
+    }
+    let mut paired = BTreeSet::new();
+    for log in state.ref_logs.values() {
+        for (_, entry) in log {
+            if let RefLogEntry::Land(land) = entry {
+                for one in &land.lands {
+                    for (original, _) in &one.pairs {
+                        if !paired.insert(*original) {
+                            return Err(broken(format!("{original} landed twice")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(original) = state.landed.keys().find(|id| !paired.contains(*id)) {
+        return Err(broken(format!(
+            "{original} has a record of its landing, and no log names it"
+        )));
     }
     if let Some(name) = state.ref_logs.keys().find(|n| !state.refs.contains_key(*n)) {
         return Err(broken(format!("a log of {name}, which is no ref")));

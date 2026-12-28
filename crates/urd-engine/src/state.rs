@@ -772,7 +772,8 @@ pub fn decode_head(key: &[u8], bytes: &[u8]) -> Result<Option<ChangesetId>, Stat
 /// restored}`: the heads before and after the move, each the 32 bytes of an id and left out
 /// when there was none; the time of the move, in milliseconds since the Unix epoch (an
 /// integer, negative before it); the cause, `0` for [`Cause::Made`], `1` for
-/// [`Cause::Created`], `2` for [`Cause::Restored`] and `3` for [`Cause::Deleted`]; who moved
+/// [`Cause::Created`], `2` for [`Cause::Restored`], `3` for [`Cause::Deleted`] and `4` for
+/// [`Cause::Landed`]; who moved
 /// it, a text, left out when the engine acted for no one; the version of the workspace
 /// before the move, left out when there was none; and for a restore, the version whose head
 /// it restored. A move written before owners were kept has none of the last three.
@@ -810,6 +811,10 @@ pub enum Cause {
     },
     /// The workspace was deleted: there is no head after. Its changesets stay.
     Deleted,
+    /// Its stack landed on a ref: the head after is the last changeset the land made, and
+    /// the workspace's base. The entry of the ref's log of the same transaction says what
+    /// landed.
+    Landed,
 }
 
 impl Cause {
@@ -819,6 +824,7 @@ impl Cause {
             Self::Created => 1,
             Self::Restored { .. } => 2,
             Self::Deleted => 3,
+            Self::Landed => 4,
         }
     }
 }
@@ -872,7 +878,8 @@ impl Move {
             (1, None) => Cause::Created,
             (2, Some(version)) => Cause::Restored { version },
             (3, None) => Cause::Deleted,
-            (0..=3, _) => return Err(fields.error(StateProblem::Inconsistent)),
+            (4, None) => Cause::Landed,
+            (0..=4, _) => return Err(fields.error(StateProblem::Inconsistent)),
             (code, _) => return Err(fields.error(StateProblem::UnknownCause(code))),
         };
         let consistent = match cause {
@@ -880,6 +887,7 @@ impl Move {
             Cause::Created => after.is_some(),
             Cause::Restored { .. } => true,
             Cause::Deleted => after.is_none(),
+            Cause::Landed => after.is_some(),
         };
         if !consistent {
             return Err(fields.error(StateProblem::Inconsistent));
@@ -1518,5 +1526,256 @@ impl<'a> Fields<'a> {
             None => Ok(()),
             Some((key, _)) => Err(self.error(StateProblem::UnknownField(key))),
         }
+    }
+}
+
+/// What the key of the record of a landed changeset starts with: the 32 bytes of the id of
+/// the changeset of the stack follow ([`landed_key`]).
+pub const LANDED_PREFIX: &[u8] = b"landed/";
+
+/// The key of the record of the landing of changeset `id`: `landed/`, then the 32 bytes of
+/// the id. Its value names the changeset it became ([`encode_landed`]), set once.
+pub fn landed_key(id: ChangesetId) -> Vec<u8> {
+    [LANDED_PREFIX, id.hash().as_bytes()].concat()
+}
+
+/// The bytes of the record that a changeset landed as `landed`: the map `{0: id}`, the 32
+/// bytes of the id.
+///
+/// ```
+/// use urd_engine::state::{decode_landed, encode_landed};
+/// use urd_types::Hash;
+/// use urd_types::id::ChangesetId;
+///
+/// let landed = ChangesetId::from_hash(Hash::from_bytes([3; 32]));
+/// let bytes = encode_landed(landed);
+/// assert_eq!(bytes[..4], [0xa1, 0x00, 0x58, 0x20]);
+/// assert_eq!(decode_landed(b"landed/x", &bytes), Ok(landed));
+/// ```
+pub fn encode_landed(landed: ChangesetId) -> Vec<u8> {
+    encode(&Value::Map(vec![(0, id_value(landed))]))
+}
+
+/// The changeset a changeset landed as, from the bytes of its record at `key`: the reverse
+/// of [`encode_landed`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not exactly what [`encode_landed`] writes.
+pub fn decode_landed(key: &[u8], bytes: &[u8]) -> Result<ChangesetId, StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let landed = fields.required_id(0)?;
+    fields.finish()?;
+    Ok(landed)
+}
+
+/// The code of the cause of an entry of a ref's log that lands stacks ([`RefLand`]).
+const LANDED_CAUSE: u64 = 2;
+
+/// One transaction that landed stacks on a ref: an entry of its log, beside the
+/// [`RefMove`]s of its makings and moves.
+///
+/// Its bytes are the map `{0: before, 1: after, 2: time, 3: cause, 4: previous, 5: lands}`,
+/// as a move's for the first four, with the cause `2`; the version of the ref before; and
+/// the lands, an array of at least one, in the order they landed, each the map `{0: by, 1:
+/// workspace, 2: version, 3: pairs, 4: squashed}`: who landed it, a text left out for no
+/// one; the workspace's name and the version it was at; the pairs, an array of arrays of
+/// two ids, each changeset of the stack and the changeset it became; and `true` for a stack
+/// that landed squashed, left out otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RefLand {
+    /// The head before.
+    pub before: ChangesetId,
+    /// The head after: the last changeset the last land made.
+    pub after: ChangesetId,
+    /// When it moved, in milliseconds since the Unix epoch.
+    pub millis: i64,
+    /// The version of the ref before.
+    pub previous: u64,
+    /// The lands, in the order they landed: never none.
+    pub lands: Vec<LandEntry>,
+}
+
+/// One land of a [`RefLand`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LandEntry {
+    /// Who landed it: the user the engine acted for, if any.
+    pub by: Option<String>,
+    /// The workspace whose stack landed.
+    pub workspace: WorkspaceName,
+    /// The version the workspace was at: the one the request named.
+    pub version: u64,
+    /// Each changeset of the stack, oldest first, with the changeset it became.
+    pub pairs: Vec<(ChangesetId, ChangesetId)>,
+    /// Whether the stack landed squashed.
+    pub squashed: bool,
+}
+
+impl RefLand {
+    /// The bytes of the entry.
+    pub fn encode(&self) -> Vec<u8> {
+        let lands = self.lands.iter().map(LandEntry::value).collect();
+        encode(&Value::Map(vec![
+            (0, id_value(self.before)),
+            (1, id_value(self.after)),
+            (2, Value::int(self.millis)),
+            (3, Value::Unsigned(LANDED_CAUSE)),
+            (4, Value::Unsigned(self.previous)),
+            (5, Value::Array(lands)),
+        ]))
+    }
+}
+
+impl LandEntry {
+    fn value(&self) -> Value {
+        let mut fields = Vec::new();
+        if let Some(by) = &self.by {
+            fields.push((0, Value::Text(by.clone())));
+        }
+        fields.push((1, Value::Text(self.workspace.as_str().to_owned())));
+        fields.push((2, Value::Unsigned(self.version)));
+        let pairs = self
+            .pairs
+            .iter()
+            .map(|&(original, landed)| Value::Array(vec![id_value(original), id_value(landed)]))
+            .collect();
+        fields.push((3, Value::Array(pairs)));
+        if self.squashed {
+            fields.push((4, Value::Bool(true)));
+        }
+        Value::Map(fields)
+    }
+
+    /// The land whose value is `value`, in the field `n` of the entry `fields` reads.
+    fn of(fields: &Fields<'_>, n: u64, value: Value) -> Result<Self, StateError> {
+        let malformed = || fields.error(StateProblem::Malformed(n));
+        let Value::Map(entries) = value else {
+            return Err(malformed());
+        };
+        let mut by = None;
+        let (mut workspace, mut version, mut pairs, mut squashed) = (None, None, None, false);
+        let mut last = None;
+        for (key, value) in entries {
+            if last.is_some_and(|last| last >= key) {
+                return Err(fields.error(StateProblem::NotCanonical));
+            }
+            last = Some(key);
+            match (key, value) {
+                (0, Value::Text(text)) => by = Some(text),
+                (1, Value::Text(text)) => {
+                    workspace = Some(WorkspaceName::new(text.as_str()).map_err(|_| malformed())?);
+                }
+                (2, Value::Unsigned(n)) => version = Some(n),
+                (3, Value::Array(items)) => {
+                    let mut read = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Value::Array(two) = item else {
+                            return Err(malformed());
+                        };
+                        let [Value::Bytes(original), Value::Bytes(landed)] = &two[..] else {
+                            return Err(malformed());
+                        };
+                        let id = |bytes: &[u8]| {
+                            <[u8; Hash::LEN]>::try_from(bytes)
+                                .map(|bytes| ChangesetId::from_hash(Hash::from_bytes(bytes)))
+                                .map_err(|_| malformed())
+                        };
+                        read.push((id(original)?, id(landed)?));
+                    }
+                    pairs = Some(read);
+                }
+                (4, Value::Bool(true)) => squashed = true,
+                (4, Value::Bool(false)) => return Err(fields.error(StateProblem::NotCanonical)),
+                (0..=4, _) => return Err(malformed()),
+                (key, _) => return Err(fields.error(StateProblem::UnknownField(key))),
+            }
+        }
+        match (workspace, version, pairs) {
+            (Some(workspace), Some(version), Some(pairs)) => Ok(Self {
+                by,
+                workspace,
+                version,
+                pairs,
+                squashed,
+            }),
+            _ => Err(malformed()),
+        }
+    }
+}
+
+/// An entry of a ref's log: a making or a move ([`RefMove`]), or lands ([`RefLand`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RefLogEntry {
+    /// A making or a move.
+    Move(RefMove),
+    /// Lands.
+    Land(RefLand),
+}
+
+impl RefLogEntry {
+    /// The head before: none for the making.
+    pub fn before(&self) -> Option<ChangesetId> {
+        match self {
+            Self::Move(moved) => moved.before,
+            Self::Land(land) => Some(land.before),
+        }
+    }
+
+    /// The head after.
+    pub fn after(&self) -> ChangesetId {
+        match self {
+            Self::Move(moved) => moved.after,
+            Self::Land(land) => land.after,
+        }
+    }
+
+    /// The bytes of the entry.
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Move(moved) => moved.encode(),
+            Self::Land(land) => land.encode(),
+        }
+    }
+
+    /// The entry whose bytes, at `key`, are `bytes`: a move as [`RefMove::decode`] reads
+    /// it, or lands.
+    ///
+    /// # Errors
+    ///
+    /// A [`StateError`] naming `key` if `bytes` are not exactly what one of the two
+    /// writes.
+    pub fn decode(key: &[u8], bytes: &[u8]) -> Result<Self, StateError> {
+        let probe = Fields::decode(key, bytes)?;
+        let cause = probe
+            .fields
+            .clone()
+            .find(|(n, _)| *n == 3)
+            .map(|(_, value)| value);
+        if cause != Some(Value::Unsigned(LANDED_CAUSE)) {
+            return RefMove::decode(key, bytes).map(Self::Move);
+        }
+        let mut fields = probe;
+        let before = fields.required_id(0)?;
+        let after = fields.required_id(1)?;
+        let millis = fields.millis(2)?;
+        let _ = fields.unsigned(3)?;
+        let previous = fields.unsigned(4)?;
+        let lands = match fields.take(5) {
+            None => return Err(fields.error(StateProblem::MissingField(5))),
+            Some(Value::Array(lands)) if !lands.is_empty() => lands,
+            Some(_) => return Err(fields.error(StateProblem::Malformed(5))),
+        };
+        let lands = lands
+            .into_iter()
+            .map(|land| LandEntry::of(&fields, 5, land))
+            .collect::<Result<Vec<_>, _>>()?;
+        fields.finish()?;
+        Ok(Self::Land(RefLand {
+            before,
+            after,
+            millis,
+            previous,
+            lands,
+        }))
     }
 }

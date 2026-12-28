@@ -15,6 +15,8 @@ pub enum Cause {
     CAUSE_RESTORED = 3i32,
     /// The workspace was deleted.
     CAUSE_DELETED = 4i32,
+    /// Its stack landed on a ref: its head and base are the last changeset landed.
+    CAUSE_LANDED = 5i32,
 }
 impl Cause {
     ///Idiomatic alias for [`Self::CAUSE_UNSPECIFIED`]; `Debug` prints the variant name.
@@ -32,6 +34,9 @@ impl Cause {
     ///Idiomatic alias for [`Self::CAUSE_DELETED`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const Deleted: Self = Self::CAUSE_DELETED;
+    ///Idiomatic alias for [`Self::CAUSE_LANDED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Landed: Self = Self::CAUSE_LANDED;
 }
 impl ::core::default::Default for Cause {
     fn default() -> Self {
@@ -132,6 +137,7 @@ impl ::buffa::Enumeration for Cause {
             2i32 => ::core::option::Option::Some(Self::CAUSE_CREATED),
             3i32 => ::core::option::Option::Some(Self::CAUSE_RESTORED),
             4i32 => ::core::option::Option::Some(Self::CAUSE_DELETED),
+            5i32 => ::core::option::Option::Some(Self::CAUSE_LANDED),
             _ => ::core::option::Option::None,
         }
     }
@@ -145,6 +151,7 @@ impl ::buffa::Enumeration for Cause {
             Self::CAUSE_CREATED => "CAUSE_CREATED",
             Self::CAUSE_RESTORED => "CAUSE_RESTORED",
             Self::CAUSE_DELETED => "CAUSE_DELETED",
+            Self::CAUSE_LANDED => "CAUSE_LANDED",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -154,6 +161,7 @@ impl ::buffa::Enumeration for Cause {
             "CAUSE_CREATED" => ::core::option::Option::Some(Self::CAUSE_CREATED),
             "CAUSE_RESTORED" => ::core::option::Option::Some(Self::CAUSE_RESTORED),
             "CAUSE_DELETED" => ::core::option::Option::Some(Self::CAUSE_DELETED),
+            "CAUSE_LANDED" => ::core::option::Option::Some(Self::CAUSE_LANDED),
             _ => ::core::option::Option::None,
         }
     }
@@ -164,6 +172,7 @@ impl ::buffa::Enumeration for Cause {
             Self::CAUSE_CREATED,
             Self::CAUSE_RESTORED,
             Self::CAUSE_DELETED,
+            Self::CAUSE_LANDED,
         ]
     }
 }

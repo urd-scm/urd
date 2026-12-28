@@ -266,6 +266,9 @@ pub enum Refusal {
     ChangedDuringCall,
     /// A call on attestations that breaks a rule of attestations.
     Attestation(AttestationRefusal),
+    /// A land that breaks a rule of lands: see [`LandRefusal`](crate::LandRefusal). Boxed,
+    /// as it may name many paths.
+    Land(Box<crate::LandRefusal>),
 }
 
 /// Why a change of the regions is refused
@@ -747,6 +750,7 @@ impl fmt::Display for Refusal {
                 "the repository changed while the call ran, each time it tried: send it again",
             ),
             Self::Attestation(why) => write!(f, "attestation: {why}"),
+            Self::Land(why) => write!(f, "{why}"),
         }
     }
 }
