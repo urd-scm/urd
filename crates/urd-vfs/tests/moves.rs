@@ -21,7 +21,7 @@ use urd_types::path::{Name, RepoPath};
 use urd_types::tree::{self, Entry};
 use urd_vfs::{
     ConflictKind, Errno, FileInfo, Invalidation, JournalKind, MemSource, MoveLabels, OpenFlags,
-    Options, ROOT, RequestFs, SetAttr, Source as _,
+    Options, Overlay as _, ROOT, RenameFlags, RequestFs, SetAttr, Source as _,
 };
 
 fn file(data: &[u8]) -> BaseItem {
@@ -655,4 +655,276 @@ fn a_move_names_every_path_it_changed_though_the_journal_lost_them() {
     let (short, _, complete) = changed_by_a_move(4);
     assert!(!complete);
     assert_eq!(short, changed);
+}
+
+#[test]
+fn a_move_into_a_directory_whose_entries_were_never_read_reads_none_of_them() {
+    const FILES: usize = 1000;
+    let source = MemSource::new();
+    let old: Vec<(String, BaseItem)> = (0..FILES)
+        .map(|n| (format!("d/f{n:04}"), file(format!("{n}").as_bytes())))
+        .collect();
+    let mut new = old.clone();
+    new[500].1 = file(b"changed");
+    let (a, _) = build_base(&source, &old);
+    let (b, _) = build_base(&source, &new);
+    let expected = diff_reads(&source, a, b)
+        + diff_reads(&source, subtree(&source, a, "d"), subtree(&source, b, "d"));
+    let place = Place::new("move-unread", source.clone(), a, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        // Changed by its mode alone: the move goes into it, through what differs.
+        let d = walk(&vfs, "d").await.unwrap();
+        let set = SetAttr {
+            perm: Some(0o700),
+            ..SetAttr::default()
+        };
+        vfs.setattr(d, None, set).await.unwrap();
+        let nodes = source.node_reads();
+        vfs.move_base(b, &MoveLabels::default()).await.unwrap();
+        let reads = source.node_reads() - nodes;
+        assert!(
+            reads <= expected,
+            "the move read {reads} nodes, past the {expected} on the paths that differ"
+        );
+        assert_eq!(read(&vfs, "d/f0500").await.unwrap(), b"changed");
+        assert_eq!(read(&vfs, "d/f0501").await.unwrap(), b"501");
+    });
+    place.remove();
+}
+
+#[test]
+fn a_move_names_to_the_kernel_what_it_may_hold_of_what_the_move_takes_out_or_adds() {
+    let source = MemSource::new();
+    let (a, _) = build_base(
+        &source,
+        &items(&[
+            ("d/x", file(b"x")),
+            ("e", BaseItem::Dir),
+            ("f", file(b"same")),
+            ("l", BaseItem::Link(b"one".to_vec())),
+        ]),
+    );
+    let (b, _) = build_base(
+        &source,
+        &items(&[
+            ("d", file(b"a file now")),
+            ("e/new", file(b"new")),
+            ("l", BaseItem::Link(b"two".to_vec())),
+        ]),
+    );
+    let place = Place::new("move-names", source, a, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        // The top listed, and `d`; `e`, empty, only looked up; `f` written again with its
+        // own bytes; the link read.
+        assert_eq!(list(&vfs, ROOT).await.len(), 4);
+        let gone = walk(&vfs, "d").await.unwrap();
+        assert_eq!(list(&vfs, gone).await, ["x"]);
+        let empty = walk(&vfs, "e").await.unwrap();
+        rewrite(&vfs, "f", b"same").await;
+        let link = walk(&vfs, "l").await.unwrap();
+        assert_eq!(vfs.readlink(link).await.unwrap(), b"one");
+        vfs.take_invalidations();
+
+        let report = vfs.move_base(b, &MoveLabels::default()).await.unwrap();
+        assert_eq!((report.conflicts.len(), report.merged.len()), (0, 0));
+        let invalidations = vfs.take_invalidations();
+        // The directory taken out showed an entry; the empty one has one now, which the
+        // kernel may have looked up and been told is not there.
+        for wanted in [
+            Invalidation::Inode { ino: gone },
+            Invalidation::Entry {
+                parent: empty,
+                name: Name::new("new").unwrap(),
+            },
+        ] {
+            assert!(
+                invalidations.contains(&wanted),
+                "{wanted:?} not in {invalidations:?}"
+            );
+        }
+        assert_eq!(read(&vfs, "d").await.unwrap(), b"a file now");
+        assert_eq!(read(&vfs, "e/new").await.unwrap(), b"new");
+        // The workspace held the file as it was: it goes, as the other side has it.
+        assert_eq!(walk(&vfs, "f").await, Err(Errno::NoEnt));
+        // The link read shows the new target.
+        assert_eq!(vfs.readlink(link).await.unwrap(), b"two");
+    });
+    place.remove();
+}
+
+#[test]
+fn a_file_a_move_takes_out_counts_among_the_unchanged_inodes_in_memory() {
+    let source = MemSource::new();
+    let new: Vec<(String, BaseItem)> = (0..20)
+        .map(|n| (format!("d/f{n:02}"), file(b"f")))
+        .collect();
+    let mut old = new.clone();
+    old.push(("d/k".to_owned(), file(b"k")));
+    let (a, _) = build_base(&source, &old);
+    let (b, _) = build_base(&source, &new);
+    let options = Options {
+        max_clean_nodes: 10,
+        ..Options::default()
+    };
+    let place = Place::new("move-clean", source, a, options);
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        rewrite(&vfs, "d/k", b"k").await;
+        vfs.move_base(b, &MoveLabels::default()).await.unwrap();
+        assert_eq!(walk(&vfs, "d/k").await, Err(Errno::NoEnt));
+        let d = walk(&vfs, "d").await.unwrap();
+        let mut loaded = Vec::new();
+        for n in 0..12 {
+            let name = format!("f{n:02}");
+            vfs.lookup(d, name.as_bytes()).await.unwrap();
+            loaded.push(vfs.loaded_inodes());
+        }
+        // The top, `d`, changed, and `k`, out of the tree but held, unchanged: one of the
+        // ten the bound lets be; past it, nine are left.
+        assert_eq!(loaded, [4, 5, 6, 7, 8, 9, 10, 11, 12, 11, 12, 11]);
+    });
+    place.remove();
+}
+
+#[test]
+fn a_move_into_a_directory_the_workspace_changed_shows_its_time_above_it() {
+    let source = MemSource::new();
+    let (a, _) = build_base(&source, &items(&[("d/x", file(b"1")), ("d/y", file(b"y"))]));
+    let (b, _) = build_base(&source, &items(&[("d/x", file(b"2")), ("d/y", file(b"y"))]));
+    let place = Place::new("move-above", source, a, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        let d = walk(&vfs, "d").await.unwrap();
+        let (entry, opened) = vfs
+            .create(d, b"mine", 0o644, OpenFlags::read_write())
+            .await
+            .unwrap();
+        vfs.release(entry.attr.ino, opened.fh).await.unwrap();
+        let top = vfs.getattr(ROOT).await.unwrap().mtime;
+        vfs.move_base(b, &MoveLabels::default()).await.unwrap();
+        assert!(vfs.getattr(ROOT).await.unwrap().mtime > top);
+        assert_eq!(read(&vfs, "d/x").await.unwrap(), b"2");
+        assert_eq!(read(&vfs, "d/mine").await.unwrap(), b"");
+    });
+    place.remove();
+}
+
+#[test]
+fn a_move_into_a_directory_moved_in_the_workspace_takes_what_the_other_side_adds() {
+    let source = MemSource::new();
+    let (a, _) = build_base(
+        &source,
+        &items(&[
+            ("p/f", file(b"1")),
+            ("p/g", file(b"g")),
+            ("n/f", file(b"1")),
+        ]),
+    );
+    let (b, _) = build_base(
+        &source,
+        &items(&[
+            ("p/f", file(b"1")),
+            ("p/g", file(b"g")),
+            ("n/f", BaseItem::Link(b"t".to_vec())),
+            ("n/new", file(b"new")),
+        ]),
+    );
+    let place = Place::new("move-moved", source, a, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        // `p` takes the place of `n`, whose file it has, written again with its own bytes.
+        let rename = |from: &'static [u8], to: &'static [u8]| {
+            vfs.rename(ROOT, from, ROOT, to, RenameFlags::default())
+        };
+        rename(b"n", b"aside").await.unwrap();
+        rename(b"p", b"n").await.unwrap();
+        rewrite(&vfs, "n/f", b"1").await;
+        let n = walk(&vfs, "n").await.unwrap();
+        vfs.take_invalidations();
+
+        let report = vfs.move_base(b, &MoveLabels::default()).await.unwrap();
+        assert_eq!((report.conflicts.len(), report.merged.len()), (0, 0));
+        let f = walk(&vfs, "n/f").await.unwrap();
+        assert_eq!(vfs.readlink(f).await.unwrap(), b"t");
+        assert_eq!(read(&vfs, "n/new").await.unwrap(), b"new");
+        assert_eq!(read(&vfs, "n/g").await.unwrap(), b"g");
+        let invalidations = vfs.take_invalidations();
+        for name in ["f", "new"] {
+            let wanted = Invalidation::Entry {
+                parent: n,
+                name: Name::new(name).unwrap(),
+            };
+            assert!(
+                invalidations.contains(&wanted),
+                "{wanted:?} not in {invalidations:?}"
+            );
+        }
+    });
+    place.remove();
+}
+
+#[test]
+fn a_move_that_changes_only_the_kind_of_a_file_written_keeps_its_bytes_and_time() {
+    let exec = |data: &[u8]| BaseItem::File {
+        exec: true,
+        data: data.to_vec(),
+    };
+    let source = MemSource::new();
+    let (a, _) = build_base(
+        &source,
+        &items(&[("up", file(b"1\n")), ("down", exec(b"1\n"))]),
+    );
+    let (b, _) = build_base(
+        &source,
+        &items(&[("up", exec(b"1\n")), ("down", file(b"1\n"))]),
+    );
+    let place = Place::new("move-kind", source, a, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        rewrite(&vfs, "up", b"2\n").await;
+        rewrite(&vfs, "down", b"2\n").await;
+        let (up, down) = (
+            walk(&vfs, "up").await.unwrap(),
+            walk(&vfs, "down").await.unwrap(),
+        );
+        let (up_time, down_time) = (
+            vfs.getattr(up).await.unwrap().mtime,
+            vfs.getattr(down).await.unwrap().mtime,
+        );
+
+        let report = vfs.move_base(b, &MoveLabels::default()).await.unwrap();
+        // Nothing to merge: the workspace's bytes, the other side's kind.
+        assert_eq!((report.conflicts.len(), report.merged.len()), (0, 0));
+        for (ino, perm, time) in [(up, 0o755, up_time), (down, 0o644, down_time)] {
+            let attr = vfs.getattr(ino).await.unwrap();
+            assert_eq!((attr.perm, attr.mtime), (perm, time), "{ino}");
+            assert_eq!(read_file(&vfs, ino).await, b"2\n");
+        }
+    });
+    place.remove();
+}
+
+#[test]
+fn a_move_records_no_directory_the_workspace_left_unchanged() {
+    let source = MemSource::new();
+    let (a, _) = build_base(&source, &items(&[("d/x", file(b"1")), ("d/y", file(b"y"))]));
+    let (b, _) = build_base(&source, &items(&[("d/x", file(b"2")), ("d/y", file(b"y"))]));
+    let place = Place::new("move-unrecorded", source, a, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        let d = walk(&vfs, "d").await.unwrap();
+        assert_eq!(list(&vfs, d).await, ["x", "y"]);
+        vfs.move_base(b, &MoveLabels::default()).await.unwrap();
+        vfs.sync().await.unwrap();
+        assert_eq!(read(&vfs, "d/x").await.unwrap(), b"2");
+        let snapshot = vfs.overlay().load().await.unwrap();
+        assert!(!vfs.is_changed(d));
+        assert!(
+            !snapshot.nodes.contains_key(&d),
+            "the directory is recorded"
+        );
+    });
+    place.remove();
 }
