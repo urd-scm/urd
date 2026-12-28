@@ -336,6 +336,20 @@ fn a_working_copy_the_daemon_could_not_mount_at_its_start_is_tried_again_until_i
     assert!(kept[0].next_try > 0, "{kept:?}");
     assert!(!mounted_at(&one));
 
+    // A try while it is still gone fails too, and the next comes later.
+    let tried = rt.block_on(async {
+        for _ in 0..50 {
+            let again = control.list().await.unwrap();
+            if again[0].next_try != kept[0].next_try {
+                return again;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the working copy was never tried again");
+    });
+    assert!(!tried[0].mounted, "{tried:?}");
+    assert!(tried[0].next_try > kept[0].next_try, "{tried:?}");
+
     // Once the folder is back, a try mounts it, and the error is gone.
     fs::create_dir(&one).unwrap();
     let again = rt.block_on(async {
@@ -481,5 +495,44 @@ fn the_files_mounts_read_are_evicted_past_the_bound_but_those_open_and_the_chang
     assert_eq!(fs::read(one.join("f02")).unwrap(), large(2));
     assert!(content_file(&files, &large(2)).is_some());
     unmount(&again.id);
+    rt.block_on(daemon.stop());
+}
+
+#[test]
+fn what_a_daemon_that_died_left_mounted_is_unmounted_before_its_working_copy_mounts_again() {
+    if !can_mount() {
+        return;
+    }
+    let _one = one_at_a_time();
+    let scratch = Scratch::new("dead");
+    let rt = runtime();
+    let up = rt.block_on(Upstream::start(&tree()));
+    let node = scratch.path("node");
+    let daemon = rt.block_on(Daemon::start(&node));
+    let one = scratch.path("one");
+    let first = rt.block_on(daemon.control().mount(up.mount(&one))).unwrap();
+    rt.block_on(daemon.stop());
+
+    // A mount whose daemon died after its start: the kernel keeps it, and it answers
+    // `ENOTCONN`.
+    let options = urd_fuse::MountOptions::new().fsname("urd");
+    let (dead, device) = urd_fuse::Mount::new(&one, &options).unwrap();
+    dead.keep();
+    drop(urd_fuse::Session::new(device, &urd_fuse::init::Config::default()).unwrap());
+    assert_eq!(
+        fs::metadata(one.join("run.sh")).unwrap_err().raw_os_error(),
+        Some(rustix::io::Errno::NOTCONN.raw_os_error())
+    );
+    let daemon = rt.block_on(Daemon::start(&node));
+    let control = daemon.control();
+    let kept = rt.block_on(control.list()).unwrap();
+    assert!(kept[0].mounted, "{kept:?}");
+    assert_eq!(fs::read(one.join("run.sh")).unwrap(), b"#!/bin/sh\n");
+    rt.block_on(control.unmount(pn::UnmountRequest {
+        workspace: first.id,
+        ..Default::default()
+    }))
+    .unwrap();
+    assert!(!mounted_at(&one));
     rt.block_on(daemon.stop());
 }
