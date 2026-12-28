@@ -45,5 +45,6 @@ mod invalidate;
 mod model;
 mod redirect;
 mod sandbox;
+mod service;
 mod shown;
 mod speed;

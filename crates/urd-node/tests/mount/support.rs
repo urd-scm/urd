@@ -422,6 +422,7 @@ impl Daemon {
             {
                 break found;
             }
+            assert!(!task.is_finished(), "the daemon ended before it served");
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         };
         Self {

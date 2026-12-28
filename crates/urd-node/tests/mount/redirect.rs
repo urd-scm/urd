@@ -217,6 +217,18 @@ fn a_build_s_writes_under_a_redirected_path_land_in_a_local_folder_and_leave_the
         .block_on(control.redirect(redirect(&id, "target")))
         .unwrap();
     assert!(again.kept, "{again:?}");
+    assert_eq!(again.redirection, made.redirection);
+    // Each answer says the working copy as it is after it.
+    let redirected = |workspace: Option<&pn::Workspace>| -> Vec<String> {
+        let workspace = workspace.expect("the working copy");
+        workspace
+            .redirections
+            .iter()
+            .map(|r| r.path.clone())
+            .collect()
+    };
+    assert_eq!(redirected(made.workspace.as_option()), ["target"]);
+    assert_eq!(redirected(again.workspace.as_option()), ["target"]);
 
     // A build writes through the link: on the local disk, beside the mount.
     let overlay = node.join("workspaces").join(&id).join("overlay");
@@ -297,6 +309,12 @@ fn a_build_s_writes_under_a_redirected_path_land_in_a_local_folder_and_leave_the
             "{path}"
         );
         assert!(refused.redirection.as_option().is_none(), "{refused:?}");
+        if path == ".urd" {
+            assert_eq!(
+                refused.refused.as_option().unwrap().message,
+                ".urd is the mount's own: it may not be redirected"
+            );
+        }
     }
     fs::create_dir_all(one.join("scratch").join("deep")).unwrap();
     fs::write(one.join("scratch").join("deep").join("notes"), b"mine").unwrap();
@@ -398,6 +416,14 @@ fn a_build_s_writes_under_a_redirected_path_land_in_a_local_folder_and_leave_the
         .block_on(control.unredirect(unredirect(&id, "crates/a/target", false)))
         .unwrap();
     assert!(gone.refused.as_option().is_none(), "{gone:?}");
+    assert_eq!(
+        gone.redirection.as_option().map(|r| r.path.as_str()),
+        Some("crates/a/target")
+    );
+    assert!(
+        !redirected(gone.workspace.as_option()).contains(&"crates/a/target".to_owned()),
+        "{gone:?}"
+    );
     assert!(!gone.discarded);
     assert_eq!(
         fs::symlink_metadata(one.join("crates/a/target"))
@@ -935,5 +961,79 @@ fn a_working_copy_that_is_not_mounted_is_redirected_in_its_record_and_shows_the_
     }))
     .unwrap();
     assert!(!mounted_at(&one));
+    rt.block_on(daemon.stop());
+}
+
+/// Waits until `path` is gone, for at most ten seconds.
+fn gone_soon(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} is still there",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_daemon_makes_the_folders_of_redirected_paths_and_removes_those_it_keeps_no_more() {
+    if !can_mount() {
+        return;
+    }
+    let _one = one_at_a_time();
+    let scratch = Scratch::new("redirect-folders");
+    let rt = runtime();
+    let up = rt.block_on(Upstream::start(&project()));
+    let node = scratch.path("node");
+    let daemon = rt.block_on(Daemon::start(&node));
+    let one = scratch.path("one");
+    let id = rt
+        .block_on(daemon.control().mount(up.mount(&one)))
+        .unwrap()
+        .id;
+    let made = rt
+        .block_on(daemon.control().redirect(redirect(&id, "target")))
+        .unwrap();
+    assert!(made.refused.as_option().is_none(), "{made:?}");
+    rt.block_on(daemon.stop());
+
+    // The folder of a redirected path, gone, is made again at the mount, before its link
+    // is read; what an unmount that did not end left, and the trash, are removed.
+    let redirections = node.join("redirections");
+    let folder = redirections.join(&id).join("target");
+    fs::remove_dir_all(&folder).unwrap();
+    let left = redirections.join("0000000000000000");
+    let trash = redirections.join(".trash");
+    for at in [left.join("target"), trash.join("0123")] {
+        fs::create_dir_all(at.join("debug")).unwrap();
+        fs::write(at.join("debug").join("out"), b"built").unwrap();
+    }
+    let daemon = rt.block_on(Daemon::start(&node));
+    let control = daemon.control();
+    assert!(rt.block_on(control.list()).unwrap()[0].mounted);
+    assert!(folder.is_dir(), "made at the mount");
+    gone_soon(&left);
+    gone_soon(&trash);
+
+    // Discarded, a folder goes into the trash at once, and from there soon after.
+    fs::write(folder.join("out"), b"built").unwrap();
+    let gone = rt
+        .block_on(control.unredirect(unredirect(&id, "target", true)))
+        .unwrap();
+    assert!(gone.discarded, "{gone:?}");
+    assert!(!folder.exists());
+    assert!(trash.is_dir(), "through the trash");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::read_dir(&trash).unwrap().count() > 0 {
+        assert!(Instant::now() < deadline, "the trash is never emptied");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rt.block_on(control.unmount(pn::UnmountRequest {
+        workspace: id,
+        ..Default::default()
+    }))
+    .unwrap();
     rt.block_on(daemon.stop());
 }
