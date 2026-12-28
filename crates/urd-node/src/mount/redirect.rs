@@ -387,3 +387,47 @@ pub(crate) async fn links_known_or_in<E: Env, S: Source, O: Overlay<File = FileO
         None => links_in(vfs, redirections, dir).await,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(text: &str) -> RepoPath {
+        RepoPath::new(text).unwrap()
+    }
+
+    #[test]
+    fn a_link_below_the_top_is_told_apart_and_a_link_removed_comes_back_as_a_new_node() {
+        let redirections = Redirections::new(Path::new("/trash"), SystemTime::UNIX_EPOCH);
+        assert!(!redirections.any_below());
+        assert!(redirections.add(path("target"), PathBuf::from("/out/target")));
+        assert!(!redirections.any_below(), "a link at the top is not below it");
+        assert!(redirections.add(path("crates/a/target"), PathBuf::from("/out/a")));
+        assert!(redirections.any_below());
+        assert!(redirections.remove(&path("target")).is_some());
+        assert!(redirections.any_below(), "alone below the top");
+
+        // Removed, as `rm -rf` removes it, the link is a new node, at the same folder.
+        let old = redirections.below()[0].ino;
+        let renewed = redirections.renew(&path("crates/a/target")).unwrap();
+        assert_ne!(renewed.ino, old);
+        assert!(is_link_ino(renewed.ino));
+        assert_eq!(renewed.folder, PathBuf::from("/out/a"));
+        assert!(redirections.by_ino(old).is_none());
+        assert_eq!(
+            redirections.by_ino(renewed.ino).map(|link| link.path),
+            Some(path("crates/a/target"))
+        );
+        assert!(redirections.renew(&path("target")).is_none());
+    }
+
+    #[test]
+    fn the_node_ids_of_links_are_far_above_any_the_core_gives() {
+        assert!(is_link_ino(FIRST_LINK_INO));
+        assert!(is_link_ino(LOWEST_LINK_INO));
+        for ino in [ROOT, 1 << 32, 1 << 48, u64::MAX / 2, LOWEST_LINK_INO - 1] {
+            assert!(!is_link_ino(ino), "{ino}");
+        }
+        assert!(!is_link_ino(FIRST_LINK_INO + 1), "the nodes of `.urd`");
+    }
+}
