@@ -1808,6 +1808,7 @@ mod tests {
             fh: 7,
             keep_cache,
             backing: None,
+            size: 0,
         };
         assert_eq!(fopen(&opened(true)), urd_fuse::abi::fopen::KEEP_CACHE);
         assert_eq!(fopen(&opened(false)), 0);
@@ -1828,6 +1829,7 @@ mod tests {
             fh,
             keep_cache,
             backing: Some(path.to_path_buf()),
+            size: 0,
         };
         holds.opened(&opened(1, true, &kept));
         holds.opened(&opened(2, true, &kept));
