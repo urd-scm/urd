@@ -190,6 +190,48 @@ fn objects_an_earlier_version_marked_foreign_are_found_by_contains() {
 }
 
 #[test]
+fn objects_an_earlier_version_marked_foreign_are_found_by_contains_many() {
+    let (mut machine, meta) = downgraded();
+    machine.run(move |env| async move {
+        let store = open(&env, &meta).await;
+        let mut ids: Vec<Hash> = objects().iter().map(|object| object.id).collect();
+        let mut expected = vec![true; ids.len()];
+        // Still foreign to this version, or never the object: not held.
+        ids.extend([with_dictionary().0.id, lying().0.id]);
+        expected.extend([false, false]);
+        assert_eq!(store.contains_many(&ids).await.unwrap(), expected);
+        store.close().await;
+    });
+}
+
+#[test]
+fn an_entry_past_the_mark_is_trusted_neither_by_contains_nor_by_contains_many() {
+    // An entry that a transaction of an earlier session left past the mark, without the
+    // state that would have moved the mark past it: of a frame the segment never kept.
+    let (mut machine, meta) = downgraded();
+    let end = machine.file(&segment_path(1)).unwrap().len() as u64;
+    let ghost = Object::new(ObjectType::Content, &text(70, 1_000));
+    let (id, kept) = (ghost.id, objects()[0].id);
+    machine.run(move |env| async move {
+        let mut entry = vec![0];
+        for field in [1_u64, end, 100] {
+            entry.extend_from_slice(&field.to_le_bytes());
+        }
+        let key = [PREFIX, b"o", id.as_bytes()].concat();
+        let writes = vec![Write::Put(key, entry)];
+        let outcome = meta.txn(Txn::new(Vec::new(), writes)).await.unwrap();
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        let store = open(&env, &meta).await;
+        assert!(!store.contains(id).await.unwrap());
+        assert_eq!(
+            store.contains_many(&[id, kept]).await.unwrap(),
+            vec![false, true]
+        );
+        store.close().await;
+    });
+}
+
+#[test]
 fn objects_an_earlier_version_marked_foreign_are_got() {
     let (mut machine, meta) = downgraded();
     machine.run(move |env| async move {

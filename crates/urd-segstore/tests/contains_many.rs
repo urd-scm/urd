@@ -191,6 +191,28 @@ proptest! {
 }
 
 #[test]
+fn ids_the_session_never_wrote_are_answered_without_a_read_when_it_wrote_all_the_index_holds() {
+    // A store of this session alone, synced: its index holds what it wrote, so ids it never
+    // wrote are not looked for there.
+    let objects: Vec<(Object, Kept)> = (0..12)
+        .map(|n| {
+            let kept = if n % 2 == 0 { Kept::Synced } else { Kept::Nowhere };
+            (Object::numbered(n, 40), kept)
+        })
+        .collect();
+    let never: Vec<Hash> = kept(&objects, Kept::Nowhere)
+        .iter()
+        .map(|object| object.id)
+        .collect();
+    for lag in [64, 64 << 20] {
+        let (many, each, reads) = answers(&objects, &never, lag);
+        assert_eq!(many, vec![false; never.len()]);
+        assert_eq!(many, each);
+        assert_eq!(reads, (0, 0), "lag {lag}");
+    }
+}
+
+#[test]
 fn more_ids_than_one_read_takes_are_all_answered() {
     let count = CONTAINS_READ + CONTAINS_READ / 2;
     let objects: Vec<(Object, Kept)> = (0..count)
