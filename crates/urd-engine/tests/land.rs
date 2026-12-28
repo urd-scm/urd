@@ -153,7 +153,9 @@ async fn entry(engine: &MemEngine, at: ChangesetId, file: &str) -> Option<Entry>
 /// Whether the tree of `at` has a file of contents `n` at `file`.
 async fn holds(engine: &MemEngine, at: ChangesetId, file: &str, n: u64) -> bool {
     match entry(engine, at, file).await {
-        Some(Entry::File { content: found, .. }) => found == urd_types::id::ContentId::of(&content(n)),
+        Some(Entry::File { content: found, .. }) => {
+            found == urd_types::id::ContentId::of(&content(n))
+        }
         _ => false,
     }
 }
@@ -209,7 +211,10 @@ fn a_land_onto_a_ref_moved_by_disjoint_work_rebases_the_stack() {
             root,
             vec![
                 vec![("a", write(&content(10)))],
-                vec![("a", write(&content(12))), ("new/file", write(&content(11)))],
+                vec![
+                    ("a", write(&content(12))),
+                    ("new/file", write(&content(11))),
+                ],
             ],
             EPOCH_MILLIS + 10,
         )
@@ -219,13 +224,27 @@ fn a_land_onto_a_ref_moved_by_disjoint_work_rebases_the_stack() {
         let landed = engine.land(request("w", version)).await.unwrap();
         assert_eq!(landed.before, before);
         assert_eq!(landed.landed.len(), 2);
-        let originals: Vec<_> = landed.landed.iter().map(|(original, _)| *original).collect();
+        let originals: Vec<_> = landed
+            .landed
+            .iter()
+            .map(|(original, _)| *original)
+            .collect();
         assert_eq!(originals, ids);
         let mut parent = upstream;
         for (original, made) in &landed.landed {
             assert_ne!(original, made, "rebased, so another changeset");
-            let old = engine.changesets(&[*original]).await.unwrap().remove(0).unwrap();
-            let new = engine.changesets(&[*made]).await.unwrap().remove(0).unwrap();
+            let old = engine
+                .changesets(&[*original])
+                .await
+                .unwrap()
+                .remove(0)
+                .unwrap();
+            let new = engine
+                .changesets(&[*made])
+                .await
+                .unwrap()
+                .remove(0)
+                .unwrap();
             assert_eq!(new.parents, vec![parent]);
             assert_eq!(new.author, old.author);
             assert_eq!(new.author_time, old.author_time);
@@ -242,13 +261,19 @@ fn a_land_onto_a_ref_moved_by_disjoint_work_rebases_the_stack() {
                 })
             );
             assert_eq!(new.signature, None);
-            assert_eq!(patch_id(engine, *made).await, patch_id(engine, *original).await);
+            assert_eq!(
+                patch_id(engine, *made).await,
+                patch_id(engine, *original).await
+            );
             parent = *made;
         }
         let tip = landed.tip().unwrap();
         assert_eq!(landed.after.head, tip);
         assert!(holds(engine, tip, "a", 12).await);
-        assert!(holds(engine, tip, "b", 20).await, "what landed before stays");
+        assert!(
+            holds(engine, tip, "b", 20).await,
+            "what landed before stays"
+        );
         assert!(holds(engine, tip, "new/file", 11).await);
         assert!(holds(engine, tip, "README", 3).await);
         let info = engine.workspace_info(&ws("w")).await.unwrap().unwrap();
@@ -315,10 +340,15 @@ fn overlapping_paths_are_refused_with_their_kinds_and_nothing_moves() {
             EPOCH_MILLIS + 22,
         )
         .await;
-        let case = advance(engine, vec![("Readme.md", write(&content(24)))], EPOCH_MILLIS + 23)
-            .await;
+        let case = advance(
+            engine,
+            vec![("Readme.md", write(&content(24)))],
+            EPOCH_MILLIS + 23,
+        )
+        .await;
         let before = engine.reference(&main_ref()).await.unwrap().unwrap();
-        let LandRefusal::Conflicts(conflicts) = land_refusal(engine.land(request("w", version)).await)
+        let LandRefusal::Conflicts(conflicts) =
+            land_refusal(engine.land(request("w", version)).await)
         else {
             panic!("not conflicts");
         };
@@ -330,16 +360,31 @@ fn overlapping_paths_are_refused_with_their_kinds_and_nothing_moves() {
         assert_eq!(
             conflicts,
             vec![
-                conflict("README.md", ConflictKind::Case { other: path("Readme.md") }, vec![case]),
+                conflict(
+                    "README.md",
+                    ConflictKind::Case {
+                        other: path("Readme.md")
+                    },
+                    vec![case]
+                ),
                 conflict("a", ConflictKind::BothChanged, vec![both]),
                 conflict("b", ConflictKind::DeleteChange, vec![deleted]),
                 conflict("con.txt", ConflictKind::Reserved, vec![]),
                 conflict("dir2", ConflictKind::Nested, vec![nested]),
                 conflict("e/f", ConflictKind::Nested, vec![nested]),
-                conflict("readme", ConflictKind::Case { other: path("README") }, vec![]),
+                conflict(
+                    "readme",
+                    ConflictKind::Case {
+                        other: path("README")
+                    },
+                    vec![]
+                ),
             ]
         );
-        assert_eq!(engine.reference(&main_ref()).await.unwrap().unwrap(), before);
+        assert_eq!(
+            engine.reference(&main_ref()).await.unwrap().unwrap(),
+            before
+        );
         assert_eq!(
             engine.workspace(&ws("w")).await.unwrap().unwrap().version,
             version
@@ -354,9 +399,16 @@ fn a_stack_with_a_merge_is_refused() {
     run(async {
         let (repo, root) = repository().await;
         let engine = &repo.engine;
-        let (side, _) = stack(engine, "side", root, vec![vec![("s", write(&content(30)))]], 5).await;
-        let (ids, version) = stack(engine, "w", root, vec![vec![("w", write(&content(31)))]], 6)
-            .await;
+        let (side, _) = stack(
+            engine,
+            "side",
+            root,
+            vec![vec![("s", write(&content(30)))]],
+            5,
+        )
+        .await;
+        let (ids, version) =
+            stack(engine, "w", root, vec![vec![("w", write(&content(31)))]], 6).await;
         let merge = changeset(&[ids[0], side[0]], changes([("m", write(&content(32)))]), 7);
         let (bytes, merge_id) = encoded(&merge);
         let created = engine
@@ -422,20 +474,38 @@ fn a_path_the_caller_no_longer_writes_is_refused_by_the_regions_at_land_time() {
         )
         .await;
         owner.set_region(&region(&["bob"])).await.unwrap();
+        let not_writer = Refusal::Changeset {
+            index: 0,
+            id: ids[0],
+            why: Box::new(ChangesetRefusal::NotWriter {
+                path: path("ops/deploy"),
+                region: RegionId::new("ops").unwrap(),
+            }),
+        };
+        // Landed as it is, onto a ref that did not move.
+        assert_eq!(
+            refusal(ada.land(request("ada-w", version)).await),
+            not_writer
+        );
+        // Rebased.
         advance(owner, vec![("b", write(&content(51)))], 12).await;
         assert_eq!(
             refusal(ada.land(request("ada-w", version)).await),
-            Refusal::Changeset {
-                index: 0,
-                id: ids[0],
-                why: Box::new(ChangesetRefusal::NotWriter {
-                    path: path("ops/deploy"),
-                    region: RegionId::new("ops").unwrap(),
-                }),
-            }
+            not_writer
         );
-        let state = check_rules(&repo.objects, &repo.meta).await.unwrap();
-        assert!(state.landed.is_empty());
+        let landed = repo
+            .meta
+            .scan(
+                urd_meta::KeyRange::prefix(urd_engine::state::LANDED_PREFIX),
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(landed.value.is_empty());
+        // A writer lands it.
+        owner.set_region(&region(&["ada", "bob"])).await.unwrap();
+        let landed = ada.land(request("ada-w", version)).await.unwrap();
+        assert_eq!(landed.landed.len(), 1);
     });
 }
 
@@ -515,7 +585,12 @@ fn a_squashed_stack_lands_as_one_changeset_of_its_net_changes() {
             landed.landed,
             ids.iter().map(|id| (*id, tip)).collect::<Vec<_>>()
         );
-        let first = engine.changesets(&[ids[0]]).await.unwrap().remove(0).unwrap();
+        let first = engine
+            .changesets(&[ids[0]])
+            .await
+            .unwrap()
+            .remove(0)
+            .unwrap();
         let squashed = engine.changesets(&[tip]).await.unwrap().remove(0).unwrap();
         assert_eq!(squashed.parents, vec![upstream]);
         assert_eq!(squashed.author, first.author);
@@ -573,13 +648,25 @@ fn a_land_sent_twice_answers_the_same() {
     run(async {
         let (repo, root) = repository().await;
         let engine = &repo.engine;
-        let (_, version) = stack(engine, "w", root, vec![vec![("a", write(&content(10)))]], 10)
-            .await;
+        let (_, version) = stack(
+            engine,
+            "w",
+            root,
+            vec![vec![("a", write(&content(10)))]],
+            10,
+        )
+        .await;
         advance(engine, vec![("b", write(&content(20)))], 20).await;
         let first = engine.land(request("w", version)).await.unwrap();
         // Other lands after it change nothing of its answer.
-        let (_, other) = stack(engine, "o", root, vec![vec![("o", write(&content(21)))]], 30)
-            .await;
+        let (_, other) = stack(
+            engine,
+            "o",
+            root,
+            vec![vec![("o", write(&content(21)))]],
+            30,
+        )
+        .await;
         engine.land(request("o", other)).await.unwrap();
         repo.clock.set(LAND_MILLIS + 1000);
         assert_eq!(engine.land(request("w", version)).await.unwrap(), first);
@@ -607,7 +694,10 @@ fn an_empty_stack_is_up_to_date_and_moves_nothing() {
         advance(engine, vec![("b", write(&content(20)))], 20).await;
         let landed = engine.land(request("w", info.version)).await.unwrap();
         assert!(landed.up_to_date());
-        assert_eq!(engine.workspace(&ws("w")).await.unwrap(), Some(info.workspace()));
+        assert_eq!(
+            engine.workspace(&ws("w")).await.unwrap(),
+            Some(info.workspace())
+        );
     });
 }
 
@@ -616,8 +706,14 @@ fn a_land_names_a_workspace_at_the_version_read_and_a_ref_that_is_there() {
     run(async {
         let (repo, root) = repository().await;
         let engine = &repo.engine;
-        let (_, version) = stack(engine, "w", root, vec![vec![("a", write(&content(10)))]], 10)
-            .await;
+        let (_, version) = stack(
+            engine,
+            "w",
+            root,
+            vec![vec![("a", write(&content(10)))]],
+            10,
+        )
+        .await;
         match engine.land(request("w", version - 1)).await {
             Err(Error::Moved { now }) => {
                 assert_eq!(now.map(|now| now.version), Some(version));
@@ -646,17 +742,32 @@ fn a_changeset_that_landed_already_does_not_land_again() {
     run(async {
         let (repo, root) = repository().await;
         let engine = &repo.engine;
-        let (ids, version) = stack(engine, "w", root, vec![vec![("a", write(&content(10)))]], 10)
-            .await;
+        let (ids, version) = stack(
+            engine,
+            "w",
+            root,
+            vec![vec![("a", write(&content(10)))]],
+            10,
+        )
+        .await;
         advance(engine, vec![("b", write(&content(20)))], 20).await;
         let landed = engine.land(request("w", version)).await.unwrap();
         // The same changeset, from another workspace, after the ref moved back.
-        let info = engine.make_workspace(&ws("again"), Some(ids[0])).await.unwrap();
+        let info = engine
+            .make_workspace(&ws("again"), Some(ids[0]))
+            .await
+            .unwrap();
         let now = engine.reference(&main_ref()).await.unwrap().unwrap();
         assert_eq!(now.rules.moves, Moves::Forward);
         let back = RefName::new("back").unwrap();
         engine
-            .make_ref(&back, root, RefRules { moves: Moves::Anywhere })
+            .make_ref(
+                &back,
+                root,
+                RefRules {
+                    moves: Moves::Anywhere,
+                },
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -708,7 +819,10 @@ fn a_copy_is_re_pointed_at_the_same_path_in_the_new_parent() {
             engine,
             "w2",
             landed.tip().unwrap(),
-            vec![vec![("b-copy", copy(&content(20), "b", landed.tip().unwrap()))]],
+            vec![vec![(
+                "b-copy",
+                copy(&content(20), "b", landed.tip().unwrap()),
+            )]],
             30,
         )
         .await;
@@ -762,7 +876,9 @@ fn a_merger_may_resolve_a_file_both_sides_changed() {
         fn merge(&self, question: &MergeQuestion) -> Pin<Box<dyn Future<Output = Merged> + Send>> {
             self.0.lock().unwrap().push(question.clone());
             let merged = match question.stack {
-                Some((content, kind)) if content == urd_types::id::ContentId::of(&content_n(10)) => {
+                Some((content, kind))
+                    if content == urd_types::id::ContentId::of(&content_n(10)) =>
+                {
                     Merged::File {
                         content,
                         size: content_n(10).len() as u64,
@@ -782,8 +898,14 @@ fn a_merger_may_resolve_a_file_both_sides_changed() {
         let (repo, root) = repository().await;
         let merger = Arc::new(Ours(std::sync::Mutex::new(Vec::new())));
         let engine = repo.engine.clone().with_merger(merger.clone());
-        let (_, version) = stack(&engine, "w", root, vec![vec![("a", write(&content(10)))]], 10)
-            .await;
+        let (_, version) = stack(
+            &engine,
+            "w",
+            root,
+            vec![vec![("a", write(&content(10)))]],
+            10,
+        )
+        .await;
         advance(&engine, vec![("a", write(&content(20)))], 20).await;
         let landed = engine.land(request("w", version)).await.unwrap();
         assert!(holds(&engine, landed.tip().unwrap(), "a", 10).await);
@@ -849,7 +971,13 @@ fn lands_at_once_of_disjoint_stacks_all_land_each_once() {
     let files: Vec<String> = (0..12).map(|n| format!("many/f{n}")).collect();
     let answers = land_at_once(&repo, root, files.clone());
     run(async {
-        let head = repo.engine.reference(&main_ref()).await.unwrap().unwrap().head;
+        let head = repo
+            .engine
+            .reference(&main_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .head;
         for (n, (ids, answer)) in answers.iter().enumerate() {
             let landed = answer.as_ref().unwrap();
             assert_eq!(landed.landed.len(), 1);
@@ -870,13 +998,22 @@ fn lands_at_once_of_overlapping_stacks_miss_exactly_those_refused() {
     let files: Vec<String> = (0..12).map(|n| format!("pairs/f{}", n / 2)).collect();
     let answers = land_at_once(&repo, root, files.clone());
     run(async {
-        let head = repo.engine.reference(&main_ref()).await.unwrap().unwrap().head;
+        let head = repo
+            .engine
+            .reference(&main_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .head;
         let mut won = BTreeMap::new();
         for (n, (ids, answer)) in answers.iter().enumerate() {
             match answer {
                 Ok(landed) => {
                     assert_eq!(landed.landed[0].0, ids[0]);
-                    assert!(won.insert(files[n].clone(), n).is_none(), "both of a pair landed");
+                    assert!(
+                        won.insert(files[n].clone(), n).is_none(),
+                        "both of a pair landed"
+                    );
                 }
                 Err(Error::Refused(Refusal::Land(why))) => match &**why {
                     LandRefusal::Conflicts(conflicts) => {
@@ -903,11 +1040,38 @@ fn a_batch_lands_its_members_in_one_transaction_and_refuses_one_alone() {
     run(async {
         let (repo, root) = repository().await;
         let engine = &repo.engine;
-        let (_, v1) = stack(engine, "w1", root, vec![vec![("one", write(&content(1)))]], 1).await;
-        let (_, v2) = stack(engine, "w2", root, vec![vec![("one", write(&content(2)))]], 2).await;
-        let (_, v3) = stack(engine, "w3", root, vec![vec![("three", write(&content(3)))]], 3)
-            .await;
-        let (_, v4) = stack(engine, "w4", root, vec![vec![("four", write(&content(4)))]], 4).await;
+        let (_, v1) = stack(
+            engine,
+            "w1",
+            root,
+            vec![vec![("one", write(&content(1)))]],
+            1,
+        )
+        .await;
+        let (_, v2) = stack(
+            engine,
+            "w2",
+            root,
+            vec![vec![("one", write(&content(2)))]],
+            2,
+        )
+        .await;
+        let (_, v3) = stack(
+            engine,
+            "w3",
+            root,
+            vec![vec![("three", write(&content(3)))]],
+            3,
+        )
+        .await;
+        let (_, v4) = stack(
+            engine,
+            "w4",
+            root,
+            vec![vec![("four", write(&content(4)))]],
+            4,
+        )
+        .await;
         let before = engine.reference(&main_ref()).await.unwrap().unwrap();
         let member = |name: &str, version| urd_engine::LandMember {
             engine: engine.clone().acting_for(name.to_owned()),
@@ -1022,4 +1186,6 @@ fn the_state_of_a_land_decodes_only_as_it_is_written() {
     let mut none = land;
     none.lands.clear();
     assert!(RefLogEntry::decode(b"k", &none.encode()).is_err());
+    // The key of a record of a land.
+    assert_eq!(landed_key(id(9)), [&b"landed/"[..], &[9; 32]].concat());
 }

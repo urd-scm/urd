@@ -113,7 +113,7 @@ async fn put_once<E: Env, O: ObjectBackend, M: MetaBackend>(
 const HELD_BYTES: usize = 16 << 20;
 
 /// The changesets of a batch, as they are checked and made known.
-struct Batch<'a, E, O, M> {
+pub(crate) struct Batch<'a, E, O, M> {
     engine: &'a Engine<E, O, M>,
     /// The changesets known so far: those of the batch checked, made known or waiting to
     /// be, and the parents found known.
@@ -162,6 +162,16 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
     /// are now.
     async fn new(engine: &'a Engine<E, O, M>) -> Result<Self, Error> {
         let (regions, version) = engine.read_regions().await?;
+        Self::with_regions(engine, regions, version).await
+    }
+
+    /// A batch of `engine`, with nothing known yet, checked against `regions`, read at
+    /// `version`: what a land checks each of its members against.
+    pub(crate) async fn with_regions(
+        engine: &'a Engine<E, O, M>,
+        regions: RegionMap,
+        version: Option<u64>,
+    ) -> Result<Self, Error> {
         // Public copies are withdrawn only by a region, and made public again when it goes.
         let withdrawn = !regions.is_empty() && engine.any_withdrawn().await?;
         Ok(Self {
@@ -186,7 +196,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
     /// alone.
     ///
     /// [`make_known`]: Self::make_known
-    async fn add(&mut self, index: usize, bytes: Vec<u8>) -> Result<ChangesetId, Error> {
+    pub(crate) async fn add(&mut self, index: usize, bytes: Vec<u8>) -> Result<ChangesetId, Error> {
         match self.check(index, bytes).await {
             Err(Error::Refused(refusal)) => {
                 self.make_known().await?;
@@ -301,7 +311,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
     /// their trees written together, then the mappings of their trees one after the other;
     /// then, for each in turn, its graph record and its index entry, so that the entry of
     /// each is written before the next is known.
-    async fn make_known(&mut self) -> Result<(), Error> {
+    pub(crate) async fn make_known(&mut self) -> Result<(), Error> {
         let engine = self.engine;
         self.derived.write().await.map_err(Error::derive)?;
         for id in std::mem::take(&mut self.waiting) {

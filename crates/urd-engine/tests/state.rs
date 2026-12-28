@@ -369,6 +369,28 @@ fn the_bytes_of_a_move_by_a_user_after_a_version_are_frozen() {
     .concat();
     assert_eq!(deleted.encode(), deleted_bytes);
     assert_eq!(Move::decode(b"k", &deleted_bytes), Ok(deleted));
+
+    // Landed: the cause 4, with a head after.
+    let landed = Move {
+        before: Some(id(2)),
+        after: Some(id(3)),
+        millis: 0,
+        cause: Cause::Landed,
+        by: Some("ada".to_owned()),
+        previous: Some(4),
+    };
+    let landed_bytes = [
+        &[0xa6, 0x00][..],
+        &id_bytes(2),
+        &[0x01],
+        &id_bytes(3),
+        &[
+            0x02, 0x00, 0x03, 0x04, 0x04, 0x63, b'a', b'd', b'a', 0x05, 0x04,
+        ],
+    ]
+    .concat();
+    assert_eq!(landed.encode(), landed_bytes);
+    assert_eq!(Move::decode(b"k", &landed_bytes), Ok(landed));
 }
 
 fn wrong(key: &[u8], problem: StateProblem) -> Result<(), StateError> {
@@ -446,10 +468,15 @@ fn a_move_decodes_strictly_and_names_its_key() {
         moved(&[0xa1, 0x02, 0x00]),
         wrong(key, StateProblem::MissingField(3))
     );
-    // {2: 0, 3: 4}: an unknown cause.
+    // {2: 0, 3: 5}: an unknown cause.
+    assert_eq!(
+        moved(&[0xa2, 0x02, 0x00, 0x03, 0x05]),
+        wrong(key, StateProblem::UnknownCause(5))
+    );
+    // {2: 0, 3: 4}: a land with no head after.
     assert_eq!(
         moved(&[0xa2, 0x02, 0x00, 0x03, 0x04]),
-        wrong(key, StateProblem::UnknownCause(4))
+        wrong(key, StateProblem::Inconsistent)
     );
     // {2: 0, 3: 0, 7: 0}: an unknown field.
     assert_eq!(
