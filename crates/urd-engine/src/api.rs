@@ -1413,6 +1413,118 @@ pub trait RepoApi: Send + Sync {
         after: Option<&RepoPath>,
         limit: usize,
     ) -> impl Future<Output = Result<FilesPage, Error>> + Send;
+
+    /// Attests the subject `about` of the known changeset `of`, as `kind`, for the caller,
+    /// with `note` (at most [`MAX_NOTE`](crate::MAX_NOTE) bytes; an empty one is none) and
+    /// the expiry `expires`, in milliseconds since the Unix epoch, and gives the attestation
+    /// as the repository keeps it ([`Attestation`](crate::Attestation)).
+    ///
+    /// The subject is the changeset's change, by its patch id
+    /// ([`Changeset::patch_id`](urd_types::changeset::Changeset::patch_id)), which a clean
+    /// rebase keeps; or its tree. The author is the caller, as the repository knows it (the
+    /// user an engine acts for, the user of the token a server checked), never one the call
+    /// names; the time is the repository's. The same user attesting the same kind of the
+    /// same subject again replaces the attestation, revoked or not, with a new time. An
+    /// expiry at or before that time is kept, expired at once.
+    ///
+    /// One transaction, which logs the attestation ([`attestation_log`](Self::attestation_log)),
+    /// after reading the changeset, and its list of changes whole if it is sharded. A server
+    /// lets any caller who reads the repository attest: whether an attestation counts is for
+    /// the rules of a ref to say.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unknown`] if `of` is not known;
+    /// [`Refusal::Attestation`](crate::Refusal::Attestation) with
+    /// [`AttestationRefusal`](crate::AttestationRefusal): no caller, a caller whose name
+    /// breaks the rules of a user, a note too long; [`Error::Failed`] if a store fails;
+    /// [`Error::Damaged`] if the changeset or its list is missing or wrong. The default keeps
+    /// no attestations
+    /// ([`AttestationRefusal::NotKept`](crate::AttestationRefusal::NotKept)).
+    fn attest(
+        &self,
+        of: ChangesetId,
+        about: crate::About,
+        kind: &crate::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> impl Future<Output = Result<crate::Attestation, Error>> + Send {
+        let _ = (of, about, kind, note, expires);
+        std::future::ready(Err(not_kept()))
+    }
+
+    /// The attestations of the known changeset `of` ([`Attestations`](crate::Attestations)): of its change, by
+    /// its patch id, so those of every changeset with the same changes, as one rebased; and
+    /// of its tree, so those of every changeset of that tree. Revoked and expired ones are
+    /// given too, with the repository's time to measure expiries against. Each list is by
+    /// kind, then by user.
+    ///
+    /// It reads the changeset, its list of changes whole if it is sharded, and its tree's
+    /// record, then scans the attestations of each subject: one key each.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unknown`] if `of` is not known; [`Error::Failed`] if a store fails;
+    /// [`Error::Damaged`] if something stored is wrong. The default keeps no attestations.
+    fn attestations(
+        &self,
+        of: ChangesetId,
+    ) -> impl Future<Output = Result<crate::Attestations, Error>> + Send {
+        let _ = of;
+        std::future::ready(Err(not_kept()))
+    }
+
+    /// Revokes the attestation of the kind `kind` by the user `by` of the subject `about` of
+    /// the known changeset `of`, and gives it as the repository keeps it: with who revoked it
+    /// (the caller) and when. Revoked already, it is given as it is, and nothing changes.
+    ///
+    /// One transaction, which logs the revocation, on the condition that the attestation is
+    /// as read: one made again meanwhile is read again. A server lets the author revoke an
+    /// attestation, and a token that administers the repository revoke any.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unknown`] if `of` is not known;
+    /// [`Refusal::Attestation`](crate::Refusal::Attestation): no such attestation, no
+    /// caller, and on a server a caller who is neither its author nor an admin;
+    /// [`Error::Failed`] if a store fails. The default keeps no attestations.
+    fn revoke(
+        &self,
+        of: ChangesetId,
+        about: crate::About,
+        kind: &crate::AttestationKind,
+        by: &str,
+    ) -> impl Future<Output = Result<crate::Attestation, Error>> + Send {
+        let _ = (of, about, kind, by);
+        std::future::ready(Err(not_kept()))
+    }
+
+    /// A page of the log of attestations, the oldest first: each attestation as a call made
+    /// or revoked it, after the sequence `after` if given, at most `limit`, cut to
+    /// [`MAX_PAGE`]. One scan.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if an entry does not decode.
+    /// The default logs nothing.
+    fn attestation_log(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> impl Future<Output = Result<crate::AttestationLogPage, Error>> + Send {
+        let _ = after;
+        std::future::ready(if limit == 0 {
+            Err(Error::Refused(Refusal::ZeroLimit))
+        } else {
+            Ok(crate::AttestationLogPage::default())
+        })
+    }
+}
+
+/// The refusal of a call on attestations by an implementation that keeps none.
+fn not_kept() -> Error {
+    Error::Refused(Refusal::Attestation(crate::AttestationRefusal::NotKept))
 }
 
 /// The refusal of a call in the namespace of `region`, which the repository does not have.

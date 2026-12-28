@@ -440,6 +440,7 @@ macro_rules! planted {
 }
 
 mod api;
+mod attest;
 mod bug;
 mod create;
 mod engine;
@@ -461,6 +462,10 @@ pub use api::{
     Listing, LogEntry, LogPage, MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING,
     MAX_MATCHES, MAX_PAGE, MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag,
     TagChangesetsPage, Tagger, TagsPage, Workspace, WorkspaceInfo, WorkspacesPage,
+};
+pub use attest::{
+    About, Attestation, AttestationKind, AttestationLogEntry, AttestationLogPage,
+    AttestationRefusal, Attestations, MAX_NOTE, Revoked, Subject,
 };
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
