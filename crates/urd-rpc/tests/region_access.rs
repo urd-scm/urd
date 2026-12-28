@@ -21,12 +21,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use common::{MemEngine, Server, changeset, content, encoded, path, run, write};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use urd_auth::{Grant, Op, Repos, RootKey, Verifier};
+use urd_engine::state::{CopyJob, region_copy_key, withdrawn_key};
 use urd_engine::{
     ChangesetRefusal, CopyProgress, Engine, Error, Refusal, Region, RegionRefusal, RegionState,
     RepoApi, Transport, TransportKind, WorkspaceName,
 };
 use urd_env::{Env, Net, RealEnv};
-use urd_meta::MemMeta;
+use urd_meta::{MemMeta, MetaBackend as _, Txn, Write};
 use urd_rpc::{Guard, ObjectStore, ObjectsError, RemoteClient, Resolve, ServiceOptions};
 use urd_store::{MemObjects, Namespace, ObjectBackend as _, RegionId};
 use urd_types::Hash;
@@ -77,6 +78,8 @@ struct Checked {
     env: RealEnv,
     key: RootKey,
     engine: Arc<MemEngine<RealEnv>>,
+    /// The metadata store of its repository.
+    meta: MemMeta,
     head: ChangesetId,
     /// The version of the default workspace, at `head`.
     version: u64,
@@ -115,7 +118,8 @@ impl Checked {
         let key = RootKey::generate(&env).unwrap();
         let verifier = Arc::new(Verifier::new(key.public()));
         let objects = MemObjects::new();
-        let (engine, _) = Engine::init(env.clone(), objects.clone(), MemMeta::new())
+        let meta = MemMeta::new();
+        let (engine, _) = Engine::init(env.clone(), objects.clone(), meta.clone())
             .await
             .unwrap();
         engine.set_region(&hr()).await.unwrap();
@@ -150,6 +154,7 @@ impl Checked {
             env,
             key,
             engine,
+            meta,
             head,
             version: created.version,
             root,
@@ -909,6 +914,92 @@ fn a_region_over_a_folder_with_history_serves_it_to_its_readers_then_withdraws_i
         // Removed, every version is public again.
         root.remove_region(&id("wiki")).await.unwrap();
         assert_eq!(bob.objects().has(&[old, new]).await.unwrap(), [true, true]);
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn a_region_copying_its_history_says_how_far_it_is_and_serves_no_public_copy_withdrawn() {
+    run(async {
+        let checked = Checked::start().await;
+        // `wiki` has history: a file, in public.
+        checked.engine.put_contents(vec![content(5)]).await.unwrap();
+        let changes = [(path("wiki/guide.md"), write(&content(5)))]
+            .into_iter()
+            .collect();
+        let (bytes, head) = encoded(&changeset(&[checked.head], changes, 1_767_225_600_001));
+        checked
+            .engine
+            .create_changesets(
+                &WorkspaceName::default_workspace(),
+                vec![bytes],
+                checked.version,
+            )
+            .await
+            .unwrap();
+        let root = checked.engine.root_tree(head).await.unwrap();
+        let guide = ContentId::of(&content(5));
+        let admin = checked.client("root", Op::Admin);
+        let wiki = Region::new(id("wiki"), path("wiki")).reading(["ada"]);
+        assert!(admin.set_region(&wiki).await.unwrap().state.is_copying());
+        let eng = Region::new(id("eng"), path("src"));
+        assert_eq!(
+            admin.set_region(&eng).await.unwrap().state,
+            RegionState::Active
+        );
+        // Its copy is this far, its last step left; and `eng`, active, withdrew the public
+        // copy of the bytes of its file, which the copy has not reached.
+        let job = CopyJob {
+            withdrawing: true,
+            after: None,
+            changesets: 1,
+            known: 2,
+            copied: 3,
+        };
+        let writes = vec![
+            Write::Put(region_copy_key(&id("wiki")), job.encode()),
+            Write::Put(withdrawn_key(guide), b"eng".to_vec()),
+        ];
+        checked
+            .meta
+            .txn(Txn::new(Vec::new(), writes))
+            .await
+            .unwrap();
+
+        // Any reader is told how far it is, as the repository says it.
+        let bob = checked.client("bob", Op::Read);
+        let listed = bob.region(&id("wiki")).await.unwrap().unwrap();
+        assert_eq!(listed.state, RegionState::Copying(job.progress()));
+        assert_eq!(
+            bob.regions().await.unwrap(),
+            checked.engine.regions().await.unwrap()
+        );
+
+        // Its reader finds the file missing through it, whatever the call: the region does
+        // not hold it yet, and where it copies from, it is withdrawn.
+        let ada = checked.client("ada", Op::Read);
+        let guide = guide.hash();
+        assert_eq!(
+            ada.objects().has_in(&ns("wiki"), &[guide]).await.unwrap(),
+            [false]
+        );
+        let parts = read(ada.objects().get_in(&ns("wiki"), &[guide]).await)
+            .await
+            .unwrap();
+        assert_eq!(given(&parts), (vec![], vec![guide]));
+        let parts = read(
+            ada.objects()
+                .expand_in(root, None, Some(1 << 20), &[id("wiki")])
+                .await,
+        )
+        .await
+        .unwrap();
+        let (objects, missing) = given(&parts);
+        assert!(
+            !objects.contains(&guide) && missing.contains(&guide),
+            "{objects:?} {missing:?}"
+        );
+        assert_eq!(bob.objects().has(&[guide]).await.unwrap(), [false]);
         checked.server.stop().await;
     });
 }
