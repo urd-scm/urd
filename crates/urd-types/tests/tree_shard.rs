@@ -993,15 +993,19 @@ fn every_node_but_the_last_of_its_level_must_be_closed() {
     let (moved, entry) = first.pop_last().unwrap();
     second.insert(moved, entry);
     let mut tampered = pointers.clone();
-    tampered[1] = put_shard(&mut store, first);
+    tampered[1] = put_shard(&mut store, first.clone());
     tampered[2] = put_shard(&mut store, second);
     let id = put_root(&mut store, level(1), tampered.clone());
+    let expected = ReadError::Layout {
+        hash: tampered[1].shard.hash(),
+        error: LayoutError::NotClosed,
+    };
+    assert_eq!(read_all(id, &store), Err(expected.clone()));
+    // A lookup that reads the shard sees it too.
+    let (inside, _) = first.first_key_value().unwrap();
     assert_eq!(
-        read_all(id, &store),
-        Err(ReadError::Layout {
-            hash: tampered[1].shard.hash(),
-            error: LayoutError::NotClosed
-        })
+        tree::lookup(id, inside.as_str(), reader(&store)),
+        Err(expected)
     );
 }
 
@@ -1059,15 +1063,20 @@ fn a_shard_must_end_before_the_next_pointer() {
         })
         .unwrap();
     entries.insert(late, file(0x22, 0));
+    let (inside, _) = entries.first_key_value().unwrap();
+    let inside = inside.clone();
     let mut tampered = pointers.clone();
     tampered[1] = put_shard(&mut store, entries);
     let id = put_root(&mut store, level(1), tampered.clone());
+    let expected = ReadError::Layout {
+        hash: tampered[1].shard.hash(),
+        error: LayoutError::OutOfOrder,
+    };
+    assert_eq!(read_all(id, &store), Err(expected.clone()));
+    // A lookup that reads the shard sees it too.
     assert_eq!(
-        read_all(id, &store),
-        Err(ReadError::Layout {
-            hash: tampered[1].shard.hash(),
-            error: LayoutError::OutOfOrder
-        })
+        tree::lookup(id, inside.as_str(), reader(&store)),
+        Err(expected)
     );
 }
 
