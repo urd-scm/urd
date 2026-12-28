@@ -120,6 +120,13 @@
 //! the language, all on by default), the names and extensions it is known by, and a
 //! [`Table`] of node kinds that the algorithm reads. [`merge_with`] takes any tree-sitter
 //! grammar and any table, so a grammar loaded some other way can bring its own.
+//!
+//! # Files from anyone
+//!
+//! The grammars are C. A program that merges files it did not write (a server, a daemon
+//! that merges what a server sends) merges them in [`sandbox`] workers: processes of the
+//! program itself that a seccomp filter locks down, so that a file that hits a bug of a
+//! grammar can reach nothing but the merge of that file.
 
 mod diff;
 mod language;
