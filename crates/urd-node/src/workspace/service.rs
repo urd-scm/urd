@@ -63,6 +63,7 @@ impl<E: Env> pn::Workspaces for WorkspaceService<E> {
         self.workspaces.ready().await;
         Response::ok(pn::ListResponse {
             workspaces: self.workspaces.list().await,
+            syntax_off: self.workspaces.syntax_off().await.unwrap_or_default(),
             ..Default::default()
         })
     }

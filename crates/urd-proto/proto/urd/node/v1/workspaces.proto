@@ -202,6 +202,10 @@ message ListRequest {}
 
 message ListResponse {
   repeated Workspace workspaces = 1;
+  // Why the merges of the moves go without their syntax step, if they do: the sandbox of
+  // the processes that parse the files is not built for the daemon's system or processor,
+  // or one can't start or lock itself down. Empty when they merge by syntax trees.
+  string syntax_off = 2;
 }
 
 message CommitRequest {

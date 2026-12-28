@@ -13,8 +13,9 @@
 //! was started with `URD_TOKEN`, they send that one to every server, as a command does.
 //!
 //! `urd node status` says why one is not mounted, and when the daemon tries again to mount
-//! it, if a try may; and what the folders of the paths they redirect take, which never
-//! count toward the bound of the caches.
+//! it, if a try may; what the folders of the paths they redirect take, which never count
+//! toward the bound of the caches; and why the merges of their moves go without their
+//! syntax step, if they do (the processes that parse the files can't run there).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -72,6 +73,12 @@ pub struct Status {
     pub redirected: u64,
     /// The virtual working copies the running daemon keeps, in the order of their folders.
     pub mounts: Vec<MountEntry>,
+    /// Why the merges of their moves go without their syntax step, as the running daemon
+    /// says, if they do: the processes that parse the files can't run on its system or
+    /// processor, or can't start or lock themselves down. Left out when they merge by
+    /// syntax trees, and when no daemon runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_off: Option<String>,
 }
 
 /// A virtual working copy of the daemon, as `urd node status` writes it.
@@ -133,6 +140,9 @@ impl Answer for Status {
         )?;
         if self.redirected > 0 {
             writeln!(out, "its redirected folders take {}", size(self.redirected))?;
+        }
+        if let Some(why) = &self.syntax_off {
+            writeln!(out, "its moves merge without the syntax step: {why}")?;
         }
         for mount in &self.mounts {
             match &mount.error {
@@ -245,12 +255,12 @@ pub async fn status<E: Env>(context: &mut Context<E>) -> Result<Status, Failure>
         Some(limit) => limit,
         None => cache_limit(context).await?,
     };
-    let mut mounts = Vec::new();
+    let (mut mounts, mut syntax_off) = (Vec::new(), None);
     if cfg!(target_os = "linux")
         && let Some(found) = &found
     {
         match listed(&env, found).await {
-            Ok(listed) => mounts = listed,
+            Ok((listed, off)) => (mounts, syntax_off) = (listed, off),
             Err(why) => context.warn(format!("can't list the daemon's working copies: {why}")),
         }
     }
@@ -263,22 +273,28 @@ pub async fn status<E: Env>(context: &mut Context<E>) -> Result<Status, Failure>
         limit,
         redirected,
         mounts,
+        syntax_off,
     })
 }
 
-/// The virtual working copies of the daemon `found`, in the order of their folders; or why
-/// they can't be listed.
-async fn listed<E: Env>(env: &E, found: &urd_node::Found) -> Result<Vec<MountEntry>, String> {
+/// The virtual working copies of the daemon `found`, in the order of their folders, and why
+/// their moves go without the syntax step, if they do; or why they can't be listed.
+async fn listed<E: Env>(
+    env: &E,
+    found: &urd_node::Found,
+) -> Result<(Vec<MountEntry>, Option<String>), String> {
     let control = urd_node::control(env, found).map_err(|error| error.why.to_owned())?;
-    let listed = match control.list().await {
-        Ok(listed) => listed,
+    let listing = match control.listing().await {
+        Ok(listing) => listing,
         // A daemon that mounts nothing serves no such service.
         Err(urd_engine::Error::Transport(urd_engine::Transport {
             kind: urd_engine::TransportKind::NoRepository,
             ..
-        })) => Vec::new(),
+        })) => return Ok((Vec::new(), None)),
         Err(error) => return Err(error.to_string()),
     };
+    let syntax_off = (!listing.syntax_off.is_empty()).then_some(listing.syntax_off);
+    let listed = listing.workspaces;
     let now = env
         .now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -305,7 +321,7 @@ async fn listed<E: Env>(env: &E, found: &urd_node::Found) -> Result<Vec<MountEnt
         })
         .collect();
     mounts.sort_by(|a, b| a.top.cmp(&b.top));
-    Ok(mounts)
+    Ok((mounts, syntax_off))
 }
 
 /// Runs `urd node`: serves the daemon of the machine on a free port of the loopback, from
@@ -446,10 +462,34 @@ mod tests {
             limit: 1 << 30,
             redirected,
             mounts: Vec::new(),
+            syntax_off: None,
         };
         let mut out = Vec::new();
         status.write_text(&mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn why_the_moves_go_without_the_syntax_step_is_said_only_when_they_do() {
+        assert!(!text(0).contains("syntax"), "{}", text(0));
+        let status = Status {
+            dir: "/node".to_owned(),
+            port: Some(1),
+            bytes: 0,
+            caches: 0,
+            files: 0,
+            limit: 1 << 30,
+            redirected: 0,
+            mounts: Vec::new(),
+            syntax_off: Some("no seccomp".to_owned()),
+        };
+        let mut out = Vec::new();
+        status.write_text(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.ends_with("its moves merge without the syntax step: no seccomp\n"),
+            "{out}"
+        );
     }
 
     #[test]
