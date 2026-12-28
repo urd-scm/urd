@@ -3569,6 +3569,7 @@ dependencies = [
  "urd-meta",
  "urd-rpc",
  "urd-store",
+ "urd-syntax",
  "urd-types",
 ]
 

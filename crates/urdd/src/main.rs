@@ -125,6 +125,10 @@ enum RepoCommand {
 }
 
 fn main() -> ExitCode {
+    // Started as a worker of the merge by syntax trees, the process is that and nothing
+    // else, from here: before a runtime or a thread starts.
+    #[cfg(target_os = "linux")]
+    urdd::syntax::run_worker_if_asked();
     let line = Line::parse();
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
