@@ -49,6 +49,11 @@ urd-meta.workspace = true
 urd-rpc = { path = "../urd-rpc" }
 urd-types.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The merge by syntax trees of the files the server merges, in sandboxed workers of the
+# program itself.
+urd-syntax = { path = "../urd-syntax" }
+
 [dev-dependencies]
 # The check that the generated code is that of the definitions (see `urd-proto`).
 buffa-build.workspace = true

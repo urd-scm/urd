@@ -21,7 +21,10 @@
 //!   and the time of a call; past them a call fails at once, never hangs;
 //! - **a log**: one line per call, through `tracing`; and `GET /healthz`;
 //! - **a clean stop**, which lets the calls in flight finish up to a time limit, then
-//!   closes every repository ([`Server::run`]).
+//!   closes every repository ([`Server::run`]);
+//! - on Linux, **workers for the merge by syntax trees** (`syntax`): sandboxed processes
+//!   of the program itself, so that the C grammars never parse a pushed file in the
+//!   server's process.
 //!
 //! It reaches the disk and the network only through an [`Env`](urd_env::Env), so its tests
 //! run the whole server in the simulation, where a stop or a power cut comes in the middle
@@ -39,6 +42,8 @@ mod log;
 mod names;
 mod repos;
 mod server;
+#[cfg(target_os = "linux")]
+pub mod syntax;
 mod tls;
 pub mod tokens;
 
