@@ -84,7 +84,10 @@ fn a_working_copy_says_what_it_is_what_its_base_was_asked_and_what_changed_since
     assert_eq!(mounted.hidden, ["private"]);
     assert_eq!(mounted.version, 3);
     assert!(mounted.mounted && mounted.error.is_empty(), "{mounted:?}");
-    assert_eq!(rt.block_on(control.list()).unwrap(), [mounted.clone()]);
+    assert_eq!(
+        rt.block_on(control.list()).unwrap(),
+        std::slice::from_ref(&mounted)
+    );
     assert!(!top.join("private").exists(), "a hidden folder is left out");
 
     // What its base was asked: nodes of trees to list it, a content once a file is read.
@@ -154,7 +157,7 @@ fn a_working_copy_says_what_it_is_what_its_base_was_asked_and_what_changed_since
     assert_eq!(fs::read(top.join("notes/c.txt")).unwrap(), b"c\n");
 
     // A call that doesn't carry the daemon's secret is refused.
-    let bare = urd_rpc::RemoteClient::new(
+    let without_secret = urd_rpc::RemoteClient::new(
         &RealEnv::new(),
         &format!(
             "http://127.0.0.1:{}/{}",
@@ -163,11 +166,13 @@ fn a_working_copy_says_what_it_is_what_its_base_was_asked_and_what_changed_since
         ),
     )
     .unwrap();
-    let listed = rt.block_on(bare.call_with(|connection, config, options| async move {
-        pn::WorkspacesClient::new(connection, config)
-            .list_with_options(pn::ListRequest::default(), options)
-            .await
-    }));
+    let listed = rt.block_on(
+        without_secret.call_with(|connection, config, options| async move {
+            pn::WorkspacesClient::new(connection, config)
+                .list_with_options(pn::ListRequest::default(), options)
+                .await
+        }),
+    );
     let Err(refused) = listed else {
         panic!("a call without the secret is answered");
     };

@@ -990,6 +990,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one pass after another, each on what the one before left"
+    )]
     fn a_pass_evicts_what_was_used_least_lately_while_all_take_more_than_the_bound() {
         simulated(|env| async move {
             let fs = env.fs().clone();
