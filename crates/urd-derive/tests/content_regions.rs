@@ -10,12 +10,14 @@
 
 mod common;
 
-use common::run;
+use common::{History, changes, run};
 use urd_derive::{
-    ContentInfo, ContentPut, alias_key, alias_key_in, blob_content, blob_content_in, content_info,
-    content_info_in, healed_info_in, info_key, info_key_in, put_content, put_content_in,
+    ContentInfo, ContentPut, GitTree, alias_key, alias_key_in, blob_content, blob_content_in,
+    content_info, content_info_in, derive, healed_info_in, info_key, info_key_in, put_content,
+    put_content_in,
 };
 use urd_store::{MemObjects, Namespace, ObjectBackend, ObjectBackendExt, RegionId};
+use urd_types::changeset::{FileChange, FileKind};
 use urd_types::id::ContentId;
 
 fn region(id: &str) -> Namespace {
@@ -103,5 +105,40 @@ fn a_content_of_a_region_without_its_records_is_healed_from_the_region() {
         assert_eq!(healed_info_in(&store, &a, id).await.unwrap(), Some(info));
         assert_eq!(content_info_in(&store, &a, id).await.unwrap(), Some(info));
         assert_eq!(content_info(&store, id).await.unwrap(), None);
+    });
+}
+
+#[test]
+fn the_git_tree_of_a_file_kept_in_a_region_is_derived_from_its_records_there() {
+    run(async {
+        // The same file, once in public and once in a region alone.
+        let (public, secret) = (MemObjects::new(), MemObjects::new());
+        let hr = region("hr");
+        let id = put_content(&public, b"secret\n".to_vec()).await.unwrap();
+        assert_eq!(
+            put_content_in(&secret, &hr, b"secret\n".to_vec())
+                .await
+                .unwrap(),
+            id
+        );
+        let change = FileChange::Change {
+            content: id,
+            size: 7,
+            kind: FileKind::Regular,
+            copy_from: None,
+        };
+        let files = changes([("people/ada.txt", change)]);
+        let in_public = History::new(public.clone()).commit(&[], &files).await;
+        let in_region = History::new(secret.clone()).commit(&[], &files).await;
+        assert_eq!(in_public, in_region);
+
+        // Its info is read where it is, and the git tree is the one of the same file in
+        // public.
+        let git = derive::<GitTree, _>(&secret, in_region).await.unwrap().id;
+        assert_eq!(
+            git,
+            derive::<GitTree, _>(&public, in_public).await.unwrap().id
+        );
+        assert!(git.is_ok());
     });
 }
