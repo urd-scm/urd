@@ -67,6 +67,7 @@ Commands:
   node          Run the daemon of this machine: one cache of objects for all its working copies
   version       Print the version of urd
   help          Print the help of urd or of a command; with --json, the commands as data
+  land          Land the stack of the workspace onto a ref, rebased onto its head, the files following
 
 Options:
       --json              Answer with one JSON document, for a program, instead of text
@@ -280,10 +281,18 @@ const HELP_NODE: &str = concat!(
     r#""arguments":[{"name":"COMMAND","required":false,"repeats":true,"help":"The command to tell about"}],"commands":[]}"#,
 );
 
+const LAND_NODE: &str = concat!(
+    r#"{"name":"land","about":"Land the stack of the workspace onto a ref, rebased onto its head, the files following","options":["#,
+    r#"{"long":"onto","short":null,"value":"REF","required":false,"repeats":false,"global":false,"help":"The ref to land onto: `main` if not given"},"#,
+    r#"{"long":"squash","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Land the stack as one changeset of its net changes"},"#,
+    r#"{"long":"message","short":"m","value":"MESSAGE","required":false,"repeats":true,"global":false,"help":"The message of the squashed changeset, each -m a paragraph: the stack's messages joined if not given"}],"#,
+    r#""arguments":[],"commands":[]}"#,
+);
+
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{ATTEST_NODE},{ATTESTATIONS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{ATTEST_NODE},{ATTESTATIONS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE},{LAND_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));

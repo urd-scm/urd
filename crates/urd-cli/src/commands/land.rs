@@ -1,0 +1,463 @@
+//! `urd land [--onto REF] [--squash] [-m MESSAGE]...`: the stack of the workspace the
+//! working copy follows, its changesets the ref lacks, landed onto the ref, and the working
+//! copy moved to where the workspace is then.
+//!
+//! 1. The working copy must follow a workspace (`not-a-workspace` otherwise), and hold no
+//!    change (`uncommitted-changes`, naming the first of them): commit them first.
+//! 2. The repository lands the stack in one step, on the condition that the workspace is at
+//!    the version the working copy is at (`workspace-moved` otherwise, and nothing
+//!    changes). Where the ref did not move since the stack's base, the stack lands as it
+//!    is; else each changeset is made again on the ref's head, committed by the
+//!    repository, and the paths of the stack are checked against what landed meanwhile: a
+//!    path both changed is `conflict`, naming each path and the changesets that landed and
+//!    touched it, and nothing lands. A stack the rules of lands refuse (a merge or a
+//!    snapshot in it, a changeset landed already, a file or a stack too large) is
+//!    `rejected`, naming the rule. With `--squash`, the stack lands as one changeset of its
+//!    net changes, its message the `-m` given, else the stack's messages joined. A ref that
+//!    is not there is `no-such-reference`.
+//! 3. The workspace is then at the last changeset landed, and so is the working copy: the
+//!    files that differ written or removed, as `urd switch` moves them, since the tree
+//!    changed with the rebase. A workspace whose head is in the ref already is up to date:
+//!    nothing moves.
+//!
+//! `--onto` is `main` unless given: a workspace keeps no record of the ref its work
+//! started from.
+//!
+//! In a virtual working copy, the daemon moves the working copy to the landed changeset as
+//! a sync does, merging into it the changes the working copy holds (see
+//! [`sync`](crate::commands::sync)).
+//!
+//! The answer is the document `urd.land.v1`: the workspace and the ref, the ref's head
+//! before and after the land, each changeset of the stack with the changeset it became,
+//! whether it landed squashed, what was done (`landed` or `up-to-date`), the changesets
+//! the working copy was and is at, the files written and removed, and, in a virtual working
+//! copy, what `urd.sync.v1` gives of the daemon's merge.
+
+use std::io;
+
+use serde::Serialize;
+use urd_engine::{
+    ConflictKind, Error, LandRefusal, LandRequest, Landed, RefName, Refusal, RepoApi, WorkspaceName,
+};
+use urd_env::Env;
+use urd_meta::MetaBackend;
+use urd_types::id::ChangesetId;
+
+use crate::checkout::Follows;
+use crate::cli::LandArgs;
+use crate::commands::commit::{message_of, moved};
+use crate::commands::switch::{Destination, go, no_such_reference};
+use crate::commands::sync::{clean, write_conflicts, write_settled};
+use crate::commands::ws::{named, not_a_workspace};
+use crate::context::Context;
+use crate::failure::{Details, Failure, LandConflictEntry};
+use crate::git::IgnoreRules;
+use crate::materialize::Moved;
+use crate::mounted::{self, ConflictEntry, Mounted, RefusedEntry, RegeneratedEntry, ResolvedEntry};
+use crate::output::{Answer, Document};
+use crate::progress::Line;
+use crate::repo::{self, Access, Opened, engine_failure};
+use crate::repository::Location;
+use crate::url::RepoUrl;
+
+/// The ref a land goes onto when none is given.
+pub const DEFAULT_ONTO: &str = "main";
+
+/// The answer of `urd land`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Land {
+    /// The workspace whose stack landed.
+    pub workspace: String,
+    /// The ref it landed onto.
+    pub reference: String,
+    /// The ref's head before the land.
+    pub before: String,
+    /// The ref's head after it.
+    pub after: String,
+    /// Each changeset of the stack, oldest first, and the changeset it became.
+    pub landed: Vec<LandedEntry>,
+    /// Whether the stack landed as one changeset of its net changes.
+    pub squashed: bool,
+    /// What was done: `landed`, or `up-to-date` when the workspace's head was in the ref
+    /// already.
+    pub action: &'static str,
+    /// The changeset the working copy was at, if any.
+    pub from: Option<String>,
+    /// The changeset it is at, if any.
+    pub to: Option<String>,
+    /// The files written.
+    pub written: u64,
+    /// The files removed.
+    pub removed: u64,
+    /// The files whose changes in the working copy were merged with the changeset landed:
+    /// in a virtual working copy only.
+    pub merged: Vec<String>,
+    /// The conflicts of that merge.
+    pub conflicts: Vec<ConflictEntry>,
+    /// What each step of that merge settled, file by file.
+    pub resolved: Vec<ResolvedEntry>,
+    /// The files a command made again after that merge.
+    pub regenerated: Vec<RegeneratedEntry>,
+    /// The commands that merge did not run, as the user's file does not allow them.
+    pub refused: Vec<RefusedEntry>,
+    /// Whether the working copy is virtual, whose files no land writes.
+    #[serde(skip)]
+    pub mounted: bool,
+}
+
+/// A changeset of a stack, and the changeset it became.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LandedEntry {
+    /// The changeset of the stack.
+    pub original: String,
+    /// The changeset it became: itself, when the stack landed as it was.
+    pub landed: String,
+}
+
+impl Document for Land {
+    const SCHEMA: &'static str = "urd.land.v1";
+}
+
+impl Answer for Land {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        let short = |id: &str| {
+            id.chars()
+                .take(crate::commands::commit::SHORT_ID_DIGITS)
+                .collect::<String>()
+        };
+        if self.action == "up-to-date" {
+            return writeln!(
+                out,
+                "{}: up to date with {} at {}",
+                self.workspace,
+                self.reference,
+                short(&self.after)
+            );
+        }
+        let count = self.landed.len();
+        let what = match (self.squashed, count) {
+            (true, _) => "one changeset".to_owned(),
+            (false, 1) => "1 changeset".to_owned(),
+            (false, n) => format!("{n} changesets"),
+        };
+        let how = if self.landed.iter().all(|pair| pair.original == pair.landed) {
+            "as it was"
+        } else {
+            "rebased"
+        };
+        writeln!(
+            out,
+            "{}: landed {what} onto {}, {how}: {} at {}",
+            self.workspace,
+            self.reference,
+            self.reference,
+            short(&self.after)
+        )?;
+        if !self.mounted {
+            writeln!(
+                out,
+                "the working copy moved there: {} files written, {} removed",
+                self.written, self.removed
+            )?;
+        }
+        write_settled(&self.resolved, &self.regenerated, &self.refused, out)?;
+        write_conflicts(&self.conflicts, out)
+    }
+}
+
+/// What a land asks: the ref, whether it squashes, and the message of a squash.
+struct Asked {
+    onto: RefName,
+    squash: bool,
+    message: Option<String>,
+}
+
+/// Runs `urd land`, a line of progress on `err` at a terminal.
+///
+/// # Errors
+///
+/// See the [module documentation](self).
+pub async fn run<E: Env>(
+    args: &LandArgs,
+    context: &mut Context<E>,
+    err: &mut dyn io::Write,
+) -> Result<Land, Failure> {
+    let message = if args.messages.is_empty() {
+        None
+    } else {
+        Some(message_of(&args.messages)?)
+    };
+    let asked = Asked {
+        onto: match &args.onto {
+            Some(onto) => onto.clone(),
+            None => RefName::new(DEFAULT_ONTO).map_err(|error| {
+                Failure::new(
+                    format!("the ref {DEFAULT_ONTO} is not a name of a ref: {error}"),
+                    None,
+                    Details::Usage {
+                        problem: "invalid-value",
+                        argument: Some("--onto".to_owned()),
+                        value: None,
+                        suggestions: Vec::new(),
+                    },
+                )
+            })?,
+        },
+        squash: args.squash,
+        message,
+    };
+    if let Some(mounted) = context.mounted().await? {
+        let allowed = mounted::allowed_by(context).await?;
+        return Box::pin(of_mounted(context, &mounted, &allowed, asked)).await;
+    }
+    let location = context.repository().await?;
+    let rules = context.ignore_rules().await?;
+    let env = context.env().clone();
+    let terminal = context.stderr_is_terminal();
+    let opened = repo::open_api(context, &location, Access::Writing).await?;
+    let mut warnings = Vec::new();
+    let mut line = Line::new(err, terminal);
+    let landed = Box::pin(land(&env, &opened, asked, &rules, &mut line, &mut warnings)).await;
+    line.end();
+    opened.close(context).await;
+    for warning in warnings {
+        context.warn(warning);
+    }
+    landed
+}
+
+/// Lands the stack of the workspace the working copy of `opened` follows, as `asked`
+/// says, then moves the files.
+async fn land<E: Env, M: MetaBackend>(
+    env: &E,
+    opened: &Opened<E, M>,
+    asked: Asked,
+    rules: &IgnoreRules,
+    line: &mut Line<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<Land, Failure> {
+    let location = &opened.location;
+    let name = named(None, &opened.follows())?;
+    let remote = opened.remote().is_some();
+    let scanned = repo::scan(env, &opened.engine, location, rules, warnings).await?;
+    clean(&scanned, "a land", true)?;
+    let expected = scanned.workspace.version;
+    let from = scanned.workspace.head;
+    let onto = asked.onto.clone();
+    let request = LandRequest {
+        workspace: name.clone(),
+        expected,
+        onto: asked.onto,
+        squash: asked.squash,
+        message: asked.message,
+    };
+    let landed = opened
+        .engine
+        .land(request)
+        .await
+        .map_err(|error| failure(&error, (&name, expected), &onto, location, remote))?;
+    let moved = if landed.up_to_date() {
+        Moved::default()
+    } else {
+        let to = Destination {
+            follows: Follows::Workspace(name.clone()),
+            head: landed.workspace.head,
+            version: Some(landed.workspace.version),
+        };
+        go(env, opened, location, from, to, line, warnings).await?
+    };
+    let mut answer = answer(&name, &onto, &landed, from);
+    answer.written = moved.written;
+    answer.removed = moved.removed;
+    Ok(answer)
+}
+
+/// Lands the stack of the workspace the virtual working copy `mounted` follows, as `asked`
+/// says, on its server; then the daemon moves the working copy there with its changes.
+///
+/// # Errors
+///
+/// As [`run`], but for `uncommitted-changes`; `changed-during-call` if another command
+/// moved the working copy meanwhile.
+async fn of_mounted<E: Env>(
+    context: &Context<E>,
+    mounted: &Mounted,
+    allowed: &urd_node::commands::Allowed,
+    asked: Asked,
+) -> Result<Land, Failure> {
+    let location = Location::of_top(mounted.top.clone());
+    let control = mounted::control(context.env(), &mounted.node).await?;
+    let kept = mounted::held(&control, mounted).await?;
+    let name = match &kept.follows {
+        Follows::Workspace(name) => name.clone(),
+        Follows::Ref(reference) => return Err(not_a_workspace(reference)),
+    };
+    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let onto = asked.onto.clone();
+    let request = LandRequest {
+        workspace: name.clone(),
+        expected: kept.version,
+        onto: asked.onto,
+        squash: asked.squash,
+        message: asked.message,
+    };
+    let landed = client
+        .land(request)
+        .await
+        .map_err(|error| failure(&error, (&name, kept.version), &onto, &location, true))?;
+    let mut answer = answer(&name, &onto, &landed, Some(kept.changeset));
+    answer.mounted = true;
+    if let (false, Some(head)) = (landed.up_to_date(), landed.workspace.head) {
+        let tree = client
+            .root_tree(head)
+            .await
+            .map_err(|error| engine_failure(&error, &location))?;
+        let moved = mounted::move_to(
+            context.env(),
+            &control,
+            mounted,
+            kept.changeset,
+            (head, tree, landed.workspace.version),
+            (None, allowed),
+        )
+        .await?;
+        answer.merged = moved.merged;
+        answer.conflicts = moved.conflicts;
+        answer.resolved = moved.resolved;
+        answer.regenerated = moved.regenerated;
+        answer.refused = moved.refused;
+    }
+    Ok(answer)
+}
+
+/// The answer of a land of the workspace `name` onto `onto` that did `landed`, from a
+/// working copy at `from`; no file moved yet.
+fn answer(
+    name: &WorkspaceName,
+    onto: &RefName,
+    landed: &Landed,
+    from: Option<ChangesetId>,
+) -> Land {
+    let to = if landed.up_to_date() {
+        from
+    } else {
+        landed.workspace.head
+    };
+    Land {
+        workspace: name.to_string(),
+        reference: onto.to_string(),
+        before: landed.before.head.to_string(),
+        after: landed.after.head.to_string(),
+        landed: landed
+            .landed
+            .iter()
+            .map(|(original, made)| LandedEntry {
+                original: original.to_string(),
+                landed: made.to_string(),
+            })
+            .collect(),
+        squashed: landed.squashed,
+        action: if landed.up_to_date() {
+            "up-to-date"
+        } else {
+            "landed"
+        },
+        from: from.map(|id| id.to_string()),
+        to: to.map(|id| id.to_string()),
+        written: 0,
+        removed: 0,
+        merged: Vec::new(),
+        conflicts: Vec::new(),
+        resolved: Vec::new(),
+        regenerated: Vec::new(),
+        refused: Vec::new(),
+        mounted: false,
+    }
+}
+
+/// The failure of a land of the workspace `name`, which the working copy holds at the
+/// version `expected`, onto `onto`, in the repository at `location`, that failed with
+/// `error`; `remote` if the repository is on a server.
+fn failure(
+    error: &Error,
+    (name, expected): (&WorkspaceName, u64),
+    onto: &RefName,
+    location: &Location,
+    remote: bool,
+) -> Failure {
+    match error {
+        Error::Moved { now } => {
+            let mut failure = moved(name, expected, *now);
+            failure.message = failure
+                .message
+                .replacen("during the commit", "meanwhile", 1);
+            failure.hint = Some(if remote {
+                format!(
+                    "bring the working copy to {name} with `urd sync`, then run the command again"
+                )
+            } else {
+                "run the command again".to_owned()
+            });
+            failure
+        }
+        Error::RefMoved { now: None } => no_such_reference(onto),
+        Error::Refused(Refusal::Land(why)) => match why.as_ref() {
+            LandRefusal::Conflicts(conflicts) => conflict(name, onto, conflicts),
+            _ => engine_failure(error, location),
+        },
+        _ => engine_failure(error, location),
+    }
+}
+
+/// The failure of a land of the workspace `name` onto `onto` whose stack clashes with the
+/// ref at `conflicts`: `conflict`.
+fn conflict(name: &WorkspaceName, onto: &RefName, conflicts: &[urd_engine::Conflict]) -> Failure {
+    let entries: Vec<LandConflictEntry> = conflicts
+        .iter()
+        .map(|conflict| {
+            let (kind, other) = match &conflict.kind {
+                ConflictKind::BothChanged => ("both-changed", None),
+                ConflictKind::DeleteChange => ("delete-change", None),
+                ConflictKind::Nested => ("nested", None),
+                ConflictKind::Case { other } => ("case", Some(other.as_str().to_owned())),
+                ConflictKind::Reserved => ("reserved", None),
+                // A kind of a later engine.
+                _ => ("other", None),
+            };
+            LandConflictEntry {
+                path: conflict.path.as_str().to_owned(),
+                kind,
+                other,
+                landed: conflict.landed.iter().map(ToString::to_string).collect(),
+            }
+        })
+        .collect();
+    let shown: Vec<&str> = entries
+        .iter()
+        .take(crate::commands::sync::SHOWN_PATHS)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    let more = if entries.len() > shown.len() {
+        ", …"
+    } else {
+        ""
+    };
+    Failure::new(
+        format!(
+            "the stack of {name} clashes with what landed on {onto} since its base, at {} \
+             {}: {}{more}",
+            entries.len(),
+            if entries.len() == 1 { "path" } else { "paths" },
+            shown.join(", ")
+        ),
+        Some(format!(
+            "nothing landed: redo the changes of these paths on the newest {onto} (`urd log \
+             {onto}` shows what landed), then land again"
+        )),
+        Details::Conflict {
+            workspace: name.to_string(),
+            reference: onto.to_string(),
+            conflicts: entries,
+        },
+    )
+}

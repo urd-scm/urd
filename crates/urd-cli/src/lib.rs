@@ -117,7 +117,7 @@
 //! | `nothing-to-commit` | 1 | no file differs from the head |
 //! | `changed-during-read` | 4 | a file changed while a command read it: run the command again |
 //! | `workspace-moved` | 2 | another command moved the workspace while a commit ran |
-//! | `rejected` | 3 | the repository refused what a command sent it: a changeset that breaks its rules, a region over a folder with files in history, an attestation with a note too long or the revocation of one that is not there |
+//! | `rejected` | 3 | the repository refused what a command sent it: a changeset that breaks its rules, a region over a folder with files in history, an attestation with a note too long or the revocation of one that is not there, a land that breaks a rule of lands (a merge or a snapshot in the stack, a changeset landed already, a file or a stack too large) |
 //! | `not-a-git-repository` | 1 | the path given as a repository of git is none, or not its top |
 //! | `git-failed` | 1 | git could not be run, is too old, refuses the repository or can't read it whole, or failed while reading it |
 //! | `other-configuration` | 3 | the source of an import was imported with another configuration: nothing was written |
@@ -140,7 +140,7 @@
 //! | `already-remote` | 1 | `urd publish` in a repository that has a server already |
 //! | `not-remote` | 1 | `urd sync` or `urd region` in a repository without a server |
 //! | `not-published` | 1 | the check that ends `urd publish` found a ref whose head or tree differ on the server: the repository stays local |
-//! | `uncommitted-changes` | 1 | `urd sync`, `urd switch`, `urd undo` or `urd restore` of a working copy that holds changes: commit them first; `urd unmount` of one without `--discard` |
+//! | `uncommitted-changes` | 1 | `urd sync`, `urd switch`, `urd undo`, `urd restore` or `urd land` of a working copy that holds changes: commit them first; `urd unmount` of one without `--discard` |
 //! | `diverged` | 2 | `urd sync` where the working copy and the ref it follows went separate ways, neither ahead of the other |
 //! | `not-empty` | 1 | `urd clone` into a directory that holds files |
 //! | `no-such-workspace` | 1 | a workspace named is not there, or the one the working copy follows is gone |
@@ -149,7 +149,7 @@
 //! | `ref-moved` | 2 | another moved the ref while `urd promote` ran: the ref is named as it is |
 //! | `no-such-version` | 1 | `urd restore` of a version the log of the workspace does not hold |
 //! | `nothing-to-undo` | 1 | `urd undo` of a workspace whose log holds nothing before its making |
-//! | `not-a-workspace` | 1 | `urd undo` or `urd restore` in a working copy that follows a ref |
+//! | `not-a-workspace` | 1 | `urd undo`, `urd restore` or `urd land` in a working copy that follows a ref |
 //! | `followed` | 1 | `urd ws delete` of the workspace the working copy follows |
 //! | `no-such-region` | 1 | `urd region show` or `urd region remove` of a region the repository does not have |
 //! | `changed-during-call` | 4 | the repository changed under a call each time it was tried, as when a region is set while changesets are made known: nothing was written, and the command run again goes through |
@@ -158,6 +158,7 @@
 //! | `no-daemon` | 1 | `urd clone` of a virtual working copy, or `urd unmount`, with no daemon of the machine running to mount it, or the daemon turned off |
 //! | `not-mounted` | 1 | a command in a virtual working copy that is not mounted: its daemon does not run, has not mounted it again, could not, or keeps it no more; `urd unmount` of one its daemon could not mount, without `--discard`, as its changes can't be read |
 //! | `redirect-refused` | 1 | `urd redirect add` of a path the working copy holds anything at, tracked or not, of `.urd`, or of a path inside or above a redirected one; `urd redirect remove` of a path that is not redirected |
+//! | `conflict` | 2 | `urd land` of a stack that changed paths the ref changed since its base, or whose new names clash in case or are reserved by some systems: each path is named, with the changesets that landed and touched it; nothing landed |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -435,7 +436,7 @@ pub async fn run<E: Env>(
 /// The commands that run their work on several threads at once: an import, an export, and
 /// the commands that send or fetch many objects, or move many files.
 const THREADED: &[&str] = &[
-    "import", "export", "publish", "clone", "sync", "switch", "undo", "restore", "node",
+    "import", "export", "publish", "clone", "sync", "switch", "undo", "restore", "node", "land",
 ];
 
 /// Whether the command of the arguments `args` runs its work on several threads at once,
@@ -561,6 +562,7 @@ async fn dispatch_workspaces<E: Env>(
             reference,
             revision,
         } => return reply(commands::promote::run(&reference, &revision, context).await),
+        Command::Land(args) => return reply(commands::land::run(&args, context, err).await),
         _ => {
             return Err(Stop::Failed(Failure::new(
                 "not a command of workspaces",
@@ -740,7 +742,8 @@ async fn dispatch<E: Env>(
             | Command::Switch(_)
             | Command::Undo
             | Command::Restore { .. }
-            | Command::Promote { .. }),
+            | Command::Promote { .. }
+            | Command::Land(_)),
         ) => Box::pin(dispatch_workspaces(command, json, context, out, err)).await,
         Some(Command::Region(args)) => {
             Box::pin(dispatch_region(args.command, json, context, out, err)).await

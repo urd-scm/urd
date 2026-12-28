@@ -113,10 +113,11 @@ fn all_holds_every_code() {
             | Code::VirtualWorkingCopy
             | Code::NoDaemon
             | Code::NotMounted
-            | Code::RedirectRefused => {}
+            | Code::RedirectRefused
+            | Code::Conflict => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 61);
+    assert_eq!(Code::ALL.len(), 62);
 }
 
 #[test]
