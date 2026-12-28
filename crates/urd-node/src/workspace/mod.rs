@@ -2551,7 +2551,7 @@ mod tests {
         let dir = scratch(&env, "empty");
         let top = dir.join("a").join("top");
         empty_folder(fs, &top).unwrap();
-        assert!(fs.read_dir(&top).unwrap().is_empty());
+        assert_eq!(fs.read_dir(&top).unwrap().len(), 0);
         empty_folder(fs, &top).unwrap();
         fs.create_dir_all(&top.join("x")).unwrap();
         let full = empty_folder(fs, &top).unwrap_err();
@@ -2624,7 +2624,7 @@ mod tests {
         unmark(fs, &top).unwrap();
         mark(fs, &top, b"one\n").unwrap();
         unmark(fs, &top).unwrap();
-        assert!(fs.read_dir(&top).unwrap().is_empty());
+        assert_eq!(fs.read_dir(&top).unwrap().len(), 0);
         // Something else in `.urd` stays, and `.urd` with it.
         mark(fs, &top, b"one\n").unwrap();
         drop(
@@ -2684,7 +2684,7 @@ mod tests {
                 .unwrap(),
         );
         remove_all(fs, &gone).unwrap();
-        assert!(fs.read_dir(&dir).unwrap().is_empty());
+        assert_eq!(fs.read_dir(&dir).unwrap().len(), 0);
         remove_all(fs, &gone).unwrap();
         // A file is no folder: said.
         let file = dir.join("file");

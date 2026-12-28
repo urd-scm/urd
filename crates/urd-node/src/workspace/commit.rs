@@ -873,14 +873,14 @@ mod tests {
             info(b"now!", FileKind::Executable),
         );
         assert_eq!(
-            wc_change(&change(None, Some(now.clone()))),
+            wc_change(&change(None, Some(now))),
             Some(urd_wc::Change::Added {
                 path: path("a"),
                 now: state(b"now!", FileKind::Executable)
             })
         );
         assert_eq!(
-            wc_change(&change(Some(was.clone()), None)),
+            wc_change(&change(Some(was), None)),
             Some(urd_wc::Change::Removed {
                 path: path("a"),
                 was: state(b"was", FileKind::Regular)
