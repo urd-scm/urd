@@ -1144,3 +1144,105 @@ fn directory_entries_are_padded_to_eight_bytes() {
     assert_eq!(abi::direntplus_size(8), 160);
     assert_eq!(abi::direntplus_size(9), 168);
 }
+
+/// Checks each constant against its value, naming the constant on a mismatch.
+macro_rules! pin {
+    ($($constant:expr => $value:expr,)*) => {
+        $(assert_eq!($constant, $value, "{}", stringify!($constant));)*
+    };
+}
+
+/// Every flag has the bit `<linux/fuse.h>` (protocol 7.46) gives it, as a C program
+/// compiled against the header printed them.
+#[test]
+fn every_flag_has_the_bit_of_the_header() {
+    use abi::{fattr, flags, fopen, init_flags as f};
+    pin! {
+        abi::UNIQUE_RESEND => 0x8000_0000_0000_0000,
+        f::ASYNC_READ => 0x1,
+        f::POSIX_LOCKS => 0x2,
+        f::FILE_OPS => 0x4,
+        f::ATOMIC_O_TRUNC => 0x8,
+        f::EXPORT_SUPPORT => 0x10,
+        f::BIG_WRITES => 0x20,
+        f::DONT_MASK => 0x40,
+        f::SPLICE_WRITE => 0x80,
+        f::SPLICE_MOVE => 0x100,
+        f::SPLICE_READ => 0x200,
+        f::FLOCK_LOCKS => 0x400,
+        f::HAS_IOCTL_DIR => 0x800,
+        f::AUTO_INVAL_DATA => 0x1000,
+        f::DO_READDIRPLUS => 0x2000,
+        f::READDIRPLUS_AUTO => 0x4000,
+        f::ASYNC_DIO => 0x8000,
+        f::WRITEBACK_CACHE => 0x1_0000,
+        f::NO_OPEN_SUPPORT => 0x2_0000,
+        f::PARALLEL_DIROPS => 0x4_0000,
+        f::HANDLE_KILLPRIV => 0x8_0000,
+        f::POSIX_ACL => 0x10_0000,
+        f::ABORT_ERROR => 0x20_0000,
+        f::MAX_PAGES => 0x40_0000,
+        f::CACHE_SYMLINKS => 0x80_0000,
+        f::NO_OPENDIR_SUPPORT => 0x100_0000,
+        f::EXPLICIT_INVAL_DATA => 0x200_0000,
+        f::MAP_ALIGNMENT => 0x400_0000,
+        f::SUBMOUNTS => 0x800_0000,
+        f::HANDLE_KILLPRIV_V2 => 0x1000_0000,
+        f::SETXATTR_EXT => 0x2000_0000,
+        f::INIT_EXT => 0x4000_0000,
+        // The header writes `1 << 31` in an int, which C widens with its sign; the bit is
+        // the 32nd all the same.
+        f::INIT_RESERVED => 0x8000_0000,
+        f::SECURITY_CTX => 0x1_0000_0000,
+        f::HAS_INODE_DAX => 0x2_0000_0000,
+        f::CREATE_SUPP_GROUP => 0x4_0000_0000,
+        f::HAS_EXPIRE_ONLY => 0x8_0000_0000,
+        f::DIRECT_IO_ALLOW_MMAP => 0x10_0000_0000,
+        f::PASSTHROUGH => 0x20_0000_0000,
+        f::NO_EXPORT_SUPPORT => 0x40_0000_0000,
+        f::HAS_RESEND => 0x80_0000_0000,
+        f::ALLOW_IDMAP => 0x100_0000_0000,
+        f::OVER_IO_URING => 0x200_0000_0000,
+        f::REQUEST_TIMEOUT => 0x400_0000_0000,
+        f::HAS_IO_URING_BUFPOOL => 0x800_0000_0000,
+    }
+    pin! {
+        fopen::DIRECT_IO => 0x1,
+        fopen::KEEP_CACHE => 0x2,
+        fopen::NONSEEKABLE => 0x4,
+        fopen::CACHE_DIR => 0x8,
+        fopen::STREAM => 0x10,
+        fopen::NOFLUSH => 0x20,
+        fopen::PARALLEL_DIRECT_WRITES => 0x40,
+        fopen::PASSTHROUGH => 0x80,
+        fopen::IO_URING_ZERO_COPY => 0x100,
+        fattr::MODE => 0x1,
+        fattr::UID => 0x2,
+        fattr::GID => 0x4,
+        fattr::SIZE => 0x8,
+        fattr::ATIME => 0x10,
+        fattr::MTIME => 0x20,
+        fattr::FH => 0x40,
+        fattr::ATIME_NOW => 0x80,
+        fattr::MTIME_NOW => 0x100,
+        fattr::LOCKOWNER => 0x200,
+        fattr::CTIME => 0x400,
+        fattr::KILL_SUIDGID => 0x800,
+        flags::RELEASE_FLUSH => 0x1,
+        flags::RELEASE_FLOCK_UNLOCK => 0x2,
+        flags::GETATTR_FH => 0x1,
+        flags::LK_FLOCK => 0x1,
+        flags::WRITE_CACHE => 0x1,
+        flags::WRITE_LOCKOWNER => 0x2,
+        flags::WRITE_KILL_SUIDGID => 0x4,
+        flags::READ_LOCKOWNER => 0x2,
+        flags::FSYNC_FDATASYNC => 0x1,
+        flags::ATTR_SUBMOUNT => 0x1,
+        flags::ATTR_DAX => 0x2,
+        flags::OPEN_KILL_SUIDGID => 0x1,
+        flags::SETXATTR_ACL_KILL_SGID => 0x1,
+        flags::EXPIRE_ONLY => 0x1,
+        flags::MAX_NR_SECCTX => 31,
+        flags::EXT_GROUPS => 32,
+    }
+}
