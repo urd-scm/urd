@@ -10,6 +10,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod apply;
 mod attestations;
 mod cache;
 mod common;

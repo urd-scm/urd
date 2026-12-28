@@ -241,7 +241,7 @@ async fn before_last<A: RepoApi>(
 
 /// The failure of a lost race, `failure`, on the workspace `name`: of a repository on a
 /// server, `urd sync` catches up first.
-fn retold(mut failure: Failure, name: &WorkspaceName, remote: bool) -> Failure {
+pub(crate) fn retold(mut failure: Failure, name: &WorkspaceName, remote: bool) -> Failure {
     failure.message = failure
         .message
         .replacen("during the commit", "meanwhile", 1);

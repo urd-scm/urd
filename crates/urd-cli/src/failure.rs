@@ -172,11 +172,17 @@ pub enum Code {
     RedirectRefused,
     /// A land whose stack changes paths that changed on the ref since its base.
     Conflict,
+    /// A revert or a graft whose merge does not settle files.
+    MergeConflicts,
+    /// A parent past the parents of a changeset.
+    NoSuchParent,
+    /// A merge reverted or grafted without the parent its changes are taken against.
+    MergeNeedsParent,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 62] = [
+    pub const ALL: [Self; 65] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -239,6 +245,9 @@ impl Code {
         Self::NotMounted,
         Self::RedirectRefused,
         Self::Conflict,
+        Self::MergeConflicts,
+        Self::NoSuchParent,
+        Self::MergeNeedsParent,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -306,6 +315,9 @@ impl Code {
             Self::NotMounted => "not-mounted",
             Self::RedirectRefused => "redirect-refused",
             Self::Conflict => "conflict",
+            Self::MergeConflicts => "merge-conflicts",
+            Self::NoSuchParent => "no-such-parent",
+            Self::MergeNeedsParent => "merge-needs-parent",
         }
     }
 
@@ -360,12 +372,15 @@ impl Code {
             | Self::NothingToUndo
             | Self::NotAWorkspace
             | Self::Followed
-            | Self::NoSuchRegion => Exit::Error,
+            | Self::NoSuchRegion
+            | Self::NoSuchParent
+            | Self::MergeNeedsParent => Exit::Error,
             Self::WorkspaceMoved
             | Self::Diverged
             | Self::RefMoved
             | Self::RegionsChanged
-            | Self::Conflict => Exit::Conflict,
+            | Self::Conflict
+            | Self::MergeConflicts => Exit::Conflict,
             Self::Rejected | Self::OtherConfiguration | Self::Denied | Self::NotForward => {
                 Exit::Rejected
             }
@@ -894,6 +909,29 @@ pub enum Details {
         /// The paths of the stack that clash with the ref, in the order of paths.
         conflicts: Vec<LandConflictEntry>,
     },
+    /// Of `merge-conflicts`.
+    MergeConflicts {
+        /// The files the merge does not settle, the first 1,000, in the order of paths.
+        conflicts: Vec<MergeConflictEntry>,
+        /// Whether more follow.
+        more: bool,
+    },
+    /// Of `no-such-parent`.
+    NoSuchParent {
+        /// The changeset.
+        changeset: String,
+        /// The parent asked for, counted from 1.
+        parent: u32,
+        /// How many parents it has.
+        parents: u32,
+    },
+    /// Of `merge-needs-parent`.
+    MergeNeedsParent {
+        /// The merge.
+        changeset: String,
+        /// How many parents it has.
+        parents: u32,
+    },
 }
 
 /// A path of a land's stack that clashes with the ref, as a document writes it.
@@ -910,6 +948,18 @@ pub struct LandConflictEntry {
     pub other: Option<String>,
     /// The changesets that landed on the ref and touched it, newest first.
     pub landed: Vec<String>,
+}
+
+/// A file a merge does not settle, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MergeConflictEntry {
+    /// Its path, from the top.
+    pub path: String,
+    /// Why, as a word: `content` (both sides changed the same lines), `binary` (not text),
+    /// `too-large` (too long to merge), `removed` (removed on one side, changed on the
+    /// other), `kind` (its kind changed) or `directory` (a file where a directory is, or
+    /// below a file).
+    pub kind: &'static str,
 }
 
 /// A commit that does not verify, as a document writes it.
@@ -1020,6 +1070,9 @@ impl Details {
             Self::NotMounted { .. } => Code::NotMounted,
             Self::RedirectRefused { .. } => Code::RedirectRefused,
             Self::Conflict { .. } => Code::Conflict,
+            Self::MergeConflicts { .. } => Code::MergeConflicts,
+            Self::NoSuchParent { .. } => Code::NoSuchParent,
+            Self::MergeNeedsParent { .. } => Code::MergeNeedsParent,
         }
     }
 }
