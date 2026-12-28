@@ -36,22 +36,46 @@ impl Hash {
 
     /// Hashes `bytes` in `domain` (see the [module documentation](self)).
     pub fn of(domain: Domain, bytes: &[u8]) -> Self {
-        // `blake3::derive_key(context, bytes)`, from the key the context derives, which is
-        // derived once per domain rather than at each hash.
-        static KEYS: [OnceLock<ContextKey>; 8] = [const { OnceLock::new() }; 8];
         let Some(context) = domain.context() else {
             return Self(*blake3::hash(bytes).as_bytes());
         };
-        let derived;
-        let key = if let Some(key) = KEYS.get(domain as usize) {
-            key.get_or_init(|| hazmat::hash_derive_key_context(context))
-        } else {
-            derived = hazmat::hash_derive_key_context(context);
-            &derived
-        };
-        let mut hasher = blake3::Hasher::new_from_context_key(key);
+        let mut hasher = blake3::Hasher::new_from_context_key(&context_key(domain, context));
         hasher.update(bytes);
         Self(*hasher.finalize().as_bytes())
+    }
+}
+
+/// The key of `context`, the context of `domain`, for `blake3::derive_key(context, bytes)`:
+/// derived once per domain rather than at each hash.
+fn context_key(domain: Domain, context: &'static str) -> ContextKey {
+    static KEYS: [OnceLock<ContextKey>; 8] = [const { OnceLock::new() }; 8];
+    match KEYS.get(domain as usize) {
+        Some(key) => *key.get_or_init(|| hazmat::hash_derive_key_context(context)),
+        None => hazmat::hash_derive_key_context(context),
+    }
+}
+
+/// A hash of bytes given a piece at a time: [`Hash::of`] the pieces one after the other,
+/// for bytes that are never held whole, such as the changes of a long list as they are read.
+pub(crate) struct Hasher(blake3::Hasher);
+
+impl Hasher {
+    /// A hash in `domain` of nothing yet.
+    pub(crate) fn new(domain: Domain) -> Self {
+        Self(match domain.context() {
+            None => blake3::Hasher::new(),
+            Some(context) => blake3::Hasher::new_from_context_key(&context_key(domain, context)),
+        })
+    }
+
+    /// Adds `bytes` after those given before.
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The hash of every piece given, in order.
+    pub(crate) fn finish(&self) -> Hash {
+        Hash(*self.0.finalize().as_bytes())
     }
 }
 

@@ -1089,7 +1089,7 @@ fn the_layout_of_a_generated_list_is_frozen() {
     assert_eq!(depth(&store, top), 2);
     assert_eq!(
         built.patch_id.to_string(),
-        "0000000000000000000000000000000000000000000000000000000000000000"
+        "6b938a9745b6b314ba3b98214593a6649475e0c03f0addec3d648169b6cfdf57"
     );
     assert_eq!(read_all(top, &store).unwrap(), changes);
 }

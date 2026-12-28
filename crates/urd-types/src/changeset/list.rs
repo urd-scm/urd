@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 use std::ops::Range;
 
+use super::patch::{PatchHasher, inline_patch_id, is_copy};
 use super::{ChangesetError, FileChange, file_change_len, write_file_change};
 #[cfg(test)]
 use super::{file_change_value, path_value};
@@ -70,26 +71,64 @@ impl FileChanges {
         builder.finish()
     }
 
-    /// The patch id: the hash of the encoded list if it is inline, of the top node's bytes
-    /// if it is sharded, read with `read`, which gives the bytes of an object from its hash.
-    /// An inline list reads nothing.
+    /// The patch id of the changes of a changeset whose parents are `parents`: what the
+    /// changeset does, wherever it sits in history. A sharded list is read whole with
+    /// `read`, which gives the bytes of an object from its hash; an inline list reads
+    /// nothing.
     ///
-    /// The two can't collide: an encoded list starts with a CBOR array head, a node with its
-    /// tag, `0x11`.
+    /// Each change is written `[path, change]` as a list held in a changeset writes it, but
+    /// for the changeset of a copy's source, written as the unsigned place of that parent
+    /// among `parents` (0 for the first). So a changeset rebased onto other parents, each
+    /// copy from the parent at the same place, keeps its patch id; any change to a file
+    /// gives another. The patch id is the hash, in [`Domain::Patch`](crate::Domain::Patch),
+    /// of:
+    ///
+    /// - for an inline list, the list so written: its head, then its changes. Without a
+    ///   copy, it is the list as the changeset holds it;
+    /// - for a sharded list, the byte `0x11`, the tag of its nodes, then its changes so
+    ///   written, one after the other: the bytes are hashed as the list is read or built,
+    ///   and their number is known only at their end. No list starts with that byte, so no
+    ///   sharded list has the patch id of an inline one; and whether a list is inline
+    ///   depends only on its changes, which a rebase keeps the sizes of.
+    ///
+    /// A copy whose source is no parent, which only a changeset that breaks its rules has,
+    /// is written with its source's id, as the list holds it.
     ///
     /// # Errors
     ///
-    /// [`ReadError::Missing`] or [`ReadError::WrongHash`] if `read` doesn't give the top
-    /// node.
+    /// A [`ReadError`] if a node of a sharded list is missing or wrong (see
+    /// [`file_changes`]).
     pub fn patch_id<R: FnMut(Hash) -> Option<Vec<u8>>>(
         &self,
-        mut read: R,
+        parents: &[ChangesetId],
+        read: R,
     ) -> Result<PatchId, ReadError> {
+        shard::now(self.patch_id_async(parents, Ready(read))).map_err(shard::infallible)
+    }
+
+    /// The patch id of the changes of a changeset whose parents are `parents`, read from a
+    /// store that may wait if the list is sharded: what [`patch_id`](Self::patch_id) gives.
+    /// An inline list fetches nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError::Fetch`] if the store fails, [`FetchError::Read`] if a node is missing
+    /// or wrong.
+    pub async fn patch_id_async<F: Fetch>(
+        &self,
+        parents: &[ChangesetId],
+        fetch: F,
+    ) -> Result<PatchId, FetchError<F::Error>> {
         match self {
-            Self::Inline(changes) => Ok(inline_patch_id(changes)),
+            Self::Inline(changes) => Ok(inline_patch_id(parents, changes)),
             Self::Sharded(top) => {
-                let bytes = shard::read_object(&mut read, top.hash(), ObjectType::FileChangeList)?;
-                Ok(PatchId::of(&bytes))
+                let mut walk = file_changes_async(*top, fetch);
+                let mut hasher = PatchHasher::sharded(parents);
+                while let Some(change) = walk.next().await {
+                    let (path, change) = change?;
+                    hasher.push(&path, &change);
+                }
+                Ok(hasher.finish())
             }
         }
     }
@@ -132,21 +171,8 @@ impl FileChanges {
     }
 }
 
-/// The patch id of an inline list: the hash of its encoding.
-pub(super) fn inline_patch_id(changes: &BTreeMap<RepoPath, FileChange>) -> PatchId {
-    let size = changes
-        .iter()
-        .map(|(path, change)| file_change_len(path, change))
-        .sum();
-    list_patch_id(changes.len(), size, |out| {
-        for (path, change) in changes {
-            write_file_change(out, path, change);
-        }
-    })
-}
-
-/// The patch id of an inline list of `count` changes, which take `size` bytes and which
-/// `items` writes: the hash of the list.
+/// The patch id of an inline list of `count` changes, held in a changeset of no copy, which
+/// take `size` bytes and which `items` writes: the hash of the list.
 fn list_patch_id(count: usize, size: usize, items: impl FnOnce(&mut Vec<u8>)) -> PatchId {
     let count = count as u64;
     let mut list = Vec::with_capacity(cbor::head_len(count) + size);
@@ -333,6 +359,10 @@ pub struct BuiltFileChanges {
 pub struct FileChangesBuilder<S> {
     inner: Builder<FileChangeMap, S>,
     rules: FileChangeRules,
+    /// The patch id of the list if it is sharded, as the changes come.
+    patch: PatchHasher,
+    /// Whether a change so far is a copy.
+    copies: bool,
 }
 
 impl<S: FnMut(NewObject)> FileChangesBuilder<S> {
@@ -347,6 +377,8 @@ impl<S: FnMut(NewObject)> FileChangesBuilder<S> {
         Self {
             inner: Builder::new(params, sink),
             rules: FileChangeRules::new(parents),
+            patch: PatchHasher::sharded(parents),
+            copies: false,
         }
     }
 
@@ -362,7 +394,12 @@ impl<S: FnMut(NewObject)> FileChangesBuilder<S> {
         self.rules
             .check(&path, &change)
             .map_err(BuildError::Changeset)?;
-        self.inner.push(path, change)
+        let copy = is_copy(&change);
+        self.patch.write(&path, &change);
+        self.inner.push(path, change)?;
+        self.patch.take();
+        self.copies |= copy;
+        Ok(())
     }
 
     /// The number of changes added so far.
@@ -380,18 +417,23 @@ impl<S: FnMut(NewObject)> FileChangesBuilder<S> {
         let (built, mut sink) = self.inner.finish()?;
         Ok(match built {
             Built::Flat { entries, bytes } => {
-                // The changes were written as they came: their list is the bytes of an
-                // inline list.
-                let patch_id = list_patch_id(entries.len(), bytes.len(), |out| {
-                    out.extend_from_slice(&bytes);
-                });
+                let entries: BTreeMap<RepoPath, FileChange> = entries.into_iter().collect();
+                let patch_id = if self.copies {
+                    inline_patch_id(self.patch.parents(), &entries)
+                } else {
+                    // The changes were written as they came, and a patch id writes a change
+                    // that is no copy so too: their list is the bytes of an inline list.
+                    list_patch_id(entries.len(), bytes.len(), |out| {
+                        out.extend_from_slice(&bytes);
+                    })
+                };
                 BuiltFileChanges {
                     patch_id,
-                    file_changes: FileChanges::Inline(entries.into_iter().collect()),
+                    file_changes: FileChanges::Inline(entries),
                 }
             }
             Built::Sharded(bytes) => {
-                let patch_id = PatchId::of(&bytes);
+                let patch_id = self.patch.finish();
                 let hash = ObjectType::FileChangeList.hash(&bytes);
                 sink(NewObject {
                     ty: ObjectType::FileChangeList,
