@@ -19,6 +19,7 @@ pub mod stores;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -106,6 +107,26 @@ pub fn run<T>(future: impl Future<Output = T>) -> T {
         .build()
         .unwrap()
         .block_on(future)
+}
+
+/// Runs `future` as [`run`] does, within `limit`. Past it the test program stops, failed,
+/// rather than hang: a loop that never ends, as a copy of a region that never finishes,
+/// never yields to a timer of the runtime, so only another thread sees it.
+pub fn run_within<T>(limit: Duration, future: impl Future<Output = T>) -> T {
+    let (done, watched) = mpsc::channel::<()>();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the watch must run beside the runtime that may never yield"
+    )]
+    std::thread::spawn(move || {
+        if watched.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+            eprintln!("a test ran past {limit:?}: stopped");
+            std::process::exit(101);
+        }
+    });
+    let answer = run(future);
+    drop(done);
+    answer
 }
 
 /// The engine of the tests: over the stores in memory.
