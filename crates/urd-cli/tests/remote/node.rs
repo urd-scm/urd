@@ -309,6 +309,48 @@ fn size(env: &RealEnv, dir: &Path) -> u64 {
         .sum()
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn the_status_of_the_daemon_says_why_its_moves_go_without_the_syntax_step() {
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let node_dir = root.join("node");
+        let through = with(&vars, &[("URD_NODE_DIR", &node_dir)]);
+        let status = || crate::common::urd(&env, &root, &through, &["node", "status", "--json"]);
+
+        // `urd node` starts its workers from its own program: they run.
+        let (mut process, _) = Process::start(&env, &node_dir).await;
+        let ran = status().await;
+        assert_eq!(ran.exit, urd_cli::Exit::Ok, "{ran:?}");
+        assert!(ran.out.contains(r#""mounts":[]"#), "{ran:?}");
+        assert!(!ran.out.contains("syntax_off"), "{ran:?}");
+        process.kill();
+
+        // A program that can't run: the status says so, as the daemon's log does.
+        let options = NodeOptions::default()
+            .with_mounts(true)
+            .with_syntax_worker(PathBuf::from("/nonexistent/urd"));
+        let daemon = Daemon::start_with(&env, &node_dir, options).await;
+        let ran = status().await;
+        assert!(
+            ran.out.contains(
+                r#""syntax_off":"the program of the syntax workers can't run: entity not found""#
+            ),
+            "{ran:?}"
+        );
+        let text = ok(&env, &root, &through, &["node", "status"]).await;
+        assert!(
+            text.contains("its moves merge without the syntax step: the program of the syntax workers can't run"),
+            "{text}"
+        );
+        daemon.stop().await;
+        server.stop().await;
+    });
+}
+
 #[test]
 fn a_daemon_killed_while_a_clone_fetches_leaves_the_clone_to_the_server() {
     on_loopback(|env, root, server| async move {

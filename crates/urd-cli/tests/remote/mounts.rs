@@ -166,6 +166,9 @@ pub(crate) fn mount_options(vars: &Vars) -> NodeOptions {
     NodeOptions::default()
         .with_mounts(true)
         .with_tokens_file(tokens)
+        // The daemon runs in the test's program, which is no worker of the merge by syntax
+        // trees: its workers run the program `urd`.
+        .with_syntax_worker(PathBuf::from(env!("CARGO_BIN_EXE_urd")))
 }
 
 /// Runs `work` on a thread that may block, as a look through the kernel at a mount does:

@@ -70,10 +70,10 @@
 //! ([`Control::move_to`](crate::Control::move_to)), of a sync or a switch, moves the base to
 //! a changeset the command read on the server, merging the changes into it: its merges
 //! settle what conflicts they can by the ladder of `urd-text`, with the formatters the
-//! command allows, the merge by syntax trees of `urd-syntax` in every language it builds,
-//! and the resolutions learned from the commits of the repository's working copies. One
-//! commit or move of a working copy at a time; after each, the kernel is told what it made
-//! stale, and its epoch raised.
+//! command allows, the merge by syntax trees of `urd-syntax` in every language it builds
+//! (in sandboxed workers, where they can run), and the resolutions learned from the
+//! commits of the repository's working copies. One commit or move of a working copy at a
+//! time; after each, the kernel is told what it made stale, and its epoch raised.
 //!
 //! Each names where it goes in the record first, durably: a daemon that
 //! stops before the end finishes it when it starts again, before it mounts the working
@@ -369,6 +369,8 @@ pub(crate) struct Workspaces<E: Env> {
     /// The connection to the privileged helper the mounts share, once one was made: made
     /// again for the next mount once it ended.
     helper: std::sync::Mutex<Option<Arc<HelperLink>>>,
+    /// The workers of the merge by syntax trees of the moves, or why there can be none.
+    syntax: Result<urd_syntax::sandbox::Pool, String>,
 }
 
 /// How a daemon mounts its working copies.
@@ -408,7 +410,25 @@ impl<E: Env> Workspaces<E> {
             resolutions: std::sync::Mutex::new(BTreeMap::new()),
             settings: MountSettings::default(),
             helper: std::sync::Mutex::new(None),
+            syntax: Err("the daemon was made without the merge by syntax trees".to_owned()),
         }
+    }
+
+    /// The same, merging by syntax trees in workers that run `program` (the running
+    /// program if `None`), if any can run.
+    pub(crate) fn merging_by_syntax(mut self, program: Option<PathBuf>) -> Self {
+        self.syntax = syntax::workers(program);
+        self
+    }
+
+    /// Why the merges of the moves go without their syntax step, if they do: a worker is
+    /// started to know, if none was ready yet and none failed for good.
+    pub(crate) async fn syntax_off(&self) -> Option<String> {
+        let workers = self.syntax.clone();
+        self.shared
+            .env
+            .blocking(move || syntax::off(&workers))
+            .await
     }
 
     /// The same, mounting as `settings` say.
@@ -460,6 +480,12 @@ impl<E: Env> Workspaces<E> {
     /// Mounts every working copy kept: one that fails to mount is kept, with why, and when
     /// it is tried again. The calls wait until it ends.
     pub(crate) async fn start(&self) {
+        // Whether the workers of the merge by syntax trees can run is known now, in the log
+        // and for `urd node status`, rather than at the first move or status.
+        let (workers, env) = (self.syntax.clone(), self.shared.env.clone());
+        drop(tokio::spawn(async move {
+            env.blocking(move || syntax::off(&workers)).await
+        }));
         if self.after_a_call {
             self.waited.notified().await;
         }
@@ -1539,7 +1565,11 @@ impl<E: Env> Workspaces<E> {
             .map(|allowed| Arc::new(allowed.in_dir(&record.top)) as Arc<dyn urd_text::Commands>);
         Merging {
             commands,
-            syntax: Some(Arc::new(syntax::SyntaxTrees)),
+            syntax: self
+                .syntax
+                .clone()
+                .ok()
+                .map(|pool| Arc::new(pool) as Arc<dyn urd_text::SyntaxMerge>),
             resolutions: self
                 .resolutions_of(record)
                 .await

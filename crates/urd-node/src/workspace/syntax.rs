@@ -1,92 +1,81 @@
 //! The syntax-tree merge of the moves of the virtual working copies: step 4 of the ladder
-//! of `urd-text`, by `urd-syntax`, with every language it builds.
+//! of `urd-text`, by `urd-syntax`, with every language it builds, in sandboxed workers.
+//!
+//! The files a move merges come from the server, written by anyone: the grammars, which
+//! are C, parse them in worker processes that can do nothing but compute (see
+//! [`urd_syntax::sandbox`]), never in the daemon. Where no worker can run (the sandbox is
+//! not built for the system or processor, the kernel refuses the filter, the program is
+//! not one that serves as a worker), the moves go without the syntax step: their conflicts
+//! are left to the lines, and no file is said to be settled by syntax. The daemon says why
+//! in its log, and `urd node status` says it too.
 
-use urd_syntax::Merged;
+use std::path::PathBuf;
 
-/// Step 4 of the ladder: a file merged node by node, by the grammar of the language its
-/// path names, taken only if it leaves no conflict.
+use urd_syntax::sandbox::{Config, Pool};
+
+/// The workers of the daemon's moves, which run `program` (the running program if
+/// `None`), started as merges need them; or why there can be none, which the daemon logs.
 ///
 /// A file in a language `urd-syntax` does not know, one a grammar can't parse, one past its
-/// limits (larger than 4 MiB, or a merge that needs too much work: see
-/// [`urd_syntax::Limits`]), and one its merge leaves with conflicts, settle nothing here:
-/// the ladder goes on with the conflicts by lines. The move runs it outside its lock, as
-/// it does a formatter (see `urd_vfs::Merging`).
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SyntaxTrees;
+/// limits (larger than 4 MiB, a merge that needs too much work or more than two seconds:
+/// see [`urd_syntax::Limits`]), one its merge leaves with conflicts, and one whose worker
+/// fails settle nothing here: the ladder goes on with the conflicts by lines. The move runs
+/// it outside its lock, as it does a formatter (see `urd_vfs::Merging`).
+pub(crate) fn workers(program: Option<PathBuf>) -> Result<Pool, String> {
+    Pool::new(Config {
+        program,
+        ..Config::default()
+    })
+    .map_err(|why| {
+        tracing::warn!(%why, "the moves merge without the syntax step");
+        why.to_string()
+    })
+}
 
-impl urd_text::SyntaxMerge for SyntaxTrees {
-    fn merge(&self, path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
-        match urd_syntax::merge_path(path, base, ours, theirs) {
-            Merged::Clean(merged) => Some(merged),
-            Merged::Conflicts(_) | Merged::NotHandled(_) => None,
-        }
+/// Why the moves go without the syntax step of `workers`, if they do: known once a worker
+/// was ready or failed for good, else a worker is started to know.
+pub(crate) fn off(workers: &Result<Pool, String>) -> Option<String> {
+    match workers {
+        Ok(pool) => pool.check().err().map(|why| why.to_string()),
+        Err(why) => Some(why.clone()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use urd_text::SyntaxMerge as _;
+    use std::path::PathBuf;
 
-    use super::SyntaxTrees;
+    use urd_text::SyntaxMerge;
+
+    use super::{off, workers};
 
     const BASE: &str = "fn one() -> u32 {\n    1\n}\n";
-
-    fn with(function: &str) -> String {
-        format!("{BASE}\n{function}")
-    }
-
-    const TWO: &str = "fn two() -> u32 {\n    2\n}\n";
-    const THREE: &str = "fn three() -> u32 {\n    3\n}\n";
+    const OURS: &str = "fn one() -> u32 {\n    1\n}\n\nfn two() -> u32 {\n    2\n}\n";
+    const THEIRS: &str = "fn one() -> u32 {\n    1\n}\n\nfn three() -> u32 {\n    3\n}\n";
 
     #[test]
-    fn a_rust_file_where_both_sides_add_a_function_at_one_place_holds_both() {
-        let (ours, theirs) = (with(TWO), with(THREE));
-        let lines = urd_text::merge(BASE.as_bytes(), ours.as_bytes(), theirs.as_bytes()).unwrap();
-        assert!(lines.content().is_none(), "the line merge conflicts");
-        let merged = SyntaxTrees.merge(
-            "src/lib.rs",
-            BASE.as_bytes(),
-            ours.as_bytes(),
-            theirs.as_bytes(),
-        );
-        let both = format!("{BASE}\n{TWO}\n{THREE}");
-        assert_eq!(merged.as_deref(), Some(both.as_bytes()));
-    }
-
-    #[test]
-    fn a_node_both_sides_change_in_two_ways_settles_nothing() {
-        let ours = BASE.replace("    1", "    2");
-        let theirs = BASE.replace("    1", "    3");
-        let merged = SyntaxTrees.merge(
-            "src/lib.rs",
-            BASE.as_bytes(),
-            ours.as_bytes(),
-            theirs.as_bytes(),
-        );
-        assert_eq!(merged, None);
-    }
-
-    #[test]
-    fn a_file_of_no_language_it_knows_settles_nothing() {
-        let (ours, theirs) = (with(TWO), with(THREE));
-        for path in ["notes.txt", "README", "src/lib.rs.orig"] {
-            let merged =
-                SyntaxTrees.merge(path, BASE.as_bytes(), ours.as_bytes(), theirs.as_bytes());
-            assert_eq!(merged, None, "{path}");
+    fn without_a_worker_the_syntax_step_settles_nothing_and_says_why() {
+        let missing = workers(Some(PathBuf::from("/nonexistent/urd")));
+        if let Ok(pool) = &missing {
+            let merged = SyntaxMerge::merge(
+                pool,
+                "src/lib.rs",
+                BASE.as_bytes(),
+                OURS.as_bytes(),
+                THEIRS.as_bytes(),
+            );
+            assert_eq!(merged, None);
         }
-    }
-
-    #[test]
-    fn a_file_past_the_limits_of_the_merge_settles_nothing() {
-        let filler = "// a line\n".repeat(urd_syntax::Limits::default().max_bytes / 10 + 1);
-        let base = format!("{filler}{BASE}");
-        let (ours, theirs) = (format!("{base}\n{TWO}"), format!("{base}\n{THREE}"));
-        let merged = SyntaxTrees.merge(
-            "src/lib.rs",
-            base.as_bytes(),
-            ours.as_bytes(),
-            theirs.as_bytes(),
+        let why = off(&missing).unwrap();
+        assert!(
+            why.contains("can't run") || why.contains("built on Linux only"),
+            "{why}"
         );
-        assert_eq!(merged, None);
+        // The test program is no worker: it doesn't answer as one.
+        let why = off(&workers(None)).unwrap();
+        assert!(
+            why.contains("did not answer as a worker") || why.contains("built on Linux only"),
+            "{why}"
+        );
     }
 }

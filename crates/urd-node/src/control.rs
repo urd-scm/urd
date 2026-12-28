@@ -201,6 +201,16 @@ impl Control {
     ///
     /// The failure of the call.
     pub async fn list(&self) -> Result<Vec<pn::Workspace>, Error> {
+        Ok(self.listing().await?.workspaces)
+    }
+
+    /// Every working copy of the daemon, and why the merges of their moves go without
+    /// their syntax step, if they do.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the call.
+    pub async fn listing(&self) -> Result<pn::ListResponse, Error> {
         let answer = self
             .client
             .call_with(|connection, config, options| async move {
@@ -209,7 +219,7 @@ impl Control {
                     .await
             })
             .await?;
-        Ok(answer.into_owned().workspaces)
+        Ok(answer.into_owned())
     }
 }
 

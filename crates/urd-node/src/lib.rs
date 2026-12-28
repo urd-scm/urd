@@ -137,6 +137,7 @@ pub struct NodeOptions {
     token: Option<Token>,
     helper: bool,
     passthrough_min: Option<u64>,
+    syntax_worker: Option<PathBuf>,
 }
 
 impl Default for NodeOptions {
@@ -150,6 +151,7 @@ impl Default for NodeOptions {
             token: None,
             helper: true,
             passthrough_min: None,
+            syntax_worker: None,
         }
     }
 }
@@ -247,6 +249,25 @@ impl NodeOptions {
         self.passthrough_min = Some(min);
         self
     }
+
+    /// The same options, the merges of moves parsing by syntax trees in workers that run
+    /// `program` with the worker's argument (see [`run_syntax_worker_if_asked`]). By
+    /// default the running program, whose `main` calls it first thing.
+    #[must_use]
+    pub fn with_syntax_worker(mut self, program: PathBuf) -> Self {
+        self.syntax_worker = Some(program);
+        self
+    }
+}
+
+/// Makes this process a worker of the merge by syntax trees, and never returns, if its
+/// arguments say so; else returns at once. A program that runs a daemon calls it first
+/// thing in `main`, before it starts a runtime or a thread: the merges of the moves of the
+/// virtual working copies parse the files they merge in workers of the program itself,
+/// sandboxed processes that can do nothing but compute. Elsewhere than Linux, it returns.
+pub fn run_syntax_worker_if_asked() {
+    #[cfg(target_os = "linux")]
+    urd_syntax::sandbox::run_worker_if_asked();
 }
 
 /// Why a daemon could not start or serve.
@@ -393,7 +414,8 @@ impl<E: Env> Node<E> {
                     .mounting_with(workspace::MountSettings {
                         helper: options.helper,
                         passthrough_min: options.passthrough_min,
-                    }),
+                    })
+                    .merging_by_syntax(options.syntax_worker),
             )
         });
         #[cfg(not(target_os = "linux"))]
@@ -404,6 +426,7 @@ impl<E: Env> Node<E> {
             options.token,
             options.helper,
             options.passthrough_min,
+            options.syntax_worker,
         );
         Ok(Self {
             dir: dir.to_path_buf(),

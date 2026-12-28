@@ -12,6 +12,9 @@ use urd_cli::{Call, Failure, Stdin, cli};
 use urd_env::RealEnv;
 
 fn main() -> ExitCode {
+    // Started as a worker of the merge by syntax trees of its daemon's moves, the process
+    // is that and nothing else, from here: before a runtime or a thread starts.
+    urd_node::run_syntax_worker_if_asked();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // A name that is not Unicode can't be one that urd reads.
     let vars: BTreeMap<_, _> = std::env::vars_os()

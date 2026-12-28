@@ -3029,13 +3029,28 @@ pub struct ListResponse {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub workspaces: ::buffa::alloc::vec::Vec<Workspace>,
+    /// Why the merges of the moves go without their syntax step, if they do: the sandbox of
+    /// the processes that parse the files is not built for the daemon's system or processor,
+    /// or one can't start or lock itself down. Empty when they merge by syntax trees.
+    ///
+    /// Field 2: `syntax_off`
+    #[serde(
+        rename = "syntaxOff",
+        alias = "syntax_off",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub syntax_off: ::buffa::alloc::string::String,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
 impl ::core::fmt::Debug for ListResponse {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("ListResponse").field("workspaces", &self.workspaces).finish()
+        f.debug_struct("ListResponse")
+            .field("workspaces", &self.workspaces)
+            .field("syntax_off", &self.syntax_off)
+            .finish()
     }
 }
 impl ListResponse {
@@ -3073,6 +3088,9 @@ impl ::buffa::Message for ListResponse {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if !self.syntax_off.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.syntax_off) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -3090,6 +3108,9 @@ impl ::buffa::Message for ListResponse {
                 buf,
             );
             v.write_to(__cache, buf);
+        }
+        if !self.syntax_off.is_empty() {
+            ::buffa::types::put_string_field(2u32, &self.syntax_off, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -3116,6 +3137,13 @@ impl ::buffa::Message for ListResponse {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.workspaces.push(elem);
             }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.syntax_off, buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -3125,6 +3153,7 @@ impl ::buffa::Message for ListResponse {
     }
     fn clear(&mut self) {
         self.workspaces.clear();
+        self.syntax_off.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -10942,6 +10971,12 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::WorkspaceView<'a>,
             >,
+            /// Why the merges of the moves go without their syntax step, if they do: the sandbox of
+            /// the processes that parse the files is not built for the daemon's system or processor,
+            /// or one can't start or lock itself down. Empty when they merge by syntax trees.
+            ///
+            /// Field 2: `syntax_off`
+            pub syntax_off: &'a str,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for ListResponseView<'a> {
@@ -10980,6 +11015,13 @@ pub mod __buffa {
                 let view = self;
                 let mut cur = cur;
                 match tag.field_number() {
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.syntax_off = ::buffa::types::borrow_str(&mut cur)?;
+                    }
                     1u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -11034,6 +11076,7 @@ pub mod __buffa {
                         .iter()
                         .map(|v| v.to_owned_from_source(__buffa_src))
                         .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+                    syntax_off: self.syntax_off.to_string(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -11056,6 +11099,12 @@ pub mod __buffa {
                         += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                             + inner_size as u64;
                 }
+                if !self.syntax_off.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.syntax_off)
+                                as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -11074,6 +11123,9 @@ pub mod __buffa {
                         buf,
                     );
                     v.write_to(__cache, buf);
+                }
+                if !self.syntax_off.is_empty() {
+                    ::buffa::types::put_string_field(2u32, &self.syntax_off, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -11098,6 +11150,9 @@ pub mod __buffa {
                 let mut __map = __s.serialize_map(::core::option::Option::None)?;
                 if !self.workspaces.is_empty() {
                     __map.serialize_entry("workspaces", &*self.workspaces)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.syntax_off) {
+                    __map.serialize_entry("syntaxOff", self.syntax_off)?;
                 }
                 __map.end()
             }
@@ -11201,6 +11256,15 @@ pub mod __buffa {
                 super::super::__buffa::view::WorkspaceView<'_>,
             > {
                 &self.0.reborrow().workspaces
+            }
+            /// Why the merges of the moves go without their syntax step, if they do: the sandbox of
+            /// the processes that parse the files is not built for the daemon's system or processor,
+            /// or one can't start or lock itself down. Empty when they merge by syntax trees.
+            ///
+            /// Field 2: `syntax_off`
+            #[must_use]
+            pub fn syntax_off(&self) -> &'_ str {
+                self.0.reborrow().syntax_off
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<ListResponseView<'static>>>
