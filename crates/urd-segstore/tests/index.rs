@@ -29,6 +29,7 @@ use urd_meta::{
 use urd_segstore::{
     Bug, Disagreement, Index, IndexOpen, Options, Put, Rebuild, Recovery, SegStore, StoreError,
 };
+use urd_types::Hash;
 use urd_types::frame::{self, Codec, Frame};
 
 /// The directory of the metadata store that holds the index, on the simulated disk.
@@ -141,6 +142,37 @@ async fn check(store: &SegStore<SimEnv>, objects: &[Object], gone: &[Object]) {
         assert_eq!(store.get(object.id).await.unwrap(), None, "{object:?}");
         assert!(!store.contains(object.id).await.unwrap());
     }
+    // All at once, as each.
+    let ids: Vec<Hash> = objects.iter().chain(gone).map(|object| object.id).collect();
+    let expected: Vec<bool> = objects
+        .iter()
+        .map(|_| true)
+        .chain(gone.iter().map(|_| false))
+        .collect();
+    assert_eq!(store.contains_many(&ids).await.unwrap(), expected);
+}
+
+#[test]
+fn objects_the_index_holds_below_its_mark_are_answered_at_once_without_reading_a_frame() {
+    let objects: Vec<Object> = (0..20).map(|n| Object::numbered(n, 300)).collect();
+    let mut machine = Machine::new(1, DiskFaults::default());
+    let all = objects.clone();
+    machine.run(move |env| async move {
+        let meta = MemMeta::new();
+        let (store, _) = open(&env, indexed(&meta)).await;
+        put_all(&store, &all).await;
+        store.close().await;
+        let (store, _) = open(&env, indexed(&meta)).await;
+        let ids: Vec<Hash> = all.iter().map(|object| object.id).collect();
+        mark(&env, "/asking").await;
+        let held = store.contains_many(&ids).await.unwrap();
+        mark(&env, "/answered").await;
+        assert_eq!(held, vec![true; ids.len()]);
+        store.close().await;
+    });
+    // The index answers for each: no frame of a segment is read to check it.
+    let asking = between(&machine, "/asking", "/answered");
+    assert_eq!(segment_reads(&asking), Vec::<(u64, u64)>::new());
 }
 
 #[test]
