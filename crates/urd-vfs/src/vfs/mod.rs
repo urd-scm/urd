@@ -509,12 +509,13 @@ mod tests {
     use std::future::Future;
     use std::io;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::Duration;
 
     use futures_util::FutureExt;
     use urd_env::Fs as _;
-    use urd_env::sim::{SimBuilder, SimEnv};
+    use urd_env::sim::{DiskFaults, SimBuilder, SimEnv};
     use urd_meta::MemMeta;
     use urd_types::changeset::FileKind;
     use urd_types::tree::Entry;
@@ -562,19 +563,42 @@ mod tests {
     /// Runs `software` as the one client of a simulation, on a thread of its own, and fails
     /// if it has not ended within a minute of real time: a call that loops without waiting
     /// never lets the simulation's time pass.
+    fn within_a_minute<Fut>(software: impl FnOnce(SimEnv) -> Fut + Send + 'static)
+    where
+        Fut: Future<Output = io::Result<()>> + 'static,
+    {
+        within_a_minute_reads_failing_after(software, Arc::new(AtomicBool::new(false)));
+    }
+
+    /// As [`within_a_minute`], and every read of the disk fails once `failing` is set and
+    /// the client waits.
     #[allow(
         clippy::disallowed_methods,
         reason = "a thread the test gives up on if it doesn't end"
     )]
-    fn within_a_minute<Fut>(software: impl FnOnce(SimEnv) -> Fut + Send + 'static)
-    where
+    fn within_a_minute_reads_failing_after<Fut>(
+        software: impl FnOnce(SimEnv) -> Fut + Send + 'static,
+        failing: Arc<AtomicBool>,
+    ) where
         Fut: Future<Output = io::Result<()>> + 'static,
     {
         let (done, ended) = mpsc::channel();
         std::thread::spawn(move || {
             let mut sim = SimBuilder::new(1).build();
             sim.client("vfs", software).unwrap();
-            let _ = done.send(sim.run().map_err(|error| error.to_string()));
+            let mut ended = Ok(false);
+            while ended == Ok(false) && !failing.load(Ordering::SeqCst) {
+                ended = sim.step().map_err(|error| error.to_string());
+            }
+            if ended == Ok(false) {
+                let faults = DiskFaults {
+                    read_error: 1.0,
+                    ..DiskFaults::default()
+                };
+                sim.set_disk_faults("vfs", faults).unwrap();
+                ended = sim.run().map(|()| true).map_err(|error| error.to_string());
+            }
+            let _ = done.send(ended.map(drop));
         });
         match ended.recv_timeout(Duration::from_secs(60)) {
             Ok(result) => result.unwrap(),
@@ -734,5 +758,29 @@ mod tests {
             assert_eq!(read(&vfs, walk(&vfs, "dir/b").await).await, b"b\n");
             Ok(())
         });
+    }
+
+    #[test]
+    fn a_read_the_disk_fails_is_an_error_and_is_not_tried_again() {
+        let source = MemSource::new();
+        let a = build(&source, &[("f", b"data")]);
+        let failing = Arc::new(AtomicBool::new(false));
+        let set = Arc::clone(&failing);
+        let software = move |env: SimEnv| async move {
+            let overlay = StoreOverlay::new(env.clone(), Path::new("/ws"), MemMeta::new())
+                .await
+                .map_err(failed)?;
+            let cache = FileCache::open(env.clone(), Path::new("/cache")).await?;
+            let vfs: SimVfs = Vfs::open(env, source, overlay, cache, a, Options::default())
+                .await
+                .map_err(failed)?;
+            let f = walk(&vfs, "f").await;
+            let opened = vfs.open(f, OpenFlags::read_only()).await.unwrap();
+            set.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(vfs.read(f, opened.fh, 0, 4).await, Err(Errno::Io));
+            Ok(())
+        };
+        within_a_minute_reads_failing_after(software, failing);
     }
 }
