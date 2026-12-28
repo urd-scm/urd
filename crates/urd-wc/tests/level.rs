@@ -485,6 +485,21 @@ fn a_directory_level_before_is_judged_again_after_any_change_of_its_own() {
     }
 }
 
+/// A level directory whose ignore file is written again as it was is judged again, as for
+/// any other file of it: the ignore file holds what was recorded, but no longer looks as it
+/// did. The status after takes what it recorded.
+#[test]
+fn a_level_directory_whose_ignore_file_is_written_again_as_it_was_is_judged_again() {
+    let builder = SimBuilder::new(6).mtime_granularity(Duration::from_secs(1));
+    let [found, again, fresh] = after_level(builder, |wc| wc.write(".urdignore", b"*.log\n"));
+    for status in [&found, &again, &fresh] {
+        assert!(status.changes.is_empty(), "{:?}", status.changes);
+    }
+    // Every directory but the root, which holds the ignore file.
+    assert_eq!(found.stats.level, DIRS as u64, "{:?}", found.stats);
+    assert_eq!(again.stats.level, DIRS as u64 + 1, "{:?}", again.stats);
+}
+
 /// A directory of the base that the ignore files leave out leaves out every name below it
 /// that the base lacks, when its parent is level again as when its parent is judged.
 #[test]
