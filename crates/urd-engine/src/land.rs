@@ -21,6 +21,11 @@
 //! left, and the ref moved once, with each member's log entry, workspace and land records.
 //! An engine with no lander lands each request as a batch of one, through the same code.
 //!
+//! The changesets a land makes are stored, with their trees and their graph records, before
+//! its transaction; their index entries, which make them known, are written in it, with the
+//! move of the ref that names them: a land that loses its race leaves them unknown, as
+//! harmless as contents no changeset names.
+//!
 //! What landed is kept: the entry of the ref's log names, for each land, who landed it, from
 //! which workspace, and each original changeset with the one it became; and each original
 //! changeset has a record of the changeset it became, set once, so that no changeset lands
@@ -41,19 +46,22 @@ use std::ops::Bound;
 use urd_env::Env;
 use urd_meta::{Cond, KeyRange, MetaBackend, Outcome, Txn, Write, append_key};
 use urd_store::{ObjectBackend, StoreError, StoreFetch};
+use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges, Timestamp, file_changes_async};
 use urd_types::id::{FileChangeListId, TreeId};
 use urd_types::object::{Object, ObjectError};
-use urd_types::shard::{BuildError, Change, FetchError};
+use urd_types::shard::{
+    BuildError, Change, Checked as CheckedNode, CheckedNodes, Fetch, FetchError,
+};
 use urd_types::tree::{self, Entry};
 
 use crate::create::Batch;
 use crate::engine::tree_error;
 use crate::query::is_ancestor;
 use crate::state::{
-    Cause, LandEntry, Move, REGIONS_KEY, RefLand, RefLogEntry, WorkspaceRecord, decode_landed,
-    encode_landed, encode_ref, encode_workspace, landed_key, log_prefix, ref_key, ref_log_prefix,
-    workspace_key,
+    Cause, INDEX_VALUE, KNOWN_KEY, LandEntry, Move, REGIONS_KEY, RefLand, RefLogEntry,
+    WorkspaceRecord, decode_landed, encode_landed, encode_ref, encode_workspace, index_key,
+    landed_key, log_prefix, ref_key, ref_log_prefix, workspace_key,
 };
 use crate::{
     ChangesetRefusal, Damage, Engine, Error, MAX_PAGE, Ref, RefName, Refusal, RegionMap, Workspace,
@@ -61,8 +69,9 @@ use crate::{
 };
 
 /// The most changesets a stack may hold: each costs a condition and a write of its land
-/// record in the one transaction of a land, which holds at most 1,024 operations.
-pub const MAX_STACK: usize = 400;
+/// record, and the index entry of the changeset it became, in the one transaction of a
+/// land, which holds at most 1,024 operations.
+pub const MAX_STACK: usize = 300;
 
 /// How many times a land checks again and tries again while other lands move the ref
 /// first.
@@ -416,15 +425,22 @@ pub fn default_committer() -> Person {
 const MAX_OPS: usize = 1024;
 
 /// The operations of a transaction of lands that its members do not add: the conditions on
-/// the ref and on the regions, the put of the ref and the entry of its log.
-const BATCH_OPS: usize = 4;
+/// the ref and on the regions, the put of the ref and the entry of its log, and the put of
+/// [`KNOWN_KEY`] with the index entries.
+const BATCH_OPS: usize = 5;
 
-/// The operations a land of a stack of `len` changesets adds to its transaction: the
-/// condition on the workspace, its put and the entry of its log, and the condition and the
-/// put of each land record.
-const fn member_ops(len: usize) -> usize {
-    3 + 2 * len
+/// The operations a land of a stack of `len` changesets that makes `made` adds to its
+/// transaction: the condition on the workspace, its put and the entry of its log, the
+/// condition and the put of each land record, and the index entry of each changeset made.
+const fn member_ops(len: usize, made: usize) -> usize {
+    3 + 2 * len + made
 }
+
+/// The most bytes of nodes a round keeps read ([`Nodes`]).
+const NODES_BYTES: usize = 64 << 20;
+
+/// The most nodes a round remembers it checked in full.
+const NODES_CHECKED: usize = 16_384;
 
 /// The most changesets that landed which a conflict names.
 const MAX_NAMED: usize = 16;
@@ -509,6 +525,9 @@ struct Prepared {
     version: u64,
     /// Each changeset of the stack, and what it became.
     pairs: Vec<(ChangesetId, ChangesetId)>,
+    /// The changesets it made, which its transaction makes known: none when the stack
+    /// lands as it is.
+    made: Vec<ChangesetId>,
     /// Whether it landed squashed.
     squashed: bool,
 }
@@ -556,6 +575,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     let mut ops = BATCH_OPS;
     let mut landing: Vec<(usize, Prepared)> = Vec::new();
     let mut taken = BTreeSet::new();
+    let mut nodes = Nodes::new(&engine.objects);
     for (place, &index) in pending.iter().enumerate() {
         let Some(member) = members.get(index) else {
             continue;
@@ -575,10 +595,10 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             millis,
             room: MAX_OPS.saturating_sub(ops),
         };
-        match Box::pin(prepare(context)).await {
+        match Box::pin(prepare(context, &mut nodes)).await {
             Ok(Step::Answer(answer)) => done.answered.push((index, answer)),
             Ok(Step::Land(prepared)) => {
-                ops += member_ops(prepared.pairs.len());
+                ops += member_ops(prepared.pairs.len(), prepared.made.len());
                 if let Some(next) = prepared.tip() {
                     tip = next;
                 }
@@ -691,6 +711,9 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
             conditions.push(Cond::Absent(landed_key(original)));
             moves.push(Write::Put(landed_key(original), encode_landed(made)));
         }
+        for &made in &prepared.made {
+            moves.push(Write::Put(index_key(made), INDEX_VALUE.to_vec()));
+        }
         lands.push(LandEntry {
             by,
             workspace: name.clone(),
@@ -710,6 +733,13 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
         prefix: ref_log_prefix(onto),
         value: entry.encode(),
     });
+    // As every write of index entries does: a new region is made on its condition.
+    if landing
+        .iter()
+        .any(|(_, prepared)| !prepared.made.is_empty())
+    {
+        writes.push(Write::Put(KNOWN_KEY.to_vec(), Vec::new()));
+    }
     writes.extend(moves);
     Txn::new(conditions, writes)
 }
@@ -749,6 +779,7 @@ fn refused(why: LandRefusal) -> Step {
 /// and rebases it there.
 async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: Context<'_, E, O, M>,
+    nodes: &mut Nodes<'_, O>,
 ) -> Result<Step, Error> {
     let Context {
         engine,
@@ -786,7 +817,7 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
     if stack.is_empty() {
         return Ok(up_to_date);
     }
-    if member_ops(stack.len()) > context.room {
+    if member_ops(stack.len(), stack.len()) > context.room {
         return Ok(Step::Later);
     }
     // No changeset lands twice.
@@ -808,7 +839,7 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
             }));
         }
     }
-    let checked = match check(&context, &stack, base, top).await? {
+    let checked = match check(&context, nodes, &stack, base, top).await? {
         Ok(checked) => checked,
         Err(why) => return Ok(refused(why)),
     };
@@ -825,12 +856,22 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
         rebase(&context, &stack, &checked).await?
     };
     match made {
-        Ok(pairs) => Ok(Step::Land(Prepared {
-            record,
-            version,
-            pairs,
-            squashed: request.squash,
-        })),
+        Ok(pairs) => {
+            let mut made: Vec<ChangesetId> = if fast {
+                Vec::new()
+            } else {
+                pairs.iter().map(|(_, landed)| *landed).collect()
+            };
+            // A squash makes one changeset of them all.
+            made.dedup();
+            Ok(Step::Land(Prepared {
+                record,
+                version,
+                pairs,
+                made,
+                squashed: request.squash,
+            }))
+        }
         Err(error) => Ok(Step::Answer(Err(error))),
     }
 }
@@ -938,9 +979,62 @@ impl Walked {
     }
 }
 
+/// The nodes of trees and lists of changes a round reads, each fetched once, and checked in
+/// full once: the trees of a ref's head, of a stack's base and of its top share most of
+/// their nodes, and so do the tips of the members of a batch, so the paths of a stack walked
+/// down the three, and a batch of stacks, read each node once. Bounded: past
+/// [`NODES_BYTES`] it forgets the nodes and reads them again.
+struct Nodes<'a, O> {
+    store: &'a O,
+    nodes: BTreeMap<Hash, Vec<u8>>,
+    /// The length of their bytes, all together.
+    bytes: usize,
+    checked: CheckedNodes,
+}
+
+impl<'a, O> Nodes<'a, O> {
+    /// None read yet, from `store`.
+    fn new(store: &'a O) -> Self {
+        Self {
+            store,
+            nodes: BTreeMap::new(),
+            bytes: 0,
+            checked: CheckedNodes::new(NODES_CHECKED),
+        }
+    }
+}
+
+impl<O: ObjectBackend> Fetch for Nodes<'_, O> {
+    type Error = StoreError;
+
+    async fn fetch(&mut self, hash: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(bytes) = self.nodes.get(&hash) {
+            return Ok(Some(bytes.clone()));
+        }
+        let fetched = StoreFetch::new(self.store).fetch(hash).await?;
+        if let Some(bytes) = &fetched {
+            if self.bytes.saturating_add(bytes.len()) > NODES_BYTES {
+                self.nodes.clear();
+                self.bytes = 0;
+            }
+            self.bytes = self.bytes.saturating_add(bytes.len());
+            self.nodes.insert(hash, bytes.clone());
+        }
+        Ok(fetched)
+    }
+
+    fn checked(&mut self, hash: Hash) -> Option<CheckedNode> {
+        self.checked.get(hash)
+    }
+
+    fn note_checked(&mut self, hash: Hash, checked: CheckedNode) {
+        self.checked.insert(hash, checked);
+    }
+}
+
 /// Walks `path` down the tree `root` (none: the tree of no file).
-async fn walk<E: Env, O: ObjectBackend, M: MetaBackend>(
-    engine: &Engine<E, O, M>,
+async fn walk<O: ObjectBackend>(
+    nodes: &mut Nodes<'_, O>,
     root: Option<TreeId>,
     path: &RepoPath,
 ) -> Result<Walked, Error> {
@@ -954,7 +1048,7 @@ async fn walk<E: Env, O: ObjectBackend, M: MetaBackend>(
     };
     let mut components = path.components().enumerate().peekable();
     while let Some((depth, name)) = components.next() {
-        let entry = tree::lookup_async(dir, name, StoreFetch::new(&engine.objects))
+        let entry = tree::lookup_async(dir, name, &mut *nodes)
             .await
             .map_err(|error| tree_error(dir, error))?;
         let Some(entry) = entry else {
@@ -981,6 +1075,7 @@ async fn walk<E: Env, O: ObjectBackend, M: MetaBackend>(
 /// portability of the paths it adds. Gives what a merger merged, or the refusal.
 async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
+    nodes: &mut Nodes<'_, O>,
     stack: &[Stacked],
     base: Option<ChangesetId>,
     top: ChangesetId,
@@ -1033,10 +1128,10 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
         .keys()
         .chain(sources.iter().filter(|p| !last.contains_key(*p)))
     {
-        let on_tip = walk(engine, Some(tip_tree), path).await?;
-        let on_top = walk(engine, Some(top_tree), path).await?;
+        let on_tip = walk(nodes, Some(tip_tree), path).await?;
+        let on_top = walk(nodes, Some(top_tree), path).await?;
         if base != Some(context.tip) {
-            let on_base = walk(engine, base_tree, path).await?;
+            let on_base = walk(nodes, base_tree, path).await?;
             if on_base.state() != on_tip.state() {
                 if !last.contains_key(path) {
                     // A copy's source that the ref changed is copied from as it is now; one
@@ -1087,14 +1182,14 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
         walked_tip.insert(path.clone(), on_tip);
         walked_top.insert(path.clone(), on_top);
     }
-    portability(engine, tip_tree, &walked_tip, &walked_top, &mut conflicts).await?;
+    portability(nodes, tip_tree, &walked_tip, &walked_top, &mut conflicts).await?;
     if conflicts.is_empty() {
         return Ok(Ok(Checked { resolved }));
     }
     let named = if base == Some(context.tip) {
         BTreeMap::new()
     } else {
-        touched(engine, context.tip, base, &conflicts).await?
+        touched(engine, nodes, context.tip, base, &conflicts).await?
     };
     let conflicts = conflicts
         .into_iter()
@@ -1121,8 +1216,8 @@ fn folded(name: &str) -> String {
 /// Checks the portability of the paths the stack adds (at its head, a file where the tip
 /// has nothing): no new name that a system reserves, and no new name beside another of the
 /// same folded case, in the tip or among the stack's, that the stack keeps.
-async fn portability<E: Env, O: ObjectBackend, M: MetaBackend>(
-    engine: &Engine<E, O, M>,
+async fn portability<O: ObjectBackend>(
+    nodes: &mut Nodes<'_, O>,
     tip_tree: TreeId,
     walked_tip: &BTreeMap<RepoPath, Walked>,
     walked_top: &BTreeMap<RepoPath, Walked>,
@@ -1153,7 +1248,7 @@ async fn portability<E: Env, O: ObjectBackend, M: MetaBackend>(
             let fold = folded(name);
             if depth == on_tip.present {
                 if !listed.contains_key(&dir) {
-                    let names = names_of(engine, tip_tree, &dir).await?;
+                    let names = names_of(nodes, tip_tree, &dir).await?;
                     listed.insert(dir.clone(), names);
                 }
                 let others = listed
@@ -1212,8 +1307,8 @@ fn joined(dir: &str, name: &str) -> String {
 
 /// The names of the directory `dir` of the tree `root`, by their folded forms; none if it
 /// is not a directory there.
-async fn names_of<E: Env, O: ObjectBackend, M: MetaBackend>(
-    engine: &Engine<E, O, M>,
+async fn names_of<O: ObjectBackend>(
+    nodes: &mut Nodes<'_, O>,
     root: TreeId,
     dir: &str,
 ) -> Result<BTreeMap<String, Vec<String>>, Error> {
@@ -1221,7 +1316,7 @@ async fn names_of<E: Env, O: ObjectBackend, M: MetaBackend>(
         Some(root)
     } else {
         match RepoPath::new(dir) {
-            Ok(path) => match engine.lookup(root, &path).await? {
+            Ok(path) => match walk(nodes, Some(root), &path).await?.entry {
                 Some(Entry::Dir { tree, .. }) => Some(tree),
                 _ => None,
             },
@@ -1232,7 +1327,7 @@ async fn names_of<E: Env, O: ObjectBackend, M: MetaBackend>(
     let Some(tree) = tree else {
         return Ok(names);
     };
-    let mut entries = tree::entries_async(tree, StoreFetch::new(&engine.objects));
+    let mut entries = tree::entries_async(tree, &mut *nodes);
     while let Some(next) = entries.next().await {
         let (name, _) = next.map_err(|error| tree_error(tree, error))?;
         names
@@ -1248,6 +1343,7 @@ async fn names_of<E: Env, O: ObjectBackend, M: MetaBackend>(
 /// [`MAX_NAMED`] each, and [`MAX_TOUCH_WALK`] changesets read.
 async fn touched<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
+    nodes: &mut Nodes<'_, O>,
     tip: ChangesetId,
     base: Option<ChangesetId>,
     conflicts: &BTreeMap<RepoPath, ConflictKind>,
@@ -1276,7 +1372,7 @@ async fn touched<E: Env, O: ObjectBackend, M: MetaBackend>(
             FileChanges::Inline(changes) => changes.keys().cloned().collect(),
             FileChanges::Sharded(top) => {
                 let mut paths = Vec::new();
-                let mut entries = file_changes_async(*top, StoreFetch::new(&engine.objects));
+                let mut entries = file_changes_async(*top, &mut *nodes);
                 while let Some(next) = entries.next().await {
                     let (path, _) = next.map_err(|error| list_error(*top, error))?;
                     paths.push(path);
@@ -1444,7 +1540,7 @@ async fn rebase<E: Env, O: ObjectBackend, M: MetaBackend>(
             Err(error) => return Err(error),
         }
     }
-    batch.make_known().await?;
+    batch.make_derived().await?;
     Ok(Ok(pairs))
 }
 
@@ -1513,7 +1609,7 @@ async fn squash<E: Env, O: ObjectBackend, M: MetaBackend>(
         }
         Err(error) => return Err(error),
     };
-    batch.make_known().await?;
+    batch.make_derived().await?;
     Ok(Ok(stack.iter().map(|stacked| (stacked.id, id)).collect()))
 }
 

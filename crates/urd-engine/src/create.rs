@@ -327,6 +327,24 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
         Ok(())
     }
 
+    /// Makes the changesets waiting known but for their index entries, which the caller
+    /// writes in a transaction of its own, on the condition of the regions it read, before
+    /// anything names them: the objects and the trees written as [`make_known`] writes them,
+    /// then the graph record of each in turn. A land writes their entries with the move of
+    /// its ref, so that one that loses its race leaves them unknown.
+    ///
+    /// [`make_known`]: Self::make_known
+    pub(crate) async fn make_derived(&mut self) -> Result<(), Error> {
+        let engine = self.engine;
+        self.derived.write().await.map_err(Error::derive)?;
+        for id in std::mem::take(&mut self.waiting) {
+            derive::<GraphRecord, O>(&engine.objects, id)
+                .await
+                .map_err(Error::derive)?;
+        }
+        Ok(())
+    }
+
     /// Checks the changed files of the changeset `id`, at `index` in the batch, in the
     /// order of their paths: each file's contents are there, of the size it states, and a
     /// copy's source is a file of the parent it names. The info of contents named by several
