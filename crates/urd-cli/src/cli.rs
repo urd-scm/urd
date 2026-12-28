@@ -165,6 +165,8 @@ pub enum Command {
         #[arg(value_name = "COMMAND")]
         command: Vec<String>,
     },
+    /// Land the stack of the workspace onto a ref, rebased onto its head, the files following
+    Land(LandArgs),
 }
 
 /// What the help of `urd node` says after its options.
@@ -596,6 +598,27 @@ pub struct SwitchArgs {
     /// Follow this ref instead of a workspace
     #[arg(long = "ref", value_name = "NAME", value_parser = ref_name)]
     pub reference: Option<RefName>,
+}
+
+/// The arguments of `urd land`.
+#[derive(Clone, Debug, PartialEq, Eq, Args)]
+pub struct LandArgs {
+    /// The ref to land onto: `main` if not given
+    #[arg(long, value_name = "REF", value_parser = ref_name)]
+    pub onto: Option<RefName>,
+    /// Land the stack as one changeset of its net changes
+    #[arg(long)]
+    pub squash: bool,
+    /// The message of the squashed changeset, each -m a paragraph: the stack's messages
+    /// joined if not given
+    #[arg(
+        short = 'm',
+        long = "message",
+        value_name = "MESSAGE",
+        requires = "squash",
+        action = ArgAction::Append
+    )]
+    pub messages: Vec<String>,
 }
 
 /// The arguments of `urd import`.

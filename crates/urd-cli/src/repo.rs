@@ -1062,9 +1062,28 @@ pub(crate) fn rejected(refusal: &Refusal) -> Failure {
                 path.map(|path| path.as_str().to_owned()),
             )
         }
+        Refusal::Land(why) => {
+            let (reason, changeset, path) = land_refusal(why);
+            (
+                reason,
+                changeset.map(|id| id.to_string()),
+                path.map(|path| path.as_str().to_owned()),
+            )
+        }
         // A refusal of a later engine.
         _ => ("other", None, None),
     };
+    if let Refusal::Land(why) = refusal {
+        return Failure::new(
+            format!("the land was refused: {why}"),
+            Some(LAND_HINT.to_owned()),
+            Details::Rejected {
+                reason,
+                changeset,
+                path,
+            },
+        );
+    }
     Failure::new(
         format!("the repository refused the changeset: {refusal}"),
         Some(FAULT_HINT.to_owned()),
@@ -1077,6 +1096,29 @@ pub(crate) fn rejected(refusal: &Refusal) -> Failure {
 }
 
 /// Why the engine refused a changeset, as a word, and the path at fault if there is one.
+/// What to do about a land a rule of lands refused.
+const LAND_HINT: &str = "nothing landed: change the stack so that it keeps the rule (`urd log` shows it), then land \
+     it again";
+
+/// The word of the rule of lands that `why` says was broken, the changeset at fault and the
+/// path at fault, if any.
+fn land_refusal(
+    why: &urd_engine::LandRefusal,
+) -> (&'static str, Option<ChangesetId>, Option<&RepoPath>) {
+    use urd_engine::LandRefusal as L;
+    match why {
+        L::Conflicts(_) => ("conflicts", None, None),
+        L::StackHasMerge { id } => ("stack-has-merge", Some(*id), None),
+        L::Snapshot { id } => ("snapshot", Some(*id), None),
+        L::AlreadyLanded { id, .. } => ("already-landed", Some(*id), None),
+        L::FileTooLarge { id, path, .. } => ("file-too-large", Some(*id), Some(path)),
+        L::TooManyFiles { .. } => ("too-many-files", None, None),
+        L::StackTooLong { .. } => ("stack-too-long", None, None),
+        L::Unsupported => ("unsupported", None, None),
+        _ => ("other", None, None),
+    }
+}
+
 fn changeset_refusal(why: &ChangesetRefusal) -> (&'static str, Option<&RepoPath>) {
     match why {
         ChangesetRefusal::TooLong { .. } => ("too-long", None),

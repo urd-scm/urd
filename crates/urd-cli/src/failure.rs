@@ -170,11 +170,13 @@ pub enum Code {
     /// A redirection of a path that may not be redirected, or a removal of one of a path
     /// that is not.
     RedirectRefused,
+    /// A land whose stack changes paths that changed on the ref since its base.
+    Conflict,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 62] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -236,6 +238,7 @@ impl Code {
         Self::NoDaemon,
         Self::NotMounted,
         Self::RedirectRefused,
+        Self::Conflict,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -302,6 +305,7 @@ impl Code {
             Self::NoDaemon => "no-daemon",
             Self::NotMounted => "not-mounted",
             Self::RedirectRefused => "redirect-refused",
+            Self::Conflict => "conflict",
         }
     }
 
@@ -357,9 +361,11 @@ impl Code {
             | Self::NotAWorkspace
             | Self::Followed
             | Self::NoSuchRegion => Exit::Error,
-            Self::WorkspaceMoved | Self::Diverged | Self::RefMoved | Self::RegionsChanged => {
-                Exit::Conflict
-            }
+            Self::WorkspaceMoved
+            | Self::Diverged
+            | Self::RefMoved
+            | Self::RegionsChanged
+            | Self::Conflict => Exit::Conflict,
             Self::Rejected | Self::OtherConfiguration | Self::Denied | Self::NotForward => {
                 Exit::Rejected
             }
@@ -578,8 +584,10 @@ pub enum Details {
     /// Of `rejected`.
     Rejected {
         /// The rule broken, as a word: one of the engine's refusals (`missing-content`,
-        /// `wrong-size`, `unknown-parent`, `tree` and others), or `changeset-rules` when
-        /// the changes break a rule of changesets before they are sent.
+        /// `wrong-size`, `unknown-parent`, `tree` and others), `changeset-rules` when the
+        /// changes break a rule of changesets before they are sent, or a rule of lands
+        /// (`stack-has-merge`, `snapshot`, `already-landed`, `file-too-large`,
+        /// `too-many-files`, `stack-too-long`, `unsupported`).
         reason: &'static str,
         /// The id of the changeset refused, if the refusal is of one.
         changeset: Option<String>,
@@ -877,6 +885,31 @@ pub enum Details {
         /// The other redirected path, for `overlaps`.
         other: Option<String>,
     },
+    /// Of `conflict`.
+    Conflict {
+        /// The workspace whose stack was landed.
+        workspace: String,
+        /// The ref it was landed onto.
+        reference: String,
+        /// The paths of the stack that clash with the ref, in the order of paths.
+        conflicts: Vec<LandConflictEntry>,
+    },
+}
+
+/// A path of a land's stack that clashes with the ref, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LandConflictEntry {
+    /// The path.
+    pub path: String,
+    /// How: `both-changed` (the stack and the ref changed the file), `delete-change` (one
+    /// deleted it, the other changed it), `nested` (a file on one side, a folder on the
+    /// other), `case` (a name beside another that differs only in case: `other`), or
+    /// `reserved` (a name some systems can't hold).
+    pub kind: &'static str,
+    /// For `case`, the other path.
+    pub other: Option<String>,
+    /// The changesets that landed on the ref and touched it, newest first.
+    pub landed: Vec<String>,
 }
 
 /// A commit that does not verify, as a document writes it.
@@ -986,6 +1019,7 @@ impl Details {
             Self::NoDaemon { .. } => Code::NoDaemon,
             Self::NotMounted { .. } => Code::NotMounted,
             Self::RedirectRefused { .. } => Code::RedirectRefused,
+            Self::Conflict { .. } => Code::Conflict,
         }
     }
 }
