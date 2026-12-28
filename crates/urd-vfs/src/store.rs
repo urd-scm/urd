@@ -110,12 +110,17 @@ impl<E: Env> StoreOverlay<E, LocalMeta<E>> {
         Self::new(env, dir, meta).await
     }
 
-    /// Closes the store, which makes what it held back durable.
+    /// Closes the store, which makes what it held back durable: the groups handed on
+    /// included, which the store may not have taken yet.
     ///
     /// # Errors
     ///
     /// If the store fails.
     pub async fn close(&self) -> io::Result<()> {
+        // A close refuses the transactions the store's task has not taken yet: a barrier
+        // waits for them first. A barrier that fails poisons the store, and the close says
+        // so if that lost transactions.
+        let _ = self.meta.barrier().await;
         self.meta.close().await.map_err(meta_error)
     }
 }
