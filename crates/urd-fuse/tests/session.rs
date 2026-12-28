@@ -16,7 +16,7 @@
 mod kernel;
 
 use std::ffi::OsStr;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,8 +25,8 @@ use kernel::{
     Args, DEADLINE, FakeKernel, REQUEST_UNIQUE, i32_at, request, request_from, u16_at, u32_at,
     u64_at, within_deadline,
 };
-use urd_fuse::abi::{fopen, init_flags as f, opcode};
-use urd_fuse::init::{Config, Negotiated};
+use urd_fuse::abi::{self, fopen, init_flags as f, opcode};
+use urd_fuse::init::{Config, InitAnswer, Negotiated, init_out_size, negotiate};
 use urd_fuse::reply::{
     Attr, Delivery, Entry, FileType, ReplyAttr, ReplyCopy, ReplyCreate, ReplyData, ReplyDirectory,
     ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite,
@@ -281,6 +281,10 @@ fn a_first_request_that_is_not_init_is_an_error() {
     let (kernel, fd) = FakeKernel::new();
     kernel.send(&request(opcode::STATFS, 1, &Args::new()));
     assert!(new_session(fd, &one_thread()).is_err());
+    assert_eq!(
+        kernel.reply(REQUEST_UNIQUE),
+        (-rustix::io::Errno::IO.raw_os_error(), vec![])
+    );
 }
 
 #[test]
@@ -407,6 +411,7 @@ impl Filesystem for Canned {
         match name.to_str().unwrap() {
             "file" => assert_eq!(reply.entry(&entry()), Delivery::Delivered),
             "missing" => reply.negative(Duration::from_secs(5)),
+            "briefly" => reply.negative(Duration::from_millis(1500)),
             "denied" => reply.error(Errno::EACCES),
             "held" => self.held.lock().unwrap().send(Held::Entry(reply)).unwrap(),
             "dropped" => drop(reply),
@@ -627,6 +632,19 @@ fn a_lookup_is_answered_with_an_entry_a_negative_entry_or_an_error() {
         s.call(opcode::LOOKUP, 1, Args::new().name("missing")),
         (0, negative.0)
     );
+    let mut briefly = Args::new();
+    briefly
+        .u64(0)
+        .u64(0)
+        .u64(1)
+        .u64(1)
+        .u32(500_000_000)
+        .u32(500_000_000)
+        .bytes(&[0; 88]);
+    assert_eq!(
+        s.call(opcode::LOOKUP, 1, Args::new().name("briefly")),
+        (0, briefly.0)
+    );
     assert_eq!(
         s.call(opcode::LOOKUP, 1, Args::new().name("denied")),
         (errno(rustix::io::Errno::ACCESS), vec![])
@@ -731,6 +749,11 @@ fn reads_and_writes_carry_their_bytes() {
         s.call(opcode::READ, 6, &read_args(0, 4096)),
         (0, b"contents".to_vec())
     );
+    // Exactly the size asked for.
+    assert_eq!(
+        s.call(opcode::READ, 6, &read_args(0, 8)),
+        (0, b"contents".to_vec())
+    );
     // More than the kernel asked for is not sent: the kernel would refuse it.
     assert_eq!(
         s.call(opcode::READ, 6, &read_args(999, 16)),
@@ -808,6 +831,19 @@ fn a_listing_packs_entries_padded_to_eight_bytes_while_they_fit() {
             .concat()
         )
     );
+    // Room for exactly three.
+    assert_eq!(
+        s.call(opcode::READDIR, 1, &read_args(0, 96)),
+        (
+            0,
+            [
+                dirent(1, 1, 4, "."),
+                dirent(1, 2, 4, ".."),
+                dirent(2, 3, 8, "a")
+            ]
+            .concat()
+        )
+    );
     assert_eq!(
         s.call(opcode::READDIR, 1, &read_args(3, 4096)),
         (0, dirent(3, 4, 10, "longer-name"))
@@ -817,6 +853,11 @@ fn a_listing_packs_entries_padded_to_eight_bytes_while_they_fit() {
     plus.bytes(&entry_bytes()).bytes(&dirent(2, 1, 8, "file"));
     assert_eq!(
         s.call(opcode::READDIRPLUS, 1, &read_args(0, 4096)),
+        (0, plus.0.clone())
+    );
+    // Room for exactly the one entry, of 160 bytes.
+    assert_eq!(
+        s.call(opcode::READDIRPLUS, 1, &read_args(0, 160)),
         (0, plus.0)
     );
     s.end();
@@ -840,6 +881,14 @@ fn an_extended_attribute_answers_its_size_its_value_or_erange() {
             opcode::GETXATTR,
             2,
             Args::new().u32(64).u32(0).name("user.a")
+        ),
+        (0, b"hello".to_vec())
+    );
+    assert_eq!(
+        s.call(
+            opcode::GETXATTR,
+            2,
+            Args::new().u32(5).u32(0).name("user.a")
         ),
         (0, b"hello".to_vec())
     );
@@ -1027,6 +1076,8 @@ fn answers_that_hand_the_kernel_references_say_whether_it_took_them() {
         Delivery::Lost
     );
     assert_eq!(plus.ok(), Delivery::Lost);
+    assert!(Delivery::Delivered.is_delivered());
+    assert!(!Delivery::Lost.is_delivered());
     s.end();
 }
 
@@ -1149,4 +1200,303 @@ fn a_session_taken_over_serves_without_a_second_init() {
     assert_eq!(events.lock().unwrap()[0], Event::Init(46));
     drop(kernel);
     join(running).unwrap();
+}
+
+/// A filesystem that serves only FORGET, which it records: every other operation is the
+/// trait's default.
+struct Bare {
+    forgets: Arc<Mutex<Vec<(u64, u64)>>>,
+}
+
+impl Filesystem for Bare {
+    fn forget(&self, _: &Context<'_>, ino: u64, nlookup: u64) {
+        self.forgets.lock().unwrap().push((ino, nlookup));
+    }
+}
+
+/// The arguments `fixed` (zeros of the structure's size), then each of `names` with its NUL.
+fn args(fixed: usize, names: &[&str]) -> Args {
+    let mut a = Args::new();
+    a.bytes(&vec![0; fixed]);
+    for name in names {
+        a.name(name);
+    }
+    a
+}
+
+#[test]
+fn every_operation_a_filesystem_leaves_out_answers_enosys_and_link_eperm() {
+    let (kernel, session, _) = start(46, &one_thread());
+    let forgets = Arc::new(Mutex::new(Vec::new()));
+    let running = session
+        .spawn(Bare {
+            forgets: forgets.clone(),
+        })
+        .unwrap();
+    let enosys = (errno(rustix::io::Errno::NOSYS), vec![]);
+    for (opcode, args) in [
+        (opcode::LOOKUP, args(0, &["a"])),
+        (opcode::GETATTR, args(16, &[])),
+        (opcode::SETATTR, args(88, &[])),
+        (opcode::READLINK, args(0, &[])),
+        (opcode::SYMLINK, args(0, &["link", "target"])),
+        (opcode::MKNOD, args(16, &["node"])),
+        (opcode::MKDIR, args(8, &["dir"])),
+        (opcode::UNLINK, args(0, &["a"])),
+        (opcode::RMDIR, args(0, &["dir"])),
+        (opcode::RENAME, args(8, &["a", "b"])),
+        (opcode::OPEN, args(8, &[])),
+        (opcode::READ, args(40, &[])),
+        (opcode::WRITE, args(40, &[])),
+        (opcode::STATFS, args(0, &[])),
+        (opcode::RELEASE, args(24, &[])),
+        (opcode::FSYNC, args(16, &[])),
+        (opcode::SETXATTR, args(16, &["user.a"])),
+        (opcode::GETXATTR, args(8, &["user.a"])),
+        (opcode::LISTXATTR, args(8, &[])),
+        (opcode::REMOVEXATTR, args(0, &["user.a"])),
+        (opcode::FLUSH, args(24, &[])),
+        (opcode::OPENDIR, args(8, &[])),
+        (opcode::READDIR, args(40, &[])),
+        (opcode::READDIRPLUS, args(40, &[])),
+        (opcode::RELEASEDIR, args(24, &[])),
+        (opcode::FSYNCDIR, args(16, &[])),
+        (opcode::ACCESS, args(8, &[])),
+        (opcode::CREATE, args(16, &["new"])),
+        (opcode::FALLOCATE, args(32, &[])),
+        (opcode::LSEEK, args(24, &[])),
+        (opcode::COPY_FILE_RANGE, args(56, &[])),
+    ] {
+        kernel.send(&request(opcode, 2, &args));
+        assert_eq!(kernel.reply(REQUEST_UNIQUE), enosys, "opcode {opcode}");
+    }
+    kernel.send(&request(opcode::LINK, 1, &args(8, &["again"])));
+    assert_eq!(
+        kernel.reply(REQUEST_UNIQUE),
+        (errno(rustix::io::Errno::PERM), vec![])
+    );
+    // A batch of forgets is one forget each; the reply after it says it was handled.
+    kernel.send(&request(
+        opcode::BATCH_FORGET,
+        0,
+        Args::new().u32(2).u32(0).u64(6).u64(1).u64(7).u64(3),
+    ));
+    kernel.send(&request(opcode::STATFS, 1, &Args::new()));
+    assert_eq!(kernel.reply(REQUEST_UNIQUE), enosys);
+    assert_eq!(*forgets.lock().unwrap(), [(6, 1), (7, 3)]);
+    drop(kernel);
+    join(running).unwrap();
+}
+
+#[test]
+fn an_errno_is_its_number_and_anything_not_positive_is_eio() {
+    assert_eq!(Errno::ENOENT.raw(), 2);
+    assert_eq!(Errno::EIO.raw(), 5);
+    assert_eq!(Errno::from_raw(1), Errno::EPERM);
+    assert_eq!(Errno::from_raw(2), Errno::ENOENT);
+    assert_eq!(Errno::from_raw(0), Errno::EIO);
+    assert_eq!(Errno::from_raw(-2), Errno::EIO);
+    assert_eq!(
+        Errno::from(std::io::Error::from_raw_os_error(13)),
+        Errno::EACCES
+    );
+    assert_eq!(Errno::from(std::io::Error::other("no number")), Errno::EIO);
+    assert_eq!(
+        Errno::ENOENT.to_string(),
+        std::io::Error::from_raw_os_error(2).to_string()
+    );
+}
+
+#[test]
+fn the_default_configuration_asks_for_its_features_and_counts_its_threads() {
+    assert_eq!(
+        Config::DEFAULT_FLAGS,
+        f::ASYNC_READ
+            | f::BIG_WRITES
+            | f::PARALLEL_DIROPS
+            | f::MAX_PAGES
+            | f::CACHE_SYMLINKS
+            | f::SETXATTR_EXT
+            | f::INIT_EXT
+    );
+    let three = Config {
+        threads: std::num::NonZeroUsize::new(3),
+        ..Config::default()
+    };
+    assert_eq!(three.worker_threads(), 3);
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    assert_eq!(Config::default().worker_threads(), cpus);
+}
+
+#[test]
+fn passthrough_needs_its_flag_and_a_stack_depth_and_a_buffer_holds_the_largest_request() {
+    let agreed = Negotiated {
+        flags: f::PASSTHROUGH,
+        max_stack_depth: 1,
+        ..Negotiated::default()
+    };
+    assert!(agreed.passthrough());
+    assert!(
+        !Negotiated {
+            max_stack_depth: 0,
+            ..agreed
+        }
+        .passthrough()
+    );
+    assert!(!Negotiated { flags: 0, ..agreed }.passthrough());
+    // The largest write, or the largest extended attribute (64 KiB) with its name, and a
+    // page for the headers.
+    let buffer = |max_write| {
+        Negotiated {
+            max_write,
+            ..Negotiated::default()
+        }
+        .buffer_size()
+    };
+    assert_eq!(buffer(4096), (1 << 16) + 4096);
+    assert_eq!(buffer(1 << 20), (1 << 20) + 4096);
+    let e = Negotiated::from_bytes(&[]).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "the bytes of an INIT agreement have no bytes"
+    );
+}
+
+#[test]
+fn init_is_agreed_in_major_version_7_answered_with_ours_above_and_refused_below() {
+    #[allow(clippy::cast_possible_truncation, reason = "the two halves")]
+    let init = |major, minor, flags: u64| abi::InitIn {
+        major,
+        minor,
+        max_readahead: 0x2_0000,
+        flags: flags as u32,
+        flags2: (flags >> 32) as u32,
+        unused: [0; 11],
+    };
+    let config = Config::default();
+    assert!(matches!(
+        negotiate(&init(7, 46, offered(46)), &config),
+        InitAnswer::Agreed { .. }
+    ));
+    assert!(matches!(
+        negotiate(&init(8, 0, 0), &config),
+        InitAnswer::Downgrade { .. }
+    ));
+    assert_eq!(
+        negotiate(&init(6, 46, offered(46)), &config),
+        InitAnswer::Refused {
+            major: 6,
+            minor: 46
+        }
+    );
+    // Without INIT_EXT, the second word is not the kernel's: nothing of it is offered.
+    let without_ext = abi::InitIn {
+        flags2: u32::MAX,
+        ..init(7, 46, offered(46) & !f::INIT_EXT)
+    };
+    let InitAnswer::Agreed { negotiated, .. } = negotiate(&without_ext, &config) else {
+        panic!("not agreed");
+    };
+    assert_eq!(negotiated.offered >> 32, 0);
+    // The reply's size for the kernel's version: 8 bytes before 7.5, 24 before 7.23.
+    assert_eq!([4, 5, 22, 23, 46].map(init_out_size), [8, 24, 24, 64, 64]);
+}
+
+#[test]
+fn the_type_of_a_node_is_read_from_its_mode() {
+    for (mode, kind) in [
+        (0o010_644, FileType::Fifo),
+        (0o020_644, FileType::CharDevice),
+        (0o040_755, FileType::Directory),
+        (0o060_660, FileType::BlockDevice),
+        (0o100_644, FileType::RegularFile),
+        (0o120_777, FileType::Symlink),
+        (0o140_755, FileType::Socket),
+    ] {
+        assert_eq!(FileType::from_mode(mode), Some(kind), "{mode:o}");
+    }
+    assert_eq!(FileType::from_mode(0o644), None);
+    assert_eq!(FileType::from_mode(0o170_644), None);
+}
+
+#[test]
+fn the_longest_name_the_header_carries_and_an_epoch_from_7_44_are_sent() {
+    let s = serve(44, &one_thread());
+    let longest = "a".repeat(1024);
+    s.connection.inval_entry(1, OsStr::new(&longest)).unwrap();
+    let mut entry = Args::new();
+    entry.u64(1).u32(1024).u32(0).name(&longest);
+    assert_eq!(notification(&s.kernel), (3, entry.0));
+    s.connection.inc_epoch().unwrap();
+    assert_eq!(notification(&s.kernel), (8, vec![]));
+    // A device that takes no more messages: its error is the caller's.
+    s.kernel.stop_taking_replies();
+    assert!(s.connection.inval_inode(5, 0, 0).is_err());
+    s.end();
+}
+
+#[test]
+fn backing_files_are_registered_and_closed_through_the_device_whose_errors_come_back() {
+    let s = serve(46, &one_thread().with(f::PASSTHROUGH));
+    let file = rustix::fs::open(
+        "/dev/null",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    // The fake device, a socket, has none of the ioctls of /dev/fuse.
+    let enotty = Some(rustix::io::Errno::NOTTY.raw_os_error());
+    let e = s.connection.open_backing(file.as_fd()).unwrap_err();
+    assert_eq!(e.raw_os_error(), enotty, "{e}");
+    let e = s
+        .connection
+        .close_backing(BackingId::from_raw(5))
+        .unwrap_err();
+    assert_eq!(e.raw_os_error(), enotty, "{e}");
+    s.end();
+}
+
+#[test]
+fn a_session_run_serves_until_its_connection_ends() {
+    let (kernel, session, _) = start(46, &one_thread());
+    let (tx, _held) = channel();
+    let fs = Canned {
+        events: Arc::new(Mutex::new(Vec::new())),
+        held: Mutex::new(tx),
+        connection: Arc::new(Mutex::new(None)),
+    };
+    let (done, ended) = channel();
+    std::thread::spawn(move || done.send(session.run(fs)).unwrap());
+    kernel.send(&request(opcode::LOOKUP, 1, Args::new().name("file")));
+    assert_eq!(kernel.reply(REQUEST_UNIQUE), (0, entry_bytes()));
+    drop(kernel);
+    ended.recv_timeout(DEADLINE).unwrap().unwrap();
+}
+
+#[test]
+fn a_device_that_fails_to_read_ends_the_session_with_its_error() {
+    // A descriptor open only for writing can't be read: EBADF, which is no end of the
+    // connection, unlike ENODEV.
+    let fd = rustix::fs::open(
+        "/dev/null",
+        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let negotiated = Negotiated {
+        major: 7,
+        minor: 46,
+        ..Negotiated::default()
+    };
+    let running = Session::resume(fd, negotiated, &one_thread())
+        .spawn(Bare {
+            forgets: Arc::new(Mutex::new(Vec::new())),
+        })
+        .unwrap();
+    let e = join(running).unwrap_err();
+    assert_eq!(
+        e.raw_os_error(),
+        Some(rustix::io::Errno::BADF.raw_os_error()),
+        "{e}"
+    );
 }
