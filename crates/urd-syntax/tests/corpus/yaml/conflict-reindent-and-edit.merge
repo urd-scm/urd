@@ -1,0 +1,14 @@
+@@@ base
+server:
+  host: example.org
+  port: 80
+@@@ ours
+server:
+    host: example.org
+    port: 80
+@@@ theirs
+server:
+  host: example.org
+  port: 8080
+@@@ conflicts
+BothChanged | stream > document

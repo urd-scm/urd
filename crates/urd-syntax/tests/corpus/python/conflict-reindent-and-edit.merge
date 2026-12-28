@@ -1,0 +1,20 @@
+@@@ base
+def total(items):
+  count = 0
+  for item in items:
+    count += item
+  return count
+@@@ ours
+def total(items):
+    count = 0
+    for item in items:
+        count += item
+    return count
+@@@ theirs
+def total(items):
+  count = 1
+  for item in items:
+    count += item
+  return count
+@@@ conflicts
+BothChanged | function_definition total

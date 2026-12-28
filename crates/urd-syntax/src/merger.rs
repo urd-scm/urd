@@ -344,6 +344,8 @@ struct Kinds<'t> {
     /// For each kind, the paths to the nodes whose text is its key, if the table says.
     keys: Vec<Option<Vec<Vec<Step<'t>>>>>,
     separators: Vec<Option<&'t str>>,
+    /// Whether spaces carry meaning: a change of spacing is never dropped.
+    layout_sensitive: bool,
     /// The fields that give an element's key by default: its own, then those it goes
     /// through.
     key_fields: Vec<u16>,
@@ -380,6 +382,7 @@ impl<'t> Kinds<'t> {
             free_by_text: vec![&[]; count],
             keys: vec![None; count],
             separators: vec![None; count],
+            layout_sensitive: table.layout_sensitive,
             key_fields: ["name", "key"]
                 .iter()
                 .filter_map(|field| grammar.field_id_for_name(field))
@@ -586,15 +589,34 @@ impl<'n> Merger<'_, '_> {
         } else if self.same_but_spacing([(Side::Ours, ours.node), (Side::Theirs, theirs.node)])?
             || self.same_but_spacing([(Side::Base, base.node), (Side::Theirs, theirs.node)])?
         {
-            // The same code but for its spaces, or theirs only spaced again: ours.
-            out.push(Piece::Span(Side::Ours, ours.start, ours.end));
+            // The same code but for its spaces, or theirs only spaced again: ours, unless
+            // spaces carry meaning.
+            if self.kinds.layout_sensitive {
+                self.spacing_conflict(elements, out);
+            } else {
+                out.push(Piece::Span(Side::Ours, ours.start, ours.end));
+            }
         } else if self.same_but_spacing([(Side::Base, base.node), (Side::Ours, ours.node)])? {
-            out.push(Piece::Span(Side::Theirs, theirs.start, theirs.end));
+            if self.kinds.layout_sensitive {
+                self.spacing_conflict(elements, out);
+            } else {
+                out.push(Piece::Span(Side::Theirs, theirs.start, theirs.end));
+            }
         } else {
             let ranges = elements.map(|element| element.start..element.end);
             self.both_changed(elements.map(|element| element.node), &ranges, out)?;
         }
         Ok(())
+    }
+
+    /// A node both sides changed, one of them (or both, alike) only in its spacing, in a
+    /// language whose spaces carry meaning: a conflict over the whole node, at its path.
+    fn spacing_conflict(&mut self, elements: [Element<'n>; 3], out: &mut Vec<Piece>) {
+        let segment = self.segment(elements[0].node);
+        self.path.push(segment);
+        let ranges = elements.map(|element| element.start..element.end);
+        out.push(self.conflict(ConflictKind::BothChanged, &ranges));
+        self.path.pop();
     }
 
     /// Whether two nodes hold the same tokens (leaves of the same kinds and texts) in the
@@ -1647,7 +1669,8 @@ impl<'n> Merger<'_, '_> {
 
     /// Merges three versions of a text between elements, some missing: a missing side
     /// counts as unchanged when the base has it. Two sides that have it and the base
-    /// doesn't agree if they differ in spaces only; otherwise they conflict.
+    /// doesn't agree if they differ in spaces only (if they are the same, where spaces carry
+    /// meaning); otherwise they conflict.
     fn three_way(&self, lists: &[List<'_>; 3], found: [Option<(usize, usize)>; 3]) -> Piece {
         let text = |side: usize, range: (usize, usize)| self.text(SIDES[side], range.0, range.1);
         let span = |side: usize, range: (usize, usize)| Piece::Span(SIDES[side], range.0, range.1);
@@ -1681,7 +1704,8 @@ impl<'n> Merger<'_, '_> {
                         .filter(|byte| !byte.is_ascii_whitespace())
                         .collect()
                 };
-                if to == tt || squeeze(to) == squeeze(tt) {
+                // Where spaces carry meaning, the same text only.
+                if to == tt || (!self.kinds.layout_sensitive && squeeze(to) == squeeze(tt)) {
                     span(1, o)
                 } else {
                     conflict(b"", to, tt)

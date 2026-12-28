@@ -59,6 +59,7 @@ pub(crate) const RUST: Table<'static> = Table {
         ("arguments", ", "),
         ("parameters", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// TypeScript and TSX: the members of a class, an interface, an enum and an object type,
@@ -109,6 +110,7 @@ pub(crate) const TYPESCRIPT: Table<'static> = Table {
         ("arguments", ", "),
         ("formal_parameters", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// JavaScript (and JSX): as TypeScript, without its types.
@@ -142,6 +144,7 @@ pub(crate) const JAVASCRIPT: Table<'static> = Table {
         ("arguments", ", "),
         ("formal_parameters", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// Python: the keys of a dictionary and the names a `from` import takes may stand in any
@@ -167,6 +170,8 @@ pub(crate) const PYTHON: Table<'static> = Table {
         ("argument_list", ", "),
         ("parameters", ", "),
     ],
+    // Indentation makes the blocks.
+    layout_sensitive: true,
 };
 
 /// Go: the imports of a group and the methods of an interface may stand in any order;
@@ -199,6 +204,7 @@ pub(crate) const GO: Table<'static> = Table {
         ("parameter_list", ", "),
         ("literal_value", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// Java: the members of a class, an interface and an annotation may stand in any order;
@@ -230,6 +236,7 @@ pub(crate) const JAVA: Table<'static> = Table {
         ("argument_list", ", "),
         ("formal_parameters", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// Kotlin: imports, classes, objects and functions may stand in any order (properties
@@ -260,6 +267,7 @@ pub(crate) const KOTLIN: Table<'static> = Table {
         ("value_arguments", ", "),
         ("function_value_parameters", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// Swift: imports, types, extensions, functions and initialisers may stand in any order
@@ -289,6 +297,7 @@ pub(crate) const SWIFT: Table<'static> = Table {
         ("class_body", "\n\n"),
         ("value_arguments", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// C: includes, macros, definitions, the members of a struct and the constants of an enum
@@ -325,6 +334,7 @@ pub(crate) const C: Table<'static> = Table {
         ("parameter_list", ", "),
         ("initializer_list", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// C++: as C, with namespaces, classes, templates and `using`; a function is known by its
@@ -370,6 +380,7 @@ pub(crate) const CPP: Table<'static> = Table {
         ("parameter_list", ", "),
         ("initializer_list", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// C#: `using`s, namespaces, types, methods, properties and the members of an enum may
@@ -408,6 +419,7 @@ pub(crate) const CSHARP: Table<'static> = Table {
         ("argument_list", ", "),
         ("parameter_list", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// Ruby: methods, classes and modules may stand in any order, and so may `require`s and
@@ -435,6 +447,7 @@ pub(crate) const RUBY: Table<'static> = Table {
         ("hash", ", "),
         ("argument_list", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// PHP: `use`s, functions, classes, interfaces, traits, enums and methods may stand in
@@ -461,6 +474,7 @@ pub(crate) const PHP: Table<'static> = Table {
         ("arguments", ", "),
         ("formal_parameters", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// Scala: imports, classes, objects, traits, functions, enums, givens and extensions may
@@ -493,6 +507,8 @@ pub(crate) const SCALA: Table<'static> = Table {
         ("arguments", ", "),
         ("parameters", ", "),
     ],
+    // Scala 3 lets indentation make the blocks.
+    layout_sensitive: true,
 };
 
 /// Haskell: imports and exports may stand in any order; so may signatures, functions,
@@ -522,6 +538,8 @@ pub(crate) const HASKELL: Table<'static> = Table {
         ("declarations", "\n\n"),
         ("exports", ", "),
     ],
+    // The layout rule: indentation makes the blocks.
+    layout_sensitive: true,
 };
 
 /// OCaml: `open`s and definitions may stand in any order where both sides add them (each
@@ -548,6 +566,7 @@ pub(crate) const OCAML: Table<'static> = Table {
         ("module_definition", &["@first.name"]),
     ],
     separators: &[("compilation_unit", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// OCaml interfaces: as OCaml.
@@ -571,6 +590,7 @@ pub(crate) const OCAML_INTERFACE: Table<'static> = Table {
         ("module_definition", &["@first.name"]),
     ],
     separators: &[("compilation_unit", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Elixir: `alias`, `import`, `require` and `use`, which are calls, may stand in any
@@ -604,6 +624,7 @@ pub(crate) const ELIXIR: Table<'static> = Table {
         ("do_block", "\n\n"),
         ("arguments", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// Lua: function declarations and `local x = require(...)` may stand in any order.
@@ -619,6 +640,7 @@ pub(crate) const LUA: Table<'static> = Table {
         ("arguments", ", "),
         ("table_constructor", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// Zig: the declarations of a file or a container may stand in any order, and so may
@@ -646,6 +668,7 @@ pub(crate) const ZIG: Table<'static> = Table {
         ("arguments", ", "),
         ("parameters", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// Shell scripts: functions, and `source` or `.` commands, may stand in any order.
@@ -657,6 +680,7 @@ pub(crate) const BASH: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("program", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// JSON: the members of an object may stand in any order, known by their keys.
@@ -668,6 +692,7 @@ pub(crate) const JSON: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("object", ", "), ("array", ", ")],
+    layout_sensitive: false,
 };
 
 /// YAML: the pairs of a mapping may stand in any order, known by their keys.
@@ -679,6 +704,8 @@ pub(crate) const YAML: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("flow_mapping", ", "), ("flow_sequence", ", ")],
+    // Indentation makes the nesting.
+    layout_sensitive: true,
 };
 
 /// TOML: the pairs of a table may stand in any order, and so may tables; a pair and a
@@ -696,6 +723,7 @@ pub(crate) const TOML: Table<'static> = Table {
         ("inline_table", ", "),
         ("array", ", "),
     ],
+    layout_sensitive: false,
 };
 
 /// HTML: the attributes of a tag may stand in any order, known by their names.
@@ -707,6 +735,7 @@ pub(crate) const HTML: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[("attribute", &["@first"])],
     separators: &[("start_tag", " "), ("self_closing_tag", " ")],
+    layout_sensitive: false,
 };
 
 /// CSS: the declarations of a block may stand in any order, known by their property;
@@ -724,6 +753,7 @@ pub(crate) const CSS: Table<'static> = Table {
     keyed_by_text: &["import_statement"],
     keys: &[("declaration", &["@first"]), ("rule_set", &["@first"])],
     separators: &[("stylesheet", "\n\n"), ("block", "\n  ")],
+    layout_sensitive: false,
 };
 
 /// SQL: the columns of a table may stand in any order (statements keep theirs).
@@ -735,6 +765,7 @@ pub(crate) const SQL: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("column_definitions", ",\n  ")],
+    layout_sensitive: false,
 };
 
 /// Markdown: everything keeps its order; a section is known by its heading.
@@ -746,6 +777,8 @@ pub(crate) const MARKDOWN: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[("section", &["@first"])],
     separators: &[],
+    // Indents make code blocks and nested lists; blank lines part blocks.
+    layout_sensitive: true,
 };
 
 /// Objective-C: as C, with interfaces, implementations, protocols, methods, properties
@@ -779,6 +812,7 @@ pub(crate) const OBJC: Table<'static> = Table {
     keyed_by_text: &["preproc_include", "module_import"],
     keys: &[],
     separators: &[("translation_unit", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Dart: imports, classes, enums, mixins, extensions, functions and members may stand in
@@ -802,6 +836,7 @@ pub(crate) const DART: Table<'static> = Table {
     keyed_by_text: &["import_or_export"],
     keys: &[],
     separators: &[("source_file", "\n\n"), ("class_body", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// R: `library`, `require` and `source` calls, and functions assigned to a name, may
@@ -817,6 +852,7 @@ pub(crate) const R: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("program", "\n\n"), ("arguments", ", ")],
+    layout_sensitive: false,
 };
 
 /// Julia: imports, `using`s, functions, structs, macros and modules may stand in any
@@ -837,6 +873,7 @@ pub(crate) const JULIA: Table<'static> = Table {
     keyed_by_text: &["import_statement", "using_statement"],
     keys: &[],
     separators: &[("source_file", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Fortran: programs, modules, subroutines, functions and `use` statements may stand in
@@ -857,6 +894,7 @@ pub(crate) const FORTRAN: Table<'static> = Table {
     keyed_by_text: &["use_statement"],
     keys: &[],
     separators: &[("translation_unit", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// MATLAB: functions may stand in any order.
@@ -868,6 +906,7 @@ pub(crate) const MATLAB: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("source_file", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Groovy (and Gradle scripts): as Java, with functions; the entries of a map may stand
@@ -887,6 +926,7 @@ pub(crate) const GROOVY: Table<'static> = Table {
     keyed_by_text: &["import_declaration"],
     keys: &[],
     separators: &[("program", "\n\n"), ("class_body", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// PowerShell: functions, classes and their methods may stand in any order, and so may
@@ -904,6 +944,7 @@ pub(crate) const POWERSHELL: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("statement_list", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Erlang: functions, records, types, includes and attributes may stand in any order.
@@ -931,6 +972,7 @@ pub(crate) const ERLANG: Table<'static> = Table {
     ],
     keys: &[],
     separators: &[("source_file", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// F#: `open`s, types, modules and definitions may stand in any order where both sides
@@ -952,6 +994,8 @@ pub(crate) const FSHARP: Table<'static> = Table {
     keyed_by_text: &["import_decl"],
     keys: &[("declaration_expression", &["@first.@first.@first"])],
     separators: &[],
+    // The light syntax: indentation makes the blocks.
+    layout_sensitive: true,
 };
 
 /// F# signatures: `open`s, types and modules may stand in any order.
@@ -963,6 +1007,8 @@ pub(crate) const FSHARP_SIGNATURE: Table<'static> = Table {
     keyed_by_text: &["import_decl"],
     keys: &[],
     separators: &[],
+    // The light syntax: indentation makes the blocks.
+    layout_sensitive: true,
 };
 
 /// Elm: imports, values, types and annotations may stand in any order; a value is known
@@ -981,6 +1027,8 @@ pub(crate) const ELM: Table<'static> = Table {
     keyed_by_text: &["import_clause"],
     keys: &[("value_declaration", &[":function_declaration_left.@first"])],
     separators: &[("file", "\n\n\n")],
+    // The layout rule: indentation makes the blocks.
+    layout_sensitive: true,
 };
 
 /// Gleam: imports, functions, types and constants may stand in any order.
@@ -999,6 +1047,7 @@ pub(crate) const GLEAM: Table<'static> = Table {
     keyed_by_text: &["import"],
     keys: &[],
     separators: &[("source_file", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Solidity: imports, contracts, interfaces, libraries, functions, modifiers, events,
@@ -1023,6 +1072,7 @@ pub(crate) const SOLIDITY: Table<'static> = Table {
     keyed_by_text: &["import_directive"],
     keys: &[],
     separators: &[("source_file", "\n\n"), ("contract_body", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Nix: the bindings of an attribute set or a `let` may stand in any order, known by
@@ -1035,6 +1085,7 @@ pub(crate) const NIX: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[("binding", &["attrpath"])],
     separators: &[],
+    layout_sensitive: false,
 };
 
 /// HCL (Terraform): the blocks and attributes of a body may stand in any order, an
@@ -1047,6 +1098,7 @@ pub(crate) const HCL: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[("attribute", &["@first"])],
     separators: &[("body", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Protocol Buffers: imports, options, messages, enums and services may stand in any
@@ -1067,6 +1119,7 @@ pub(crate) const PROTO: Table<'static> = Table {
         ("enum_field", &[":int_lit"]),
     ],
     separators: &[("source_file", "\n\n"), ("message_body", "\n  ")],
+    layout_sensitive: false,
 };
 
 /// Makefiles: rules and includes may stand in any order (the first rule stays first: it
@@ -1079,6 +1132,8 @@ pub(crate) const MAKE: Table<'static> = Table {
     keyed_by_text: &["include_directive"],
     keys: &[("rule", &["@first"])],
     separators: &[("makefile", "\n\n")],
+    // A recipe line starts with a tab.
+    layout_sensitive: true,
 };
 
 /// `CMake`: functions, macros, and the `include`, `find_package` and `add_subdirectory`
@@ -1094,6 +1149,7 @@ pub(crate) const CMAKE: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("source_file", "\n")],
+    layout_sensitive: false,
 };
 
 /// Starlark (Bazel): the statements at the top of a file (rules, `load`s) and functions
@@ -1110,6 +1166,8 @@ pub(crate) const STARLARK: Table<'static> = Table {
         ("dictionary", ", "),
         ("argument_list", ", "),
     ],
+    // Indentation makes the blocks, as in Python.
+    layout_sensitive: true,
 };
 
 /// XML: the attributes of a tag may stand in any order, known by their names.
@@ -1121,6 +1179,7 @@ pub(crate) const XML: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[("Attribute", &["@first"])],
     separators: &[("STag", " "), ("EmptyElemTag", " ")],
+    layout_sensitive: false,
 };
 
 /// GraphQL: definitions may stand in any order, and so may the fields of a type, the
@@ -1144,6 +1203,7 @@ pub(crate) const GRAPHQL: Table<'static> = Table {
         ("enum_type_definition", &[":name"]),
     ],
     separators: &[("source_file", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// INI: sections may stand in any order, and so may the settings of a section; each
@@ -1156,6 +1216,8 @@ pub(crate) const INI: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[("section", &["@first"]), ("setting", &["@first"])],
     separators: &[("document", "\n\n"), ("section", "\n")],
+    // An indented line continues the value above it, as Python's configuration parser reads it.
+    layout_sensitive: true,
 };
 
 /// Verilog and `SystemVerilog`: modules, packages, interfaces, classes, includes and
@@ -1175,6 +1237,7 @@ pub(crate) const VERILOG: Table<'static> = Table {
     keyed_by_text: &["include_compiler_directive", "package_import_declaration"],
     keys: &[],
     separators: &[("source_file", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// VHDL: design units, `use` and `library` clauses, entities, architectures and packages
@@ -1194,6 +1257,7 @@ pub(crate) const VHDL: Table<'static> = Table {
     keyed_by_text: &["use_clause", "library_clause"],
     keys: &[],
     separators: &[("design_file", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Scheme: definitions and imports may stand in any order, a definition known by its name.
@@ -1208,6 +1272,7 @@ pub(crate) const SCHEME: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("program", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Racket: definitions, `require`s and `provide`s may stand in any order, a definition
@@ -1229,6 +1294,7 @@ pub(crate) const RACKET: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("program", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Common Lisp: functions, macros, variables, classes and methods may stand in any order,
@@ -1257,6 +1323,7 @@ pub(crate) const COMMONLISP: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("source", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// D: imports, functions, classes, structs, enums and interfaces may stand in any order.
@@ -1275,6 +1342,7 @@ pub(crate) const D: Table<'static> = Table {
     keyed_by_text: &["import_declaration"],
     keys: &[],
     separators: &[("source_file", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Pascal: procedures and functions may stand in any order, and so may the units a
@@ -1287,6 +1355,7 @@ pub(crate) const PASCAL: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[],
+    layout_sensitive: false,
 };
 
 /// Odin: imports and the declarations of a file may stand in any order.
@@ -1306,6 +1375,7 @@ pub(crate) const ODIN: Table<'static> = Table {
     keyed_by_text: &["import_declaration"],
     keys: &[],
     separators: &[("source_file", "\n\n")],
+    layout_sensitive: false,
 };
 
 /// Typst: imports may stand in any order (the text keeps its own).
@@ -1317,6 +1387,8 @@ pub(crate) const TYPST: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[],
+    // Indentation nests the items of lists.
+    layout_sensitive: true,
 };
 
 /// SCSS: as CSS, with `@use`, `@forward`, mixins and functions.
@@ -1337,6 +1409,7 @@ pub(crate) const SCSS: Table<'static> = Table {
     keyed_by_text: &["import_statement", "use_statement", "forward_statement"],
     keys: &[("declaration", &["@first"]), ("rule_set", &["@first"])],
     separators: &[("stylesheet", "\n\n"), ("block", "\n  ")],
+    layout_sensitive: false,
 };
 
 /// Fish: functions and `source` commands may stand in any order.
@@ -1348,4 +1421,5 @@ pub(crate) const FISH: Table<'static> = Table {
     keyed_by_text: &[],
     keys: &[],
     separators: &[("program", "\n\n")],
+    layout_sensitive: false,
 };

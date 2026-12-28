@@ -330,6 +330,41 @@ fn the_table_decides_what_may_stand_in_any_order() {
 
 /// The chunks of a merge with conflicts rebuild each side's choice: taking ours in every
 /// conflict gives a file, the resolved text around it is the merge's.
+/// A table that says its language's layout carries meaning turns a re-indentation that
+/// meets the other side's change into a conflict, where by default the change of code wins
+/// and the re-indentation is dropped.
+#[test]
+fn the_table_decides_whether_a_reindentation_yields() {
+    const BASE: &[u8] = b"fn f() {\n  let a = 1;\n  a\n}\n";
+    const OURS: &[u8] = b"fn f() {\n    let a = 1;\n    a\n}\n";
+    const THEIRS: &[u8] = b"fn f() {\n  let a = 2;\n  a\n}\n";
+    let grammar = Language::Rust.grammar().unwrap();
+    let default = Table::default();
+    assert_eq!(
+        merge_with(&grammar, &default, BASE, OURS, THEIRS, &Limits::default()),
+        Merged::Clean(THEIRS.to_vec())
+    );
+    let sensitive = Table {
+        layout_sensitive: true,
+        ..Table::default()
+    };
+    let Merged::Conflicts(conflicted) =
+        merge_with(&grammar, &sensitive, BASE, OURS, THEIRS, &Limits::default())
+    else {
+        panic!("a re-indentation meets a change: a conflict");
+    };
+    let conflicts: Vec<_> = conflicted.conflicts().collect();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].kind, ConflictKind::BothChanged);
+    assert_eq!(conflicts[0].path_text(), "source_file > function_item f");
+    assert_eq!(conflicts[0].ours, OURS.trim_ascii_end());
+    // A re-indentation alone, the other side unchanged, is taken as any change is.
+    assert_eq!(
+        merge_with(&grammar, &sensitive, BASE, OURS, BASE, &Limits::default()),
+        Merged::Clean(OURS.to_vec())
+    );
+}
+
 #[test]
 fn conflicted_chunks_around_a_conflict() {
     let base = b"fn f() -> u32 {\n    let a = 1;\n    a\n}\n\nfn g() {}\n";

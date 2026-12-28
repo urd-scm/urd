@@ -1,0 +1,13 @@
+@@@ base
+x = 1
+y = 2
+z = 3
+@@@ ours
+x = 1
+
+z = 3
+@@@ theirs
+x = 1
+z = 3
+@@@ conflicts
+BothChanged | module

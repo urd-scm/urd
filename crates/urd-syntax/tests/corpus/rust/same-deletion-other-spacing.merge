@@ -1,0 +1,15 @@
+@@@ base
+const X: u32 = 1;
+const Y: u32 = 2;
+const Z: u32 = 3;
+@@@ ours
+const X: u32 = 1;
+
+const Z: u32 = 3;
+@@@ theirs
+const X: u32 = 1;
+const Z: u32 = 3;
+@@@ merged
+const X: u32 = 1;
+
+const Z: u32 = 3;
