@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use common::stores::{Counting, CountingMeta, Log, MetaLog};
 use common::{Clock, build_changes, changeset, default_ws, encoded, path, run};
 use urd_derive::INFO_PREFIX;
+use urd_engine::state::WITHDRAWN_PREFIX;
 use urd_engine::{Engine, RepoApi};
 use urd_meta::MemMeta;
 use urd_store::MemObjects;
@@ -290,5 +291,26 @@ fn contents_named_by_several_files_of_a_changeset_are_looked_up_once() {
         let log = objects.take();
         assert_eq!(log.records_of(INFO_PREFIX), 2, "{log:?}");
         assert_eq!(log.gets_of(ObjectType::Content), 0, "{log:?}");
+    });
+}
+
+#[test]
+fn a_put_in_a_repository_that_withdrew_nothing_looks_up_no_withdrawn_copy() {
+    run(async {
+        let meta = CountingMeta::new(MemMeta::new());
+        let (engine, _) = Engine::init(Clock::new(), MemObjects::new(), meta.clone())
+            .await
+            .unwrap();
+        meta.take();
+        engine.put_contents(vec![content(1)]).await.unwrap();
+        // One scan finds there is no key that withdraws a public copy; no key is read.
+        let log = meta.take();
+        assert!(
+            log.gets
+                .iter()
+                .all(|key| !key.starts_with(WITHDRAWN_PREFIX)),
+            "{log:?}"
+        );
+        assert!(log.scans <= 1, "{log:?}");
     });
 }

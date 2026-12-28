@@ -214,3 +214,62 @@ fn a_changeset_made_known_elsewhere_during_the_scan_makes_it_scan_again_and_set_
         assert_eq!(log.changes.len(), 1);
     });
 }
+
+#[test]
+fn a_changeset_stored_without_its_index_entry_is_unknown_once_its_public_contents_are_withdrawn() {
+    run(async {
+        let (plain, objects, meta, first, version) = repository().await;
+        let (second, version) = commit(&plain, &[first], "people/ada.txt", 2, version).await;
+        // `people` becomes a region over its history: copying, nothing withdrawn yet.
+        assert!(plain.set_region(&hr()).await.unwrap().state.is_copying());
+
+        // Two changesets stored without their index entries, each by a creation that
+        // stopped before it: one names the bytes of `README` at a public path, the other the
+        // old version of `people/ada.txt`.
+        let mut stored = Vec::new();
+        for (n, file) in [(1, "notes/readme.txt"), (2, "notes/old-ada.txt")] {
+            let (paused, reached, _go) = Paused::on(meta.clone(), b"idx/cs/");
+            let creator = Engine::open(Clock::new(), objects.clone(), paused)
+                .await
+                .unwrap();
+            let next = changeset(
+                &[second],
+                changes([(file, write(&content(n)))]),
+                EPOCH_MILLIS + 10,
+            );
+            let (bytes, id) = encoded(&next);
+            let ws = default_ws();
+            let creation = creator.create_changesets(&ws, vec![bytes], version);
+            tokio::select! {
+                created = creation => panic!("made known through a paused store: {created:?}"),
+                told = reached => told.unwrap(),
+            }
+            stored.push(id);
+        }
+        let [readme, old] = stored[..] else {
+            unreachable!()
+        };
+
+        // The copy reads the changesets the index holds: no public path uses the old
+        // version, and its public copy is withdrawn.
+        assert_eq!(plain.copy_regions().await.unwrap(), [hr().id]);
+        assert_eq!(
+            plain
+                .withdrawn(&[ContentId::of(&content(2)), ContentId::of(&content(1))])
+                .await
+                .unwrap(),
+            Some(vec![true, false])
+        );
+
+        // Named, each is checked against the regions and the withdrawn copies as they are
+        // now: the first is known, the second stays unknown.
+        let rules = RefRules::default();
+        let kept = RefName::new("kept").unwrap();
+        plain.make_ref(&kept, readme, rules).await.unwrap();
+        assert_eq!(plain.reference(&kept).await.unwrap().unwrap().head, readme);
+        assert!(matches!(
+            plain.make_ref(&RefName::new("leak").unwrap(), old, rules).await,
+            Err(Error::Refused(Refusal::UnknownChangeset(id))) if id == old
+        ));
+    });
+}

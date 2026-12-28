@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use urd_engine::CopyProgress;
 use urd_engine::state::{
     Cause, DIR_VALUE, FORMAT, FORMAT_KEY, INDEX_PREFIX, INDEX_VALUE, KNOWN_KEY, LOG_PREFIX,
     MAP_PREFIX, MAX_OWNER_LEN, Move, NAME_END, OWNER_PREFIX, REF_DIR_PREFIX, REF_LOG_PREFIX,
@@ -15,14 +16,18 @@ use urd_engine::state::{
     owner_key, owner_prefix, ref_dir_key, ref_key, ref_log_prefix, source_key, tag_dir_key,
     tag_key, workspace_key,
 };
+use urd_engine::state::{
+    CopyJob, REGION_COPY_PREFIX, WITHDRAWN_PREFIX, region_copy_key, withdrawn_key,
+};
 use urd_engine::{
     Annotation, InvalidWorkspaceName, Moves, RefName, RefRules, SourceId, SourceName, Tag, Tagger,
     WorkspaceName,
 };
+use urd_store::RegionId;
 use urd_types::Hash;
 use urd_types::cbor;
 use urd_types::changeset::{Person, Timestamp};
-use urd_types::id::ChangesetId;
+use urd_types::id::{ChangesetId, ContentId};
 
 fn id(byte: u8) -> ChangesetId {
     ChangesetId::from_hash(Hash::from_bytes([byte; 32]))
@@ -864,5 +869,59 @@ fn tags_declarations_and_entries_decode_strictly_and_name_their_keys() {
     assert_eq!(
         decode_mapped(key, &[0xa1, 0x00, 0x00]).map(drop),
         wrong(key, StateProblem::Malformed(0))
+    );
+}
+
+#[test]
+fn the_keys_and_bytes_of_the_copy_of_a_region_are_frozen() {
+    let hr = RegionId::new("hr").unwrap();
+    assert_eq!(REGION_COPY_PREFIX, b"regioncopy/");
+    assert_eq!(region_copy_key(&hr), b"regioncopy/hr");
+    assert_eq!(WITHDRAWN_PREFIX, b"withdrawn/");
+    let content = ContentId::from_hash(Hash::from_bytes([9; 32]));
+    assert_eq!(
+        withdrawn_key(content),
+        [&b"withdrawn/"[..], &[9; 32]].concat()
+    );
+
+    // {0: true, 1: id, 2: 3, 3: 5, 4: 2}: every field.
+    let job = CopyJob {
+        withdrawing: true,
+        after: Some(id(7)),
+        changesets: 3,
+        known: 5,
+        copied: 2,
+    };
+    let bytes = [
+        &[0xa5, 0x00, 0xf5, 0x01][..],
+        &id_bytes(7),
+        &[0x02, 0x03, 0x03, 0x05, 0x04, 0x02],
+    ]
+    .concat();
+    assert_eq!(job.encode(), bytes);
+    assert_eq!(CopyJob::decode(b"regioncopy/hr", &bytes), Ok(job.clone()));
+    assert_eq!(
+        job.progress(),
+        CopyProgress {
+            changesets: 3,
+            known: 5,
+            copied: 2,
+            withdrawing: true,
+        }
+    );
+    // {3: 1}: the others left out; and {} for a job that has done nothing.
+    let counted = CopyJob {
+        known: 1,
+        ..CopyJob::default()
+    };
+    assert_eq!(counted.encode(), [0xa1, 0x03, 0x01]);
+    assert_eq!(
+        CopyJob::decode(b"regioncopy/hr", &[0xa1, 0x03, 0x01]),
+        Ok(counted)
+    );
+    assert_eq!(CopyJob::default().encode(), [0xa0]);
+    assert_eq!(
+        CopyJob::decode(b"regioncopy/hr", &[0xa0]),
+        Ok(CopyJob::default())
     );
 }
