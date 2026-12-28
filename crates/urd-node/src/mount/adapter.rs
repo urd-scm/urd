@@ -1033,17 +1033,12 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         self.drive(
             async move {
                 let opened = vfs.open(ino, flags).await;
-                // The size decides, for an open to read of a file with a backing file.
-                let size = match &opened {
-                    Ok(opened) if on && !write && opened.backing.is_some() => {
-                        vfs.getattr(ino).await.ok().map(|attr| attr.size)
-                    }
-                    _ => None,
-                };
-                (vfs, opened, size)
+                (vfs, opened)
             },
-            move |(vfs, opened, size)| match opened {
+            move |(vfs, opened)| match opened {
                 Ok(opened) => {
+                    // The size decides, for an open to read of a file with a backing file.
+                    let size = (on && !write).then_some(opened.size);
                     let decision =
                         passthrough.opened(ino, opened.fh, write, opened.backing.as_deref(), size);
                     match decision {

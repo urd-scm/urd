@@ -144,6 +144,9 @@ pub struct Opened {
     /// kernel: for a handle opened to read only, the file in the content cache (unchanged
     /// file) or in the overlay (changed file). A path of the environment's file system.
     pub backing: Option<PathBuf>,
+    /// The content's length at the open (after a truncation it asks for): what a backend
+    /// that passes reads through decides by, without asking for the attributes again.
+    pub size: u64,
 }
 
 /// An entry of a directory listing.
