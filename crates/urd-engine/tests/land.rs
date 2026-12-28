@@ -201,6 +201,10 @@ fn a_land_onto_a_ref_that_did_not_move_takes_the_stack_as_it_is() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one land, then each part of what it made checked"
+)]
 fn a_land_onto_a_ref_moved_by_disjoint_work_rebases_the_stack() {
     run(async {
         let (repo, root) = repository().await;
@@ -501,7 +505,7 @@ fn a_path_the_caller_no_longer_writes_is_refused_by_the_regions_at_land_time() {
             )
             .await
             .unwrap();
-        assert!(landed.value.is_empty());
+        assert_eq!(landed.value.len(), 0, "no land record");
         // A writer lands it.
         owner.set_region(&region(&["ada", "bob"])).await.unwrap();
         let landed = ada.land(request("ada-w", version)).await.unwrap();
@@ -928,7 +932,7 @@ fn a_merger_may_resolve_a_file_both_sides_changed() {
 fn land_at_once(
     repo: &Repo,
     root: ChangesetId,
-    files: Vec<String>,
+    files: &[String],
 ) -> Vec<(Vec<ChangesetId>, Result<Landed, Error>)> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -969,7 +973,7 @@ fn land_at_once(
 fn lands_at_once_of_disjoint_stacks_all_land_each_once() {
     let (repo, root) = run(repository());
     let files: Vec<String> = (0..12).map(|n| format!("many/f{n}")).collect();
-    let answers = land_at_once(&repo, root, files.clone());
+    let answers = land_at_once(&repo, root, &files);
     run(async {
         let head = repo
             .engine
@@ -996,7 +1000,7 @@ fn lands_at_once_of_overlapping_stacks_miss_exactly_those_refused() {
     let (repo, root) = run(repository());
     // Two tasks on each file.
     let files: Vec<String> = (0..12).map(|n| format!("pairs/f{}", n / 2)).collect();
-    let answers = land_at_once(&repo, root, files.clone());
+    let answers = land_at_once(&repo, root, &files);
     run(async {
         let head = repo
             .engine

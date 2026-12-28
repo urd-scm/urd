@@ -369,8 +369,11 @@ fn the_bytes_of_a_move_by_a_user_after_a_version_are_frozen() {
     .concat();
     assert_eq!(deleted.encode(), deleted_bytes);
     assert_eq!(Move::decode(b"k", &deleted_bytes), Ok(deleted));
+}
 
-    // Landed: the cause 4, with a head after.
+#[test]
+fn the_bytes_of_a_landed_move_are_frozen() {
+    // The cause 4, with a head after.
     let landed = Move {
         before: Some(id(2)),
         after: Some(id(3)),

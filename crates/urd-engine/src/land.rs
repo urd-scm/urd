@@ -986,7 +986,7 @@ impl Walked {
 /// [`NODES_BYTES`] it forgets the nodes and reads them again.
 struct Nodes<'a, O> {
     store: &'a O,
-    nodes: BTreeMap<Hash, Vec<u8>>,
+    held: BTreeMap<Hash, Vec<u8>>,
     /// The length of their bytes, all together.
     bytes: usize,
     checked: CheckedNodes,
@@ -997,7 +997,7 @@ impl<'a, O> Nodes<'a, O> {
     fn new(store: &'a O) -> Self {
         Self {
             store,
-            nodes: BTreeMap::new(),
+            held: BTreeMap::new(),
             bytes: 0,
             checked: CheckedNodes::new(NODES_CHECKED),
         }
@@ -1008,17 +1008,17 @@ impl<O: ObjectBackend> Fetch for Nodes<'_, O> {
     type Error = StoreError;
 
     async fn fetch(&mut self, hash: Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        if let Some(bytes) = self.nodes.get(&hash) {
+        if let Some(bytes) = self.held.get(&hash) {
             return Ok(Some(bytes.clone()));
         }
         let fetched = StoreFetch::new(self.store).fetch(hash).await?;
         if let Some(bytes) = &fetched {
             if self.bytes.saturating_add(bytes.len()) > NODES_BYTES {
-                self.nodes.clear();
+                self.held.clear();
                 self.bytes = 0;
             }
             self.bytes = self.bytes.saturating_add(bytes.len());
-            self.nodes.insert(hash, bytes.clone());
+            self.held.insert(hash, bytes.clone());
         }
         Ok(fetched)
     }
@@ -1070,6 +1070,93 @@ async fn walk<O: ObjectBackend>(
     Ok(walked)
 }
 
+/// The place of the last changeset of the stack that changes each path, and the paths the
+/// stack copies from; or the refusal of a bound passed.
+type Bounded = (BTreeMap<RepoPath, usize>, BTreeSet<RepoPath>);
+
+/// Checks the sizes of the stack against `limits`: what it changes, and copies from.
+fn bounded(stack: &[Stacked], limits: LandLimits) -> Result<Bounded, LandRefusal> {
+    let mut last = BTreeMap::new();
+    let mut sources = BTreeSet::new();
+    let mut count = 0_u64;
+    for (place, stacked) in stack.iter().enumerate() {
+        for (path, change) in &stacked.changes {
+            count += 1;
+            if count > limits.max_files {
+                return Err(LandRefusal::TooManyFiles {
+                    count,
+                    max: limits.max_files,
+                });
+            }
+            if let FileChange::Change {
+                size, copy_from, ..
+            } = change
+            {
+                if *size > limits.max_file_bytes {
+                    return Err(LandRefusal::FileTooLarge {
+                        id: stacked.id,
+                        path: path.clone(),
+                        size: *size,
+                        max: limits.max_file_bytes,
+                    });
+                }
+                if let Some((from, _)) = copy_from {
+                    sources.insert(from.clone());
+                }
+            }
+            last.insert(path.clone(), place);
+        }
+    }
+    Ok((last, sources))
+}
+
+/// Judges `path`, which the ref changed since the base (from `on_base` to `on_tip`), and the
+/// stack changes (`changed`, to `on_stack`) or copies from: nothing to say, a conflict, or
+/// the file a merger merged.
+async fn judged<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    path: &RepoPath,
+    changed: bool,
+    [on_base, on_tip, on_stack]: [&Walked; 3],
+) -> Option<Result<FileChange, ConflictKind>> {
+    if !changed {
+        // A copy's source that the ref changed is copied from as it is now; one the ref
+        // removed is a conflict.
+        return (!matches!(on_tip.entry, Some(Entry::File { .. })))
+            .then_some(Err(ConflictKind::DeleteChange));
+    }
+    if on_base.blocked != on_tip.blocked
+        || on_base.is_dir()
+        || on_tip.is_dir()
+        || on_stack.is_dir()
+        || on_stack.blocked.is_some()
+    {
+        return Some(Err(ConflictKind::Nested));
+    }
+    if on_base.entry.is_some() && (on_tip.entry.is_none() || on_stack.entry.is_none()) {
+        return Some(Err(ConflictKind::DeleteChange));
+    }
+    let question = MergeQuestion {
+        path: path.clone(),
+        base: on_base.side(),
+        landed: on_tip.side(),
+        stack: on_stack.side(),
+    };
+    Some(match engine.landing.merger.merge(&question).await {
+        Merged::File {
+            content,
+            size,
+            kind,
+        } => Ok(FileChange::Change {
+            content,
+            size,
+            kind,
+            copy_from: None,
+        }),
+        Merged::Conflict => Err(ConflictKind::BothChanged),
+    })
+}
+
 /// Checks the stack: its sizes, then each path it changes, or copies from, against what
 /// landed since `base` (the tip's tree against the base's, path by path), then the
 /// portability of the paths it adds. Gives what a merger merged, or the refusal.
@@ -1081,108 +1168,52 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
     top: ChangesetId,
 ) -> Result<Result<Checked, LandRefusal>, Error> {
     let engine = context.engine;
-    let limits = engine.landing.limits;
-    // The place of the last changeset that changes each path, and the paths copied from.
-    let mut last = BTreeMap::new();
-    let mut sources = BTreeSet::new();
-    let mut count = 0_u64;
-    for (place, stacked) in stack.iter().enumerate() {
-        for (path, change) in &stacked.changes {
-            count += 1;
-            if count > limits.max_files {
-                return Ok(Err(LandRefusal::TooManyFiles {
-                    count,
-                    max: limits.max_files,
-                }));
-            }
-            if let FileChange::Change {
-                size, copy_from, ..
-            } = change
-            {
-                if *size > limits.max_file_bytes {
-                    return Ok(Err(LandRefusal::FileTooLarge {
-                        id: stacked.id,
-                        path: path.clone(),
-                        size: *size,
-                        max: limits.max_file_bytes,
-                    }));
-                }
-                if let Some((from, _)) = copy_from {
-                    sources.insert(from.clone());
-                }
-            }
-            last.insert(path.clone(), place);
-        }
-    }
+    let (last, sources) = match bounded(stack, engine.landing.limits) {
+        Ok(bounded) => bounded,
+        Err(why) => return Ok(Err(why)),
+    };
     let base_tree = match base {
         Some(base) => Some(engine.tree_of(base).await?),
         None => None,
     };
     let tip_tree = engine.tree_of(context.tip).await?;
-    let top_tree = engine.tree_of(top).await?;
+    let stack_tree = engine.tree_of(top).await?;
     let mut conflicts: BTreeMap<RepoPath, ConflictKind> = BTreeMap::new();
     let mut resolved = BTreeMap::new();
     let mut walked_tip = BTreeMap::new();
-    let mut walked_top = BTreeMap::new();
+    let mut walked_stack = BTreeMap::new();
     for path in last
         .keys()
         .chain(sources.iter().filter(|p| !last.contains_key(*p)))
     {
         let on_tip = walk(nodes, Some(tip_tree), path).await?;
-        let on_top = walk(nodes, Some(top_tree), path).await?;
+        let on_stack = walk(nodes, Some(stack_tree), path).await?;
         if base != Some(context.tip) {
             let on_base = walk(nodes, base_tree, path).await?;
             if on_base.state() != on_tip.state() {
-                if !last.contains_key(path) {
-                    // A copy's source that the ref changed is copied from as it is now; one
-                    // the ref removed is a conflict.
-                    if !matches!(on_tip.entry, Some(Entry::File { .. })) {
-                        conflicts.insert(path.clone(), ConflictKind::DeleteChange);
+                let place = last.get(path).copied();
+                match judged(
+                    engine,
+                    path,
+                    place.is_some(),
+                    [&on_base, &on_tip, &on_stack],
+                )
+                .await
+                {
+                    None => {}
+                    Some(Ok(change)) => {
+                        resolved.insert(path.clone(), (place.unwrap_or(0), change));
                     }
-                } else if on_base.blocked != on_tip.blocked
-                    || on_base.is_dir()
-                    || on_tip.is_dir()
-                    || on_top.is_dir()
-                    || on_top.blocked.is_some()
-                {
-                    conflicts.insert(path.clone(), ConflictKind::Nested);
-                } else if on_base.entry.is_some()
-                    && (on_tip.entry.is_none() || on_top.entry.is_none())
-                {
-                    conflicts.insert(path.clone(), ConflictKind::DeleteChange);
-                } else {
-                    let question = MergeQuestion {
-                        path: path.clone(),
-                        base: on_base.side(),
-                        landed: on_tip.side(),
-                        stack: on_top.side(),
-                    };
-                    match engine.landing.merger.merge(&question).await {
-                        Merged::File {
-                            content,
-                            size,
-                            kind,
-                        } => {
-                            let place = last.get(path).copied().unwrap_or(0);
-                            let change = FileChange::Change {
-                                content,
-                                size,
-                                kind,
-                                copy_from: None,
-                            };
-                            resolved.insert(path.clone(), (place, change));
-                        }
-                        Merged::Conflict => {
-                            conflicts.insert(path.clone(), ConflictKind::BothChanged);
-                        }
+                    Some(Err(kind)) => {
+                        conflicts.insert(path.clone(), kind);
                     }
                 }
             }
         }
         walked_tip.insert(path.clone(), on_tip);
-        walked_top.insert(path.clone(), on_top);
+        walked_stack.insert(path.clone(), on_stack);
     }
-    portability(nodes, tip_tree, &walked_tip, &walked_top, &mut conflicts).await?;
+    portability(nodes, tip_tree, &walked_tip, &walked_stack, &mut conflicts).await?;
     if conflicts.is_empty() {
         return Ok(Ok(Checked { resolved }));
     }
@@ -1220,7 +1251,7 @@ async fn portability<O: ObjectBackend>(
     nodes: &mut Nodes<'_, O>,
     tip_tree: TreeId,
     walked_tip: &BTreeMap<RepoPath, Walked>,
-    walked_top: &BTreeMap<RepoPath, Walked>,
+    walked_stack: &BTreeMap<RepoPath, Walked>,
     conflicts: &mut BTreeMap<RepoPath, ConflictKind>,
 ) -> Result<(), Error> {
     // The folded names of each directory of the tip that a new name goes into.
@@ -1231,7 +1262,7 @@ async fn portability<O: ObjectBackend>(
         let new = on_tip.entry.is_none()
             && on_tip.blocked.is_none()
             && matches!(
-                walked_top.get(path).and_then(|top| top.entry.as_ref()),
+                walked_stack.get(path).and_then(|top| top.entry.as_ref()),
                 Some(Entry::File { .. })
             );
         if !new || conflicts.contains_key(path) {
@@ -1264,7 +1295,7 @@ async fn portability<O: ObjectBackend>(
                         continue;
                     };
                     // Unless the stack removes it.
-                    let removed = walked_top
+                    let removed = walked_stack
                         .get(&other)
                         .is_some_and(|top| top.entry.is_none() && top.blocked.is_none());
                     if !removed {
