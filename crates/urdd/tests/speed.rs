@@ -9,7 +9,8 @@
 //! repositories to its first answer to `/healthz`, under 100 ms; its memory while idle, under
 //! 30 MiB; a hundred small reads at once across four repositories on the loopback, each under
 //! 5 ms at the 99th percentile. The reads are also timed on a server of `urd-rpc` alone, to
-//! show what the server's layers add. It measures, and fails only if a call fails: timings on
+//! show what the server's layers add. And lands of a hundred clients at once onto one ref,
+//! at least 300 a second, with the sizes of the batches the server made of them. It measures, and fails only if a call fails: timings on
 //! a shared machine vary too much for a verdict.
 
 #![cfg(target_os = "linux")]
@@ -43,6 +44,7 @@ use tokio::time::Instant;
 use urd_engine::{Engine, RefName, RefRules, RepoApi};
 use urd_env::{Env, Fs, Listener, Net, RealEnv};
 use urd_local::{Local, Options as LocalOptions};
+use urd_meta::MetaBackend as _;
 use urd_rpc::RemoteClient;
 use urdd::Config;
 
@@ -306,4 +308,133 @@ fn a_hundred_reads_at_once_across_four_repositories() {
     });
     bare_stop.send(()).ok();
     servers.block_on(server.stop());
+}
+
+/// How many entries of each number of lands the log of the ref `main` holds, in the
+/// repository `mono` of the stopped server of `dir`: the sizes of the batches it landed.
+async fn batch_sizes(dir: &Path, main: &RefName) -> BTreeMap<usize, usize> {
+    let env = RealEnv::new();
+    let local = Local::open(
+        env,
+        &dir.join("repos").join("mono"),
+        LocalOptions::default(),
+    )
+    .await
+    .unwrap();
+    let prefix = urd_engine::state::ref_log_prefix(main);
+    let read = local
+        .meta()
+        .scan(urd_meta::KeyRange::prefix(&prefix), 1_000_000)
+        .await
+        .unwrap();
+    let mut sizes: BTreeMap<usize, usize> = BTreeMap::new();
+    for (key, entry) in read.value {
+        if let urd_engine::state::RefLogEntry::Land(land) =
+            urd_engine::state::RefLogEntry::decode(&key, &entry.value).unwrap()
+        {
+            *sizes.entry(land.lands.len()).or_default() += 1;
+        }
+    }
+    local.close().await.unwrap();
+    sizes
+}
+
+/// The clients that land at once.
+const LANDERS: usize = 100;
+
+/// The lands each client sends, one after the other.
+const LANDS_EACH: usize = 5;
+
+/// Lands of a hundred clients at once onto one ref, through the server on the loopback: each
+/// client lands stacks of one changeset, each writing a file of its own on the ref's first
+/// head, so that every land but the first of a batch is rebased and none clashes. The lands
+/// a second, the time of each land, and the sizes of the batches the server landed them in,
+/// read from the ref's log once it stopped. The repositories are made under the system's
+/// temporary folder: run it with `TMPDIR` on a disk for durable writes to cost what they
+/// cost there.
+#[test]
+#[ignore = "a measure, run by hand in release"]
+fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
+    let servers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (scratch, dir) = servers.block_on(folder_with(&Config::default(), &["mono"]));
+    let server = servers.block_on(Running::start(&dir));
+    let main = RefName::new("main").unwrap();
+    let (elapsed, mut times) = run(async {
+        let repo = Arc::new(server.client("mono"));
+        let (base, _) = commit(&*repo, None, 1, "f", b"0\n", 0).await;
+        repo.make_ref(&main, base, RefRules::default())
+            .await
+            .unwrap();
+        // Each client makes its workspaces, then all land at once.
+        let barrier = Arc::new(tokio::sync::Barrier::new(LANDERS + 1));
+        let mut tasks = tokio::task::JoinSet::new();
+        for client in 0..LANDERS {
+            let repo = server.client("mono");
+            let (barrier, main) = (Arc::clone(&barrier), main.clone());
+            tasks.spawn(async move {
+                let mut requests = Vec::new();
+                for land in 0..LANDS_EACH {
+                    let name = format!("w{client}-{land}");
+                    let workspace = urd_engine::WorkspaceName::new(name.clone()).unwrap();
+                    let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
+                    let bytes = common::content(&name, 0);
+                    repo.put_contents(vec![bytes.clone()]).await.unwrap();
+                    let file = format!("t{client}/{land}");
+                    let (encoded, _) =
+                        common::encoded(&common::changeset(&[base], &file, &bytes, 1));
+                    let created = repo
+                        .create_changesets(&workspace, vec![encoded], info.version)
+                        .await
+                        .unwrap();
+                    requests.push(urd_engine::LandRequest {
+                        workspace,
+                        expected: created.version,
+                        onto: main.clone(),
+                        squash: false,
+                        message: None,
+                    });
+                }
+                barrier.wait().await;
+                let mut times = Vec::new();
+                for request in requests {
+                    let begun = Instant::now();
+                    let landed = repo.land(request).await.unwrap();
+                    times.push(begun.elapsed());
+                    assert!(!landed.up_to_date());
+                }
+                times
+            });
+        }
+        barrier.wait().await;
+        let begun = Instant::now();
+        let mut times = Vec::new();
+        while let Some(done) = tasks.join_next().await {
+            times.extend(done.unwrap());
+        }
+        (begun.elapsed(), times)
+    });
+    servers.block_on(server.stop());
+    let sizes = run(batch_sizes(&dir, &main));
+    drop(scratch);
+    times.sort();
+    let lands = LANDERS * LANDS_EACH;
+    let rate = lands as f64 / elapsed.as_secs_f64();
+    println!(
+        "{lands} lands from {LANDERS} clients at once onto one ref: {elapsed:?}, {rate:.0} lands/s \
+         (budget 300: {}); each land p50 {:.1} ms, p99 {:.1} ms; batches by size {sizes:?}",
+        verdict(rate >= 300.0),
+        millis(at(&times, 0.5)),
+        millis(at(&times, 0.99)),
+    );
+    assert_eq!(
+        sizes
+            .iter()
+            .map(|(size, count)| size * count)
+            .sum::<usize>(),
+        lands
+    );
 }
