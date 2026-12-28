@@ -464,6 +464,45 @@ fn a_move_merges_by_the_rules_and_reports_what_it_could_not() {
 }
 
 #[test]
+fn the_entries_below_a_directory_a_move_changed_without_going_into_it_show_its_time() {
+    let source = MemSource::new();
+    let (a, _) = build_base(
+        &source,
+        &items(&[
+            ("d/x", file(b"1")),
+            ("d/y", file(b"y")),
+            ("top", file(b"t")),
+        ]),
+    );
+    let (b, _) = build_base(
+        &source,
+        &items(&[
+            ("d/x", file(b"2")),
+            ("d/y", file(b"y")),
+            ("top", file(b"t")),
+        ]),
+    );
+    let place = Place::new("move-stamp", source, a, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        // In memory, never listed: the move doesn't go into it.
+        walk(&vfs, "d").await.unwrap();
+        let created = vfs
+            .getattr(walk(&vfs, "top").await.unwrap())
+            .await
+            .unwrap()
+            .mtime;
+        vfs.move_base(b, &MoveLabels::default()).await.unwrap();
+        for at in ["d/x", "d/y"] {
+            let attr = vfs.getattr(walk(&vfs, at).await.unwrap()).await.unwrap();
+            assert!(attr.mtime > created, "{at}");
+        }
+        assert_eq!(read(&vfs, "d/x").await.unwrap(), b"2");
+    });
+    place.remove();
+}
+
+#[test]
 fn a_token_taken_before_a_move_stays_complete_and_names_what_the_move_changed() {
     let source = MemSource::new();
     let (a, _) = build_base(

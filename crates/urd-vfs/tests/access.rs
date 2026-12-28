@@ -174,6 +174,9 @@ fn access_gives_what_the_kernel_would_for_every_mode_and_class_of_caller() {
         (Access::ALL.0, Access::READ.0, Access::EXECUTE.0),
         (0x3f, 1, 0x20)
     );
+    // Rights joined keep each once.
+    assert_eq!(Access::READ | Access::READ, Access::READ);
+    assert_eq!(Access::ALL | Access::LOOKUP, Access::ALL);
 }
 
 /// For the owner's class, what the kernel of this machine gives the user running the test,
