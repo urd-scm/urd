@@ -28,9 +28,9 @@ use urd_derive::{
 };
 use urd_engine::state::{StateError, StateProblem};
 use urd_engine::{
-    ChangesetRefusal, Damage, Error, Failure, Moves, Oid, Ref, RefName, RefRules, Refusal,
-    RegionRefusal, RepoApi, SourceId, SourceName, Tag, Transport, TransportKind, Workspace,
-    WorkspaceName,
+    AttestationKind, AttestationRefusal, ChangesetRefusal, Damage, Error, Failure, Moves, Oid, Ref,
+    RefName, RefRules, Refusal, RegionRefusal, RepoApi, SourceId, SourceName, Subject, Tag,
+    Transport, TransportKind, Workspace, WorkspaceName,
 };
 use urd_env::RealEnv;
 use urd_meta::{InvalidTxn, MetaError, Part};
@@ -39,7 +39,7 @@ use urd_store::StoreError;
 use urd_types::Hash;
 use urd_types::cbor::DecodeError;
 use urd_types::changeset::ChangesetError;
-use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, PatchId, TreeId};
 use urd_types::object::{ObjectError, ObjectType};
 use urd_types::path::{PathError, RepoPath};
 use urd_types::shard::{BuildError, DiffError, LayoutError, ReadError, ShardError, Side};
@@ -271,6 +271,33 @@ fn region_refusals() -> Vec<RegionRefusal> {
     ]
 }
 
+fn attestation_refusals() -> Vec<AttestationRefusal> {
+    vec![
+        AttestationRefusal::NotKept,
+        AttestationRefusal::NoUser,
+        AttestationRefusal::BadUser {
+            user: "a,b".to_owned(),
+        },
+        AttestationRefusal::NoteTooLong {
+            len: 5000,
+            max: 4096,
+        },
+        AttestationRefusal::Missing {
+            subject: Subject::Change(PatchId::from_hash(hash(26))),
+            kind: AttestationKind::approval(),
+            by: "ada".to_owned(),
+        },
+        AttestationRefusal::Missing {
+            subject: Subject::Tree(TreeId::from_hash(hash(27))),
+            kind: AttestationKind::new("ci/linux").unwrap(),
+            by: "ci".to_owned(),
+        },
+        AttestationRefusal::NotAuthor {
+            by: "grace".to_owned(),
+        },
+    ]
+}
+
 #[allow(clippy::too_many_lines, reason = "one refusal after another")]
 fn refusals() -> Vec<Refusal> {
     let mut refusals = vec![
@@ -371,6 +398,7 @@ fn refusals() -> Vec<Refusal> {
         region: region("ops"),
         why,
     }));
+    refusals.extend(attestation_refusals().into_iter().map(Refusal::Attestation));
     refusals.extend(
         objects()
             .into_iter()
@@ -859,5 +887,27 @@ fn the_code_of_a_refusal_says_whether_the_caller_or_the_call_is_wrong() {
             why: why.clone(),
         };
         assert_eq!(code(refusal), expected, "{why:?}");
+    }
+}
+
+#[test]
+fn the_code_of_a_refused_attestation_says_what_is_wrong() {
+    use connectrpc::ErrorCode;
+    let code = |why: AttestationRefusal| {
+        urd_rpc::connect_error(&Error::Refused(Refusal::Attestation(why))).code
+    };
+    let expected = [
+        ErrorCode::Unimplemented,
+        ErrorCode::FailedPrecondition,
+        ErrorCode::FailedPrecondition,
+        ErrorCode::InvalidArgument,
+        ErrorCode::NotFound,
+        ErrorCode::NotFound,
+        ErrorCode::PermissionDenied,
+    ];
+    let whys = attestation_refusals();
+    assert_eq!(whys.len(), expected.len());
+    for (why, expected) in whys.into_iter().zip(expected) {
+        assert_eq!(code(why.clone()), expected, "{why:?}");
     }
 }
