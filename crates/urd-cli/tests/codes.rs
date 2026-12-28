@@ -114,10 +114,13 @@ fn all_holds_every_code() {
             | Code::NoDaemon
             | Code::NotMounted
             | Code::RedirectRefused
-            | Code::Conflict => {}
+            | Code::Conflict
+            | Code::MergeConflicts
+            | Code::NoSuchParent
+            | Code::MergeNeedsParent => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 62);
+    assert_eq!(Code::ALL.len(), 65);
 }
 
 #[test]

@@ -11,7 +11,8 @@
 //!
 //! For a person: the short id, then the refs and tags at it in parentheses (`(main, tag:
 //! v1.0)`); the parents' short ids when there are several or none; when asked, the commit it
-//! was imported from as a revision names it (`git#` and its first 12 digits); the author; the
+//! was imported from as a revision names it (`git#` and its first 12 digits); the changeset
+//! it was grafted from, if it was (its short id); the author; the
 //! time of the author, in the offset it was recorded in, never the reader's; a blank line;
 //! the message, each line indented by four spaces; a blank line.
 
@@ -21,6 +22,7 @@ use std::io;
 
 use serde::Serialize;
 use urd_types::changeset::{Changeset, Person, Provenance, Signature, SignatureScheme, Timestamp};
+use urd_types::hash::Hash;
 use urd_types::id::ChangesetId;
 
 use crate::commands::commit::{SHORT_ID_DIGITS, short};
@@ -234,6 +236,9 @@ pub fn write_text(
         commit.truncate(SHORT_ID_DIGITS);
         let _ = writeln!(text, "imported  {GIT_SOURCE}#{commit}");
     }
+    if let Some(from) = grafted_from(changeset) {
+        let _ = writeln!(text, "grafted   {}", short(&from));
+    }
     let author = &changeset.author;
     let _ = writeln!(text, "author    {} <{}>", author.name, author.email);
     let _ = writeln!(text, "date      {}", time_text(changeset.author_time));
@@ -247,6 +252,13 @@ pub fn write_text(
     }
     text.push('\n');
     out.write_all(text.as_bytes())
+}
+
+/// The changeset that `changeset` was grafted from, as its `extra` records it, if it was.
+fn grafted_from(changeset: &Changeset) -> Option<ChangesetId> {
+    let bytes = changeset.extra.get(urd_engine::GRAFT_FROM)?;
+    let bytes = <[u8; Hash::LEN]>::try_from(bytes.as_slice()).ok()?;
+    Some(ChangesetId::from_hash(Hash::from_bytes(bytes)))
 }
 
 /// The time `time`, for a person: its date and its time of day in the offset it was

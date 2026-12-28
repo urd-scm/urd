@@ -150,6 +150,26 @@ pub enum Command {
         #[arg(value_name = "REVISION")]
         revision: String,
     },
+    /// Take back the changes of a changeset by a new one on the workspace, the files with it
+    Revert {
+        /// The changeset to take back
+        #[arg(value_name = "REVISION")]
+        revision: String,
+        /// Of a merge: the parent, counted from 1, its changes are taken against
+        #[arg(long, value_name = "N")]
+        parent: Option<u32>,
+    },
+    /// Make the changes of a changeset again by a new one on the workspace, the files with it
+    Graft {
+        /// The changeset to apply again
+        #[arg(value_name = "REVISION")]
+        revision: String,
+        /// Of a merge: the parent, counted from 1, its changes are taken against
+        #[arg(long, value_name = "N")]
+        parent: Option<u32>,
+    },
+    /// Commit files given whole on a workspace, without a working copy
+    CommitFiles(CommitFilesArgs),
     /// Set, list, show or remove regions, folders only their people read and write, and read
     /// their log
     #[command(after_help = REGION_HELP)]
@@ -398,6 +418,38 @@ pub struct CloneArgs {
     /// helper makes it, if its administrator allows it; every other user is refused
     #[arg(long, conflicts_with_all = ["materialized", "backend"])]
     pub allow_root: bool,
+}
+
+/// The arguments of `urd commit-files`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct CommitFilesArgs {
+    /// The repository's URL, as in `https://host/name`, instead of the working copy's
+    #[arg(long, value_name = "URL", requires = "workspace")]
+    pub url: Option<String>,
+    /// The workspace, instead of the one the working copy follows: made if it is not there
+    #[arg(long, value_name = "NAME", value_parser = workspace_name)]
+    pub workspace: Option<WorkspaceName>,
+    /// Where a workspace that is not there starts: the head of `main` if none is given
+    #[arg(long, value_name = "REVISION")]
+    pub base: Option<String>,
+    /// Write the bytes of FILE, from the working directory, at PATH, from the top
+    #[arg(long, value_name = "PATH=FILE")]
+    pub put: Vec<String>,
+    /// Delete the file at PATH, from the top
+    #[arg(long, value_name = "PATH")]
+    pub delete: Vec<String>,
+    /// Copy the file at FROM in the head to TO, both from the top
+    #[arg(long, value_name = "FROM=TO")]
+    pub copy: Vec<String>,
+    /// The message: each -m is a paragraph
+    #[arg(
+        short = 'm',
+        long = "message",
+        value_name = "MESSAGE",
+        required = true,
+        action = ArgAction::Append
+    )]
+    pub messages: Vec<String>,
 }
 
 /// The arguments of `urd status`.

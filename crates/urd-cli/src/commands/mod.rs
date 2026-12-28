@@ -5,10 +5,12 @@
 //! everything, or `--limit` items when given, asked of the engine [`PERSON_PAGE`] at a
 //! time.
 
+pub mod apply;
 pub mod attest;
 pub mod cat;
 pub mod clone;
 pub mod commit;
+pub mod commit_files;
 pub mod diff;
 pub mod export;
 pub mod export_git;

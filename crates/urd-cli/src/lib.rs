@@ -140,7 +140,7 @@
 //! | `already-remote` | 1 | `urd publish` in a repository that has a server already |
 //! | `not-remote` | 1 | `urd sync` or `urd region` in a repository without a server |
 //! | `not-published` | 1 | the check that ends `urd publish` found a ref whose head or tree differ on the server: the repository stays local |
-//! | `uncommitted-changes` | 1 | `urd sync`, `urd switch`, `urd undo`, `urd restore` or `urd land` of a working copy that holds changes: commit them first; `urd unmount` of one without `--discard` |
+//! | `uncommitted-changes` | 1 | `urd sync`, `urd switch`, `urd undo`, `urd restore` or `urd land` of a working copy that holds changes, or `urd revert`, `urd graft` or `urd commit-files` on the workspace it follows: commit them first; `urd unmount` of one without `--discard` |
 //! | `diverged` | 2 | `urd sync` where the working copy and the ref it follows went separate ways, neither ahead of the other |
 //! | `not-empty` | 1 | `urd clone` into a directory that holds files |
 //! | `no-such-workspace` | 1 | a workspace named is not there, or the one the working copy follows is gone |
@@ -149,7 +149,7 @@
 //! | `ref-moved` | 2 | another moved the ref while `urd promote` ran: the ref is named as it is |
 //! | `no-such-version` | 1 | `urd restore` of a version the log of the workspace does not hold |
 //! | `nothing-to-undo` | 1 | `urd undo` of a workspace whose log holds nothing before its making |
-//! | `not-a-workspace` | 1 | `urd undo`, `urd restore` or `urd land` in a working copy that follows a ref |
+//! | `not-a-workspace` | 1 | `urd undo`, `urd restore`, `urd land`, `urd revert`, `urd graft` or `urd commit-files` without `--workspace` in a working copy that follows a ref |
 //! | `followed` | 1 | `urd ws delete` of the workspace the working copy follows |
 //! | `no-such-region` | 1 | `urd region show` or `urd region remove` of a region the repository does not have |
 //! | `changed-during-call` | 4 | the repository changed under a call each time it was tried, as when a region is set while changesets are made known: nothing was written, and the command run again goes through |
@@ -159,6 +159,9 @@
 //! | `not-mounted` | 1 | a command in a virtual working copy that is not mounted: its daemon does not run, has not mounted it again, could not, or keeps it no more; `urd unmount` of one its daemon could not mount, without `--discard`, as its changes can't be read |
 //! | `redirect-refused` | 1 | `urd redirect add` of a path the working copy holds anything at, tracked or not, of `.urd`, or of a path inside or above a redirected one; `urd redirect remove` of a path that is not redirected |
 //! | `conflict` | 2 | `urd land` of a stack that changed paths the ref changed since its base, or whose new names clash in case or are reserved by some systems: each path is named, with the changesets that landed and touched it; nothing landed |
+//! | `merge-conflicts` | 2 | `urd revert` or `urd graft` where the head changed files the changeset changed, and the merge, by the rules that need no program, does not settle them: nothing changed, and the first 1,000 are named with why |
+//! | `no-such-parent` | 1 | `urd revert` or `urd graft` with `--parent` past the parents of the changeset |
+//! | `merge-needs-parent` | 1 | `urd graft` or `urd revert` of a merge without `--parent`, which names the parent its changes are taken against |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -436,7 +439,19 @@ pub async fn run<E: Env>(
 /// The commands that run their work on several threads at once: an import, an export, and
 /// the commands that send or fetch many objects, or move many files.
 const THREADED: &[&str] = &[
-    "import", "export", "publish", "clone", "sync", "switch", "undo", "restore", "node", "land",
+    "import",
+    "export",
+    "publish",
+    "clone",
+    "sync",
+    "switch",
+    "undo",
+    "restore",
+    "node",
+    "land",
+    "revert",
+    "graft",
+    "commit-files",
 ];
 
 /// Whether the command of the arguments `args` runs its work on several threads at once,
@@ -563,6 +578,15 @@ async fn dispatch_workspaces<E: Env>(
             revision,
         } => return reply(commands::promote::run(&reference, &revision, context).await),
         Command::Land(args) => return reply(commands::land::run(&args, context, err).await),
+        Command::Revert { revision, parent } => {
+            return reply(commands::apply::revert(&revision, parent, context, err).await);
+        }
+        Command::Graft { revision, parent } => {
+            return reply(commands::apply::graft(&revision, parent, context, err).await);
+        }
+        Command::CommitFiles(args) => {
+            return reply(commands::commit_files::run(&args, context, err).await);
+        }
         _ => {
             return Err(Stop::Failed(Failure::new(
                 "not a command of workspaces",
@@ -743,7 +767,10 @@ async fn dispatch<E: Env>(
             | Command::Undo
             | Command::Restore { .. }
             | Command::Promote { .. }
-            | Command::Land(_)),
+            | Command::Land(_)
+            | Command::Revert { .. }
+            | Command::Graft { .. }
+            | Command::CommitFiles(_)),
         ) => Box::pin(dispatch_workspaces(command, json, context, out, err)).await,
         Some(Command::Region(args)) => {
             Box::pin(dispatch_region(args.command, json, context, out, err)).await
