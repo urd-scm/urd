@@ -679,6 +679,8 @@ fn a_region_copying_says_how_far_its_copy_is() {
             assert_eq!(listed.state, state);
             let regions = engine.regions().await.unwrap();
             assert_eq!(regions.get(&hr_id()).unwrap().state, state);
+            let access = engine.region_access().await.unwrap();
+            assert_eq!(access.map.get(&hr_id()).unwrap().state, state);
             go.send(()).unwrap();
         });
         assert_eq!(copied.unwrap(), [hr_id()]);

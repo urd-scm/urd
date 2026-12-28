@@ -947,7 +947,9 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     }
 
     async fn region_access(&self) -> Result<crate::RegionAccess, Error> {
-        let (map, _) = self.read_regions().await?;
+        // Each region copying with how far it is, as `regions` gives them: a server lists
+        // the regions from this.
+        let map = self.regions().await?;
         Ok(crate::RegionAccess::of(map, self.checked_user()))
     }
 
