@@ -63,7 +63,7 @@ pub(crate) struct Repos<E: Env, A> {
     /// Set at the start of the stop: the feed of a repository opened after is closed.
     watches_ended: AtomicBool,
     /// Opens the engine over a store.
-    engine: fn(E, Local<E>) -> Opening<A>,
+    engine: Box<dyn Fn(E, Local<E>) -> Opening<A> + Send + Sync>,
     /// The engine given, acting for a user.
     acting: fn(&A, &str) -> A,
 }
@@ -101,7 +101,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     pub(crate) fn new(
         env: E,
         dir: &Path,
-        engine: fn(E, Local<E>) -> Opening<A>,
+        engine: Box<dyn Fn(E, Local<E>) -> Opening<A> + Send + Sync>,
         acting: fn(&A, &str) -> A,
     ) -> Self {
         Self {

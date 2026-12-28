@@ -26,15 +26,17 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use urd_auth::{Op, Verifier};
-use urd_engine::{Engine, RepoApi};
+use urd_engine::{Engine, LandLimits, RepoApi};
 use urd_env::{Env, Listener, LockOf};
 use urd_local::Local;
 use urd_meta::MetaBackend;
 use urd_rpc::{Guard, ServiceOptions};
+use urd_types::changeset::Person;
 
 use crate::admin;
-use crate::config::Config;
+use crate::config::{Config, Land};
 use crate::folder::{self, FolderError};
+use crate::lander::Landers;
 use crate::limits::{Admission, ConnectionSlots, Metered};
 use crate::linger;
 use crate::log::Logged;
@@ -206,10 +208,11 @@ impl<E: Env> Server<E> {
         M: Listener,
         F: Future<Output = ()> + Send,
     {
+        let (committer, land) = (self.config.committer.clone(), self.config.land.clone());
         let repos = Arc::new(Repos::new(
             self.env.clone(),
             &self.dir,
-            open_engine::<E>,
+            Box::new(move |env, local| open_engine(env, local, committer.clone(), &land)),
             acting,
         ));
         self.serve(repos, listener, admin, stop).await
@@ -392,21 +395,32 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
     })
 }
 
-/// The engine over the store `local`, opening: with each removal of a region that stopped
-/// half way finished first, or left for the next opening if the store fails; and, in the
-/// background, the copies of the history of regions' folders, each time a region needs one
-/// and at the opening, for those a stop or a failure cut.
+/// The engine over the store `local`, opening: committing what it lands as `committer`,
+/// within the bounds `land`, its lands onto each ref in batches; with each removal of a
+/// region that stopped half way finished first, or left for the next opening if the store
+/// fails; and, in the background, the copies of the history of regions' folders, each time a
+/// region needs one and at the opening, for those a stop or a failure cut.
 fn open_engine<E: Env>(
     env: E,
     local: Local<E>,
+    committer: Person,
+    land: &Land,
 ) -> Opening<Engine<E, Local<E>, impl MetaBackend + use<E>>> {
     let meta = local.meta().clone();
+    let limits = LandLimits {
+        max_file_bytes: land.max_file_bytes,
+        max_files: land.max_files,
+    };
+    let batch = usize::try_from(land.batch).unwrap_or(usize::MAX);
     Box::pin(async move {
         let wake = Arc::new(Notify::new());
         let woken = Arc::clone(&wake);
-        let engine = Engine::open(env, local, meta)
-            .await?
-            .on_region_copy(move || woken.notify_one());
+        let engine = Engine::open(env, local, meta).await?;
+        let engine = engine
+            .on_region_copy(move || woken.notify_one())
+            .with_committer(committer)
+            .with_land_limits(limits)
+            .with_lander(Arc::new(Landers::new(batch)));
         match engine.finish_region_removals().await {
             Ok(dropped) => {
                 for region in dropped {

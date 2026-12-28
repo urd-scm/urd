@@ -11,6 +11,10 @@
 //! | `limits.request_bytes` | integer | 512 MiB | bytes of requests being read, in all |
 //! | `limits.call_ms` | integer | 60,000 | the longest a call may take, its request read included |
 //! | `limits.stop_ms` | integer | 10,000 | at a stop, how long calls in flight may take to finish |
+//! | `server.committer` | string | `urd <urd@localhost>` | who commits the changesets a land makes, as `Name <email>` |
+//! | `land.max_file_bytes` | integer | 2 GiB | the largest file a land takes |
+//! | `land.max_files` | integer | 1,000,000 | the most files the stack of a land changes |
+//! | `land.batch` | integer | 64 | the most lands onto one ref in one transaction |
 //!
 //! `tls` gives both keys or neither. Without it the server speaks plain HTTP, which it does
 //! only on a loopback address unless told otherwise at its start (see
@@ -25,6 +29,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use toml::de::{DeTable, DeValue};
+use urd_types::changeset::Person;
 
 /// The name of the configuration, at the top of a data folder.
 pub const FILE_NAME: &str = "urdd.toml";
@@ -49,6 +54,32 @@ pub struct Config {
     pub tls: Option<Tls>,
     /// The limits of calls.
     pub limits: Limits,
+    /// Who commits the changesets a land makes: the server's identity.
+    pub committer: Person,
+    /// The bounds of lands.
+    pub land: Land,
+}
+
+/// The bounds of lands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Land {
+    /// The largest file a land takes, in bytes.
+    pub max_file_bytes: u64,
+    /// The most files the stack of a land changes.
+    pub max_files: u64,
+    /// The most lands onto one ref that one transaction takes.
+    pub batch: u32,
+}
+
+impl Default for Land {
+    fn default() -> Self {
+        let limits = urd_engine::LandLimits::default();
+        Self {
+            max_file_bytes: limits.max_file_bytes,
+            max_files: limits.max_files,
+            batch: 64,
+        }
+    }
 }
 
 /// Where the certificate chain and the private key of TLS are, in PEM. A relative path is
@@ -97,6 +128,8 @@ impl Default for Config {
             admin: DEFAULT_ADMIN,
             tls: None,
             limits: Limits::default(),
+            committer: urd_engine::land::default_committer(),
+            land: Land::default(),
         }
     }
 }
@@ -135,8 +168,8 @@ impl Config {
     /// # Errors
     ///
     /// [`ConfigError`] if the text is not TOML, a key is unknown or has a value of the
-    /// wrong type or out of range, `tls` lacks one of its keys, or `admin` is not a
-    /// loopback address.
+    /// wrong type or out of range, `tls` lacks one of its keys, `admin` is not a loopback
+    /// address, or `server.committer` is not of the form `Name <email>`.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let table = DeTable::parse(text).map_err(|error| ConfigError {
             key: None,
@@ -173,6 +206,30 @@ impl Config {
                             "request_bytes" => limits.request_bytes = n,
                             "call_ms" => limits.call_time = Duration::from_millis(n),
                             "stop_ms" => limits.stop_time = Duration::from_millis(n),
+                            _ => return Err(bad(&full, "unknown key")),
+                        }
+                    }
+                }
+                "server" => {
+                    for (name, value) in table_of(name, value.get_ref())? {
+                        let full = format!("server.{}", name.get_ref());
+                        match name.get_ref().as_ref() {
+                            "committer" => {
+                                config.committer = person(&full, string(&full, value.get_ref())?)?;
+                            }
+                            _ => return Err(bad(&full, "unknown key")),
+                        }
+                    }
+                }
+                "land" => {
+                    for (name, value) in table_of(name, value.get_ref())? {
+                        let full = format!("land.{}", name.get_ref());
+                        let n = positive(&full, value.get_ref())?;
+                        let land = &mut config.land;
+                        match name.get_ref().as_ref() {
+                            "max_file_bytes" => land.max_file_bytes = n,
+                            "max_files" => land.max_files = n,
+                            "batch" => land.batch = batch(&full, n)?,
                             _ => return Err(bad(&full, "unknown key")),
                         }
                     }
@@ -230,7 +287,18 @@ impl Config {
              # The longest a call may take, its request read included, in milliseconds.\n\
              call_ms = {call}\n\
              # At a stop, how long calls in flight may take to finish, in milliseconds.\n\
-             stop_ms = {stop}\n",
+             stop_ms = {stop}\n\
+             \n\
+             [server]\n\
+             # Who commits the changesets a land makes, as `Name <email>`.\n\
+             committer = {committer}\n\
+             \n\
+             [land]\n\
+             # The largest file a land takes, in bytes, and the most files its stack changes.\n\
+             max_file_bytes = {max_file_bytes}\n\
+             max_files = {max_files}\n\
+             # The most lands onto one ref that one transaction takes.\n\
+             batch = {batch}\n",
             listen = self.listen,
             admin = self.admin,
             calls = limits.calls,
@@ -238,8 +306,49 @@ impl Config {
             bytes = limits.request_bytes,
             call = limits.call_time.as_millis(),
             stop = limits.stop_time.as_millis(),
+            committer = quoted(&format!(
+                "{} <{}>",
+                self.committer.name, self.committer.email
+            )),
+            max_file_bytes = self.land.max_file_bytes,
+            max_files = self.land.max_files,
+            batch = self.land.batch,
         )
     }
+}
+
+/// The person `text`, the value of `key`: a name, a space and an email between `<` and
+/// `>`, as git writes one. Neither holds `<`, `>` or a line break, which git can't write.
+fn person(key: &str, text: &str) -> Result<Person, ConfigError> {
+    let wrong = || {
+        bad(
+            key,
+            "must be a name and an email, as \"Name <name@example.com>\"",
+        )
+    };
+    let (name, email) = text
+        .strip_suffix('>')
+        .and_then(|text| text.split_once(" <"))
+        .ok_or_else(wrong)?;
+    let name = name.trim();
+    let fits = |part: &str| !part.is_empty() && !part.contains(['<', '>', '\n', '\r', '\0']);
+    if !fits(name) || !fits(email) {
+        return Err(wrong());
+    }
+    Ok(Person {
+        name: name.to_owned(),
+        email: email.to_owned(),
+    })
+}
+
+/// `n`, the value of `key`, as the size of a batch of lands.
+fn batch(key: &str, n: u64) -> Result<u32, ConfigError> {
+    // A transaction holds 1,024 operations, and each land takes at least five.
+    const MAX: u64 = 200;
+    if n > MAX {
+        return Err(bad(key, format!("must be at most {MAX}")));
+    }
+    u32::try_from(n).map_err(|_| bad(key, format!("must be at most {MAX}")))
 }
 
 /// `text` as a TOML basic string.
