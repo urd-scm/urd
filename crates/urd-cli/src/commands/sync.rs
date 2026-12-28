@@ -758,7 +758,7 @@ mod tests {
 
     fn added(n: usize) -> Change {
         Change::Added {
-            path: RepoPath::new(&format!("f{n:02}")).unwrap(),
+            path: RepoPath::new(format!("f{n:02}")).unwrap(),
             now: FileState::of(b"x", FileKind::Regular),
         }
     }
