@@ -1707,7 +1707,12 @@ mod tests {
     #[test]
     fn the_quick_reader_reads_each_shape_a_tree_writes_as_the_full_reader_does() {
         let id = Hash::from_bytes([7; 32]);
-        let names = ["a".to_owned(), "n".repeat(23), "n".repeat(24), "n".repeat(255)];
+        let names = [
+            "a".to_owned(),
+            "n".repeat(23),
+            "n".repeat(24),
+            "n".repeat(255),
+        ];
         // Each size of head an unsigned integer has, at both ends.
         let values = [
             0,
@@ -1793,7 +1798,10 @@ mod tests {
             &[0x1b, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff],
         ] {
             let bytes = file(b"a", size);
-            assert!(read_written(&mut Reader::new(&bytes)).is_none(), "{size:02x?}");
+            assert!(
+                read_written(&mut Reader::new(&bytes)).is_none(),
+                "{size:02x?}"
+            );
         }
         let mut long_head = vec![0x84, 0x78, 0x01, b'a', 0x00, 0x58, 0x20];
         long_head.extend_from_slice(&[7; 32]);

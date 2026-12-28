@@ -196,7 +196,11 @@ fn ids_the_session_never_wrote_are_answered_without_a_read_when_it_wrote_all_the
     // wrote are not looked for there.
     let objects: Vec<(Object, Kept)> = (0..12)
         .map(|n| {
-            let kept = if n % 2 == 0 { Kept::Synced } else { Kept::Nowhere };
+            let kept = if n % 2 == 0 {
+                Kept::Synced
+            } else {
+                Kept::Nowhere
+            };
             (Object::numbered(n, 40), kept)
         })
         .collect();

@@ -12,9 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use urd_env::sim::{Sim, SimBuilder, SimEnv, SimFile, SimFs, SimLock, SimStream};
-use urd_env::{
-    DirEntry, Env, File, FileOf, Fs, LockKind, LockOf, Metadata, OpenOptions, StreamOf,
-};
+use urd_env::{DirEntry, Env, File, FileOf, Fs, LockKind, LockOf, Metadata, OpenOptions, StreamOf};
 
 #[test]
 fn the_type_aliases_name_the_simulated_types() {
