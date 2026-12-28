@@ -343,7 +343,94 @@ impl<E: Env> Log<E> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
+    use urd_env::sim::{SimBuilder, SimEnv};
+
     use super::*;
+
+    /// Runs `software` as the one client of a simulation, to its end.
+    fn in_sim<Fut: Future<Output = io::Result<()>> + 'static>(
+        software: impl FnOnce(SimEnv) -> Fut,
+    ) {
+        let mut sim = SimBuilder::new(1).build();
+        sim.client("log", software).unwrap();
+        sim.run().unwrap();
+    }
+
+    /// Appends a group of one write, whose value is `value`.
+    fn append<E: Env>(log: &Log<E>, value: u8) {
+        log.append(|_| vec![Write::Put(b"k".to_vec(), vec![value])], |_| Ok(()))
+            .unwrap();
+    }
+
+    /// The values of the records of the log in `dir`, by number.
+    fn values<F: Fs>(fs: &F, dir: &Path) -> Vec<(u64, u8)> {
+        read_all(fs, dir)
+            .unwrap()
+            .into_iter()
+            .map(
+                |(seq, payload)| match decode_writes(&payload).unwrap().as_slice() {
+                    [Write::Put(_, value)] => (seq, value[0]),
+                    other => panic!("the record {seq} holds {other:?}"),
+                },
+            )
+            .collect()
+    }
+
+    #[test]
+    fn the_files_of_a_new_log_are_made_with_their_zeros() {
+        in_sim(|env| async move {
+            let dir = Path::new("/ws");
+            env.fs().create_dir_all(dir)?;
+            assert_eq!(read_all(env.fs(), dir)?.len(), 0, "no files, no records");
+            let log = Log::open(env.clone(), dir, 0).await?;
+            for name in LOG_FILES {
+                assert_eq!(env.fs().metadata(&dir.join(name))?.len, 4 << 20, "{name}");
+            }
+            append(&log, 1);
+            drop(log);
+            // Opened again, the files keep their length and their records.
+            let _log = Log::open(env.clone(), dir, 1).await?;
+            for name in LOG_FILES {
+                assert_eq!(env.fs().metadata(&dir.join(name))?.len, 4 << 20, "{name}");
+            }
+            assert_eq!(values(env.fs(), dir), [(1, 1)]);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_switch_goes_to_the_other_file_only_once_the_store_holds_what_it_left() {
+        in_sim(|env| async move {
+            let dir = Path::new("/ws");
+            env.fs().create_dir_all(dir)?;
+            let log = Log::open(env.clone(), dir, 0).await?;
+            append(&log, 1);
+            log.switch();
+            append(&log, 2);
+            // The store doesn't hold the group of the record 2 yet: no switch.
+            log.switch();
+            append(&log, 3);
+            assert_eq!(values(env.fs(), dir), [(1, 1), (2, 2), (3, 3)]);
+            log.settled();
+            log.switch();
+            // At the start of the first file, over the record 1.
+            append(&log, 4);
+            assert_eq!(values(env.fs(), dir), [(2, 2), (3, 3), (4, 4)]);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_log_file_that_cannot_be_read_is_a_failure() {
+        in_sim(|env| async move {
+            let dir = Path::new("/ws");
+            env.fs().create_dir_all(&dir.join(LOG_FILES[0]))?;
+            assert!(read_all(env.fs(), dir).is_err());
+            Ok(())
+        });
+    }
 
     #[test]
     fn records_read_back_up_to_the_first_that_does_not() {
