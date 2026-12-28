@@ -324,4 +324,29 @@ mod tests {
         assert!(!journal.since(token).complete);
         assert_eq!("3.14".parse(), Ok(JournalToken { run: 3, seq: 14 }));
     }
+
+    #[test]
+    fn past_its_limit_the_journal_drops_a_tenth_of_it_at_once() {
+        let mut journal = Journal::new(1, BTreeMap::new(), Vec::new(), 30);
+        for n in 0..30 {
+            let (entry, dropped) = journal.append(JournalKind::Created, path(&format!("f{n}")));
+            assert!(entry.is_some());
+            assert_eq!(dropped, [0_u64; 0], "the limit is not passed yet");
+        }
+        let (_, dropped) = journal.append(JournalKind::Created, path("f30"));
+        assert_eq!(dropped, [1, 2, 3]);
+        let since = journal.since(JournalToken { run: 1, seq: 3 });
+        assert!(since.complete);
+        assert_eq!(since.entries.len(), 28);
+        assert!(!journal.since(JournalToken { run: 1, seq: 2 }).complete);
+    }
+
+    #[test]
+    fn a_text_that_is_not_a_token_says_what_one_is() {
+        assert_eq!("3".parse::<JournalToken>(), Err(ParseTokenError));
+        assert_eq!(
+            ParseTokenError.to_string(),
+            "a journal token is <run>.<seq>, two numbers"
+        );
+    }
 }

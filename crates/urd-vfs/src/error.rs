@@ -120,3 +120,44 @@ impl From<io::Error> for VfsError {
         Self::Io(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_is_enospc_a_file_too_large_efbig_and_any_other_failure_eio() {
+        let of = |kind| Errno::of_io(&io::Error::from(kind));
+        assert_eq!(of(io::ErrorKind::StorageFull), Errno::NoSpc);
+        assert_eq!(of(io::ErrorKind::QuotaExceeded), Errno::NoSpc);
+        assert_eq!(of(io::ErrorKind::FileTooLarge), Errno::FBig);
+        assert_eq!(of(io::ErrorKind::NotFound), Errno::Io);
+        assert_eq!(of(io::ErrorKind::Other), Errno::Io);
+    }
+
+    #[test]
+    fn each_error_shows_the_name_of_its_posix_error() {
+        let all = [
+            (Errno::Perm, "EPERM"),
+            (Errno::NoEnt, "ENOENT"),
+            (Errno::Io, "EIO"),
+            (Errno::BadF, "EBADF"),
+            (Errno::Exist, "EEXIST"),
+            (Errno::NotDir, "ENOTDIR"),
+            (Errno::IsDir, "EISDIR"),
+            (Errno::Inval, "EINVAL"),
+            (Errno::FBig, "EFBIG"),
+            (Errno::NoSpc, "ENOSPC"),
+            (Errno::NameTooLong, "ENAMETOOLONG"),
+            (Errno::NotEmpty, "ENOTEMPTY"),
+            (Errno::Loop, "ELOOP"),
+            (Errno::Stale, "ESTALE"),
+            (Errno::IlSeq, "EILSEQ"),
+            (Errno::NotSup, "EOPNOTSUPP"),
+        ];
+        for (errno, name) in all {
+            assert_eq!(errno.name(), name);
+            assert_eq!(errno.to_string(), name);
+        }
+    }
+}

@@ -1093,9 +1093,27 @@ mod tests {
             UNIX_EPOCH + Duration::new(5, 1),
             UNIX_EPOCH - Duration::new(5, 1),
             UNIX_EPOCH - Duration::new(0, 999_999_999),
+            UNIX_EPOCH - Duration::from_secs(5),
         ] {
             let (secs, nanos) = split_time(time);
             assert_eq!(join_time(secs, nanos), time);
+        }
+    }
+
+    #[test]
+    fn a_record_with_bytes_after_its_end_is_refused() {
+        for op in [
+            StateOp::HighWater(100),
+            StateOp::Run { run: 2, start: 2 },
+            StateOp::Node(4, record(NodeWhat::File { file: Some(90) })),
+        ] {
+            let Write::Put(key, mut value) = encode_op(&op) else {
+                panic!("{op:?} is a put");
+            };
+            decode_record(&mut Snapshot::default(), &key, &value).unwrap();
+            value.push(0);
+            let refused = decode_record(&mut Snapshot::default(), &key, &value);
+            assert!(refused.is_err(), "{op:?} with a byte more");
         }
     }
 }
