@@ -95,6 +95,7 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             R::UnknownRegion(_) => ErrorCode::NotFound,
             R::ChangedDuringCall(_) => ErrorCode::Aborted,
             R::Attestation(refused) => attestation_code(refused)?,
+            R::Land(_) => ErrorCode::FailedPrecondition,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
@@ -557,6 +558,7 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         | Refusal::Region { .. }
         | Refusal::ChangedDuringCall => region_refusal_message(refusal)?,
         Refusal::Attestation(why) => R::Attestation(Box::new(attestation_refused_message(why)?)),
+        Refusal::Land(why) => R::Land(Box::new(crate::landing::refused_message(why)?)),
         _ => return None,
     };
     Some(pe::Refusal {
@@ -827,6 +829,7 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
         R::Region(refused) => region_refused(refused)?,
         R::ChangedDuringCall(_) => Refusal::ChangedDuringCall,
         R::Attestation(refused) => Refusal::Attestation(attestation_refused(refused)?),
+        R::Land(refused) => Refusal::Land(Box::new(crate::landing::refused(refused)?)),
     })
 }
 

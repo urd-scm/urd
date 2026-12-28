@@ -20497,6 +20497,701 @@ pub const __CHANGED_FILES_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntr
     from_json: ::buffa::type_registry::any_from_json::<ChangedFilesResponse>,
     is_wkt: false,
 };
+/// What `Land` is given.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct LandRequest {
+    /// The workspace whose stack lands.
+    ///
+    /// Field 1: `workspace`
+    #[serde(
+        rename = "workspace",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub workspace: ::buffa::alloc::string::String,
+    /// The version it must be at.
+    ///
+    /// Field 2: `expected`
+    #[serde(
+        rename = "expected",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub expected: u64,
+    /// The name of the ref it lands onto.
+    ///
+    /// Field 3: `onto`
+    #[serde(
+        rename = "onto",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub onto: ::buffa::alloc::string::String,
+    /// Whether the stack lands as one changeset of its net changes.
+    ///
+    /// Field 4: `squash`
+    #[serde(
+        rename = "squash",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub squash: bool,
+    /// The message of the squashed changeset; absent to join the stack's messages.
+    ///
+    /// Field 5: `message`
+    #[serde(rename = "message", skip_serializing_if = "::core::option::Option::is_none")]
+    pub message: ::core::option::Option<::buffa::alloc::string::String>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for LandRequest {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("LandRequest")
+            .field("workspace", &self.workspace)
+            .field("expected", &self.expected)
+            .field("onto", &self.onto)
+            .field("squash", &self.squash)
+            .field("message", &self.message)
+            .finish()
+    }
+}
+impl LandRequest {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.LandRequest";
+}
+impl LandRequest {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::message`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_message(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.message = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(LandRequest);
+impl ::buffa::MessageName for LandRequest {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "LandRequest";
+    const FULL_NAME: &'static str = "urd.repo.v1.LandRequest";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.LandRequest";
+}
+impl ::buffa::Message for LandRequest {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.workspace.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.workspace) as u64;
+        }
+        if self.expected != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.expected) as u64;
+        }
+        if !self.onto.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.onto) as u64;
+        }
+        if self.squash {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if let Some(ref v) = self.message {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.workspace.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.workspace, buf);
+        }
+        if self.expected != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.expected, buf);
+        }
+        if !self.onto.is_empty() {
+            ::buffa::types::put_string_field(3u32, &self.onto, buf);
+        }
+        if self.squash {
+            ::buffa::types::put_bool_field(4u32, self.squash, buf);
+        }
+        if let Some(ref v) = self.message {
+            ::buffa::types::put_string_field(5u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.workspace, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.expected = ::buffa::types::decode_uint64(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.onto, buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.squash = ::buffa::types::decode_bool(buf)?;
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.message.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.workspace.clear();
+        self.expected = 0u64;
+        self.onto.clear();
+        self.squash = false;
+        self.message = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for LandRequest {
+    const PROTO_FQN: &'static str = "urd.repo.v1.LandRequest";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for LandRequest {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __LAND_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.repo.v1.LandRequest",
+    to_json: ::buffa::type_registry::any_to_json::<LandRequest>,
+    from_json: ::buffa::type_registry::any_from_json::<LandRequest>,
+    is_wkt: false,
+};
+/// A changeset of a stack, and the changeset it became.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct LandedPair {
+    /// The changeset of the stack.
+    ///
+    /// Field 1: `original`
+    #[serde(
+        rename = "original",
+        with = "::buffa::json_helpers::bytes",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
+    )]
+    pub original: ::buffa::alloc::vec::Vec<u8>,
+    /// The changeset it became: itself, when the stack landed as it was.
+    ///
+    /// Field 2: `landed`
+    #[serde(
+        rename = "landed",
+        with = "::buffa::json_helpers::bytes",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
+    )]
+    pub landed: ::buffa::alloc::vec::Vec<u8>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for LandedPair {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("LandedPair")
+            .field("original", &self.original)
+            .field("landed", &self.landed)
+            .finish()
+    }
+}
+impl LandedPair {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.LandedPair";
+}
+::buffa::impl_default_instance!(LandedPair);
+impl ::buffa::MessageName for LandedPair {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "LandedPair";
+    const FULL_NAME: &'static str = "urd.repo.v1.LandedPair";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.LandedPair";
+}
+impl ::buffa::Message for LandedPair {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.original.is_empty() {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(&self.original) as u64;
+        }
+        if !self.landed.is_empty() {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(&self.landed) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.original.is_empty() {
+            ::buffa::types::put_shared_bytes_field(1u32, &self.original, buf);
+        }
+        if !self.landed.is_empty() {
+            ::buffa::types::put_shared_bytes_field(2u32, &self.landed, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(&mut self.original, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(&mut self.landed, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.original.clear();
+        self.landed.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for LandedPair {
+    const PROTO_FQN: &'static str = "urd.repo.v1.LandedPair";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for LandedPair {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __LANDED_PAIR_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.repo.v1.LandedPair",
+    to_json: ::buffa::type_registry::any_to_json::<LandedPair>,
+    from_json: ::buffa::type_registry::any_from_json::<LandedPair>,
+    is_wkt: false,
+};
+/// What `Land` answers.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct LandResponse {
+    /// The ref before the transaction that landed the stack; the ref as it is when nothing
+    /// landed.
+    ///
+    /// Field 1: `before`
+    #[serde(
+        rename = "before",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub before: ::buffa::MessageField<Ref, ::buffa::Inline<Ref>>,
+    /// The ref after it.
+    ///
+    /// Field 2: `after`
+    #[serde(
+        rename = "after",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub after: ::buffa::MessageField<Ref, ::buffa::Inline<Ref>>,
+    /// Each changeset of the stack, oldest first, and what it became; empty when the stack
+    /// was empty.
+    ///
+    /// Field 3: `landed`
+    #[serde(
+        rename = "landed",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub landed: ::buffa::alloc::vec::Vec<LandedPair>,
+    /// Whether the stack landed squashed.
+    ///
+    /// Field 4: `squashed`
+    #[serde(
+        rename = "squashed",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub squashed: bool,
+    /// The workspace after the land.
+    ///
+    /// Field 5: `workspace`
+    #[serde(
+        rename = "workspace",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub workspace: ::buffa::MessageField<Workspace, ::buffa::Inline<Workspace>>,
+    /// Whether nothing landed: the workspace's head was in the ref already.
+    ///
+    /// Field 6: `up_to_date`
+    #[serde(
+        rename = "upToDate",
+        alias = "up_to_date",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub up_to_date: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for LandResponse {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("LandResponse")
+            .field("before", &self.before)
+            .field("after", &self.after)
+            .field("landed", &self.landed)
+            .field("squashed", &self.squashed)
+            .field("workspace", &self.workspace)
+            .field("up_to_date", &self.up_to_date)
+            .finish()
+    }
+}
+impl LandResponse {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.LandResponse";
+}
+::buffa::impl_default_instance!(LandResponse);
+impl ::buffa::MessageName for LandResponse {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "LandResponse";
+    const FULL_NAME: &'static str = "urd.repo.v1.LandResponse";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.LandResponse";
+}
+impl ::buffa::Message for LandResponse {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.before.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.before.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.after.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.after.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        for v in &self.landed {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.squashed {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if self.workspace.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.workspace.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.up_to_date {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.before.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                1u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.before.write_to(__cache, buf);
+        }
+        if self.after.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.after.write_to(__cache, buf);
+        }
+        for v in &self.landed {
+            ::buffa::types::put_len_delimited_header(
+                3u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        if self.squashed {
+            ::buffa::types::put_bool_field(4u32, self.squashed, buf);
+        }
+        if self.workspace.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                5u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.workspace.write_to(__cache, buf);
+        }
+        if self.up_to_date {
+            ::buffa::types::put_bool_field(6u32, self.up_to_date, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.before.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.after.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.landed.push(elem);
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.squashed = ::buffa::types::decode_bool(buf)?;
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.workspace.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.up_to_date = ::buffa::types::decode_bool(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.before = ::buffa::MessageField::none();
+        self.after = ::buffa::MessageField::none();
+        self.landed.clear();
+        self.squashed = false;
+        self.workspace = ::buffa::MessageField::none();
+        self.up_to_date = false;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for LandResponse {
+    const PROTO_FQN: &'static str = "urd.repo.v1.LandResponse";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for LandResponse {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __LAND_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.repo.v1.LandResponse",
+    to_json: ::buffa::type_registry::any_to_json::<LandResponse>,
+    from_json: ::buffa::type_registry::any_from_json::<LandResponse>,
+    is_wkt: false,
+};
 #[allow(
     non_camel_case_types,
     dead_code,
@@ -57913,6 +58608,1271 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
+        /// What `Land` is given.
+        #[derive(Clone, Debug, Default)]
+        pub struct LandRequestView<'a> {
+            /// The workspace whose stack lands.
+            ///
+            /// Field 1: `workspace`
+            pub workspace: &'a str,
+            /// The version it must be at.
+            ///
+            /// Field 2: `expected`
+            pub expected: u64,
+            /// The name of the ref it lands onto.
+            ///
+            /// Field 3: `onto`
+            pub onto: &'a str,
+            /// Whether the stack lands as one changeset of its net changes.
+            ///
+            /// Field 4: `squash`
+            pub squash: bool,
+            /// The message of the squashed changeset; absent to join the stack's messages.
+            ///
+            /// Field 5: `message`
+            pub message: ::core::option::Option<&'a str>,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for LandRequestView<'a> {
+            type Owned = super::super::LandRequest;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.workspace = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.expected = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.onto = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.squash = ::buffa::types::decode_bool(&mut cur)?;
+                    }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.message = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::LandRequest,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::LandRequest,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::LandRequest {
+                    workspace: self.workspace.to_string(),
+                    expected: self.expected,
+                    onto: self.onto.to_string(),
+                    squash: self.squash,
+                    message: self.message.map(|s| s.to_string()),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for LandRequestView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.workspace.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.workspace) as u64;
+                }
+                if self.expected != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.expected) as u64;
+                }
+                if !self.onto.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.onto) as u64;
+                }
+                if self.squash {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
+                if let Some(ref v) = self.message {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.workspace.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.workspace, buf);
+                }
+                if self.expected != 0u64 {
+                    ::buffa::types::put_uint64_field(2u32, self.expected, buf);
+                }
+                if !self.onto.is_empty() {
+                    ::buffa::types::put_string_field(3u32, &self.onto, buf);
+                }
+                if self.squash {
+                    ::buffa::types::put_bool_field(4u32, self.squash, buf);
+                }
+                if let Some(ref v) = self.message {
+                    ::buffa::types::put_string_field(5u32, v, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for LandRequestView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.workspace) {
+                    __map.serialize_entry("workspace", self.workspace)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.expected) {
+                    __map
+                        .serialize_entry(
+                            "expected",
+                            &::buffa::json_helpers::ProtoJson(&self.expected),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.onto) {
+                    __map.serialize_entry("onto", self.onto)?;
+                }
+                if self.squash {
+                    __map.serialize_entry("squash", &self.squash)?;
+                }
+                if let ::core::option::Option::Some(__v) = self.message {
+                    __map.serialize_entry("message", __v)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for LandRequestView<'a> {
+            const PACKAGE: &'static str = "urd.repo.v1";
+            const NAME: &'static str = "LandRequest";
+            const FULL_NAME: &'static str = "urd.repo.v1.LandRequest";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.LandRequest";
+        }
+        ::buffa::impl_default_view_instance!(LandRequestView);
+        ::buffa::impl_view_reborrow!(LandRequestView);
+        /** Self-contained, `'static` owned view of a `LandRequest` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`LandRequestView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`LandRequestView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct LandRequestOwnedView(::buffa::OwnedView<LandRequestView<'static>>);
+        impl LandRequestOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    LandRequestOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    LandRequestOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::LandRequest,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    LandRequestOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`LandRequestView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &LandRequestView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::LandRequest {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The workspace whose stack lands.
+            ///
+            /// Field 1: `workspace`
+            #[must_use]
+            pub fn workspace(&self) -> &'_ str {
+                self.0.reborrow().workspace
+            }
+            /// The version it must be at.
+            ///
+            /// Field 2: `expected`
+            #[must_use]
+            pub fn expected(&self) -> u64 {
+                self.0.reborrow().expected
+            }
+            /// The name of the ref it lands onto.
+            ///
+            /// Field 3: `onto`
+            #[must_use]
+            pub fn onto(&self) -> &'_ str {
+                self.0.reborrow().onto
+            }
+            /// Whether the stack lands as one changeset of its net changes.
+            ///
+            /// Field 4: `squash`
+            #[must_use]
+            pub fn squash(&self) -> bool {
+                self.0.reborrow().squash
+            }
+            /// The message of the squashed changeset; absent to join the stack's messages.
+            ///
+            /// Field 5: `message`
+            #[must_use]
+            pub fn message(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().message
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<LandRequestView<'static>>>
+        for LandRequestOwnedView {
+            fn from(inner: ::buffa::OwnedView<LandRequestView<'static>>) -> Self {
+                LandRequestOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<LandRequestOwnedView>
+        for ::buffa::OwnedView<LandRequestView<'static>> {
+            fn from(wrapper: LandRequestOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<LandRequestView<'static>>>
+        for LandRequestOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<LandRequestView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::LandRequest {
+            type View<'a> = LandRequestView<'a>;
+            type ViewHandle = LandRequestOwnedView;
+        }
+        impl ::serde::Serialize for LandRequestOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        /// A changeset of a stack, and the changeset it became.
+        #[derive(Clone, Debug, Default)]
+        pub struct LandedPairView<'a> {
+            /// The changeset of the stack.
+            ///
+            /// Field 1: `original`
+            pub original: &'a [u8],
+            /// The changeset it became: itself, when the stack landed as it was.
+            ///
+            /// Field 2: `landed`
+            pub landed: &'a [u8],
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for LandedPairView<'a> {
+            type Owned = super::super::LandedPair;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.original = ::buffa::types::borrow_bytes(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.landed = ::buffa::types::borrow_bytes(&mut cur)?;
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<super::super::LandedPair, ::buffa::DecodeError> {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<super::super::LandedPair, ::buffa::DecodeError> {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::LandedPair {
+                    original: (self.original).to_vec(),
+                    landed: (self.landed).to_vec(),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for LandedPairView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.original.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::bytes_encoded_len(&self.original) as u64;
+                }
+                if !self.landed.is_empty() {
+                    size
+                        += 1u64 + ::buffa::types::bytes_encoded_len(&self.landed) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.original.is_empty() {
+                    ::buffa::types::put_shared_bytes_field(1u32, &self.original, buf);
+                }
+                if !self.landed.is_empty() {
+                    ::buffa::types::put_shared_bytes_field(2u32, &self.landed, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for LandedPairView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_bytes(self.original) {
+                    __map
+                        .serialize_entry(
+                            "original",
+                            &::buffa::json_helpers::BytesJson(self.original),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_bytes(self.landed) {
+                    __map
+                        .serialize_entry(
+                            "landed",
+                            &::buffa::json_helpers::BytesJson(self.landed),
+                        )?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for LandedPairView<'a> {
+            const PACKAGE: &'static str = "urd.repo.v1";
+            const NAME: &'static str = "LandedPair";
+            const FULL_NAME: &'static str = "urd.repo.v1.LandedPair";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.LandedPair";
+        }
+        ::buffa::impl_default_view_instance!(LandedPairView);
+        ::buffa::impl_view_reborrow!(LandedPairView);
+        /** Self-contained, `'static` owned view of a `LandedPair` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`LandedPairView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`LandedPairView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct LandedPairOwnedView(::buffa::OwnedView<LandedPairView<'static>>);
+        impl LandedPairOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    LandedPairOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    LandedPairOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::LandedPair,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    LandedPairOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`LandedPairView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &LandedPairView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::LandedPair {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The changeset of the stack.
+            ///
+            /// Field 1: `original`
+            #[must_use]
+            pub fn original(&self) -> &'_ [u8] {
+                self.0.reborrow().original
+            }
+            /// The changeset it became: itself, when the stack landed as it was.
+            ///
+            /// Field 2: `landed`
+            #[must_use]
+            pub fn landed(&self) -> &'_ [u8] {
+                self.0.reborrow().landed
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<LandedPairView<'static>>>
+        for LandedPairOwnedView {
+            fn from(inner: ::buffa::OwnedView<LandedPairView<'static>>) -> Self {
+                LandedPairOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<LandedPairOwnedView>
+        for ::buffa::OwnedView<LandedPairView<'static>> {
+            fn from(wrapper: LandedPairOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<LandedPairView<'static>>>
+        for LandedPairOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<LandedPairView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::LandedPair {
+            type View<'a> = LandedPairView<'a>;
+            type ViewHandle = LandedPairOwnedView;
+        }
+        impl ::serde::Serialize for LandedPairOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        /// What `Land` answers.
+        #[derive(Clone, Debug, Default)]
+        pub struct LandResponseView<'a> {
+            /// The ref before the transaction that landed the stack; the ref as it is when nothing
+            /// landed.
+            ///
+            /// Field 1: `before`
+            pub before: ::buffa::MessageFieldView<
+                super::super::__buffa::view::RefView<'a>,
+            >,
+            /// The ref after it.
+            ///
+            /// Field 2: `after`
+            pub after: ::buffa::MessageFieldView<
+                super::super::__buffa::view::RefView<'a>,
+            >,
+            /// Each changeset of the stack, oldest first, and what it became; empty when the stack
+            /// was empty.
+            ///
+            /// Field 3: `landed`
+            pub landed: ::buffa::RepeatedView<
+                'a,
+                super::super::__buffa::view::LandedPairView<'a>,
+            >,
+            /// Whether the stack landed squashed.
+            ///
+            /// Field 4: `squashed`
+            pub squashed: bool,
+            /// The workspace after the land.
+            ///
+            /// Field 5: `workspace`
+            pub workspace: ::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceView<'a>,
+            >,
+            /// Whether nothing landed: the workspace's head was in the ref already.
+            ///
+            /// Field 6: `up_to_date`
+            pub up_to_date: bool,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for LandResponseView<'a> {
+            type Owned = super::super::LandResponse;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.before.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.before = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::RefView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.after.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.after = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::RefView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.squashed = ::buffa::types::decode_bool(&mut cur)?;
+                    }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.workspace.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.workspace = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::WorkspaceView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.up_to_date = ::buffa::types::decode_bool(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::core::mem::size_of::<
+                                super::super::__buffa::view::LandedPairView,
+                            >(),
+                        )?;
+                        view.landed
+                            .push(
+                                <super::super::__buffa::view::LandedPairView as ::buffa::MessageView>::decode_view_ctx(
+                                    sub,
+                                    __sub_ctx,
+                                )?,
+                            );
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::LandResponse,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::LandResponse,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::LandResponse {
+                    before: match self.before.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Ref,
+                                ::buffa::Inline<super::super::Ref>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    after: match self.after.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Ref,
+                                ::buffa::Inline<super::super::Ref>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    landed: self
+                        .landed
+                        .iter()
+                        .map(|v| v.to_owned_from_source(__buffa_src))
+                        .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+                    squashed: self.squashed,
+                    workspace: match self.workspace.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Workspace,
+                                ::buffa::Inline<super::super::Workspace>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    up_to_date: self.up_to_date,
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for LandResponseView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if self.before.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.before.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.after.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.after.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                for v in &self.landed {
+                    let __slot = __cache.reserve();
+                    let inner_size = v.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.squashed {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
+                if self.workspace.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.workspace.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.up_to_date {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                __cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if self.before.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.before.write_to(__cache, buf);
+                }
+                if self.after.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.after.write_to(__cache, buf);
+                }
+                for v in &self.landed {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    v.write_to(__cache, buf);
+                }
+                if self.squashed {
+                    ::buffa::types::put_bool_field(4u32, self.squashed, buf);
+                }
+                if self.workspace.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        5u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.workspace.write_to(__cache, buf);
+                }
+                if self.up_to_date {
+                    ::buffa::types::put_bool_field(6u32, self.up_to_date, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for LandResponseView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                {
+                    if let ::core::option::Option::Some(__v) = self.before.as_option() {
+                        __map.serialize_entry("before", __v)?;
+                    }
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.after.as_option() {
+                        __map.serialize_entry("after", __v)?;
+                    }
+                }
+                if !self.landed.is_empty() {
+                    __map.serialize_entry("landed", &*self.landed)?;
+                }
+                if self.squashed {
+                    __map.serialize_entry("squashed", &self.squashed)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.workspace.as_option()
+                    {
+                        __map.serialize_entry("workspace", __v)?;
+                    }
+                }
+                if self.up_to_date {
+                    __map.serialize_entry("upToDate", &self.up_to_date)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for LandResponseView<'a> {
+            const PACKAGE: &'static str = "urd.repo.v1";
+            const NAME: &'static str = "LandResponse";
+            const FULL_NAME: &'static str = "urd.repo.v1.LandResponse";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.LandResponse";
+        }
+        ::buffa::impl_default_view_instance!(LandResponseView);
+        ::buffa::impl_view_reborrow!(LandResponseView);
+        /** Self-contained, `'static` owned view of a `LandResponse` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`LandResponseView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`LandResponseView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct LandResponseOwnedView(::buffa::OwnedView<LandResponseView<'static>>);
+        impl LandResponseOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    LandResponseOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    LandResponseOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::LandResponse,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    LandResponseOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`LandResponseView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &LandResponseView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::LandResponse {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The ref before the transaction that landed the stack; the ref as it is when nothing
+            /// landed.
+            ///
+            /// Field 1: `before`
+            #[must_use]
+            pub fn before(
+                &self,
+            ) -> &::buffa::MessageFieldView<super::super::__buffa::view::RefView<'_>> {
+                &self.0.reborrow().before
+            }
+            /// The ref after it.
+            ///
+            /// Field 2: `after`
+            #[must_use]
+            pub fn after(
+                &self,
+            ) -> &::buffa::MessageFieldView<super::super::__buffa::view::RefView<'_>> {
+                &self.0.reborrow().after
+            }
+            /// Each changeset of the stack, oldest first, and what it became; empty when the stack
+            /// was empty.
+            ///
+            /// Field 3: `landed`
+            #[must_use]
+            pub fn landed(
+                &self,
+            ) -> &::buffa::RepeatedView<
+                '_,
+                super::super::__buffa::view::LandedPairView<'_>,
+            > {
+                &self.0.reborrow().landed
+            }
+            /// Whether the stack landed squashed.
+            ///
+            /// Field 4: `squashed`
+            #[must_use]
+            pub fn squashed(&self) -> bool {
+                self.0.reborrow().squashed
+            }
+            /// The workspace after the land.
+            ///
+            /// Field 5: `workspace`
+            #[must_use]
+            pub fn workspace(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceView<'_>,
+            > {
+                &self.0.reborrow().workspace
+            }
+            /// Whether nothing landed: the workspace's head was in the ref already.
+            ///
+            /// Field 6: `up_to_date`
+            #[must_use]
+            pub fn up_to_date(&self) -> bool {
+                self.0.reborrow().up_to_date
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<LandResponseView<'static>>>
+        for LandResponseOwnedView {
+            fn from(inner: ::buffa::OwnedView<LandResponseView<'static>>) -> Self {
+                LandResponseOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<LandResponseOwnedView>
+        for ::buffa::OwnedView<LandResponseView<'static>> {
+            fn from(wrapper: LandResponseOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<LandResponseView<'static>>>
+        for LandResponseOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<LandResponseView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::LandResponse {
+            type View<'a> = LandResponseView<'a>;
+            type ViewHandle = LandResponseOwnedView;
+        }
+        impl ::serde::Serialize for LandResponseOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
         pub mod oneof {
             #[allow(unused_imports)]
             use super::*;
@@ -58922,6 +60882,18 @@ pub use self::__buffa::view::ChangedFilesRequestOwnedView;
 pub use self::__buffa::view::ChangedFilesResponseView;
 #[doc(inline)]
 pub use self::__buffa::view::ChangedFilesResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::LandRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::LandRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::LandedPairView;
+#[doc(inline)]
+pub use self::__buffa::view::LandedPairOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::LandResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::LandResponseOwnedView;
 
 ///Shorthand for `OwnedView<HasContentsRequestView<'static>>`.
 pub type OwnedHasContentsRequestView = ::buffa::view::OwnedView<
@@ -59258,6 +61230,14 @@ pub type OwnedChangedFilesRequestView = ::buffa::view::OwnedView<
 ///Shorthand for `OwnedView<ChangedFilesResponseView<'static>>`.
 pub type OwnedChangedFilesResponseView = ::buffa::view::OwnedView<
     __buffa::view::ChangedFilesResponseView<'static>,
+>;
+///Shorthand for `OwnedView<LandRequestView<'static>>`.
+pub type OwnedLandRequestView = ::buffa::view::OwnedView<
+    __buffa::view::LandRequestView<'static>,
+>;
+///Shorthand for `OwnedView<LandResponseView<'static>>`.
+pub type OwnedLandResponseView = ::buffa::view::OwnedView<
+    __buffa::view::LandResponseView<'static>,
 >;
 impl ::connectrpc::Encodable<HasContentsResponse>
 for __buffa::view::HasContentsResponseView<'_> {
@@ -60597,6 +62577,37 @@ for ::buffa::view::OwnedView<__buffa::view::ChangedFilesResponseView<'static>> {
         )
     }
 }
+impl ::connectrpc::Encodable<LandResponse> for __buffa::view::LandResponseView<'_> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self, codec)
+    }
+}
+impl ::connectrpc::Encodable<LandResponse>
+for ::buffa::view::OwnedView<__buffa::view::LandResponseView<'static>> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self.reborrow(), codec)
+    }
+    /// An `OwnedView` still holds the buffer it was decoded from, so
+    /// its large fields can be handed to the response body by
+    /// reference count instead of copied. The bare view impl above
+    /// cannot do this: it has borrows but no buffer to name.
+    fn encode_segments(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::connectrpc::EncodedBody, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body_segments(
+            self.reborrow(),
+            self.bytes(),
+            codec,
+        )
+    }
+}
 /// Full service name for this service.
 pub const REPO_SERVICE_NAME: &str = "urd.repo.v1.Repo";
 /// Static [`Spec`](::connectrpc::Spec) for the `HasContents` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
@@ -60848,6 +62859,12 @@ pub const REPO_FILE_CHANGES_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::serve
 /// Static [`Spec`](::connectrpc::Spec) for the `ChangedFiles` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
 pub const REPO_CHANGED_FILES_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
         "/urd.repo.v1.Repo/ChangedFiles",
+        ::connectrpc::StreamType::Unary,
+    )
+    .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
+/// Static [`Spec`](::connectrpc::Spec) for the `Land` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
+pub const REPO_LAND_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
+        "/urd.repo.v1.Repo/Land",
         ::connectrpc::StreamType::Unary,
     )
     .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
@@ -61740,6 +63757,27 @@ pub trait Repo: ::std::marker::Send + ::std::marker::Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 ChangedFilesResponse,
+            > + ::std::marker::Send + use<'a, Self>,
+        >,
+    > + ::std::marker::Send;
+    /// Lands the stack of a workspace onto a ref: rebased onto its head, the ref and the
+    /// workspace moved in one transaction.
+    ///
+    /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
+    ///
+    /// `request` is borrowed from the request body and is valid for the
+    /// duration of the call; message fields are read directly on it
+    /// (zero-copy). The response cannot borrow from `request` — use
+    /// `.to_owned_message()` (or copy the specific fields) for anything
+    /// returned, stored, or moved into `tokio::spawn`.
+    fn land<'a>(
+        &'a self,
+        ctx: ::connectrpc::RequestContext,
+        request: ::connectrpc::ServiceRequest<'_, LandRequest>,
+    ) -> impl ::std::future::Future<
+        Output = ::connectrpc::ServiceResult<
+            impl ::connectrpc::Encodable<
+                LandResponse,
             > + ::std::marker::Send + use<'a, Self>,
         >,
     > + ::std::marker::Send;
@@ -62815,6 +64853,29 @@ impl<S: Repo> RepoExt for S {
                 },
             )
             .with_spec(REPO_CHANGED_FILES_SPEC)
+            .route_view(
+                REPO_SERVICE_NAME,
+                "Land",
+                {
+                    let svc = ::std::sync::Arc::clone(&self);
+                    ::connectrpc::view_handler_fn(move |
+                        ctx,
+                        req: ::buffa::view::OwnedView<
+                            __buffa::view::LandRequestView<'static>,
+                        >,
+                        format|
+                    {
+                        let svc = ::std::sync::Arc::clone(&svc);
+                        async move {
+                            let sreq = ::connectrpc::ServiceRequest::<
+                                LandRequest,
+                            >::from_parts(req.reborrow(), req.bytes());
+                            svc.land(ctx, sreq).await?.encode::<LandResponse>(format)
+                        }
+                    })
+                },
+            )
+            .with_spec(REPO_LAND_SPEC)
     }
 }
 /// Type-inference marker used by [`Router::add_service`](::connectrpc::Router::add_service).
@@ -63118,6 +65179,12 @@ impl<T: Repo> ::connectrpc::Dispatcher for RepoServer<T> {
                 ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(REPO_CHANGED_FILES_SPEC),
+                )
+            }
+            "Land" => {
+                ::std::option::Option::Some(
+                    ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
+                        .with_spec(REPO_LAND_SPEC),
                 )
             }
             _ => ::std::option::Option::None,
@@ -63848,6 +65915,22 @@ impl<T: Repo> ::connectrpc::Dispatcher for RepoServer<T> {
                     svc.changed_files(ctx, req)
                         .await?
                         .encode::<ChangedFilesResponse>(format)
+                })
+            }
+            "Land" => {
+                let svc = ::std::sync::Arc::clone(&self.inner);
+                ::std::boxed::Box::pin(async move {
+                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
+                        LandRequest,
+                    >(request.encoded()?, format)?;
+                    let req: __buffa::view::LandRequestView<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
+                        &body,
+                        ctx.decode_options(),
+                    )?;
+                    let req = ::connectrpc::ServiceRequest::<
+                        LandRequest,
+                    >::from_parts(&req, &body);
+                    svc.land(ctx, req).await?.encode::<LandResponse>(format)
                 })
             }
             _ => ::connectrpc::dispatcher::codegen::unimplemented_unary(path),
@@ -65482,6 +67565,39 @@ where
                 &self.transport,
                 &self.config,
                 REPO_CHANGED_FILES_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
+                request,
+                options,
+            )
+            .await
+    }
+    /// Call the Land RPC. Sends a request to /urd.repo.v1.Repo/Land.
+    pub async fn land(
+        &self,
+        request: LandRequest,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::LandResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        self.land_with_options(request, ::connectrpc::client::CallOptions::default())
+            .await
+    }
+    /// Call the Land RPC with explicit per-call options. Options override [`ClientConfig`](::connectrpc::client::ClientConfig) defaults.
+    pub async fn land_with_options(
+        &self,
+        request: LandRequest,
+        options: ::connectrpc::client::CallOptions,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::LandResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        ::connectrpc::client::call_unary(
+                &self.transport,
+                &self.config,
+                REPO_LAND_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
                 request,
                 options,
             )

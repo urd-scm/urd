@@ -106,6 +106,7 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (REPO, "FirstParentAncestor", Op::Read),
     (REPO, "FileChanges", Op::Read),
     (REPO, "ChangedFiles", Op::Read),
+    (REPO, "Land", Op::Write),
     (VIEW, "Changesets", Op::Read),
     (VIEW, "History", Op::Read),
     (VIEW, "Diff", Op::Read),
@@ -128,7 +129,12 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
 
 /// The methods of the service of a repository that write a workspace, which only its owner
 /// or a token that administers the repository may call on it, if it has an owner.
-pub const OWNED: &[&str] = &["CreateChangesets", "RestoreWorkspace", "DeleteWorkspace"];
+pub const OWNED: &[&str] = &[
+    "CreateChangesets",
+    "RestoreWorkspace",
+    "DeleteWorkspace",
+    "Land",
+];
 
 /// Whether the token of a call administers the repository it names: what a guard leaves in
 /// the extensions of a call of a method of [`OWNED`], and of a revocation of an

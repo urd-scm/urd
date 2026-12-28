@@ -125,6 +125,8 @@ message Refusal {
     // history was scanned. Nothing was written that the regions refuse, and the call may be
     // sent again. Its code is `aborted`.
     Empty changed_during_call = 27;
+    // A land that breaks a rule of lands. Its code is `failed_precondition`.
+    LandRefused land = 28;
     // A call on attestations that breaks a rule of attestations. A number apart from the
     // others, so that the refusals added beside it keep theirs.
     AttestationRefused attestation = 40;
@@ -1117,4 +1119,92 @@ message ShardError {
     // A key longer than the longest: its length.
     uint64 key_too_long = 11;
   }
+}
+
+// ---------------------------------------------------------------------------------------
+// Lands.
+
+// Why a land breaks a rule of lands.
+message LandRefused {
+  // Which rule.
+  oneof why {
+    // Paths of the stack that clash with what landed on the ref since its base.
+    Conflicts conflicts = 1;
+    // A changeset of the stack with more than one parent: its id.
+    bytes stack_has_merge = 2;
+    // A changeset of the stack that is a snapshot: its id.
+    bytes snapshot = 3;
+    // A changeset of the stack that landed already.
+    AlreadyLanded already_landed = 4;
+    // A file larger than a land takes.
+    FileTooLarge file_too_large = 5;
+    // More files than a land takes.
+    TooManyFiles too_many_files = 6;
+    // More changesets than a land takes.
+    TooManyItems stack_too_long = 7;
+    // The repository does not land.
+    Empty unsupported = 8;
+  }
+}
+
+// The paths of a stack that clash with the ref.
+message Conflicts {
+  // Each once, in the order of paths.
+  repeated Conflict conflicts = 1;
+}
+
+// How a path of a stack clashes with the ref.
+enum ConflictKind {
+  // Not given: never sent.
+  CONFLICT_KIND_UNSPECIFIED = 0;
+  // The file was changed on both sides.
+  CONFLICT_KIND_BOTH_CHANGED = 1;
+  // One side deleted the file, the other changed it.
+  CONFLICT_KIND_DELETE_CHANGE = 2;
+  // A file on one side, a directory on the other.
+  CONFLICT_KIND_NESTED = 3;
+  // A name beside another that differs only in case.
+  CONFLICT_KIND_CASE = 4;
+  // A name some systems reserve.
+  CONFLICT_KIND_RESERVED = 5;
+}
+
+// A path of a stack that clashes with the ref.
+message Conflict {
+  // The path.
+  string path = 1;
+  // How.
+  ConflictKind kind = 2;
+  // For a clash of case, the other path.
+  optional string other = 3;
+  // The changesets that landed and touched it, newest first: their ids.
+  repeated bytes landed = 4;
+}
+
+// A changeset of a stack that landed already.
+message AlreadyLanded {
+  // The changeset.
+  bytes id = 1;
+  // What it became.
+  bytes landed = 2;
+}
+
+// A file larger than a land takes.
+message FileTooLarge {
+  // The changeset that writes it.
+  bytes id = 1;
+  // Its path.
+  string path = 2;
+  // Its size, in bytes.
+  uint64 size = 3;
+  // The most a land takes.
+  uint64 max = 4;
+}
+
+// More files than a land takes.
+message TooManyFiles {
+  // How many files the stack changes, at least.
+  uint64 count = 1;
+  // The most a land takes.
+  uint64 max = 2;
 }

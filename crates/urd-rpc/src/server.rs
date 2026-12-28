@@ -397,6 +397,17 @@ impl<R: Resolve> Handlers<R> {
         }
     }
 
+    /// Tells the feed of the repository's refs of the move of a land, `request` answered
+    /// `answer`: once per transaction, by the land whose changesets end it, as the others of
+    /// a batch answer with the same ref.
+    fn landed(&self, ctx: &RequestContext, request: &pb::LandRequest, answer: &pb::LandResponse) {
+        let last = answer.landed.last().map(|pair| pair.landed.as_slice());
+        let after = answer.after.as_option();
+        if last.is_some() && last == after.map(|after| after.head.as_slice()) {
+            self.moved(ctx, &request.onto, after);
+        }
+    }
+
     /// The repository a call that makes or moves a workspace is for, acting for the caller
     /// the guard left, and who that caller is.
     fn repo_for(&self, ctx: &RequestContext) -> Result<(Arc<R::Repo>, Who), ConnectError> {
@@ -450,12 +461,13 @@ pub(crate) struct Who {
 /// workspace, with the repository acting for the caller and who the caller is. A call marked
 /// `[moved]` makes or moves the ref its request names, and its answer holds the ref as it is
 /// now: the feed of the repository's refs is told before the call is answered, so that a
-/// watcher hears of the move about when its caller does.
+/// watcher hears of the move about when its caller does. An acting call marked with a method
+/// of [`Handlers`] hands it the request and the answer, to tell the feed so.
 macro_rules! handlers {
     (
         $($method:ident: $request:ident => $response:ident $([$moved:ident])?,)*
         ;
-        $($acting:ident: $acting_request:ident => $acting_response:ident,)*
+        $($acting:ident: $acting_request:ident => $acting_response:ident $([$notify:ident])?,)*
     ) => {
         #[allow(refining_impl_trait, reason = "each answer is of the call's own message")]
         impl<R: Resolve> pb::Repo for Handlers<R> {
@@ -484,7 +496,10 @@ macro_rules! handlers {
                     let request = request.to_owned_message();
                     async move {
                         let (repo, who) = self.repo_for(&ctx)?;
-                        Response::ok(calls::$acting(&*repo, &who, request).await?)
+                        $( let $notify = request.clone(); )?
+                        let answer = calls::$acting(&*repo, &who, request).await?;
+                        $( self.$notify(&ctx, &$notify, &answer); )?
+                        Response::ok(answer)
                     }
                 }
             )*
@@ -536,6 +551,7 @@ handlers! {
     create_changesets: CreateChangesetsRequest => CreateChangesetsResponse,
     restore_workspace: RestoreWorkspaceRequest => RestoreWorkspaceResponse,
     delete_workspace: DeleteWorkspaceRequest => DeleteWorkspaceResponse,
+    land: LandRequest => LandResponse [landed],
 }
 
 impl From<Bad> for ConnectError {
@@ -887,6 +903,17 @@ mod calls {
             r#ref: buffa::MessageField::some(wire::ref_message(&made)),
             ..Default::default()
         })
+    }
+
+    pub(super) async fn land<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        request: pb::LandRequest,
+    ) -> Answer<pb::LandResponse> {
+        let request = crate::landing::request(&request)?;
+        owned(repo, who, &request.workspace).await?;
+        let landed = repo.land(request).await.map_err(failed)?;
+        Ok(crate::landing::landed_message(&landed))
     }
 
     pub(super) async fn move_ref<A: RepoApi>(

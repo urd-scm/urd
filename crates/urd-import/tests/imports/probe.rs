@@ -472,4 +472,8 @@ impl<A: RepoApi> RepoApi for Probe<A> {
     ) -> Result<FilesPage, Error> {
         self.inner.changed_files(from, to, after, limit).await
     }
+
+    async fn land(&self, request: urd_engine::LandRequest) -> Result<urd_engine::Landed, Error> {
+        self.inner.land(request).await
+    }
 }

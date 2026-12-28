@@ -402,4 +402,8 @@ impl<A: RepoApi> RepoApi for Counting<'_, A> {
         self.calls.lock().unwrap().changed_files += 1;
         self.inner.changed_files(from, to, after, limit).await
     }
+
+    async fn land(&self, request: urd_engine::LandRequest) -> Result<urd_engine::Landed, Error> {
+        self.inner.land(request).await
+    }
 }

@@ -585,6 +585,13 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
             Self::Remote(api) => Box::pin(api.attestation_log(after, limit)).await,
         }
     }
+
+    async fn land(&self, request: urd_engine::LandRequest) -> Result<urd_engine::Landed, Error> {
+        match self {
+            Self::Local(api, _) => api.land(request).await,
+            Self::Remote(api) => Box::pin(api.land(request)).await,
+        }
+    }
 }
 
 #[cfg(test)]
