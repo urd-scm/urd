@@ -1288,6 +1288,106 @@ fn every_operation_a_filesystem_leaves_out_answers_enosys_and_link_eperm() {
     join(running).unwrap();
 }
 
+/// A filesystem that admits the requests of one user only, and records whom it was asked
+/// about and what it forgot: every operation but FORGET is the trait's default.
+struct Gated {
+    admitted: u32,
+    asked: Arc<Mutex<Vec<u32>>>,
+    forgets: Arc<Mutex<Vec<(u64, u64)>>>,
+}
+
+impl Filesystem for Gated {
+    fn admits(&self, ctx: &Context<'_>) -> bool {
+        self.asked.lock().unwrap().push(ctx.uid);
+        ctx.uid == self.admitted
+    }
+
+    fn forget(&self, _: &Context<'_>, ino: u64, nlookup: u64) {
+        self.forgets.lock().unwrap().push((ino, nlookup));
+    }
+}
+
+/// A session after INIT at 7.46 serving a [`Gated`] that admits `admitted`; the fake kernel
+/// asks as user 1000.
+fn gated(admitted: u32) -> (FakeKernel, urd_fuse::Running, Gated) {
+    let (kernel, session, _) = start(46, &one_thread());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let forgets = Arc::new(Mutex::new(Vec::new()));
+    let seen = Gated {
+        admitted,
+        asked: asked.clone(),
+        forgets: forgets.clone(),
+    };
+    let running = session
+        .spawn(Gated {
+            admitted,
+            asked,
+            forgets,
+        })
+        .unwrap();
+    (kernel, running, seen)
+}
+
+#[test]
+fn a_request_of_a_user_the_filesystem_admits_reaches_its_method() {
+    let (kernel, running, seen) = gated(1000);
+    kernel.send(&request(opcode::LOOKUP, 1, &args(0, &["a"])));
+    assert_eq!(
+        kernel.reply(REQUEST_UNIQUE),
+        (errno(rustix::io::Errno::NOSYS), vec![]),
+        "admitted, the lookup reaches the trait's default"
+    );
+    assert_eq!(*seen.asked.lock().unwrap(), [1000]);
+    drop(kernel);
+    join(running).unwrap();
+}
+
+#[test]
+fn a_request_of_a_user_the_filesystem_refuses_is_eacces_but_what_gives_back_is_served() {
+    let (kernel, running, seen) = gated(0);
+    let eacces = (errno(rustix::io::Errno::ACCESS), vec![]);
+    for (opcode, args) in [
+        (opcode::LOOKUP, args(0, &["a"])),
+        (opcode::GETATTR, args(16, &[])),
+        (opcode::OPEN, args(8, &[])),
+        (opcode::READ, args(40, &[])),
+        (opcode::OPENDIR, args(8, &[])),
+        (opcode::STATFS, args(0, &[])),
+        (opcode::FLUSH, args(24, &[])),
+    ] {
+        kernel.send(&request(opcode, 2, &args));
+        assert_eq!(kernel.reply(REQUEST_UNIQUE), eacces, "opcode {opcode}");
+    }
+    let asked = seen.asked.lock().unwrap().len();
+    assert_eq!(asked, 7, "each of those was asked about");
+    // What gives back what the kernel holds is served whoever asks, without asking.
+    let enosys = (errno(rustix::io::Errno::NOSYS), vec![]);
+    for (opcode, args) in [
+        (opcode::RELEASE, args(24, &[])),
+        (opcode::RELEASEDIR, args(24, &[])),
+    ] {
+        kernel.send(&request(opcode, 2, &args));
+        assert_eq!(kernel.reply(REQUEST_UNIQUE), enosys, "opcode {opcode}");
+    }
+    kernel.send(&request(opcode::FORGET, 6, Args::new().u64(2)));
+    kernel.send(&request(
+        opcode::BATCH_FORGET,
+        0,
+        Args::new().u32(1).u32(0).u64(7).u64(3),
+    ));
+    // A request answered after them says they were handled.
+    kernel.send(&request(opcode::STATFS, 1, &Args::new()));
+    assert_eq!(kernel.reply(REQUEST_UNIQUE), eacces);
+    assert_eq!(*seen.forgets.lock().unwrap(), [(6, 2), (7, 3)]);
+    assert_eq!(
+        seen.asked.lock().unwrap().len(),
+        asked + 1,
+        "only the last STATFS was asked about"
+    );
+    drop(kernel);
+    join(running).unwrap();
+}
+
 #[test]
 fn an_errno_is_its_number_and_anything_not_positive_is_eio() {
     assert_eq!(Errno::ENOENT.raw(), 2);
