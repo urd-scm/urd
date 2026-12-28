@@ -1095,6 +1095,22 @@ mod tests {
                 files: 1,
             };
             assert_eq!(known.room.usage(), usage);
+            // Files read alone past the bound: those read least lately go, and no more once
+            // the rest is within it.
+            let first = file_read(&fs, &dir, "first", 40);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let second = file_read(&fs, &dir, "second", 40);
+            tokio::time::sleep(PASS_AFTER * 2).await;
+            let files = Origins::new(env.clone(), &dir, 150);
+            assert!(!pass(&files).await);
+            assert!(!there(&busy) && there(&first) && there(&second));
+            let usage = Usage {
+                bytes: 150,
+                caches: 0,
+                files: 2,
+            };
+            assert_eq!(files.room.usage(), usage);
+            assert!(!over(&files));
             Ok(())
         });
     }
