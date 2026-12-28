@@ -36,6 +36,7 @@
 pub mod admin;
 pub mod config;
 pub mod folder;
+mod lander;
 mod limits;
 mod linger;
 mod log;
@@ -48,7 +49,7 @@ mod tls;
 pub mod tokens;
 
 pub use admin::{AdminClient, AdminError, CommandError, Done};
-pub use config::{Config, ConfigError, Limits, Tls};
+pub use config::{Config, ConfigError, Land, Limits, Tls};
 pub use folder::{CreateError, FolderError};
 pub use names::{InvalidRepoName, RepoName};
 pub use server::{Options, ServeError, Server};

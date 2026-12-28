@@ -447,6 +447,166 @@ fn a_configuration_is_read_whole_or_refused() {
 }
 
 #[test]
+fn the_committer_and_the_bounds_of_lands_are_read_whole_or_refused() {
+    let config = Config {
+        committer: urd_types::changeset::Person {
+            name: "Land Server \"x\" é".to_owned(),
+            email: "land@example.com".to_owned(),
+        },
+        land: urdd::Land {
+            max_file_bytes: 1 << 20,
+            max_files: 5,
+            batch: 8,
+        },
+        ..Config::default()
+    };
+    let text = config.to_toml();
+    assert_eq!(Config::parse(&text).unwrap(), config);
+    assert!(
+        text.contains("committer = \"Land Server \\\"x\\\" é <land@example.com>\"\n"),
+        "{text}"
+    );
+    let default = Config::default();
+    assert_eq!(default.committer.name, "urd");
+    assert_eq!(default.committer.email, "urd@localhost");
+    assert_eq!(default.land.batch, 64);
+    assert_eq!(default.land.max_file_bytes, 2 << 30);
+    assert_eq!(default.land.max_files, 1_000_000);
+    assert_eq!(
+        Config::parse("[server]\ncommitter = \"  Ada   <ada@example.com>\"")
+            .unwrap()
+            .committer
+            .name,
+        "Ada"
+    );
+    for (text, key) in [
+        ("[server]\ncommitter = \"Ada\"", "server.committer"),
+        (
+            "[server]\ncommitter = \"<ada@example.com>\"",
+            "server.committer",
+        ),
+        ("[server]\ncommitter = \"Ada <>\"", "server.committer"),
+        ("[server]\ncommitter = \"Ada <a<b>\"", "server.committer"),
+        (
+            "[server]\ncommitter = \"A\\nda <ada@example.com>\"",
+            "server.committer",
+        ),
+        ("[server]\ncommitter = 3", "server.committer"),
+        ("[server]\nname = \"x\"", "server.name"),
+        ("[land]\nbatch = 0", "land.batch"),
+        ("[land]\nbatch = 201", "land.batch"),
+        ("[land]\nmax_files = 0", "land.max_files"),
+        ("[land]\nmax_file_bytes = -1", "land.max_file_bytes"),
+        ("[land]\nsize = 1", "land.size"),
+    ] {
+        let error = Config::parse(text).unwrap_err();
+        assert_eq!(error.key.as_deref(), Some(key), "{text}: {error}");
+    }
+    assert_eq!(
+        Config::parse("[land]\nbatch = 200").unwrap().land.batch,
+        200
+    );
+}
+
+#[test]
+fn lands_at_once_through_the_server_each_land_once_committed_as_its_committer() {
+    run(async {
+        let config = Config {
+            committer: urd_types::changeset::Person {
+                name: "Land Server".to_owned(),
+                email: "land@example.com".to_owned(),
+            },
+            ..Config::default()
+        };
+        let (_scratch, dir) = folder_with(&config, &["mono"]).await;
+        let server = Running::start(&dir).await;
+        let repo = Arc::new(server.client("mono"));
+        let (base, _) = commit(&*repo, None, 1, "f", b"0\n", 0).await;
+        let main = RefName::new("main").unwrap();
+        repo.make_ref(&main, base, RefRules::default())
+            .await
+            .unwrap();
+        // Each lander's workspace holds one changeset on the base, of a file of its own; the
+        // last writes the file of the first.
+        let mut requests = Vec::new();
+        for n in 0..25_u64 {
+            let workspace = urd_engine::WorkspaceName::new(format!("w{n}")).unwrap();
+            let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
+            let file = if n == 24 {
+                "g0".to_owned()
+            } else {
+                format!("g{n}")
+            };
+            let bytes = content("land", n);
+            repo.put_contents(vec![bytes.clone()]).await.unwrap();
+            let (encoded, _) = common::encoded(&common::changeset(&[base], &file, &bytes, 1));
+            let created = repo
+                .create_changesets(&workspace, vec![encoded], info.version)
+                .await
+                .unwrap();
+            requests.push(urd_engine::LandRequest {
+                workspace,
+                expected: created.version,
+                onto: main.clone(),
+                squash: false,
+                message: None,
+            });
+        }
+        // The first lands alone, then the others at once.
+        let first = repo.land(requests.remove(0)).await.unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for request in requests {
+            let client = server.client("mono");
+            tasks.spawn(async move { client.land(request).await });
+        }
+        let mut landed = vec![first];
+        let mut refused = 0;
+        while let Some(answer) = tasks.join_next().await {
+            match answer.unwrap() {
+                Ok(one) => landed.push(one),
+                Err(Error::Refused(urd_engine::Refusal::Land(why))) => {
+                    assert!(
+                        matches!(*why, urd_engine::LandRefusal::Conflicts(_)),
+                        "{why:?}"
+                    );
+                    refused += 1;
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        assert_eq!((landed.len(), refused), (24, 1));
+        // The ref is at the last tip; each file is there; each rebased changeset is
+        // committed by the server.
+        let head = repo.reference(&main).await.unwrap().unwrap().head;
+        let tips: Vec<urd_types::id::ChangesetId> =
+            landed.iter().filter_map(urd_engine::Landed::tip).collect();
+        assert!(tips.contains(&head));
+        for n in 0..24 {
+            let entry = repo
+                .entry(
+                    head,
+                    &urd_types::path::RepoPath::new(format!("g{n}")).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(entry.is_some(), "g{n}");
+        }
+        let rebased: Vec<urd_types::id::ChangesetId> = landed
+            .iter()
+            .flat_map(|one| one.landed.iter())
+            .filter(|(original, made)| original != made)
+            .map(|&(_, made)| made)
+            .collect();
+        assert!(!rebased.is_empty());
+        for changeset in repo.changesets(&rebased).await.unwrap() {
+            let changeset = changeset.unwrap();
+            assert_eq!(changeset.committer, Some(config.committer.clone()));
+        }
+        server.stop().await;
+    });
+}
+
+#[test]
 fn moves_of_a_ref_stay_compare_and_swap() {
     run(async {
         let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;

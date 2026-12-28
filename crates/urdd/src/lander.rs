@@ -1,0 +1,358 @@
+//! The landers of a repository: one task per ref that has lands waiting, which lands them
+//! in batches, each in one transaction ([`Engine::land_batch`]).
+//!
+//! A land onto a ref waits in the ref's queue. The ref's task, made by the first land that
+//! finds none, takes what waits, up to the size of a batch, and lands it; the lands that
+//! came meanwhile wait for the next batch. That is a group commit: under load a batch holds
+//! many lands and one transaction moves the ref for all of them, where alone each land
+//! would race the others for the ref and lose. A task whose queue is empty ends at once:
+//! no task is left for a ref nobody lands on, and no land waits for a timer.
+//!
+//! The queues are not bounded here: each land that waits is a call in flight, and the
+//! server bounds those.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tokio::sync::{mpsc, oneshot};
+use urd_engine::{
+    Engine, Error, LandAnswer, LandMember, LandRequest, Landed, Lander, RefName, Refusal,
+};
+use urd_env::Env;
+use urd_local::Local;
+use urd_meta::MetaBackend;
+
+/// A land waiting in the queue of its ref, and where its answer goes.
+struct Waiting<E, O, M> {
+    member: LandMember<E, O, M>,
+    answer: oneshot::Sender<Result<Landed, Error>>,
+}
+
+/// The landers of one repository: see the [module documentation](self).
+pub(crate) struct Landers<E, O, M> {
+    shared: Arc<Shared<E, O, M>>,
+}
+
+/// What the landers and their tasks share.
+struct Shared<E, O, M> {
+    /// The most lands a batch takes, at least one.
+    batch: usize,
+    /// The queue of each ref whose task runs.
+    queues: Mutex<BTreeMap<RefName, mpsc::UnboundedSender<Waiting<E, O, M>>>>,
+    /// How many batches of each size were landed.
+    sizes: Mutex<BTreeMap<usize, u64>>,
+}
+
+impl<E, O, M> Landers<E, O, M> {
+    /// Landers that land at most `batch` lands in one transaction (at least one).
+    pub(crate) fn new(batch: usize) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                batch: batch.max(1),
+                queues: Mutex::default(),
+                sizes: Mutex::default(),
+            }),
+        }
+    }
+
+    /// How many batches of each size were landed so far.
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> BTreeMap<usize, u64> {
+        lock(&self.shared.sizes).clone()
+    }
+
+    /// How many refs have a task now.
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> usize {
+        lock(&self.shared.queues).len()
+    }
+}
+
+impl<E: Env, M: MetaBackend> Lander<E, Local<E>, M> for Landers<E, Local<E>, M> {
+    fn land(&self, engine: Engine<E, Local<E>, M>, request: LandRequest) -> LandAnswer {
+        let (answer, answered) = oneshot::channel();
+        let onto = request.onto.clone();
+        Shared::queue(
+            &self.shared,
+            onto,
+            Waiting {
+                member: LandMember { engine, request },
+                answer,
+            },
+        );
+        Box::pin(async move {
+            // A task that ended before it answered failed in the middle of a batch: its
+            // transaction committed or not, and the land sent again answers which.
+            answered
+                .await
+                .unwrap_or(Err(Error::Refused(Refusal::ChangedDuringCall)))
+        })
+    }
+}
+
+impl<E: Env, M: MetaBackend> Shared<E, Local<E>, M> {
+    /// Puts `waiting` in the queue of `onto`, and starts the ref's task if it has none.
+    fn queue(shared: &Arc<Self>, onto: RefName, waiting: Waiting<E, Local<E>, M>) {
+        let mut queues = lock(&shared.queues);
+        let waiting = match queues.get(&onto) {
+            // The task takes it, as its queue is in the map until the task ends, and it
+            // ends only with the lock held and its queue empty.
+            Some(queue) => match queue.send(waiting) {
+                Ok(()) => return,
+                // A task that stopped in the middle, its queue left behind.
+                Err(mpsc::error::SendError(waiting)) => waiting,
+            },
+            None => waiting,
+        };
+        let (queue, taken) = mpsc::unbounded_channel();
+        if queue.send(waiting).is_err() {
+            // The receiver is right here: never.
+            return;
+        }
+        queues.insert(onto.clone(), queue);
+        drop(queues);
+        tokio::spawn(Self::run(Arc::clone(shared), onto, taken));
+    }
+
+    /// The task of the ref `onto`: lands what waits in `taken`, a batch at a time, until
+    /// nothing waits.
+    async fn run(
+        shared: Arc<Self>,
+        onto: RefName,
+        mut taken: mpsc::UnboundedReceiver<Waiting<E, Local<E>, M>>,
+    ) {
+        loop {
+            let mut batch = Vec::new();
+            while batch.len() < shared.batch {
+                match taken.try_recv() {
+                    Ok(waiting) => batch.push(waiting),
+                    Err(_) => break,
+                }
+            }
+            if batch.is_empty() {
+                let mut queues = lock(&shared.queues);
+                // A land queued after the last look, before the lock.
+                match taken.try_recv() {
+                    Ok(waiting) => batch.push(waiting),
+                    Err(_) => {
+                        queues.remove(&onto);
+                        return;
+                    }
+                }
+            }
+            *lock(&shared.sizes).entry(batch.len()).or_default() += 1;
+            let (members, answers): (Vec<_>, Vec<_>) = batch
+                .into_iter()
+                .map(|waiting| (waiting.member, waiting.answer))
+                .unzip();
+            // Any member's engine lands the batch: they differ only in whom they act for,
+            // and each member is checked by its own.
+            let Some(engine) = members.first().map(|member| member.engine.clone()) else {
+                continue;
+            };
+            let results = engine.land_batch(&onto, members).await;
+            for (answer, result) in answers.into_iter().zip(results) {
+                // A caller that went away still landed; sent again, its land answers so.
+                drop(answer.send(result));
+            }
+        }
+    }
+}
+
+/// The value `mutex` guards: a task that panicked with the lock held left it whole, as
+/// every change under it is one step.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use urd_engine::{RefRules, RepoApi, WorkspaceName};
+    use urd_env::sim::{SimBuilder, SimEnv};
+    use urd_local::Options;
+    use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
+    use urd_types::id::{ChangesetId, ContentId};
+    use urd_types::object::{Object, ObjectType};
+    use urd_types::path::RepoPath;
+
+    use super::*;
+
+    type TestEngine<M> = Engine<SimEnv, Local<SimEnv>, M>;
+
+    fn content(n: u64) -> Vec<u8> {
+        format!("contents {n}\n").into_bytes()
+    }
+
+    /// A changeset on `parent` writing `file` with the contents numbered `n`.
+    fn changeset(parent: Option<ChangesetId>, file: &str, n: u64) -> (Vec<u8>, ChangesetId) {
+        let bytes = content(n);
+        let mut made = Changeset::new(
+            Person {
+                name: "Ada".into(),
+                email: "ada@example.com".into(),
+            },
+            Timestamp {
+                millis: i64::try_from(n).unwrap(),
+                offset_minutes: 0,
+            },
+        );
+        made.parents = parent.into_iter().collect();
+        made.file_changes = FileChanges::Inline(BTreeMap::from([(
+            RepoPath::new(file).unwrap(),
+            FileChange::Change {
+                content: ContentId::of(&bytes),
+                size: bytes.len() as u64,
+                kind: FileKind::Regular,
+                copy_from: None,
+            },
+        )]));
+        let encoded = made.to_bytes();
+        let id = ChangesetId::from_hash(ObjectType::Changeset.hash(&encoded));
+        (encoded, id)
+    }
+
+    /// A repository in the simulation whose `main` is at a first changeset; and that
+    /// changeset.
+    async fn repository(env: &SimEnv) -> (TestEngine<impl MetaBackend>, ChangesetId) {
+        let local = Local::init(env.clone(), Path::new("/repo"), Options::default())
+            .await
+            .unwrap();
+        let (engine, _) = Engine::init(env.clone(), local.clone(), local.meta().clone())
+            .await
+            .unwrap();
+        engine
+            .put_contents((0..100).map(content).collect())
+            .await
+            .unwrap();
+        let (bytes, root) = changeset(None, "base", 0);
+        engine.put_changesets(vec![bytes]).await.unwrap();
+        engine
+            .make_ref(&RefName::new("main").unwrap(), root, RefRules::default())
+            .await
+            .unwrap();
+        (engine, root)
+    }
+
+    /// The workspace `name`, made at `base` with one changeset writing `file`: the request
+    /// to land it onto `main`.
+    async fn work<M: MetaBackend>(
+        engine: &TestEngine<M>,
+        name: &str,
+        base: ChangesetId,
+        file: &str,
+        n: u64,
+    ) -> LandRequest {
+        let workspace = WorkspaceName::new(name).unwrap();
+        let info = engine.make_workspace(&workspace, Some(base)).await.unwrap();
+        let (bytes, _) = changeset(Some(base), file, n);
+        let created = engine
+            .create_changesets(&workspace, vec![bytes], info.version)
+            .await
+            .unwrap();
+        LandRequest {
+            workspace,
+            expected: created.version,
+            onto: RefName::new("main").unwrap(),
+            squash: false,
+            message: None,
+        }
+    }
+
+    /// Runs `test` in the simulation of seed 1.
+    fn simulated<F: Future<Output = ()> + 'static>(test: impl FnOnce(SimEnv) -> F + 'static) {
+        let mut sim = SimBuilder::new(1).build();
+        sim.client("test", move |env: SimEnv| async move {
+            test(env).await;
+            Ok(())
+        })
+        .unwrap();
+        sim.run().unwrap();
+    }
+
+    #[test]
+    fn lands_queued_at_once_land_in_one_batch_each_answered_alone() {
+        simulated(|env| async move {
+            let (engine, root) = repository(&env).await;
+            let landers = Arc::new(Landers::new(64));
+            let engine = engine.with_lander(landers.clone());
+            let mut requests = Vec::new();
+            for n in 1..=4 {
+                requests.push(work(&engine, &format!("w{n}"), root, &format!("f{n}"), n).await);
+            }
+            // One writes a file another of the batch writes; one is stale.
+            requests.push(work(&engine, "clash", root, "f1", 5).await);
+            let mut stale = work(&engine, "stale", root, "g", 6).await;
+            stale.expected += 1;
+            requests.push(stale);
+            // Queued before the ref's task runs: one batch.
+            let answers: Vec<LandAnswer> = requests
+                .into_iter()
+                .map(|request| landers.land(engine.clone(), request))
+                .collect();
+            assert_eq!(landers.running(), 1);
+            let mut results = Vec::new();
+            for answer in answers {
+                results.push(answer.await);
+            }
+            assert_eq!(landers.sizes(), BTreeMap::from([(6, 1)]));
+            let landed: Vec<&Landed> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+            assert_eq!(landed.len(), 4);
+            assert!(
+                matches!(&results[4], Err(Error::Refused(Refusal::Land(_)))),
+                "{:?}",
+                results[4]
+            );
+            assert!(
+                matches!(&results[5], Err(Error::Moved { now: Some(_) })),
+                "{:?}",
+                results[5]
+            );
+            // One transaction moved the ref once, from its head to the last tip.
+            let main = engine
+                .reference(&RefName::new("main").unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(Some(main.head), landed[3].tip());
+            assert!(landed.iter().all(|one| one.before == landed[0].before));
+            // Nothing waits: the task is gone.
+            assert_eq!(landers.running(), 0);
+        });
+    }
+
+    #[test]
+    fn a_batch_takes_at_most_its_size_and_a_lander_left_idle_is_gone_then_made_again() {
+        simulated(|env| async move {
+            let (engine, root) = repository(&env).await;
+            let landers = Arc::new(Landers::new(3));
+            let engine = engine.with_lander(landers.clone());
+            let mut requests = Vec::new();
+            for n in 1..=7 {
+                requests.push(work(&engine, &format!("w{n}"), root, &format!("f{n}"), n).await);
+            }
+            let answers: Vec<LandAnswer> = requests
+                .into_iter()
+                .map(|request| landers.land(engine.clone(), request))
+                .collect();
+            for answer in answers {
+                answer.await.unwrap();
+            }
+            assert_eq!(landers.sizes(), BTreeMap::from([(1, 1), (3, 2)]));
+            assert_eq!(landers.running(), 0);
+            // Through the engine, which hands its lands to the landers.
+            let main = engine
+                .reference(&RefName::new("main").unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let request = work(&engine, "late", main.head, "late", 8).await;
+            let landed = engine.land(request).await.unwrap();
+            assert_eq!(landed.before, main);
+            assert_eq!(landers.sizes(), BTreeMap::from([(1, 2), (3, 2)]));
+            assert_eq!(landers.running(), 0);
+        });
+    }
+}
