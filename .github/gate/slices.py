@@ -30,12 +30,23 @@ BUDGET = 3 * 3600
 # each mutant, seconds for each test program it builds (the library's unit tests count as one)
 # and seconds besides. The command line, unoptimized, took 42 s a mutant for one program,
 # 65 s for two, 76 to 123 s for nine or ten, 171 s for fifteen, and 1.5 to 4 min to start.
-TIMES = {"urd-cli": (300, 30, 10)}
+#
+# The FUSE crate and the node, at optimization level 1, from the durations of each mutant's
+# build and tests in `outcomes.json`, over one run's 411 and 1028 mutants. FUSE: 3 s to
+# build its six programs (2.3 to 4.3), 0.2 s of tests, 20 to 50 s to start; unoptimized on a
+# laptop, its builds took half as long, its tests a little longer. 5% of its mutants stop a
+# session from answering, which its tests give up on within 90 s: 5 s a mutant besides. The
+# node, with two programs: 68 s to build and 6 s of tests with the mount's tests, 82 s and
+# 4 s with the node's; with three, 118 s and 10 s; 1.5 to 3.5 min to start. Unoptimized on a
+# laptop, its builds took a fifth to a half as long, its tests as long with the mount's and
+# four to eight times as long with the node's: 15 s a program and 15 s besides.
+TIMES = {"urd-cli": (300, 30, 10), "urd-fuse": (60, 5, 1), "urd-node": (300, 15, 15)}
 # The optimization level a package's tests are built with for its mutants: 1 by default, as a
 # little optimization runs tests several times faster for a little more to build. The command
 # line's tests run in seconds, but optimized, its test programs take many minutes to build: as
 # measured on a runner, a mutant of it built in 11 to 53 minutes, and unoptimized in 30 s to 3.
-OPT_LEVEL = {"urd-cli": "0"}
+# The node's and the FUSE crate's mutants spent over 90% of their time building (above).
+OPT_LEVEL = {"urd-cli": "0", "urd-fuse": "0", "urd-node": "0"}
 # Packages every file of which has a line in `mutants-tests.txt`, as each of their mutants
 # would otherwise build and run some 40 test programs: a file left out is warned about.
 EVERY_FILE_MAPPED = {"urd-cli"}
