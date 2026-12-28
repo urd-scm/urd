@@ -182,6 +182,18 @@
 //! the set is one of its directories, nor is below it, and notes its directories, so that
 //! two makings that clash can't both commit. A making refused so names the other.
 //!
+//! # Landing
+//!
+//! A ref moves too by a **land** ([`RepoApi::land`], see [`land`]): the stack of a
+//! workspace, its changesets the ref lacks, rebased onto the ref's head and the ref moved to
+//! the last of them, in one transaction with the workspace's move, on the conditions of the
+//! versions of both. The paths of the stack are checked against what landed since its base,
+//! entry by entry in the two trees, and a path both sides changed is refused, as a conflict.
+//! The entry of the ref's log names what landed, and each changeset landed has a record of
+//! what it became (`landed/<id>`), set once: no changeset lands twice, and a land sent again
+//! answers the same. A server lands many requests onto one ref in one transaction
+//! ([`Engine::land_batch`]).
+//!
 //! # The map of an import
 //!
 //! A **source** of an import ([`SourceName`]) is declared once

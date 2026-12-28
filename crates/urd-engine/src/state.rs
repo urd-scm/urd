@@ -13,7 +13,7 @@
 //! | `wsown/`, the length of an owner's name in one byte, the name, then a workspace's ([`owner_key`]) | empty ([`DIR_VALUE`]): the workspace is the owner's |
 //! | `idx/cs/`, then the 32 bytes of an id ([`index_key`]) | empty ([`INDEX_VALUE`]) |
 //! | `ref/<name>` ([`ref_key`]) | the head of the ref and its rules ([`encode_ref`]) |
-//! | `reflog/<name>`, the byte 0, then 8 bytes ([`ref_log_prefix`]) | one move of the ref ([`RefMove`]) |
+//! | `reflog/<name>`, the byte 0, then 8 bytes ([`ref_log_prefix`]) | one move of the ref ([`RefMove`]), or the lands of one transaction ([`RefLand`]); [`RefLogEntry`] reads both |
 //! | `refdir/<directory>` ([`ref_dir_key`]) | empty ([`DIR_VALUE`]): a ref's name is below it |
 //! | `tag/<name>` ([`tag_key`]) | the tag ([`encode_tag`]), read whole, or only as far as its changeset ([`decode_tag_changeset`]) |
 //! | `tagdir/<directory>` ([`tag_dir_key`]) | empty ([`DIR_VALUE`]): a tag's name is below it |
@@ -25,6 +25,7 @@
 //! | `withdrawn/`, then the 32 bytes of a content's id ([`withdrawn_key`]) | the id of the region whose copy withdrew the public copy of the content ([`decode_withdrawn`]) |
 //! | `attest/`, `c` for a change or `t` for a tree, its 32 bytes, the kind, the byte 0, the user ([`attestation_key`]) | the attestation ([`encode_attestation`]) |
 //! | `attestlog/`, then 8 bytes ([`ATTESTATION_LOG_PREFIX`]) | one attestation as a call made or revoked it ([`encode_attestation`]) |
+//! | `landed/`, then the 32 bytes of a changeset's id ([`landed_key`]) | the changeset it became when its stack landed ([`encode_landed`]), set once |
 //!
 //! A workspace's name has no `/` (see [`WorkspaceName`]), so the keys of one workspace
 //! never start with those of another: `wslog/a/` is not a prefix of `wslog/a.b/`. The keys

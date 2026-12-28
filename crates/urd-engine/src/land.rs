@@ -35,11 +35,30 @@ use urd_types::changeset::{FileKind, Person};
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::path::RepoPath;
 
-use urd_env::Env;
-use urd_meta::MetaBackend;
-use urd_store::ObjectBackend;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
-use crate::{Engine, Error, Ref, RefName, Refusal, Workspace, WorkspaceName};
+use urd_env::Env;
+use urd_meta::{Cond, KeyRange, MetaBackend, Outcome, Txn, Write, append_key};
+use urd_store::{ObjectBackend, StoreError, StoreFetch};
+use urd_types::changeset::{Changeset, FileChange, FileChanges, Timestamp, file_changes_async};
+use urd_types::id::{FileChangeListId, TreeId};
+use urd_types::object::{Object, ObjectError};
+use urd_types::shard::{BuildError, Change, FetchError};
+use urd_types::tree::{self, Entry};
+
+use crate::create::Batch;
+use crate::engine::tree_error;
+use crate::query::is_ancestor;
+use crate::state::{
+    Cause, LandEntry, Move, REGIONS_KEY, RefLand, RefLogEntry, WorkspaceRecord, decode_landed,
+    encode_landed, encode_ref, encode_workspace, landed_key, log_prefix, ref_key, ref_log_prefix,
+    workspace_key,
+};
+use crate::{
+    ChangesetRefusal, Damage, Engine, Error, MAX_PAGE, Ref, RefName, Refusal, RegionMap, Workspace,
+    WorkspaceName,
+};
 
 /// The most changesets a stack may hold: each costs a condition and a write of its land
 /// record in the one transaction of a land, which holds at most 1,024 operations.
@@ -174,7 +193,10 @@ impl fmt::Display for LandRefusal {
                 "changeset {id} of the stack has more than one parent, and a ref stays linear"
             ),
             Self::Snapshot { id } => {
-                write!(f, "changeset {id} of the stack is a snapshot, which never lands")
+                write!(
+                    f,
+                    "changeset {id} of the stack is a snapshot, which never lands"
+                )
             }
             Self::AlreadyLanded { id, landed } => {
                 write!(f, "changeset {id} of the stack landed already, as {landed}")
@@ -387,15 +409,1181 @@ pub fn default_committer() -> Person {
     }
 }
 
-/// Lands `members` onto `onto` in one transaction. See [`Engine::land_batch`].
+// ---------------------------------------------------------------------------------------
+// The algorithm.
+
+/// The most operations one transaction of the metadata store holds.
+const MAX_OPS: usize = 1024;
+
+/// The operations of a transaction of lands that its members do not add: the conditions on
+/// the ref and on the regions, the put of the ref and the entry of its log.
+const BATCH_OPS: usize = 4;
+
+/// The operations a land of a stack of `len` changesets adds to its transaction: the
+/// condition on the workspace, its put and the entry of its log, and the condition and the
+/// put of each land record.
+const fn member_ops(len: usize) -> usize {
+    3 + 2 * len
+}
+
+/// The most changesets that landed which a conflict names.
+const MAX_NAMED: usize = 16;
+
+/// The most changesets of the ref read to find those that touched a conflicting path: a
+/// refused land is answered within this bound, however stale its base.
+const MAX_TOUCH_WALK: usize = 1000;
+
+/// The names that Windows reserves for its devices, whatever their case and extension.
+const RESERVED: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Lands `members` onto `onto`, one transaction per round. See [`Engine::land_batch`].
 pub(crate) async fn land_batch<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     onto: &RefName,
     members: Vec<LandMember<E, O, M>>,
 ) -> Vec<Result<Landed, Error>> {
-    let _ = (engine, onto);
-    members
-        .iter()
-        .map(|_| Err(Error::Refused(Refusal::Land(Box::new(LandRefusal::Unsupported)))))
+    let mut answers: Vec<Option<Result<Landed, Error>>> = members.iter().map(|_| None).collect();
+    let mut pending = Vec::new();
+    for (index, member) in members.iter().enumerate() {
+        if member.request.onto == *onto {
+            pending.push(index);
+        } else if let Some(answer) = answers.get_mut(index) {
+            *answer = Some(Err(Error::RefMoved { now: None }));
+        }
+    }
+    // Each round answers a member, or lost its race to another writer of the ref.
+    let mut lost = 0;
+    while !pending.is_empty() {
+        if lost == LAND_ATTEMPTS {
+            for index in pending.drain(..) {
+                if let Some(answer) = answers.get_mut(index) {
+                    *answer = Some(Err(Error::Refused(Refusal::ChangedDuringCall)));
+                }
+            }
+            break;
+        }
+        match Box::pin(round(engine, onto, &members, &pending)).await {
+            Ok(done) => {
+                for (index, answer) in done.answered {
+                    if let Some(slot) = answers.get_mut(index) {
+                        *slot = Some(answer);
+                    }
+                }
+                pending = done.later;
+                if done.lost {
+                    lost += 1;
+                }
+            }
+            Err(error) => {
+                for index in pending.drain(..) {
+                    if let Some(answer) = answers.get_mut(index) {
+                        *answer = Some(Err(error.clone()));
+                    }
+                }
+            }
+        }
+    }
+    answers
+        .into_iter()
+        .map(|answer| answer.unwrap_or(Err(Error::Refused(Refusal::ChangedDuringCall))))
         .collect()
+}
+
+/// What a round of a batch did.
+struct Round {
+    /// The members answered, by their places.
+    answered: Vec<(usize, Result<Landed, Error>)>,
+    /// The members for the next round, in order.
+    later: Vec<usize>,
+    /// Whether another writer moved the ref, or the regions, first.
+    lost: bool,
+}
+
+/// A member ready to land, rebased onto the tip.
+struct Prepared {
+    /// The workspace as read, and its version.
+    record: WorkspaceRecord,
+    version: u64,
+    /// Each changeset of the stack, and what it became.
+    pairs: Vec<(ChangesetId, ChangesetId)>,
+    /// Whether it landed squashed.
+    squashed: bool,
+}
+
+impl Prepared {
+    /// The last changeset it made.
+    fn tip(&self) -> Option<ChangesetId> {
+        self.pairs.last().map(|(_, landed)| *landed)
+    }
+}
+
+/// What became of a member in a round.
+enum Step {
+    /// Answered: refused, up to date, moved, or landed before.
+    Answer(Result<Landed, Error>),
+    /// Ready, for the transaction.
+    Land(Prepared),
+    /// For the next round: the transaction has no room left for it.
+    Later,
+}
+
+/// One round: reads the ref and the regions, prepares each member against the tip the ones
+/// before it left, and moves the ref in one transaction.
+async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    onto: &RefName,
+    members: &[LandMember<E, O, M>],
+    pending: &[usize],
+) -> Result<Round, Error> {
+    let mut done = Round {
+        answered: Vec::new(),
+        later: Vec::new(),
+        lost: false,
+    };
+    let Some(head) = crate::refs::reference(engine, onto).await? else {
+        done.answered = pending
+            .iter()
+            .map(|&index| (index, Err(Error::RefMoved { now: None })))
+            .collect();
+        return Ok(done);
+    };
+    let (regions, regions_version) = engine.read_regions().await?;
+    let millis = engine.millis();
+    let mut tip = head.head;
+    let mut ops = BATCH_OPS;
+    let mut landing: Vec<(usize, Prepared)> = Vec::new();
+    let mut taken = BTreeSet::new();
+    for (place, &index) in pending.iter().enumerate() {
+        let Some(member) = members.get(index) else {
+            continue;
+        };
+        // A second land of one workspace waits for the first: it finds the workspace moved.
+        if taken.contains(&member.request.workspace) {
+            done.later.push(index);
+            continue;
+        }
+        let context = Context {
+            engine,
+            member,
+            head: &head,
+            tip,
+            regions: &regions,
+            regions_version,
+            millis,
+            room: MAX_OPS.saturating_sub(ops),
+        };
+        match Box::pin(prepare(context)).await {
+            Ok(Step::Answer(answer)) => done.answered.push((index, answer)),
+            Ok(Step::Land(prepared)) => {
+                ops += member_ops(prepared.pairs.len());
+                if let Some(next) = prepared.tip() {
+                    tip = next;
+                }
+                taken.insert(member.request.workspace.clone());
+                landing.push((index, prepared));
+            }
+            Ok(Step::Later) => done.later.push(index),
+            // The regions changed while a changeset was made known: all again.
+            Err(Error::Refused(Refusal::ChangedDuringCall)) => {
+                done.lost = true;
+                done.later.extend(landing.iter().map(|(index, _)| *index));
+                done.later.extend(pending.iter().skip(place));
+                done.later.sort_unstable();
+                return Ok(done);
+            }
+            Err(error) => done.answered.push((index, Err(error))),
+        }
+    }
+    if landing.is_empty() {
+        return Ok(done);
+    }
+    let txn = transaction(onto, &head, regions_version, members, &landing, millis);
+    match engine.meta.txn(txn).await.map_err(Error::meta)? {
+        Outcome::Committed { revision } => {
+            let after = Ref {
+                head: tip,
+                rules: head.rules,
+                version: revision,
+            };
+            for (index, prepared) in landing {
+                let workspace = Workspace {
+                    head: prepared.tip(),
+                    version: revision,
+                };
+                done.answered.push((
+                    index,
+                    Ok(Landed {
+                        before: head,
+                        after,
+                        landed: prepared.pairs,
+                        squashed: prepared.squashed,
+                        workspace,
+                    }),
+                ));
+            }
+        }
+        Outcome::Conflict { failed } => {
+            // The ref or the regions moved: a lost race. A member's workspace or land
+            // record moved: the next round reads it, and answers that member.
+            done.lost = failed.iter().any(|&condition| condition < 2);
+            done.later.extend(landing.iter().map(|(index, _)| *index));
+            done.later.sort_unstable();
+        }
+    }
+    Ok(done)
+}
+
+/// The transaction that lands `landing` onto `onto` from `head`.
+fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
+    onto: &RefName,
+    head: &Ref,
+    regions_version: Option<u64>,
+    members: &[LandMember<E, O, M>],
+    landing: &[(usize, Prepared)],
+    millis: i64,
+) -> Txn {
+    let key = ref_key(onto);
+    let tip = landing
+        .iter()
+        .rev()
+        .find_map(|(_, prepared)| prepared.tip())
+        .unwrap_or(head.head);
+    let regions = match regions_version {
+        None => Cond::Absent(REGIONS_KEY.to_vec()),
+        Some(version) => Cond::VersionEq(REGIONS_KEY.to_vec(), version),
+    };
+    let mut conditions = vec![Cond::VersionEq(key.clone(), head.version), regions];
+    let mut lands = Vec::with_capacity(landing.len());
+    let mut writes = vec![Write::Put(key, encode_ref(tip, head.rules))];
+    let mut moves = Vec::new();
+    for (index, prepared) in landing {
+        let Some(member) = members.get(*index) else {
+            continue;
+        };
+        let name = &member.request.workspace;
+        let landed = prepared.tip();
+        let by = member.engine.actor().map(str::to_owned);
+        let key = workspace_key(name);
+        conditions.push(Cond::VersionEq(key.clone(), prepared.version));
+        let record = WorkspaceRecord {
+            head: landed,
+            base: landed,
+            moved: Some(millis),
+            ..prepared.record.clone()
+        };
+        moves.push(Write::Put(key, encode_workspace(&record)));
+        let entry = Move {
+            before: prepared.record.head,
+            after: landed,
+            millis,
+            cause: Cause::Landed,
+            by: by.clone(),
+            previous: Some(prepared.version),
+        };
+        moves.push(Write::Append {
+            prefix: log_prefix(name),
+            value: entry.encode(),
+        });
+        for &(original, made) in &prepared.pairs {
+            conditions.push(Cond::Absent(landed_key(original)));
+            moves.push(Write::Put(landed_key(original), encode_landed(made)));
+        }
+        lands.push(LandEntry {
+            by,
+            workspace: name.clone(),
+            version: prepared.version,
+            pairs: prepared.pairs.clone(),
+            squashed: prepared.squashed,
+        });
+    }
+    let entry = RefLand {
+        before: head.head,
+        after: tip,
+        millis,
+        previous: head.version,
+        lands,
+    };
+    writes.push(Write::Append {
+        prefix: ref_log_prefix(onto),
+        value: entry.encode(),
+    });
+    writes.extend(moves);
+    Txn::new(conditions, writes)
+}
+
+/// What a member is prepared against.
+struct Context<'a, E, O, M> {
+    /// The engine that lands: its committer and its bounds.
+    engine: &'a Engine<E, O, M>,
+    /// The member, whose engine checks its caller's rights.
+    member: &'a LandMember<E, O, M>,
+    /// The ref as read.
+    head: &'a Ref,
+    /// The tip: the ref's head, or the last changeset a member before it made.
+    tip: ChangesetId,
+    /// The regions as read, and their version.
+    regions: &'a RegionMap,
+    regions_version: Option<u64>,
+    /// The time of the land.
+    millis: i64,
+    /// The operations left in the transaction.
+    room: usize,
+}
+
+/// A changeset of a stack: its id, the changeset, and its file changes.
+struct Stacked {
+    id: ChangesetId,
+    changeset: Changeset,
+    changes: BTreeMap<RepoPath, FileChange>,
+}
+
+/// The refusal of a land for `why`.
+fn refused(why: LandRefusal) -> Step {
+    Step::Answer(Err(Error::Refused(Refusal::Land(Box::new(why)))))
+}
+
+/// Prepares a member: reads its workspace and its stack, checks the stack against the tip,
+/// and rebases it there.
+async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
+    context: Context<'_, E, O, M>,
+) -> Result<Step, Error> {
+    let Context {
+        engine,
+        member,
+        head,
+        tip,
+        ..
+    } = context;
+    let request = &member.request;
+    let Some((record, version)) = engine.read_record(&request.workspace).await? else {
+        return Ok(Step::Answer(Err(Error::Moved { now: None })));
+    };
+    if version != request.expected {
+        return Ok(Step::Answer(
+            replay(engine, request, record.head, version).await,
+        ));
+    }
+    let up_to_date = Step::Answer(Ok(Landed {
+        before: *head,
+        after: *head,
+        landed: Vec::new(),
+        squashed: request.squash,
+        workspace: Workspace {
+            head: record.head,
+            version,
+        },
+    }));
+    let Some(top) = record.head else {
+        return Ok(up_to_date);
+    };
+    let (stack, base) = match stack_of(engine, top, head.head).await? {
+        Ok(found) => found,
+        Err(why) => return Ok(refused(why)),
+    };
+    if stack.is_empty() {
+        return Ok(up_to_date);
+    }
+    if member_ops(stack.len()) > context.room {
+        return Ok(Step::Later);
+    }
+    // No changeset lands twice.
+    let records = crate::join::join_all(stack.iter().map(|stacked| {
+        let key = landed_key(stacked.id);
+        async move {
+            let read = engine.meta.get(&key).await.map_err(Error::meta)?;
+            read.value
+                .map(|entry| decode_landed(&key, &entry.value).map_err(Error::from))
+                .transpose()
+        }
+    }))
+    .await;
+    for (stacked, record) in stack.iter().zip(records) {
+        if let Some(landed) = record? {
+            return Ok(refused(LandRefusal::AlreadyLanded {
+                id: stacked.id,
+                landed,
+            }));
+        }
+    }
+    let checked = match check(&context, &stack, base, top).await? {
+        Ok(checked) => checked,
+        Err(why) => return Ok(refused(why)),
+    };
+    let fast = base == Some(tip) && checked.resolved.is_empty() && !request.squash;
+    let made = if fast {
+        rights(&context, &stack)?;
+        Ok(stack
+            .iter()
+            .map(|stacked| (stacked.id, stacked.id))
+            .collect())
+    } else if request.squash {
+        squash(&context, &stack, base, top, &checked.resolved).await?
+    } else {
+        rebase(&context, &stack, &checked).await?
+    };
+    match made {
+        Ok(pairs) => Ok(Step::Land(Prepared {
+            record,
+            version,
+            pairs,
+            squashed: request.squash,
+        })),
+        Err(error) => Ok(Step::Answer(Err(error))),
+    }
+}
+
+/// The stack of a workspace at `top` for a ref at `head`: its first-parent chain down to,
+/// not including, the first changeset in the ref, oldest first, with its base, that
+/// changeset; or the refusal of a merge, a snapshot, or a stack too long.
+async fn stack_of<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    top: ChangesetId,
+    head: ChangesetId,
+) -> Result<Result<(Vec<Stacked>, Option<ChangesetId>), LandRefusal>, Error> {
+    let mut stack = Vec::new();
+    let mut at = Some(top);
+    let base = loop {
+        let Some(id) = at else {
+            break None;
+        };
+        if is_ancestor(engine, id, head).await? {
+            break Some(id);
+        }
+        if stack.len() == MAX_STACK {
+            return Ok(Err(LandRefusal::StackTooLong {
+                len: MAX_STACK + 1,
+                max: MAX_STACK,
+            }));
+        }
+        let changeset = engine.changeset(id).await?.ok_or(Error::Unknown(id))?;
+        if changeset.parents.len() > 1 {
+            return Ok(Err(LandRefusal::StackHasMerge { id }));
+        }
+        if changeset.snapshot {
+            return Ok(Err(LandRefusal::Snapshot { id }));
+        }
+        at = changeset.parents.first().copied();
+        stack.push((id, changeset));
+    };
+    stack.reverse();
+    let mut stacked = Vec::with_capacity(stack.len());
+    for (id, changeset) in stack {
+        let changes = match &changeset.file_changes {
+            FileChanges::Inline(changes) => changes.clone(),
+            FileChanges::Sharded(top) => {
+                let mut read = BTreeMap::new();
+                let mut entries = file_changes_async(*top, StoreFetch::new(&engine.objects));
+                while let Some(next) = entries.next().await {
+                    let (path, change) = next.map_err(|error| list_error(*top, error))?;
+                    read.insert(path, change);
+                }
+                read
+            }
+        };
+        stacked.push(Stacked {
+            id,
+            changeset,
+            changes,
+        });
+    }
+    Ok(Ok((stacked, base)))
+}
+
+/// An error of the read of the list of changes `top` of a known changeset: damage.
+fn list_error(top: FileChangeListId, error: FetchError<StoreError>) -> Error {
+    match error {
+        FetchError::Fetch(error) => Error::objects(error),
+        FetchError::Read(error) => Error::damaged(Damage::ChangeList { top, error }),
+    }
+}
+
+/// What the checks of a stack found: the files a merger merged, and, for each, the place
+/// of the last changeset of the stack that changes it.
+struct Checked {
+    resolved: BTreeMap<RepoPath, (usize, FileChange)>,
+}
+
+/// A path walked down a tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Walked {
+    /// What is at the path.
+    entry: Option<Entry>,
+    /// The depth of a component that is a file, above the path: what the path can't be
+    /// below.
+    blocked: Option<usize>,
+    /// How many components from the top are there.
+    present: usize,
+}
+
+impl Walked {
+    /// What the path is, for a comparison: the entry, or the file above it.
+    fn state(&self) -> (Option<&Entry>, Option<usize>) {
+        (self.entry.as_ref(), self.blocked)
+    }
+
+    /// Whether a directory is at the path.
+    fn is_dir(&self) -> bool {
+        matches!(self.entry, Some(Entry::Dir { .. }))
+    }
+
+    /// The file at the path, as a merger is told it.
+    fn side(&self) -> Side {
+        match self.entry {
+            Some(Entry::File { content, kind, .. }) => Some((content, kind)),
+            _ => None,
+        }
+    }
+}
+
+/// Walks `path` down the tree `root` (none: the tree of no file).
+async fn walk<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    root: Option<TreeId>,
+    path: &RepoPath,
+) -> Result<Walked, Error> {
+    let mut walked = Walked {
+        entry: None,
+        blocked: None,
+        present: 0,
+    };
+    let Some(mut dir) = root else {
+        return Ok(walked);
+    };
+    let mut components = path.components().enumerate().peekable();
+    while let Some((depth, name)) = components.next() {
+        let entry = tree::lookup_async(dir, name, StoreFetch::new(&engine.objects))
+            .await
+            .map_err(|error| tree_error(dir, error))?;
+        let Some(entry) = entry else {
+            break;
+        };
+        walked.present = depth + 1;
+        if components.peek().is_none() {
+            walked.entry = Some(entry);
+            break;
+        }
+        match entry {
+            Entry::Dir { tree, .. } => dir = tree,
+            Entry::File { .. } => {
+                walked.blocked = Some(depth);
+                break;
+            }
+        }
+    }
+    Ok(walked)
+}
+
+/// Checks the stack: its sizes, then each path it changes, or copies from, against what
+/// landed since `base` (the tip's tree against the base's, path by path), then the
+/// portability of the paths it adds. Gives what a merger merged, or the refusal.
+async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
+    context: &Context<'_, E, O, M>,
+    stack: &[Stacked],
+    base: Option<ChangesetId>,
+    top: ChangesetId,
+) -> Result<Result<Checked, LandRefusal>, Error> {
+    let engine = context.engine;
+    let limits = engine.landing.limits;
+    // The place of the last changeset that changes each path, and the paths copied from.
+    let mut last = BTreeMap::new();
+    let mut sources = BTreeSet::new();
+    let mut count = 0_u64;
+    for (place, stacked) in stack.iter().enumerate() {
+        for (path, change) in &stacked.changes {
+            count += 1;
+            if count > limits.max_files {
+                return Ok(Err(LandRefusal::TooManyFiles {
+                    count,
+                    max: limits.max_files,
+                }));
+            }
+            if let FileChange::Change {
+                size, copy_from, ..
+            } = change
+            {
+                if *size > limits.max_file_bytes {
+                    return Ok(Err(LandRefusal::FileTooLarge {
+                        id: stacked.id,
+                        path: path.clone(),
+                        size: *size,
+                        max: limits.max_file_bytes,
+                    }));
+                }
+                if let Some((from, _)) = copy_from {
+                    sources.insert(from.clone());
+                }
+            }
+            last.insert(path.clone(), place);
+        }
+    }
+    let base_tree = match base {
+        Some(base) => Some(engine.tree_of(base).await?),
+        None => None,
+    };
+    let tip_tree = engine.tree_of(context.tip).await?;
+    let top_tree = engine.tree_of(top).await?;
+    let mut conflicts: BTreeMap<RepoPath, ConflictKind> = BTreeMap::new();
+    let mut resolved = BTreeMap::new();
+    let mut walked_tip = BTreeMap::new();
+    let mut walked_top = BTreeMap::new();
+    for path in last
+        .keys()
+        .chain(sources.iter().filter(|p| !last.contains_key(*p)))
+    {
+        let on_tip = walk(engine, Some(tip_tree), path).await?;
+        let on_top = walk(engine, Some(top_tree), path).await?;
+        if base != Some(context.tip) {
+            let on_base = walk(engine, base_tree, path).await?;
+            if on_base.state() != on_tip.state() {
+                if !last.contains_key(path) {
+                    // A copy's source that the ref changed is copied from as it is now; one
+                    // the ref removed is a conflict.
+                    if !matches!(on_tip.entry, Some(Entry::File { .. })) {
+                        conflicts.insert(path.clone(), ConflictKind::DeleteChange);
+                    }
+                } else if on_base.blocked != on_tip.blocked
+                    || on_base.is_dir()
+                    || on_tip.is_dir()
+                    || on_top.is_dir()
+                    || on_top.blocked.is_some()
+                {
+                    conflicts.insert(path.clone(), ConflictKind::Nested);
+                } else if on_base.entry.is_some()
+                    && (on_tip.entry.is_none() || on_top.entry.is_none())
+                {
+                    conflicts.insert(path.clone(), ConflictKind::DeleteChange);
+                } else {
+                    let question = MergeQuestion {
+                        path: path.clone(),
+                        base: on_base.side(),
+                        landed: on_tip.side(),
+                        stack: on_top.side(),
+                    };
+                    match engine.landing.merger.merge(&question).await {
+                        Merged::File {
+                            content,
+                            size,
+                            kind,
+                        } => {
+                            let place = last.get(path).copied().unwrap_or(0);
+                            let change = FileChange::Change {
+                                content,
+                                size,
+                                kind,
+                                copy_from: None,
+                            };
+                            resolved.insert(path.clone(), (place, change));
+                        }
+                        Merged::Conflict => {
+                            conflicts.insert(path.clone(), ConflictKind::BothChanged);
+                        }
+                    }
+                }
+            }
+        }
+        walked_tip.insert(path.clone(), on_tip);
+        walked_top.insert(path.clone(), on_top);
+    }
+    portability(engine, tip_tree, &walked_tip, &walked_top, &mut conflicts).await?;
+    if conflicts.is_empty() {
+        return Ok(Ok(Checked { resolved }));
+    }
+    let named = if base == Some(context.tip) {
+        BTreeMap::new()
+    } else {
+        touched(engine, context.tip, base, &conflicts).await?
+    };
+    let conflicts = conflicts
+        .into_iter()
+        .map(|(path, kind)| {
+            let landed = named.get(&path).cloned().unwrap_or_default();
+            Conflict { path, kind, landed }
+        })
+        .collect();
+    Ok(Err(LandRefusal::Conflicts(conflicts)))
+}
+
+/// Whether `name` is one some systems can't hold: a name of a device that Windows reserves,
+/// with or without an extension, or a name that ends with a dot or a space.
+fn reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_lowercase();
+    RESERVED.contains(&stem.as_str()) || name.ends_with('.') || name.ends_with(' ')
+}
+
+/// The case-folded form of a name, as a system that folds case compares names.
+fn folded(name: &str) -> String {
+    name.to_lowercase()
+}
+
+/// Checks the portability of the paths the stack adds (at its head, a file where the tip
+/// has nothing): no new name that a system reserves, and no new name beside another of the
+/// same folded case, in the tip or among the stack's, that the stack keeps.
+async fn portability<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    tip_tree: TreeId,
+    walked_tip: &BTreeMap<RepoPath, Walked>,
+    walked_top: &BTreeMap<RepoPath, Walked>,
+    conflicts: &mut BTreeMap<RepoPath, ConflictKind>,
+) -> Result<(), Error> {
+    // The folded names of each directory of the tip that a new name goes into.
+    let mut listed: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    // The new names of the stack, by directory and folded name.
+    let mut added: BTreeMap<(String, String), String> = BTreeMap::new();
+    for (path, on_tip) in walked_tip {
+        let new = on_tip.entry.is_none()
+            && on_tip.blocked.is_none()
+            && matches!(
+                walked_top.get(path).and_then(|top| top.entry.as_ref()),
+                Some(Entry::File { .. })
+            );
+        if !new || conflicts.contains_key(path) {
+            continue;
+        }
+        let components: Vec<&str> = path.components().collect();
+        let mut kind = None;
+        for (depth, name) in components.iter().enumerate().skip(on_tip.present) {
+            let dir = components.get(..depth).unwrap_or_default().join("/");
+            if reserved(name) {
+                kind = Some(ConflictKind::Reserved);
+                break;
+            }
+            let fold = folded(name);
+            if depth == on_tip.present {
+                if !listed.contains_key(&dir) {
+                    let names = names_of(engine, tip_tree, &dir).await?;
+                    listed.insert(dir.clone(), names);
+                }
+                let others = listed
+                    .get(&dir)
+                    .and_then(|names| names.get(&fold))
+                    .cloned()
+                    .unwrap_or_default();
+                for other in others {
+                    if other == *name {
+                        continue;
+                    }
+                    let Ok(other) = RepoPath::new(joined(&dir, &other)) else {
+                        continue;
+                    };
+                    // Unless the stack removes it.
+                    let removed = walked_top
+                        .get(&other)
+                        .is_some_and(|top| top.entry.is_none() && top.blocked.is_none());
+                    if !removed {
+                        kind = Some(ConflictKind::Case { other });
+                        break;
+                    }
+                }
+                if kind.is_some() {
+                    break;
+                }
+            }
+            match added.get(&(dir.clone(), fold.clone())) {
+                Some(other) if other != name => {
+                    if let Ok(other) = RepoPath::new(joined(&dir, other)) {
+                        kind = Some(ConflictKind::Case { other });
+                    }
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    added.insert((dir, fold), (*name).to_owned());
+                }
+            }
+        }
+        if let Some(kind) = kind {
+            conflicts.insert(path.clone(), kind);
+        }
+    }
+    Ok(())
+}
+
+/// `name` in the directory `dir` ("" for the top).
+fn joined(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// The names of the directory `dir` of the tree `root`, by their folded forms; none if it
+/// is not a directory there.
+async fn names_of<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    root: TreeId,
+    dir: &str,
+) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    let tree = if dir.is_empty() {
+        Some(root)
+    } else {
+        match RepoPath::new(dir) {
+            Ok(path) => match engine.lookup(root, &path).await? {
+                Some(Entry::Dir { tree, .. }) => Some(tree),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    };
+    let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(tree) = tree else {
+        return Ok(names);
+    };
+    let mut entries = tree::entries_async(tree, StoreFetch::new(&engine.objects));
+    while let Some(next) = entries.next().await {
+        let (name, _) = next.map_err(|error| tree_error(tree, error))?;
+        names
+            .entry(folded(name.as_str()))
+            .or_default()
+            .push(name.as_str().to_owned());
+    }
+    Ok(names)
+}
+
+/// The changesets on the first-parent chain of `tip` down to `base` that touched each
+/// conflicting path (for a clash of case, the other path), newest first: at most
+/// [`MAX_NAMED`] each, and [`MAX_TOUCH_WALK`] changesets read.
+async fn touched<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    tip: ChangesetId,
+    base: Option<ChangesetId>,
+    conflicts: &BTreeMap<RepoPath, ConflictKind>,
+) -> Result<BTreeMap<RepoPath, Vec<ChangesetId>>, Error> {
+    let looked: Vec<(RepoPath, RepoPath)> = conflicts
+        .iter()
+        .filter_map(|(path, kind)| match kind {
+            ConflictKind::Reserved => None,
+            ConflictKind::Case { other } => Some((path.clone(), other.clone())),
+            _ => Some((path.clone(), path.clone())),
+        })
+        .collect();
+    let mut named: BTreeMap<RepoPath, Vec<ChangesetId>> = BTreeMap::new();
+    let mut at = Some(tip);
+    for _ in 0..MAX_TOUCH_WALK {
+        let Some(id) = at else {
+            break;
+        };
+        if Some(id) == base {
+            break;
+        }
+        let Some(changeset) = engine.changeset(id).await? else {
+            break;
+        };
+        let changes: Vec<RepoPath> = match &changeset.file_changes {
+            FileChanges::Inline(changes) => changes.keys().cloned().collect(),
+            FileChanges::Sharded(top) => {
+                let mut paths = Vec::new();
+                let mut entries = file_changes_async(*top, StoreFetch::new(&engine.objects));
+                while let Some(next) = entries.next().await {
+                    let (path, _) = next.map_err(|error| list_error(*top, error))?;
+                    paths.push(path);
+                }
+                paths
+            }
+        };
+        for (path, wanted) in &looked {
+            let hit = changes.iter().any(|changed| {
+                changed == wanted
+                    || changed.is_ancestor_of(wanted)
+                    || wanted.is_ancestor_of(changed)
+            });
+            if hit {
+                let list = named.entry(path.clone()).or_default();
+                if list.len() < MAX_NAMED {
+                    list.push(id);
+                }
+            }
+        }
+        at = changeset.parents.first().copied();
+    }
+    Ok(named)
+}
+
+/// Checks that the member's caller writes every path of the stack under the regions as
+/// they are: the check of a creation, for a stack that lands as it is.
+fn rights<E: Env, O: ObjectBackend, M: MetaBackend>(
+    context: &Context<'_, E, O, M>,
+    stack: &[Stacked],
+) -> Result<(), Error> {
+    let Some(user) = context.member.engine.checked_user() else {
+        return Ok(());
+    };
+    for (index, stacked) in stack.iter().enumerate() {
+        for path in stacked.changes.keys() {
+            if let Err(denied) = context.regions.may_change(user, path) {
+                return Err(Error::Refused(Refusal::Changeset {
+                    index,
+                    id: stacked.id,
+                    why: Box::new(ChangesetRefusal::NotWriter {
+                        path: path.clone(),
+                        region: denied.id.clone(),
+                    }),
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The changeset `changeset` of a stack, re-parented onto `parent` and committed by the
+/// engine at the land's time.
+fn recommitted<E, O, M>(
+    context: &Context<'_, E, O, M>,
+    changeset: &Changeset,
+    parent: ChangesetId,
+) -> Changeset {
+    let mut made = changeset.clone();
+    made.parents = vec![parent];
+    made.committer = Some(context.engine.landing.committer.clone());
+    made.commit_time = Some(Timestamp {
+        millis: context.millis,
+        offset_minutes: 0,
+    });
+    made.signature = None;
+    made
+}
+
+/// The file changes `changes` of a changeset whose parent is `parent`, built, their nodes
+/// stored; or the refusal of changeset `index` of the stack, `id`.
+async fn built<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    parent: ChangesetId,
+    changes: &BTreeMap<RepoPath, FileChange>,
+    (index, id): (usize, ChangesetId),
+) -> Result<FileChanges, Error> {
+    let mut nodes = Vec::new();
+    let built = match FileChanges::build(&[parent], changes, |node| nodes.push(node)) {
+        Ok(built) => built,
+        Err(BuildError::Changeset(error)) => {
+            return Err(Error::Refused(Refusal::Changeset {
+                index,
+                id,
+                why: Box::new(ChangesetRefusal::Undecodable(ObjectError::Changeset(error))),
+            }));
+        }
+        Err(error) => {
+            return Err(Error::damaged(Damage::Objects(StoreError::failed(
+                error.to_string(),
+            ))));
+        }
+    };
+    for node in nodes {
+        engine
+            .objects
+            .put(node.ty, node.hash, node.bytes)
+            .await
+            .map_err(Error::objects)?;
+    }
+    Ok(built.file_changes)
+}
+
+/// Rebases the stack onto the tip, each changeset re-parented onto the one before, and
+/// makes the changesets known as a creation would, checked by the member's engine: the
+/// pairs, or the refusal of a changeset, named as the stack's.
+async fn rebase<E: Env, O: ObjectBackend, M: MetaBackend>(
+    context: &Context<'_, E, O, M>,
+    stack: &[Stacked],
+    checked: &Checked,
+) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, Error>, Error> {
+    let engine = context.engine;
+    let mut batch = Batch::with_regions(
+        &context.member.engine,
+        context.regions.clone(),
+        context.regions_version,
+    )
+    .await?;
+    let mut parent = context.tip;
+    let mut pairs = Vec::with_capacity(stack.len());
+    for (index, stacked) in stack.iter().enumerate() {
+        let mut made = recommitted(context, &stacked.changeset, parent);
+        let copies = stacked.changes.values().any(|change| {
+            matches!(
+                change,
+                FileChange::Change {
+                    copy_from: Some(_),
+                    ..
+                }
+            )
+        });
+        let resolved: Vec<_> = checked
+            .resolved
+            .iter()
+            .filter(|(_, (place, _))| *place == index)
+            .collect();
+        if copies || !resolved.is_empty() {
+            let mut changes = stacked.changes.clone();
+            for change in changes.values_mut() {
+                if let FileChange::Change {
+                    copy_from: Some((_, from)),
+                    ..
+                } = change
+                {
+                    *from = parent;
+                }
+            }
+            for (path, (_, change)) in resolved {
+                changes.insert(path.clone(), change.clone());
+            }
+            made.file_changes = built(engine, parent, &changes, (index, stacked.id)).await?;
+        }
+        match batch.add(index, made.to_bytes()).await {
+            Ok(id) => {
+                pairs.push((stacked.id, id));
+                parent = id;
+            }
+            Err(Error::Refused(Refusal::Changeset { why, .. })) => {
+                return Ok(Err(Error::Refused(Refusal::Changeset {
+                    index,
+                    id: stacked.id,
+                    why,
+                })));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    batch.make_known().await?;
+    Ok(Ok(pairs))
+}
+
+/// Squashes the stack into one changeset on the tip, of its net changes from `base` to
+/// `top`, and makes it known as [`rebase`] does.
+async fn squash<E: Env, O: ObjectBackend, M: MetaBackend>(
+    context: &Context<'_, E, O, M>,
+    stack: &[Stacked],
+    base: Option<ChangesetId>,
+    top: ChangesetId,
+    resolved: &BTreeMap<RepoPath, (usize, FileChange)>,
+) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, Error>, Error> {
+    let engine = context.engine;
+    let Some(first) = stack.first() else {
+        return Ok(Ok(Vec::new()));
+    };
+    let mut changes = BTreeMap::new();
+    let mut after: Option<RepoPath> = None;
+    loop {
+        let page =
+            crate::query::changed_files(engine, base, Some(top), after.as_ref(), MAX_PAGE).await?;
+        for (path, change) in page.files {
+            let change = match change {
+                Change::Added(file) | Change::Changed { after: file, .. } => FileChange::Change {
+                    content: file.content,
+                    size: file.size,
+                    kind: file.kind,
+                    copy_from: None,
+                },
+                Change::Removed(_) => FileChange::Delete,
+            };
+            after = Some(path.clone());
+            changes.insert(path, change);
+        }
+        if !page.more {
+            break;
+        }
+    }
+    for (path, (_, change)) in resolved {
+        changes.insert(path.clone(), change.clone());
+    }
+    let mut made = recommitted(context, &first.changeset, context.tip);
+    made.message = context.member.request.message.clone().unwrap_or_else(|| {
+        stack
+            .iter()
+            .map(|stacked| stacked.changeset.message.trim_end_matches('\n'))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    });
+    made.extra = BTreeMap::new();
+    made.file_changes = built(engine, context.tip, &changes, (0, first.id)).await?;
+    let mut batch = Batch::with_regions(
+        &context.member.engine,
+        context.regions.clone(),
+        context.regions_version,
+    )
+    .await?;
+    let id = match batch.add(0, made.to_bytes()).await {
+        Ok(id) => id,
+        Err(Error::Refused(Refusal::Changeset { why, .. })) => {
+            return Ok(Err(Error::Refused(Refusal::Changeset {
+                index: 0,
+                id: first.id,
+                why,
+            })));
+        }
+        Err(error) => return Err(error),
+    };
+    batch.make_known().await?;
+    Ok(Ok(stack.iter().map(|stacked| (stacked.id, id)).collect()))
+}
+
+/// The answer to a land whose workspace is at `version`, not the one it expected: the
+/// same answer as the land that moved it from there, if that was a land of the same
+/// request; else the lost race.
+async fn replay<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    request: &LandRequest,
+    head: Option<ChangesetId>,
+    version: u64,
+) -> Result<Landed, Error> {
+    let moved = Error::Moved {
+        now: Some(Workspace { head, version }),
+    };
+    if version < request.expected {
+        return Err(moved);
+    }
+    // The entry of the log after the version expected.
+    let prefix = log_prefix(&request.workspace);
+    let range = KeyRange::new(
+        Bound::Excluded(append_key(&prefix, request.expected)),
+        Bound::Included(append_key(&prefix, u64::MAX)),
+    );
+    let read = engine.meta.scan(range, 1).await.map_err(Error::meta)?;
+    let Some((key, entry)) = read.value.into_iter().next() else {
+        return Err(moved);
+    };
+    let next = Move::decode(&key, &entry.value)?;
+    if next.cause != Cause::Landed || next.previous != Some(request.expected) {
+        return Err(moved);
+    }
+    let revision = entry.version;
+    let log_key = append_key(&ref_log_prefix(&request.onto), revision);
+    let read = engine.meta.get(&log_key).await.map_err(Error::meta)?;
+    let Some(entry) = read.value else {
+        return Err(moved);
+    };
+    let RefLogEntry::Land(land) = RefLogEntry::decode(&log_key, &entry.value)? else {
+        return Err(moved);
+    };
+    let Some(mine) = land
+        .lands
+        .iter()
+        .find(|one| one.workspace == request.workspace && one.version == request.expected)
+    else {
+        return Err(moved);
+    };
+    if mine.squashed != request.squash {
+        return Err(moved);
+    }
+    let Some(now) = crate::refs::reference(engine, &request.onto).await? else {
+        return Err(moved);
+    };
+    Ok(Landed {
+        before: Ref {
+            head: land.before,
+            rules: now.rules,
+            version: land.previous,
+        },
+        after: Ref {
+            head: land.after,
+            rules: now.rules,
+            version: revision,
+        },
+        landed: mine.pairs.clone(),
+        squashed: mine.squashed,
+        workspace: Workspace {
+            head: next.after,
+            version: revision,
+        },
+    })
 }
