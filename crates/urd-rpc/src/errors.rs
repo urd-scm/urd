@@ -90,12 +90,12 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             | R::MapConflict(_)
             | R::WorkspaceExists(_)
             | R::NoSuchVersion(_)
-            | R::Region(_) => ErrorCode::FailedPrecondition,
+            | R::Region(_)
+            | R::Land(_) => ErrorCode::FailedPrecondition,
             R::NotOwner(_) | R::NotReader(_) | R::NotWriter(_) => ErrorCode::PermissionDenied,
             R::UnknownRegion(_) => ErrorCode::NotFound,
             R::ChangedDuringCall(_) => ErrorCode::Aborted,
             R::Attestation(refused) => attestation_code(refused)?,
-            R::Land(_) => ErrorCode::FailedPrecondition,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
