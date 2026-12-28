@@ -437,3 +437,73 @@ fn promote_moves_a_ref_forward_only_and_needs_a_token_that_writes() {
         server.stop().await;
     });
 }
+
+#[test]
+fn stacks_land_from_two_clones_the_second_rebased_and_another_user_can_t_land_a_workspace_not_theirs()
+ {
+    on_loopback(|env, root, server| async move {
+        let url = server.url();
+        let ada = person(&root.join("home"), false);
+        let bob_vars = bob(&root.join("bob"), false);
+        let (a, b) = (root.join("a"), root.join("b"));
+        mkdir(&env, &root).await;
+        login(&env, &root, &ada, &url, &server.write).await;
+        published(&env, &root.join("p"), &ada, &url).await;
+        let one = head(&env, &root.join("p"), &ada).await;
+        ok(&env, &root, &ada, &["clone", "--materialized", &url, "a"]).await;
+        ok(&env, &root, &ada, &["clone", "--materialized", &url, "b"]).await;
+        write(&env, &a.join("a.txt"), b"from a\n").await;
+        ok(&env, &a, &ada, &["commit", "-m", "a"]).await;
+        let at_a = head(&env, &a, &ada).await;
+        write(&env, &b.join("b.txt"), b"from b\n").await;
+        ok(&env, &b, &ada, &["commit", "-m", "b"]).await;
+        let at_b = head(&env, &b, &ada).await;
+
+        // The first lands as it is.
+        let landed = doc(&ok(&env, &a, &ada, &["land", "--json"]).await);
+        assert_eq!(landed["schema"], "urd.land.v1", "{landed}");
+        assert_eq!(landed["workspace"], "ada-a", "{landed}");
+        assert_eq!(landed["before"], one.as_str(), "{landed}");
+        assert_eq!(landed["after"], at_a.as_str(), "{landed}");
+        assert_eq!(landed["to"], at_a.as_str(), "{landed}");
+        assert_eq!(ok(&env, &a, &ada, &["status"]).await, "no changes\n");
+
+        // The second is rebased onto it, and its working copy has the first's file.
+        let landed = doc(&ok(&env, &b, &ada, &["land", "--json"]).await);
+        let pairs = landed["landed"].as_array().unwrap();
+        assert_eq!(pairs.len(), 1, "{landed}");
+        assert_eq!(pairs[0]["original"], at_b.as_str(), "{landed}");
+        assert_ne!(pairs[0]["landed"], at_b.as_str(), "{landed}");
+        assert_eq!(landed["before"], at_a.as_str(), "{landed}");
+        assert_eq!(landed["after"], pairs[0]["landed"], "{landed}");
+        assert_eq!(landed["written"], 1, "{landed}");
+        let kept = files(&env, &b).await;
+        assert_eq!(kept[Path::new("a.txt")], b"from a\n");
+        assert_eq!(kept[Path::new("b.txt")], b"from b\n");
+        assert_eq!(ok(&env, &b, &ada, &["status"]).await, "no changes\n");
+        let refs = ok(&env, &b, &ada, &["refs"]).await;
+        assert!(
+            refs.contains(&landed["after"].as_str().unwrap()[..12]),
+            "{refs}"
+        );
+        // A sync of the first brings it to where its workspace is: unmoved, as its stack
+        // landed as it was.
+        let synced = doc(&ok(&env, &a, &ada, &["sync", "--json"]).await);
+        assert_eq!(synced["to"], at_a.as_str(), "{synced}");
+
+        // Bob follows Ada's workspace, and can't land it.
+        let bobs = token_of(&env, &server.dir, "bob", Op::Write).await;
+        login(&env, &root, &bob_vars, &url, &bobs).await;
+        ok(
+            &env,
+            &root,
+            &bob_vars,
+            &["clone", "--materialized", &url, "c", "--workspace", "ada-b"],
+        )
+        .await;
+        let ran = urd(&env, &root.join("c"), &bob_vars, &["land", "--json"]).await;
+        failed(&ran, "denied", Exit::Rejected);
+        assert!(ran.out.contains("ada-b is ada's"), "{ran:?}");
+        server.stop().await;
+    });
+}
