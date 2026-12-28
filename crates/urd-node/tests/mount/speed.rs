@@ -1,17 +1,23 @@
 //! What passthrough costs and saves, where Urd's privileged helper runs and the run asks
 //! (`URD_PASSTHROUGH_SPEED=1`, as the helper's CI job does): a cold read of a large file
-//! beside the same read of a file of the disk, reads of small files, and the first open of
-//! a large file, each with passthrough and without (a `fusermount3` mount). It prints what
-//! it measured; it fails only on a wrong byte.
+//! beside the same read of a file of the disk, reads of small files, the first open of an
+//! inode and a later one, on three mounts side by side: the helper's with passthrough, the
+//! helper's without, and `fusermount3`'s. Each is mounted a second time over the caches the
+//! first mount filled, so that its first opens are first opens of inodes whose content is
+//! at hand; rounds go from one mount to the next, so that none is measured first each time.
+//! It prints what it measured; it fails only on a wrong byte.
 
 use std::fs;
 use std::io::Read as _;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use urd_node::mount::{HelperUse, ServeOptions};
-use urd_vfs::MemSource;
+use urd_env::RealEnv;
+use urd_meta::MemMeta;
+use urd_node::mount::{HelperUse, ServeOptions, Served};
+use urd_vfs::{MemSource, StoreOverlay};
 
 use crate::support::{BaseItem, Place, Scratch, build, can_mount, has_helper, kept, runtime};
 
@@ -19,6 +25,7 @@ const LARGE: usize = 256 << 20;
 const SMALL: usize = 4 << 10;
 const SMALL_FILES: usize = 1000;
 const OPENED: usize = 200;
+const ROUNDS: usize = 5;
 
 fn pattern(len: usize, seed: u32) -> Vec<u8> {
     (0..len)
@@ -64,21 +71,62 @@ fn read_whole(path: &Path, len: usize) -> Duration {
     took
 }
 
+/// Opens each of `paths`: the time an open took, on average. The files are closed after.
+fn open_each(paths: &[PathBuf]) -> Duration {
+    let started = Instant::now();
+    let handles: Vec<fs::File> = paths.iter().map(|p| fs::File::open(p).unwrap()).collect();
+    let took = started.elapsed() / u32::try_from(paths.len()).unwrap();
+    drop(handles);
+    took
+}
+
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
-struct Measured {
-    cold: Duration,
-    small: Duration,
-    /// An open of a file read before.
-    open: Duration,
-    /// What a registration with the helper took, on average: what the first open of an
-    /// inode passed through costs more.
-    register: Option<Duration>,
+fn us(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e6
 }
 
-fn measure(scratch: &Scratch, name: &str, helper: HelperUse) -> Measured {
+/// One of the mounts compared, and what was measured of it.
+struct Subject {
+    name: &'static str,
+    state: PathBuf,
+    top: PathBuf,
+    served: Option<Served<RealEnv, MemSource, StoreOverlay<RealEnv, MemMeta>>>,
+    cold: Duration,
+    small: Duration,
+    first_open: Duration,
+    later_open: Duration,
+}
+
+impl Subject {
+    fn large(&self) -> PathBuf {
+        self.top.join("large")
+    }
+
+    fn small(&self) -> Vec<PathBuf> {
+        (0..SMALL_FILES)
+            .map(|i| self.top.join(format!("small/{i}")))
+            .collect()
+    }
+
+    fn opened(&self) -> Vec<PathBuf> {
+        (0..OPENED)
+            .map(|i| self.top.join(format!("opened/{i}")))
+            .collect()
+    }
+
+    /// The time a registration with the helper took, on average.
+    fn register(&self) -> Option<Duration> {
+        let stats = self.served.as_ref()?.passthrough_stats()?;
+        let count = stats.registered.load(Ordering::Relaxed);
+        let nanos = stats.register_nanos.load(Ordering::Relaxed);
+        (count > 0).then(|| Duration::from_nanos(nanos / count))
+    }
+}
+
+fn items() -> Vec<(String, BaseItem)> {
     let mut items = vec![(
         "large".to_owned(),
         BaseItem::File {
@@ -104,81 +152,11 @@ fn measure(scratch: &Scratch, name: &str, helper: HelperUse) -> Measured {
             },
         ));
     }
-    let kept = kept(&items);
-    let source = MemSource::new();
-    let base = build(&source, &kept);
-    let state = scratch.path(&format!("{name}-state"));
-    let place = Place::new(&state, source, base);
-    let top = scratch.path(&format!("{name}-top"));
-    let rt = runtime();
-    let served = rt.block_on(place.serve(
-        &top,
-        ServeOptions {
-            helper,
-            ..ServeOptions::default()
-        },
-    ));
-    // Fetched into the cache once, then read cold, best of three.
-    assert_eq!(fs::read(top.join("large")).unwrap(), pattern(LARGE, 1));
-    let mut cached = Vec::new();
-    files_under(&state, &mut cached);
-    let mut cold = Duration::MAX;
-    for _ in 0..3 {
-        for file in &cached {
-            drop_cached(file);
-        }
-        drop_cached(&top.join("large"));
-        cold = cold.min(read_whole(&top.join("large"), LARGE));
-    }
-    // Small files: fetched once, then read warm, best of three.
-    let small: Vec<PathBuf> = (0..SMALL_FILES)
-        .map(|i| top.join(format!("small/{i}")))
-        .collect();
-    for path in &small {
-        fs::read(path).unwrap();
-    }
-    let mut small_time = Duration::MAX;
-    for _ in 0..3 {
-        let started = Instant::now();
-        for path in &small {
-            assert_eq!(fs::read(path).unwrap().len(), SMALL);
-        }
-        small_time = small_time.min(started.elapsed());
-    }
-    // First opens: each file fetched and looked up first, then opened once.
-    let opened: Vec<PathBuf> = (0..OPENED)
-        .map(|i| top.join(format!("opened/{i}")))
-        .collect();
-    for path in &opened {
-        fs::read(path).unwrap();
-    }
-    let started = Instant::now();
-    let handles: Vec<fs::File> = opened.iter().map(|p| fs::File::open(p).unwrap()).collect();
-    let open = started.elapsed() / u32::try_from(OPENED).unwrap();
-    drop(handles);
-    let register = served.passthrough_stats().and_then(|stats| {
-        let count = stats.registered.load(std::sync::atomic::Ordering::Relaxed);
-        let nanos = stats
-            .register_nanos
-            .load(std::sync::atomic::Ordering::Relaxed);
-        (count > 0).then(|| Duration::from_nanos(nanos / count))
-    });
-    eprintln!(
-        "{name}: mounted by {}, passthrough {}, stats {:?}",
-        served.mounted_by().name(),
-        served.passthrough(),
-        served.passthrough_stats()
-    );
-    rt.block_on(served.unmount()).unwrap();
-    Measured {
-        cold,
-        small: small_time,
-        open,
-        register,
-    }
+    items
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "one measurement, step by step")]
 fn passthrough_reads_at_the_disk_s_speed() {
     if std::env::var_os("URD_PASSTHROUGH_SPEED").is_none_or(|v| v != "1") {
         eprintln!("skipped: set URD_PASSTHROUGH_SPEED=1 to measure passthrough");
@@ -189,39 +167,157 @@ fn passthrough_reads_at_the_disk_s_speed() {
     }
     let _one = crate::support::one_at_a_time();
     let scratch = Scratch::new("speed");
+    let rt = runtime();
     // The disk: the same read of a file beside the caches.
     let plain = scratch.path("plain");
     fs::write(&plain, pattern(LARGE, 1)).unwrap();
     fs::File::open(&plain).unwrap().sync_all().unwrap();
+
+    let configs: [(&'static str, HelperUse, Option<u64>); 3] = [
+        ("passthrough", HelperUse::Auto, None),
+        (
+            "helper without passthrough",
+            HelperUse::Auto,
+            Some(u64::MAX),
+        ),
+        ("fusermount3", HelperUse::Off, None),
+    ];
+    let items = items();
+    let kept = kept(&items);
+    let mut subjects = Vec::new();
+    for (name, helper, passthrough_min) in configs {
+        let source = MemSource::new();
+        let base = build(&source, &kept);
+        let state = scratch.path(&format!("{name}-state"));
+        let top = scratch.path(&format!("{name}-top"));
+        let place = Place::new(&state, source, base);
+        let options = || ServeOptions {
+            helper: helper.clone(),
+            passthrough_min,
+            ..ServeOptions::default()
+        };
+        let mut subject = Subject {
+            name,
+            state,
+            top,
+            served: None,
+            cold: Duration::MAX,
+            small: Duration::MAX,
+            first_open: Duration::MAX,
+            later_open: Duration::MAX,
+        };
+        // Everything fetched into the cache by a first mount...
+        let filling = rt.block_on(place.serve(&subject.top, options()));
+        assert_eq!(fs::read(subject.large()).unwrap(), pattern(LARGE, 1));
+        for path in subject.small().iter().chain(&subject.opened()) {
+            fs::read(path).unwrap();
+        }
+        rt.block_on(filling.unmount()).unwrap();
+        // ... and served by a second, whose inodes are new.
+        subject.served = Some(rt.block_on(place.serve(&subject.top, options())));
+        subjects.push(subject);
+    }
+
+    // First opens of inodes looked up before, whose content is in the cache.
+    for subject in &mut subjects {
+        let opened = subject.opened();
+        for path in &opened {
+            fs::metadata(path).unwrap();
+        }
+        subject.first_open = open_each(&opened);
+    }
+    for _ in 0..ROUNDS {
+        for subject in &mut subjects {
+            subject.later_open = subject.later_open.min(open_each(&subject.opened()));
+        }
+    }
+    // Small files, read warm.
+    for subject in &subjects {
+        for path in &subject.small() {
+            fs::read(path).unwrap();
+        }
+    }
+    for _ in 0..ROUNDS {
+        for subject in &mut subjects {
+            let small = subject.small();
+            let started = Instant::now();
+            for path in &small {
+                assert_eq!(fs::read(path).unwrap().len(), SMALL);
+            }
+            subject.small = subject.small.min(started.elapsed());
+        }
+    }
+    // The large file, read cold.
     let mut disk = Duration::MAX;
     for _ in 0..3 {
         drop_cached(&plain);
         disk = disk.min(read_whole(&plain, LARGE));
+        for subject in &mut subjects {
+            let mut cached = Vec::new();
+            files_under(&subject.state, &mut cached);
+            for file in &cached {
+                drop_cached(file);
+            }
+            drop_cached(&subject.large());
+            subject.cold = subject.cold.min(read_whole(&subject.large(), LARGE));
+        }
     }
-    let through = measure(&scratch, "passthrough", HelperUse::Auto);
-    let daemon = measure(&scratch, "fusermount3", HelperUse::Off);
+    assert_eq!(fs::read(subjects[0].large()).unwrap(), pattern(LARGE, 1));
+
+    for subject in &subjects {
+        let served = subject.served.as_ref().unwrap();
+        eprintln!(
+            "{}: mounted by {}, passthrough {}, stats {:?}",
+            subject.name,
+            served.mounted_by().name(),
+            served.passthrough(),
+            served.passthrough_stats()
+        );
+    }
+    let [through, helper, daemon] = &subjects[..] else {
+        unreachable!()
+    };
+    let ratio = |a: Duration, b: Duration| a.as_secs_f64() / b.as_secs_f64();
     eprintln!(
-        "cold read of 256 MiB: disk {:.0} ms, passthrough {:.0} ms ({:.2}x the disk), daemon {:.0} ms ({:.2}x)",
+        "cold read of 256 MiB: disk {:.0} ms, passthrough {:.0} ms ({:.2}x the disk), \
+         helper without passthrough {:.0} ms ({:.2}x), fusermount3 {:.0} ms ({:.2}x)",
         ms(disk),
         ms(through.cold),
-        through.cold.as_secs_f64() / disk.as_secs_f64(),
+        ratio(through.cold, disk),
+        ms(helper.cold),
+        ratio(helper.cold, disk),
         ms(daemon.cold),
-        daemon.cold.as_secs_f64() / disk.as_secs_f64()
+        ratio(daemon.cold, disk),
     );
     eprintln!(
-        "{SMALL_FILES} small files read warm: passthrough mount {:.1} ms, daemon {:.1} ms ({:+.1}%)",
+        "{SMALL_FILES} small files read warm: passthrough {:.1} ms ({:+.1}%), helper without \
+         passthrough {:.1} ms ({:+.1}%), fusermount3 {:.1} ms",
         ms(through.small),
+        (ratio(through.small, daemon.small) - 1.0) * 100.0,
+        ms(helper.small),
+        (ratio(helper.small, daemon.small) - 1.0) * 100.0,
         ms(daemon.small),
-        (through.small.as_secs_f64() / daemon.small.as_secs_f64() - 1.0) * 100.0
     );
     eprintln!(
-        "first open of an inode passed through: +{:.1} us (the registration with the helper)",
-        through.register.map_or(f64::NAN, |d| d.as_secs_f64() * 1e6)
+        "first open of an inode of 128 KiB: passthrough {:.1} us ({:+.1} us; the registration \
+         with the helper {:.1} us), helper without passthrough {:.1} us, fusermount3 {:.1} us",
+        us(through.first_open),
+        us(through.first_open) - us(daemon.first_open),
+        through.register().map_or(f64::NAN, us),
+        us(helper.first_open),
+        us(daemon.first_open),
     );
     eprintln!(
-        "a later open of a 128 KiB file: passthrough {:.1} us, daemon {:.1} us ({:+.1} us)",
-        through.open.as_secs_f64() * 1e6,
-        daemon.open.as_secs_f64() * 1e6,
-        (through.open.as_secs_f64() - daemon.open.as_secs_f64()) * 1e6
+        "a later open: passthrough {:.1} us ({:+.1} us), helper without passthrough {:.1} us, \
+         fusermount3 {:.1} us",
+        us(through.later_open),
+        us(through.later_open) - us(daemon.later_open),
+        us(helper.later_open),
+        us(daemon.later_open),
     );
+    for subject in &mut subjects {
+        if let Some(served) = subject.served.take() {
+            rt.block_on(served.unmount()).unwrap();
+        }
+    }
 }
