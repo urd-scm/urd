@@ -9,6 +9,11 @@
 //! The tests mount one at a time: a test that starts a process (`fusermount3`) while another
 //! holds a file open in its mount gives the child a copy of that file until it execs, and
 //! the other test, unmounting then, would find its mount busy.
+//!
+//! A session that stops answering would leave the test waiting in its own mount forever,
+//! and its process unkillable: each mount has a [`Watchdog`] that aborts its connection
+//! once the test has run for [`DEADLINE`], and the test then fails with `ENOTCONN`. The
+//! tests after it fail at once.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -31,7 +36,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -587,19 +593,84 @@ impl Filesystem for MemFs {
     }
 }
 
+/// How long a test may hold a mount: its operations take milliseconds, so only a session
+/// that stopped answering makes a test wait this long.
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// Whether a [`Watchdog`] aborted a mount: the tests after it fail at once, rather than
+/// each waiting out the deadline.
+static ABORTED: AtomicBool = AtomicBool::new(false);
+
+/// Aborts the connection of the mount at a test's folder once [`DEADLINE`] passes, unless
+/// dropped first: the calls waiting in the mount then fail (`ENOTCONN`), the workers end,
+/// and the test fails rather than hangs. Through `/sys/fs/fuse/connections`, whose folder
+/// of a connection belongs to the user who mounted it; where that is not mounted, nothing.
+struct Watchdog {
+    _stop: Sender<()>,
+}
+
+impl Watchdog {
+    /// Watches the folder `point`, the test's own, mounted or about to be.
+    fn new(point: &Path) -> Watchdog {
+        let (stop, stopped) = channel::<()>();
+        let point = point.to_owned();
+        std::thread::spawn(move || {
+            if stopped.recv_timeout(DEADLINE) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+            ABORTED.store(true, Ordering::SeqCst);
+            // Whatever FUSE mount is at the test's own folder is the test's.
+            match device_of(&point) {
+                Some((major, minor)) => {
+                    let id = (major << 20) | minor;
+                    eprintln!("the test ran past {DEADLINE:?}: aborting connection {id}");
+                    let abort = format!("/sys/fs/fuse/connections/{id}/abort");
+                    if let Err(e) = fs::write(&abort, "1") {
+                        eprintln!("{abort}: {e}");
+                    }
+                }
+                None => eprintln!("the test ran past {DEADLINE:?}, its mount gone"),
+            }
+        });
+        Watchdog { _stop: stop }
+    }
+}
+
+/// The device (major, minor) of the FUSE mount at `point`, as `/proc/self/mountinfo` says.
+fn device_of(point: &Path) -> Option<(u32, u32)> {
+    let info = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let point = point.to_str()?;
+    info.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let fstype = fields.iter().skip_while(|&&f| f != "-").nth(1)?;
+        if fields.get(4) != Some(&point) || !fstype.starts_with("fuse") {
+            return None;
+        }
+        let (major, minor) = fields.get(2)?.split_once(':')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    })
+}
+
 /// A mount of [`MemFs`] for one test, unmounted when dropped, even on a failure.
 struct TestMount {
     dir: PathBuf,
     mounted: Option<urd_fuse::Mounted>,
     state: Arc<Mutex<State>>,
+    _watchdog: Watchdog,
     /// Dropped last, once the mount is gone.
     _one_at_a_time: MutexGuard<'static, ()>,
 }
 
-/// Held by a test for as long as it mounts: see the top of the file.
+/// Held by a test for as long as it mounts: see the top of the file. Fails if an earlier
+/// test's mount stopped answering.
 fn one_at_a_time() -> MutexGuard<'static, ()> {
     static MOUNTING: Mutex<()> = Mutex::new(());
-    MOUNTING.lock().unwrap_or_else(PoisonError::into_inner)
+    let guard = MOUNTING.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        !ABORTED.load(Ordering::SeqCst),
+        "an earlier test's mount stopped answering"
+    );
+    guard
 }
 
 /// A new folder of the test's own under the build's folder for tests.
@@ -670,8 +741,10 @@ impl TestMount {
             .fsname("urd-fuse-test")
             .subtype("memfs")
             .default_permissions();
+        let watchdog = Watchdog::new(&point);
         let mounted = mount(&point, &options, config, fs).unwrap();
         Some(TestMount {
+            _watchdog: watchdog,
             dir,
             mounted: Some(mounted),
             state,
@@ -1026,6 +1099,7 @@ fn a_connection_taken_over_goes_on_without_a_second_init() {
     fs::create_dir(&point).unwrap();
     let meta = fs::metadata(&point).unwrap();
     let ids = (meta.uid(), meta.gid());
+    let _watchdog = Watchdog::new(&point);
     let (mut mount, fd) = Mount::new(&point, &MountOptions::new()).unwrap();
     let session = Session::new(fd, &Config::default()).unwrap();
     // What one process hands to the next: the descriptor and the agreement's bytes.
@@ -1083,6 +1157,7 @@ fn a_mount_whose_process_died_is_unmounted_by_its_folder() {
     let dir = test_dir("left");
     let point = dir.join("mnt");
     fs::create_dir(&point).unwrap();
+    let _watchdog = Watchdog::new(&point);
     let (mount, fd) = Mount::new(&point, &MountOptions::new()).unwrap();
     let left = Left(point.clone());
     // What a process that dies after its start leaves: the mount, and no one to answer it.

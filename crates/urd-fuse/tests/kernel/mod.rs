@@ -5,11 +5,39 @@
 #![allow(dead_code, reason = "each test uses part of the helpers")]
 
 use std::os::fd::OwnedFd;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::Duration;
 
+use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
 /// The `unique` of every request these helpers build.
 pub(crate) const REQUEST_UNIQUE: u64 = 0x1234_5678_9abc_def0;
+
+/// How long a test waits for the session: it answers in microseconds, so only a session
+/// that stopped answering makes a test wait this long, which then fails rather than hangs.
+pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
+
+/// Runs `f` on a thread of its own and gives what it returns, or fails the test if it takes
+/// longer than [`DEADLINE`] (the thread is left behind) or panics.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the deadline of a test that runs the session's own blocking code"
+)]
+pub(crate) fn within_deadline<T: Send + 'static>(
+    what: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(DEADLINE) {
+        Ok(value) => value,
+        Err(RecvTimeoutError::Timeout) => panic!("{what} took longer than {DEADLINE:?}"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{what} panicked"),
+    }
+}
 
 /// The arguments of a request, built field by field in the host's byte order.
 #[derive(Clone, Debug, Default)]
@@ -108,7 +136,8 @@ pub(crate) fn i32_at(bytes: &[u8], offset: usize) -> i32 {
 }
 
 /// A fake device: a pair of sockets that keep each message whole, as `/dev/fuse` keeps
-/// each request and reply. The session gets one end; the test keeps the other.
+/// each request and reply. The session gets one end; the test keeps the other, whose reads
+/// fail once [`DEADLINE`] passes without a message.
 pub(crate) struct FakeKernel {
     ours: OwnedFd,
 }
@@ -123,6 +152,7 @@ impl FakeKernel {
             None,
         )
         .unwrap();
+        set_socket_timeout(&ours, Timeout::Recv, Some(DEADLINE)).unwrap();
         (FakeKernel { ours }, theirs)
     }
 
@@ -132,10 +162,12 @@ impl FakeKernel {
         assert_eq!(n, bytes.len());
     }
 
-    /// Receives one message (a reply or a notification), whole.
+    /// Receives one message (a reply or a notification), whole; fails the test if none
+    /// comes within [`DEADLINE`].
     pub(crate) fn recv(&self) -> Vec<u8> {
         let mut buf = vec![0; 1 << 20];
-        let n = rustix::io::read(&self.ours, &mut buf).unwrap();
+        let n = rustix::io::read(&self.ours, &mut buf)
+            .unwrap_or_else(|e| panic!("no message from the session within {DEADLINE:?}: {e}"));
         buf.truncate(n);
         buf
     }
