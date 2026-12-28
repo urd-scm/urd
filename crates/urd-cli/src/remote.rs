@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use urd_engine::{Applied, CommitFiles, Graft, Revert};
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, Failure as EngineFailure, FilesPage, Found,
     FoundMapped, HistoryPage, Listing, LogPage, MAX_LISTING, Moves, NoGitTree, Oid, Ref, RefName,
@@ -269,6 +270,18 @@ impl<E: Env> Remote<E> {
     /// The checkout of the working copy, as it is now.
     pub fn checkout(&self) -> Checkout {
         lock(&self.inner.checkout).clone()
+    }
+
+    /// The workspace on the server that a call naming `name` moves: the one the checkout
+    /// follows for `default`, if it follows one; `name` itself otherwise.
+    fn followed(&self, name: WorkspaceName) -> WorkspaceName {
+        if name != WorkspaceName::default_workspace() {
+            return name;
+        }
+        match self.checkout().follows {
+            Follows::Workspace(followed) => followed,
+            Follows::Ref(_) => name,
+        }
     }
 
     /// Writes `checkout` as the checkout of the working copy, durably, and holds it.
@@ -1103,6 +1116,21 @@ impl<E: Env> RepoApi for Remote<E> {
 
     async fn land(&self, request: urd_engine::LandRequest) -> Result<urd_engine::Landed, Error> {
         self.inner.client.land(request).await
+    }
+
+    async fn commit_files(&self, mut call: CommitFiles) -> Result<Created, Error> {
+        call.workspace = self.followed(call.workspace);
+        self.inner.client.commit_files(call).await
+    }
+
+    async fn revert(&self, mut call: Revert) -> Result<Applied, Error> {
+        call.workspace = self.followed(call.workspace);
+        self.inner.client.revert(call).await
+    }
+
+    async fn graft(&self, mut call: Graft) -> Result<Applied, Error> {
+        call.workspace = self.followed(call.workspace);
+        self.inner.client.graft(call).await
     }
 }
 

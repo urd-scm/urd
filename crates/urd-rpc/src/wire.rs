@@ -6,11 +6,13 @@
 //! is given with. What fails a check is a [`Bad`]: on a server, a request it refuses; on a
 //! client, an answer that does not read.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
 use urd_derive::{KeptDamage, KeptKey, KeptProblem};
 use urd_engine::state::{Cause, Move, decode_tag, encode_tag};
+use urd_engine::{Base, CommitFiles, Contents, Edit, Graft, MergedFile, Revert, Settled, Step};
 use urd_engine::{
     ChangesPage, ContentInfo, FilesPage, Found, FoundMapped, HistoryPage, HistoryRange, Listing,
     LogEntry, LogPage, Moves, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, SourceId,
@@ -20,7 +22,7 @@ use urd_engine::{
 use urd_proto::v1 as pb;
 use urd_proto::v1::__buffa::view;
 use urd_types::Hash;
-use urd_types::changeset::{Changeset, FileChange, FileKind};
+use urd_types::changeset::{Changeset, FileChange, FileKind, Person};
 use urd_types::id::{ChangesetId, Id, IdPrefix, Kind};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::{Name, RepoPath};
@@ -1151,4 +1153,222 @@ pub(crate) fn files(message: &pb::ChangedFilesResponse) -> Read<FilesPage> {
         files,
         more: message.more,
     })
+}
+
+// ---------------------------------------------------------------------------------------
+// Changesets the repository makes.
+
+/// A person, for the wire.
+pub(crate) fn person_message(person: &Person) -> pb::Person {
+    pb::Person {
+        name: person.name.clone(),
+        email: person.email.clone(),
+        ..Default::default()
+    }
+}
+
+/// A person, from the wire.
+pub(crate) fn person(message: &pb::Person) -> Person {
+    Person {
+        name: message.name.clone(),
+        email: message.email.clone(),
+    }
+}
+
+/// The author a call names, from the wire: none if the field is absent.
+fn maybe_person<P: buffa::ProtoBox<pb::Person>>(
+    field: &buffa::MessageField<pb::Person, P>,
+) -> Option<Person> {
+    field.as_option().map(person)
+}
+
+/// The author a call names, for the wire.
+fn maybe_person_message<P: buffa::ProtoBox<pb::Person>>(
+    person: Option<&Person>,
+) -> buffa::MessageField<pb::Person, P> {
+    person.map_or_else(buffa::MessageField::none, |person| {
+        buffa::MessageField::some(person_message(person))
+    })
+}
+
+/// The request of `call`, for the wire: its bytes moved, not copied.
+pub(crate) fn commit_files_message(call: CommitFiles) -> pb::CommitFilesRequest {
+    use pb::file_edit::Edit as WireEdit;
+    use pb::put_file::Contents as WireContents;
+    let edits = call
+        .edits
+        .into_iter()
+        .map(|(path, edit)| pb::FileEdit {
+            path: path.as_str().to_owned(),
+            edit: Some(match edit {
+                Edit::Put { contents, kind } => WireEdit::Put(Box::new(pb::PutFile {
+                    contents: Some(match contents {
+                        Contents::Bytes(bytes) => WireContents::Bytes(bytes),
+                        Contents::Id(id) => WireContents::Id(id_bytes(id)),
+                    }),
+                    kind: kind_message(kind),
+                    ..Default::default()
+                })),
+                Edit::Delete => WireEdit::Delete(Box::default()),
+                Edit::Copy { from } => WireEdit::Copy(from.as_str().to_owned()),
+            }),
+            ..Default::default()
+        })
+        .collect();
+    pb::CommitFilesRequest {
+        workspace: call.workspace.as_str().to_owned(),
+        expected: call.expected,
+        base: call.base.map_or_else(buffa::MessageField::none, |base| {
+            use pb::base::Base as WireBase;
+            buffa::MessageField::some(pb::Base {
+                base: Some(match base {
+                    Base::Changeset(id) => WireBase::Changeset(id_bytes(id)),
+                    Base::Ref(name) => WireBase::Ref(name.as_str().to_owned()),
+                }),
+                ..Default::default()
+            })
+        }),
+        edits,
+        message: call.message,
+        author: maybe_person_message(call.author.as_ref()),
+        ..Default::default()
+    }
+}
+
+/// The call of a request of `CommitFiles`, from the wire: its bytes moved, not copied. Its
+/// edits must come in the order of their paths, each path once.
+pub(crate) fn commit_files(message: pb::CommitFilesRequest) -> Read<CommitFiles> {
+    use pb::file_edit::Edit as WireEdit;
+    use pb::put_file::Contents as WireContents;
+    let base = match message.base.as_option() {
+        None => None,
+        Some(base) => Some(
+            match base.base.as_ref().ok_or_else(|| Bad::missing("base"))? {
+                pb::base::Base::Changeset(id_of) => Base::Changeset(id(id_of, "base")?),
+                pb::base::Base::Ref(name) => Base::Ref(ref_name(name, "base")?),
+            },
+        ),
+    };
+    let author = maybe_person(&message.author);
+    let workspace = workspace_name(&message.workspace)?;
+    let mut edits = BTreeMap::new();
+    let mut last: Option<RepoPath> = None;
+    for item in message.edits {
+        let at = path(&item.path, "path")?;
+        if last.as_ref().is_some_and(|last| *last >= at) {
+            return Err(Bad::new("edits", "paths out of order, or repeated"));
+        }
+        let edit = match item.edit.ok_or_else(|| Bad::missing("edit"))? {
+            WireEdit::Put(put) => {
+                let put = *put;
+                Edit::Put {
+                    kind: kind(put.kind)?,
+                    contents: match put.contents.ok_or_else(|| Bad::missing("contents"))? {
+                        WireContents::Bytes(bytes) => Contents::Bytes(bytes),
+                        WireContents::Id(id_of) => Contents::Id(id(&id_of, "id")?),
+                    },
+                }
+            }
+            WireEdit::Delete(_) => Edit::Delete,
+            WireEdit::Copy(from) => Edit::Copy {
+                from: path(&from, "copy")?,
+            },
+        };
+        last = Some(at.clone());
+        edits.insert(at, edit);
+    }
+    Ok(CommitFiles {
+        workspace,
+        expected: message.expected,
+        base,
+        edits,
+        message: message.message,
+        author,
+    })
+}
+
+/// The request of `call`, for the wire.
+pub(crate) fn revert_message(call: &Revert) -> pb::RevertRequest {
+    pb::RevertRequest {
+        workspace: call.workspace.as_str().to_owned(),
+        expected: call.expected,
+        changeset: id_bytes(call.changeset),
+        parent: call.parent,
+        author: maybe_person_message(call.author.as_ref()),
+        ..Default::default()
+    }
+}
+
+/// The call of a request of `Revert`, from the wire.
+pub(crate) fn revert(message: &pb::RevertRequest) -> Read<Revert> {
+    Ok(Revert {
+        workspace: workspace_name(&message.workspace)?,
+        expected: message.expected,
+        changeset: id(&message.changeset, "changeset")?,
+        parent: message.parent,
+        author: maybe_person(&message.author),
+    })
+}
+
+/// The request of `call`, for the wire.
+pub(crate) fn graft_message(call: &Graft) -> pb::GraftRequest {
+    pb::GraftRequest {
+        workspace: call.workspace.as_str().to_owned(),
+        expected: call.expected,
+        changeset: id_bytes(call.changeset),
+        parent: call.parent,
+        ..Default::default()
+    }
+}
+
+/// The call of a request of `Graft`, from the wire.
+pub(crate) fn graft(message: &pb::GraftRequest) -> Read<Graft> {
+    Ok(Graft {
+        workspace: workspace_name(&message.workspace)?,
+        expected: message.expected,
+        changeset: id(&message.changeset, "changeset")?,
+        parent: message.parent,
+    })
+}
+
+/// The files a revert or a graft merged, for the wire.
+pub(crate) fn merged_message(merged: &[MergedFile]) -> Vec<pb::MergedFile> {
+    merged
+        .iter()
+        .map(|file| pb::MergedFile {
+            path: file.path.as_str().to_owned(),
+            settled: file
+                .settled
+                .iter()
+                .map(|settled| pb::SettledStep {
+                    step: settled.step.word().to_owned(),
+                    hunks: count(settled.hunks),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// The files a revert or a graft merged, from the wire.
+pub(crate) fn merged(list: &[pb::MergedFile]) -> Read<Vec<MergedFile>> {
+    list.iter()
+        .map(|file| {
+            Ok(MergedFile {
+                path: path(&file.path, "path")?,
+                settled: file
+                    .settled
+                    .iter()
+                    .map(|settled| {
+                        Ok(Settled {
+                            step: Step::from_word(&settled.step)
+                                .ok_or_else(|| Bad::new("step", "not a step of the resolver"))?,
+                            hunks: size(settled.hunks),
+                        })
+                    })
+                    .collect::<Read<_>>()?,
+            })
+        })
+        .collect()
 }

@@ -130,6 +130,17 @@ message Refusal {
     // A call on attestations that breaks a rule of attestations. A number apart from the
     // others, so that the refusals added beside it keep theirs.
     AttestationRefused attestation = 40;
+    // A revert or a graft against a parent the changeset does not have. Its code is
+    // `invalid_argument`.
+    NoSuchParent no_such_parent = 50;
+    // A graft of a merge that names no parent. Its code is `invalid_argument`.
+    MergeNeedsParent merge_needs_parent = 51;
+    // A copy of a path that is not a file of the parent of the changeset to make. Its code
+    // is `failed_precondition`.
+    CopyFromMissing copy_from_missing = 52;
+    // Files a revert or a graft merges, and that the merge does not settle: nothing was
+    // made. Its code is `failed_precondition`.
+    MergeConflicts conflicts = 53;
   }
 }
 
@@ -164,6 +175,67 @@ message MissingAttestation {
   string kind = 3;
   // The author named.
   string by = 4;
+}
+
+// A revert or a graft against a parent the changeset does not have.
+message NoSuchParent {
+  // The changeset.
+  bytes changeset = 1;
+  // The parent asked for, counted from 1.
+  uint32 parent = 2;
+  // How many parents it has.
+  uint32 parents = 3;
+}
+
+// A graft of a merge that names no parent.
+message MergeNeedsParent {
+  // The merge.
+  bytes changeset = 1;
+  // How many parents it has.
+  uint32 parents = 2;
+}
+
+// A copy of a path that is not a file of the parent.
+message CopyFromMissing {
+  // The path the copy writes.
+  string path = 1;
+  // The path it copies.
+  string from = 2;
+}
+
+// How the two sides of a file disagree.
+enum MergeConflictKind {
+  // Not given: never sent.
+  MERGE_CONFLICT_KIND_UNSPECIFIED = 0;
+  // Both sides changed lines, and the merge does not settle them.
+  MERGE_CONFLICT_KIND_CONTENT = 1;
+  // Both sides changed a file that is not text, or that the rules merge whole.
+  MERGE_CONFLICT_KIND_BINARY = 2;
+  // A version of the file has more lines than a repository merges.
+  MERGE_CONFLICT_KIND_TOO_LARGE = 3;
+  // One side removed the file, and the other changed it.
+  MERGE_CONFLICT_KIND_REMOVED = 4;
+  // The sides made the file of different kinds.
+  MERGE_CONFLICT_KIND_KIND = 5;
+  // One side has a directory where the other has the file, or a file where the other
+  // writes below it.
+  MERGE_CONFLICT_KIND_DIRECTORY = 6;
+}
+
+// A file a revert or a graft does not settle.
+message MergeConflict {
+  // Its path.
+  string path = 1;
+  // How the sides disagree.
+  MergeConflictKind kind = 2;
+}
+
+// The files a revert or a graft does not settle.
+message MergeConflicts {
+  // The files, in the order of paths.
+  repeated MergeConflict conflicts = 1;
+  // Whether more follow the last.
+  bool more = 2;
 }
 
 // A change of the regions that breaks a rule of regions.

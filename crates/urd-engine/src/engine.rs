@@ -30,6 +30,7 @@ use crate::state::{
     Cause, FORMAT, FORMAT_KEY, INDEX_VALUE, KNOWN_KEY, Move, REGIONS_KEY, WorkspaceRecord,
     decode_regions, decode_workspace, encode_head, index_key, log_prefix, workspace_key,
 };
+use crate::{Applied, CommitFiles, Graft, Revert};
 use crate::{
     ChangesPage, Created, Damage, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
     LogPage, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Ref, RefName, RefRules,
@@ -229,10 +230,19 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// The same engine, committing what it lands as `committer`: a server's identity,
     /// which its configuration names. An engine told none commits as
     /// [`default_committer`](crate::land::default_committer).
+    ///
+    /// The same identity commits the changesets the engine makes for others, as a graft
+    /// keeps its author and is committed by the repository ([`RepoApi::graft`]).
     #[must_use]
     pub fn with_committer(mut self, committer: Person) -> Self {
         self.landing.committer = committer;
         self
+    }
+
+    /// Who commits the changesets it lands, and those it makes for others
+    /// ([`with_committer`](Self::with_committer)).
+    pub fn committer(&self) -> &Person {
+        &self.landing.committer
     }
 
     /// The same engine, landing only stacks within `limits`.
@@ -1304,5 +1314,17 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         answers
             .pop()
             .unwrap_or(Err(Error::Refused(Refusal::ChangedDuringCall)))
+    }
+
+    async fn commit_files(&self, call: CommitFiles) -> Result<Created, Error> {
+        crate::ops::commit_files(self, call).await
+    }
+
+    async fn revert(&self, call: Revert) -> Result<Applied, Error> {
+        crate::ops::revert(self, call).await
+    }
+
+    async fn graft(&self, call: Graft) -> Result<Applied, Error> {
+        crate::ops::graft(self, call).await
     }
 }

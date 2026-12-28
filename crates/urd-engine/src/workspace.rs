@@ -195,7 +195,7 @@ fn name_of(key: &[u8], prefix: &[u8]) -> Result<WorkspaceName, Error> {
 }
 
 /// The entry of version `version` of the log of the workspace `name`, if there is one.
-async fn entry_of<E: Env, O: ObjectBackend, M: MetaBackend>(
+pub(crate) async fn entry_of<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     name: &WorkspaceName,
     version: u64,

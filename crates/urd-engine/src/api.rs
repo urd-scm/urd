@@ -7,8 +7,9 @@ use std::future::Future;
 use urd_derive::{ContentInfo, NoGitTree};
 use urd_git::oid::Oid;
 use urd_store::{Namespace, RegionId};
+use urd_text::Settled;
 use urd_types::Hash;
-use urd_types::changeset::{Changeset, FileChange, Person, Timestamp};
+use urd_types::changeset::{Changeset, FileChange, FileKind, Person, Timestamp};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::Change;
@@ -1557,6 +1558,77 @@ pub trait RepoApi: Send + Sync {
             crate::LandRefusal::Unsupported,
         )))))
     }
+
+    /// Makes one changeset of the files `call` gives, on its workspace, if the workspace is
+    /// at the version it expects: what a bot or an agent that changes a few files sends,
+    /// with no working copy. See [`CommitFiles`] for what it holds, and [the crate
+    /// documentation](crate#changesets-the-repository-makes) for how it is made.
+    ///
+    /// The changeset's parent is the workspace's head, or, for a call that makes the
+    /// workspace (`expected` 0), the base the call names, or none. Its changes are the
+    /// edits, each recorded as given; its author is the call's, else the caller
+    /// ([`caller`](Self::caller)); its time is the repository's; its change id is new. It is
+    /// then created as [`create_changesets`](Self::create_changesets) creates a batch of
+    /// one, through the same checks: so a path the caller does not write, contents named
+    /// that are not there, a deletion of a file that is not there, are refused as they
+    /// would be there.
+    ///
+    /// **Sent twice**: when the workspace is no longer at `expected`, but its head is the
+    /// changeset this call made from the head at `expected`, the answer is the workspace as
+    /// it is.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_ITEMS`] edits;
+    /// [`Refusal::TooManyBytes`](crate::Refusal::TooManyBytes) past [`MAX_INLINE_BYTES`]
+    /// of contents given inline; [`Refusal::UnknownChangeset`](crate::Refusal::UnknownChangeset)
+    /// for a base not known, and [`Error::RefMoved`] with none for a base ref the
+    /// repository does not have; [`Refusal::CopyFromMissing`](crate::Refusal::CopyFromMissing)
+    /// for a copy of a path that is not a file of the parent; then the refusals of
+    /// [`create_changesets`](Self::create_changesets), [`Error::Moved`] for a lost race,
+    /// [`Error::Failed`] and [`Error::Damaged`].
+    fn commit_files(
+        &self,
+        call: CommitFiles,
+    ) -> impl Future<Output = Result<Created, Error>> + Send;
+
+    /// Makes one changeset on the workspace of `call`, if it is at the version it expects,
+    /// that undoes the changeset `call` names, against its first parent or the parent it
+    /// names, applied on the workspace's head. See [`Revert`], and [the crate
+    /// documentation](crate#changesets-the-repository-makes) for how its files are merged.
+    ///
+    /// Its message is `Revert "<subject>"`, a blank line, and `This reverts changeset
+    /// <id>.`; its author is the call's, else the caller; its time is the repository's; its
+    /// change id is new. Sent twice, it answers as [`commit_files`](Self::commit_files).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unknown`] for a changeset not known;
+    /// [`Refusal::NoSuchParent`](crate::Refusal::NoSuchParent) for a parent it does not
+    /// have; [`Refusal::Conflicts`](crate::Refusal::Conflicts) for the files that the merge
+    /// does not settle: then nothing is made; a refusal
+    /// [`Refusal::Changeset`](crate::Refusal::Changeset) of
+    /// [`NotWriter`](crate::ChangesetRefusal::NotWriter), naming the changeset reverted, if
+    /// it changes a path the caller does not write; then as
+    /// [`commit_files`](Self::commit_files).
+    fn revert(&self, call: Revert) -> impl Future<Output = Result<Applied, Error>> + Send;
+
+    /// Makes one changeset on the workspace of `call`, if it is at the version it expects,
+    /// that applies the changes of the changeset `call` names, against its first parent or
+    /// the parent it names, on the workspace's head: a cherry-pick. See [`Graft`].
+    ///
+    /// It keeps the changeset's author, author time, message and provenance; its committer
+    /// is the repository's ([`Engine::with_committer`](crate::Engine::with_committer)), at
+    /// the repository's time; its change id is new; its `extra` holds
+    /// [`GRAFT_FROM`], the id of the changeset grafted. Its files are merged as a revert's
+    /// are. Sent twice, it answers as [`commit_files`](Self::commit_files).
+    ///
+    /// # Errors
+    ///
+    /// As [`revert`](Self::revert), and
+    /// [`Refusal::MergeNeedsParent`](crate::Refusal::MergeNeedsParent) for a merge whose
+    /// parent the call does not name.
+    fn graft(&self, call: Graft) -> impl Future<Output = Result<Applied, Error>> + Send;
 }
 
 /// The refusal of a call on attestations by an implementation that keeps none.
@@ -1569,4 +1641,132 @@ pub(crate) fn unknown_region(region: &RegionId) -> Error {
     Error::Refused(Refusal::UnknownRegion {
         region: region.clone(),
     })
+}
+
+/// The most bytes of files one call of [`commit_files`](RepoApi::commit_files) may carry
+/// inline, all its edits together: larger contents are put first
+/// ([`put_contents`](RepoApi::put_contents)), and named by their ids.
+pub const MAX_INLINE_BYTES: u64 = 4 << 20;
+
+/// The most conflicts a refusal of a revert or a graft names
+/// ([`Refusal::Conflicts`](crate::Refusal::Conflicts)): past them, it says more follow.
+pub const MAX_CONFLICTS: usize = 1000;
+
+/// The most lines a version of a file may have for a revert or a graft to merge it: a file
+/// with more on any side is a conflict
+/// ([`MergeConflictKind::TooLarge`](crate::MergeConflictKind::TooLarge)), as the line diff costs
+/// more than its length on a file built for it.
+pub const MAX_MERGE_LINES: usize = 100_000;
+
+/// The key of `extra` in which a graft records the changeset it was grafted from: the 32
+/// bytes of its id.
+pub const GRAFT_FROM: &str = "urd.graft.from";
+
+/// Where the changeset of a call that makes its workspace starts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Base {
+    /// A known changeset.
+    Changeset(ChangesetId),
+    /// The head of a ref, as it is when the call runs.
+    Ref(RefName),
+}
+
+/// The contents of a file that an edit puts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Contents {
+    /// These bytes, which the call puts in the namespace of the path.
+    Bytes(Vec<u8>),
+    /// Contents put before, in the namespace of the path, named by their id.
+    Id(ContentId),
+}
+
+/// What an edit of [`CommitFiles`] does at its path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Edit {
+    /// The path holds this file.
+    Put {
+        /// Its contents.
+        contents: Contents,
+        /// Its kind.
+        kind: FileKind,
+    },
+    /// The path holds no file: the parent's is deleted.
+    Delete,
+    /// The path holds the file that `from` holds in the parent, its contents and its kind,
+    /// recorded as a copy of it.
+    Copy {
+        /// The path in the parent.
+        from: RepoPath,
+    },
+}
+
+/// What [`RepoApi::commit_files`] is given: one changeset's edits, and where to make it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitFiles {
+    /// The workspace whose head moves to the changeset.
+    pub workspace: WorkspaceName,
+    /// The version the workspace must be at; 0 for a workspace not made yet, which the call
+    /// makes.
+    pub expected: u64,
+    /// Where the changeset starts, when the call makes the workspace: read only then. None
+    /// for a changeset with no parent.
+    pub base: Option<Base>,
+    /// The edits, by path.
+    pub edits: BTreeMap<RepoPath, Edit>,
+    /// The message.
+    pub message: String,
+    /// The author; the caller if none, as [`RepoApi::caller`] names it, with no email.
+    pub author: Option<Person>,
+}
+
+/// What [`RepoApi::revert`] is given: the changeset to undo, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revert {
+    /// The workspace whose head moves to the changeset made.
+    pub workspace: WorkspaceName,
+    /// The version the workspace must be at; 0 for a workspace not made yet, made with no
+    /// head before.
+    pub expected: u64,
+    /// The changeset to undo.
+    pub changeset: ChangesetId,
+    /// The parent it is undone against, counted from 1: the first if none.
+    pub parent: Option<u32>,
+    /// The author; the caller if none, with no email.
+    pub author: Option<Person>,
+}
+
+/// What [`RepoApi::graft`] is given: the changeset whose changes to apply, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Graft {
+    /// The workspace whose head moves to the changeset made.
+    pub workspace: WorkspaceName,
+    /// The version the workspace must be at; 0 for a workspace not made yet, made with no
+    /// head before.
+    pub expected: u64,
+    /// The changeset whose changes to apply.
+    pub changeset: ChangesetId,
+    /// The parent its changes are taken against, counted from 1: the first if none, which
+    /// a merge must name.
+    pub parent: Option<u32>,
+}
+
+/// What a revert or a graft gives: the workspace after it, and the files it merged.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Applied {
+    /// The head: the changeset made.
+    pub head: ChangesetId,
+    /// The version of the workspace with this head.
+    pub version: u64,
+    /// The files changed on both sides that the merge settled, in the order of paths.
+    pub merged: Vec<MergedFile>,
+}
+
+/// A file a revert or a graft merged: changed since on the workspace's side too.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MergedFile {
+    /// Its path.
+    pub path: RepoPath,
+    /// What each step of the resolver settled in it, in the order of the steps: none when
+    /// the line merge was clean by itself.
+    pub settled: Vec<Settled>,
 }

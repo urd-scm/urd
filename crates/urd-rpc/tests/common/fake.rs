@@ -305,4 +305,16 @@ impl RepoApi for Fails {
     async fn land(&self, _: urd_engine::LandRequest) -> Result<urd_engine::Landed, Error> {
         self.fail().await
     }
+
+    async fn commit_files(&self, _: urd_engine::CommitFiles) -> Result<Created, Error> {
+        self.fail().await
+    }
+
+    async fn revert(&self, _: urd_engine::Revert) -> Result<urd_engine::Applied, Error> {
+        self.fail().await
+    }
+
+    async fn graft(&self, _: urd_engine::Graft) -> Result<urd_engine::Applied, Error> {
+        self.fail().await
+    }
 }

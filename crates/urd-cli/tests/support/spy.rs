@@ -444,6 +444,18 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         self.inner.land(request).await
     }
 
+    async fn commit_files(&self, call: urd_engine::CommitFiles) -> Result<Created, Error> {
+        self.inner.commit_files(call).await
+    }
+
+    async fn revert(&self, call: urd_engine::Revert) -> Result<urd_engine::Applied, Error> {
+        self.inner.revert(call).await
+    }
+
+    async fn graft(&self, call: urd_engine::Graft) -> Result<urd_engine::Applied, Error> {
+        self.inner.graft(call).await
+    }
+
     async fn caller(&self) -> Result<Option<String>, Error> {
         self.inner.caller().await
     }

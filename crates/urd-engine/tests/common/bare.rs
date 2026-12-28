@@ -264,4 +264,16 @@ impl<A: RepoApi> RepoApi for Bare<'_, A> {
     ) -> Result<FilesPage, Error> {
         self.0.changed_files(from, to, after, limit).await
     }
+
+    async fn commit_files(&self, call: urd_engine::CommitFiles) -> Result<Created, Error> {
+        self.0.commit_files(call).await
+    }
+
+    async fn revert(&self, call: urd_engine::Revert) -> Result<urd_engine::Applied, Error> {
+        self.0.revert(call).await
+    }
+
+    async fn graft(&self, call: urd_engine::Graft) -> Result<urd_engine::Applied, Error> {
+        self.0.graft(call).await
+    }
 }
