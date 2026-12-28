@@ -612,6 +612,16 @@ fn an_init_from_an_old_kernel_has_no_second_word_of_flags() {
         (init.minor, init.flags, init.flags2),
         (46, 0x4000_0000, 0x20)
     );
+    // Without INIT_EXT among its flags, a kernel sends no second word: it is not read.
+    let mut a = Args::new();
+    a.u32(7).u32(46).u32(0x2_0000).u32(0x20).u32(0x20);
+    for _ in 0..11 {
+        a.u32(0);
+    }
+    let Operation::Init(init) = op(opcode::INIT, 0, &a) else {
+        panic!("not an init")
+    };
+    assert_eq!((init.flags, init.flags2), (0x20, 0));
 }
 
 #[test]
@@ -636,6 +646,23 @@ fn extensions_are_split_off_the_end() {
         panic!("not a create")
     };
     assert_eq!(create.name, name("f"));
+
+    // An extension of only its header (a security context of type 5 with no body) comes
+    // first: the groups are found after it.
+    let mut ext = Args::new();
+    ext.u32(8).u32(5);
+    ext.u32(16).u32(flags::EXT_GROUPS).u32(1).u32(4321);
+    let bytes = request_with_extensions(
+        opcode::CREATE,
+        1,
+        Args::new().u32(0).u32(0o100_644).u32(0).u32(0).name("f"),
+        &ext,
+    );
+    let parsed = parse(&bytes, &negotiated()).unwrap();
+    assert_eq!(
+        parsed.extensions.supplementary_groups().collect::<Vec<_>>(),
+        [4321]
+    );
 }
 
 #[test]
@@ -678,6 +705,22 @@ fn a_resent_request_keeps_its_mark_in_its_unique() {
     let unique = REQUEST_UNIQUE | (1 << 63);
     bytes[8..16].copy_from_slice(&unique.to_ne_bytes());
     assert_eq!(parse(&bytes, &negotiated()).unwrap().header.unique, unique);
+}
+
+#[test]
+fn a_parse_error_says_what_is_wrong_and_of_which_request() {
+    assert_eq!(
+        malformed(&[1, 2, 3]).to_string(),
+        "a request is malformed: shorter than a header"
+    );
+    let no_nul = request(opcode::LOOKUP, 1, Args::new().bytes(b"child"));
+    assert_eq!(
+        malformed(&no_nul).to_string(),
+        format!(
+            "request {REQUEST_UNIQUE} (opcode 1) is malformed: an argument is short or a name \
+             has no NUL"
+        )
+    );
 }
 
 #[test]
