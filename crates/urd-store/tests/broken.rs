@@ -48,6 +48,8 @@ enum Bug {
     ForgetsRecords,
     /// `put` says "stored", and stores nothing.
     ForgetsObjects,
+    /// `has_many_in` asks `has` of the first id alone, and says yes for the others.
+    HasManyAfterTheFirst,
 }
 
 const BUGS: [Bug; 12] = [
@@ -160,6 +162,15 @@ impl ObjectBackend for Broken {
         self.inner.has(id).await
     }
 
+    async fn has_many_in(&self, ns: &Namespace, ids: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        let mut held = Vec::with_capacity(ids.len());
+        for (at, id) in ids.iter().enumerate() {
+            let skipped = at > 0 && matches!(self.bug, Bug::HasManyAfterTheFirst);
+            held.push(skipped || self.has_in(ns, *id).await?);
+        }
+        Ok(held)
+    }
+
     async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
         if matches!(self.bug, Bug::MisnamesLongValues) && value.len() > MAX_VALUE_LEN {
             return Err(StoreError::InvalidKey { len: key.len() });
@@ -229,6 +240,7 @@ async fn check_refuses_each_broken_store() {
             Bug::HasEverything => Promise::Has,
             Bug::ForgetsObjects => Promise::Durable,
             Bug::DedupesBytes | Bug::AlwaysStored => Promise::PutOnce,
+            Bug::HasManyAfterTheFirst => unreachable!("not among the bugs of every call"),
         };
         match contract::check(async || Broken::new(bug)).await {
             Ok(()) => panic!("check passed a store with the bug {bug:?}"),
@@ -237,6 +249,17 @@ async fn check_refuses_each_broken_store() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn check_refuses_a_store_that_answers_many_ids_right_for_the_first_alone() {
+    // Each id alone is answered right, and many at once right for the first: only an id
+    // never put, given among the others, shows the bug. (The model asks of one id at a
+    // time: this bug is not among those it must refuse.)
+    let store = async || Broken::new(Bug::HasManyAfterTheFirst);
+    let violation = contract::check(store).await.unwrap_err();
+    assert_eq!(violation.promise(), Promise::Has, "{violation}");
+    assert!(violation.message().contains("at once"), "{violation}");
 }
 
 #[tokio::test]
