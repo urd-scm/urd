@@ -5,11 +5,16 @@
 
 mod contract;
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use urd_env::sim::{Sim, SimBuilder, SimEnv, SimFile, SimLock, SimStream};
-use urd_env::{Env, FileOf, Fs, LockOf, StreamOf};
+use urd_env::sim::{Sim, SimBuilder, SimEnv, SimFile, SimFs, SimLock, SimStream};
+use urd_env::{
+    DirEntry, Env, File, FileOf, Fs, LockKind, LockOf, Metadata, OpenOptions, StreamOf,
+};
 
 #[test]
 fn the_type_aliases_name_the_simulated_types() {
@@ -154,6 +159,140 @@ fn the_clock_randomness_and_blocking_meet_the_contract() {
     let mut sim = Sim::new(3);
     sim.client("me", |env| async move {
         contract::the_rest(&env).await;
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
+}
+
+/// A file system that passes every call to the simulated one, and leaves the rest to the
+/// defaults of [`Fs`]: as a wrapper that forgets one would. The first read of each file it
+/// opens is interrupted.
+#[derive(Clone)]
+struct Wrapper {
+    fs: SimFs,
+}
+
+/// A simulated file, whose first read is interrupted.
+struct WrappedFile {
+    file: SimFile,
+    interrupted: AtomicBool,
+}
+
+impl File for WrappedFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        if !self.interrupted.swap(true, Ordering::SeqCst) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.file.read_at(buf, offset)
+    }
+
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.file.write_all_at(buf, offset)
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        self.file.len()
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    fn metadata(&self) -> io::Result<Metadata> {
+        self.file.metadata()
+    }
+}
+
+impl Fs for Wrapper {
+    type File = WrappedFile;
+    type Lock = SimLock;
+
+    fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<WrappedFile> {
+        Ok(WrappedFile {
+            file: self.fs.open(path, options)?,
+            interrupted: AtomicBool::new(false),
+        })
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.fs.create_dir_all(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        self.fs.read_dir(path)
+    }
+
+    fn read_dir_with_metadata(&self, path: &Path) -> io::Result<Vec<(OsString, Metadata)>> {
+        self.fs.read_dir_with_metadata(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.fs.rename(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.fs.remove_file(path)
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.fs.remove_dir(path)
+    }
+
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        self.fs.sync_dir(path)
+    }
+
+    fn sync_fs(&self, path: &Path) -> io::Result<()> {
+        self.fs.sync_fs(path)
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+        self.fs.metadata(path)
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        self.fs.read_link(path)
+    }
+
+    fn symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        self.fs.symlink(target, link)
+    }
+
+    fn set_executable(&self, path: &Path, executable: bool) -> io::Result<()> {
+        self.fs.set_executable(path, executable)
+    }
+
+    fn try_lock(&self, path: &Path, kind: LockKind) -> io::Result<Option<SimLock>> {
+        self.fs.try_lock(path, kind)
+    }
+}
+
+#[test]
+fn the_defaults_copy_through_an_interrupted_read_and_make_no_directory_private() {
+    let mut sim = Sim::new(11);
+    sim.client("me", |env| async move {
+        let fs = Wrapper {
+            fs: env.fs().clone(),
+        };
+        let (from, to) = (Path::new("/scratch/from"), Path::new("/scratch/to"));
+        fs.create_dir_all(Path::new("/scratch"))?;
+        fs.open(from, &OpenOptions::create())?
+            .write_all_at(b"copied whole", 0)?;
+        assert_eq!(fs.copy_file(from, to)?, 12);
+        let mut copied = vec![0; 12];
+        env.fs()
+            .open(to, &OpenOptions::read_only())?
+            .read_exact_at(&mut copied, 0)?;
+        assert_eq!(copied, b"copied whole");
+        // A file system that keeps no such mode says so, rather than claim it did it.
+        let refused = fs.make_dir_private(Path::new("/scratch")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(fs.metadata(Path::new("/scratch"))?.private, Some(false));
         Ok(())
     })
     .unwrap();

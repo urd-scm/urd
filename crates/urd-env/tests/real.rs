@@ -205,6 +205,39 @@ fn a_panic_in_blocking_work_reaches_the_caller() {
 
 #[cfg(unix)]
 #[test]
+fn a_directory_private_already_is_left_as_it_is() {
+    use std::os::unix::fs::MetadataExt as _;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test reads when the status of the directory last changed"
+    )]
+    fn changed(path: &Path) -> (i64, i64) {
+        let found = std::fs::metadata(path).unwrap();
+        (found.ctime(), found.ctime_nsec())
+    }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a real wait, for the clock of the file system to move on"
+    )]
+    fn wait() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let env = RealEnv::new();
+    let dir = scratch_dir(&env);
+    let private = dir.join("private");
+    env.fs().create_dir_all(&private).unwrap();
+    env.fs().make_dir_private(&private).unwrap();
+    let before = changed(&private);
+    wait();
+    // Its mode is changed only when it is not the one asked for: a change of mode, even to
+    // the same one, would change its status.
+    env.fs().make_dir_private(&private).unwrap();
+    assert_eq!(changed(&private), before);
+    remove_tree(&env, &dir);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_private_file_is_made_for_its_owner_alone() {
     use std::os::unix::fs::PermissionsExt as _;
     use urd_env::OpenOptions;
