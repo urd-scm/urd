@@ -210,6 +210,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         let Body::File(body) = &mut node.body else {
             return Err(Errno::Inval.into());
         };
+        let size = body.content.size();
         let (keep_cache, backing) = match &body.content {
             Content::Base { id, .. } => {
                 body.backed = true;
@@ -221,6 +222,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             fh,
             keep_cache,
             backing: if flags.write { None } else { backing },
+            size,
         })
     }
 
@@ -544,6 +546,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                 fh,
                 keep_cache: false,
                 backing: None,
+                size: entry.attr.size,
             },
         ))
     }
