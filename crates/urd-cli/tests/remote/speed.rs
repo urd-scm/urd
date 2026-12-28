@@ -3,7 +3,9 @@
 //! published to a server on the loopback and pushed to a bare repository over `file://`,
 //! then cloned from each. And the time of the work in a workspace on the server: a commit
 //! of 100 files, a switch between two workspaces whose heads differ in 1,000 files beside
-//! `git switch` between two branches, and a page of the list of 10,000 workspaces. Printed,
+//! `git switch` between two branches, and a page of the list of 10,000 workspaces. And a land
+//! of 10 new files onto a ref 1,000 changesets past their base, the working copy following,
+//! beside `git pull --rebase` and `git push` of the same commit. Printed,
 //! not asserted, since a machine shared with other work gives times that vary. Run it in a
 //! release build:
 //!
@@ -302,6 +304,132 @@ fn speed_of_commit_switch_and_list_in_workspaces_on_a_server() {
             "a page of {LISTED} workspaces: document {:?}, text {:?} (budget 50 ms)",
             median(documents),
             median(pages)
+        );
+        server.stop().await;
+    });
+}
+
+/// The files of the repository lands are timed in: about as many as git's own.
+const LAND_FILES: usize = 5_000;
+
+/// How many changesets the ref moves past the base of the stacks that land.
+const AHEAD: usize = 1_000;
+
+/// The changesets landed at a time while the ref moves ahead, within the longest stack.
+const STEP: usize = 250;
+
+/// The clones that land once each, and the clones of git that push once each.
+const LANDS: usize = 5;
+
+/// The new files of each land.
+const LANDED: usize = 10;
+
+#[test]
+#[ignore = "a measurement: run it in a release build"]
+fn speed_of_land_beside_git_pull_rebase_and_push() {
+    if !git::available() {
+        return;
+    }
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let scratch = root.join("git");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let repo = git::init(&scratch, "g");
+        let a = root.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        ok(&env, &a, &vars, &["init"]).await;
+        write_files(&[&a, &repo.dir], &(0..LAND_FILES).collect::<Vec<_>>(), 0);
+        ok(&env, &a, &vars, &["commit", "-m", "one"]).await;
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "one"]);
+        ok(&env, &a, &vars, &["remote", "add", "origin", &server.url()]).await;
+        let login = urd_in(
+            &env,
+            &a,
+            &vars,
+            &["login", "origin"],
+            server.write.as_str().as_bytes(),
+        )
+        .await;
+        assert_eq!(login.exit, Exit::Ok);
+        ok(&env, &a, &vars, &["publish"]).await;
+        let bare = git::init_bare(&scratch, "bare.git");
+        let url = format!("file://{}", bare.dir.display());
+        repo.git(&["push", "-q", &url, "master"]);
+
+        // The working copies that land, made at the first head.
+        for n in 0..LANDS {
+            let name = format!("b{n}");
+            ok(
+                &env,
+                &root,
+                &vars,
+                &["clone", "--materialized", &server.url(), &name],
+            )
+            .await;
+            let clone = scratch.join(format!("c{n}")).display().to_string();
+            repo.git(&["clone", "-q", &url, &clone]);
+        }
+
+        // The ref moves on: changesets of ten files drawn at random, landed as they come.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for changeset in 1..=AHEAD {
+            let files: Vec<usize> = (0..WRITTEN)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    usize::try_from(seed % LAND_FILES as u64).unwrap()
+                })
+                .collect();
+            write_files(&[&a, &repo.dir], &files, changeset);
+            let message = format!("changeset {changeset}");
+            ok(&env, &a, &vars, &["commit", "-m", &message]).await;
+            repo.git(&["add", "-A"]);
+            repo.git(&["commit", "-q", "-m", &message]);
+            if changeset % STEP == 0 {
+                ok(&env, &a, &vars, &["land"]).await;
+            }
+        }
+        repo.git(&["push", "-q", &url, "master"]);
+
+        // Each working copy commits new files on the first head, and lands them.
+        let (mut lands, mut pushes) = (Vec::new(), Vec::new());
+        let mut written = Vec::new();
+        for n in 0..LANDS {
+            let (b, c) = (root.join(format!("b{n}")), scratch.join(format!("c{n}")));
+            for top in [&b, &c] {
+                for k in 0..LANDED {
+                    let at = top
+                        .join("new")
+                        .join(format!("{n}"))
+                        .join(format!("f{k}.txt"));
+                    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                    std::fs::write(&at, format!("new file {n} {k}\n")).unwrap();
+                }
+            }
+            ok(&env, &b, &vars, &["commit", "-m", "new files"]).await;
+            let clone = git::at(&scratch, &c);
+            clone.git(&["add", "-A"]);
+            clone.git(&["commit", "-q", "-m", "new files"]);
+
+            let start = Instant::now();
+            let landed = ok(&env, &b, &vars, &["land", "--json"]).await;
+            lands.push(start.elapsed());
+            let landed: serde_json::Value = serde_json::from_str(&landed).unwrap();
+            written.push(landed["written"].as_u64().unwrap());
+            let ((), took) = time(|| {
+                clone.git(&["pull", "-q", "--rebase", "origin", "master"]);
+                clone.git(&["push", "-q", "origin", "HEAD:master"]);
+            });
+            pushes.push(took);
+        }
+        let (land, push) = (median(lands.clone()), median(pushes.clone()));
+        println!(
+            "land of {LANDED} new files {AHEAD} changesets behind, the working copy following \
+             ({written:?} files written): urd land {land:?} of {lands:?} (budget 150 ms), git pull \
+             --rebase and push {push:?} of {pushes:?}, {:.2}×",
+            land.as_secs_f64() / push.as_secs_f64()
         );
         server.stop().await;
     });
