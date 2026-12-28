@@ -471,7 +471,7 @@ pub(crate) use build::{Builder, Built, Kept, Top};
 pub(crate) use decode::first_cut;
 pub(crate) use decode::{Decoded, Item, Layout, Skim, decode, layout, layout_built};
 pub(crate) use diff::Compare;
-pub(crate) use read::{AsyncWalk, Start, Walk, lookup, lookup_async, read_object};
+pub(crate) use read::{AsyncWalk, Start, Walk, lookup, lookup_async};
 pub(crate) use update::update;
 
 /// The most bytes of items in one object: the sum of the sizes of a node's items, and of the

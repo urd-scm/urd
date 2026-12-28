@@ -43,10 +43,13 @@
 //! changes: a reader checks that, since a node below the top may have one pointer and few
 //! changes.
 //!
-//! **The patch id** of an inline list is the hash of its encoding, as it always was; of a
-//! sharded list, the hash of the bytes of its top node, envelope included
-//! ([`FileChanges::patch_id`]). An encoded list starts with a CBOR array head, a node with
-//! its tag, so the two can't collide.
+//! **The patch id** is what a changeset does, wherever it sits in history
+//! ([`FileChanges::patch_id`]): the hash of its changes, each written as a list writes it,
+//! but for the changeset of a copy's source, written as the place of that parent among the
+//! parents, so that a clean rebase keeps it. Of an inline list, the list so written: without
+//! a copy, its encoding, as it always was. Of a sharded list, the byte `0x11`, the tag of a
+//! node, then its changes so written, one after the other: an encoded list starts with a
+//! CBOR array head, so the two can't collide.
 //!
 //! # Encoding
 //!
@@ -75,6 +78,7 @@
 //! [`object`]: crate::object
 
 mod list;
+mod patch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -85,7 +89,7 @@ use crate::id::{ChangeId, ChangesetId, ChangesetKind, ContentId, FileChangeListI
 use crate::object::{self, Object, ObjectError, ObjectType};
 use crate::path::RepoPath;
 use crate::schema::{self, MapBuilder, MapReader};
-use crate::shard::{LIMIT, ReadError};
+use crate::shard::{Fetch, FetchError, LIMIT, ReadError};
 
 pub use list::{
     AsyncFileChangeEntries, BuiltFileChanges, FileChangeEntries, FileChangeList, FileChangePointer,
@@ -366,21 +370,37 @@ impl Changeset {
     }
 
     /// What this changeset does, apart from where it sits in history and its metadata: the
-    /// hash of its encoded file changes, or of the top node of their sharded list, read
-    /// with `read`. See [`FileChanges::patch_id`].
+    /// hash of its file changes, each copy's source written by its parent's place among the
+    /// parents, the nodes of a sharded list read with `read`. See
+    /// [`FileChanges::patch_id`].
     ///
-    /// A clean rebase keeps it; any change to the files, including one made by a merge,
+    /// A clean rebase keeps it: the same changes onto other parents, each copy from the
+    /// parent at the same place. Any change to the files, including one made by a merge,
     /// gives another.
     ///
     /// # Errors
     ///
-    /// [`ReadError::Missing`] or [`ReadError::WrongHash`] if the changes are sharded and
-    /// `read` doesn't give their top node.
+    /// A [`ReadError`] if the changes are sharded and `read` doesn't give their nodes, or
+    /// gives wrong ones.
     pub fn patch_id<R: FnMut(Hash) -> Option<Vec<u8>>>(
         &self,
         read: R,
     ) -> Result<PatchId, ReadError> {
-        self.file_changes.patch_id(read)
+        self.file_changes.patch_id(&self.parents, read)
+    }
+
+    /// The patch id, as [`patch_id`](Self::patch_id) gives it, the nodes of a sharded list
+    /// read from a store that may wait.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError::Fetch`] if the store fails, [`FetchError::Read`] if a node is missing
+    /// or wrong.
+    pub async fn patch_id_async<F: Fetch>(
+        &self,
+        fetch: F,
+    ) -> Result<PatchId, FetchError<F::Error>> {
+        self.file_changes.patch_id_async(&self.parents, fetch).await
     }
 
     /// The bytes a signature covers: the encoding of this changeset without its signature.
@@ -606,6 +626,12 @@ impl FileChange {
     /// Writes the change straight to bytes, as [`value`](Self::value) encodes: the empty
     /// map for a deletion, else the fields 0 to 2, and 3 for a copy.
     fn write(&self, out: &mut Vec<u8>) {
+        self.write_with(out, |out, source| schema::write_hash(out, &source.hash()));
+    }
+
+    /// Writes the change as [`write`](Self::write) does, but for the changeset of a copy's
+    /// source, which `source` writes.
+    fn write_with(&self, out: &mut Vec<u8>, source: impl FnOnce(&mut Vec<u8>, &ChangesetId)) {
         match self {
             Self::Delete => cbor::write_map(out, 0),
             Self::Change {
@@ -621,11 +647,11 @@ impl FileChange {
                 cbor::write_unsigned(out, *size);
                 cbor::write_unsigned(out, 2);
                 cbor::write_unsigned(out, kind.code());
-                if let Some((path, source)) = copy_from {
+                if let Some((path, changeset)) = copy_from {
                     cbor::write_unsigned(out, 3);
                     cbor::write_array(out, 2);
                     cbor::write_text(out, path.as_str());
-                    schema::write_hash(out, &source.hash());
+                    source(out, changeset);
                 }
             }
         }

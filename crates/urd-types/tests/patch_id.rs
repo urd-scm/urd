@@ -20,9 +20,11 @@ use std::task::{Context, Poll, Waker};
 use proptest::prelude::*;
 use urd_types::Hash;
 use urd_types::changeset::{
-    BuiltFileChanges, Changeset, FileChange, FileChanges, FileKind, Person, Timestamp,
+    BuiltFileChanges, Changeset, FileChange, FileChangeRules, FileChanges, FileKind, Person,
+    Timestamp,
 };
 use urd_types::id::{ChangesetId, ContentId, PatchId};
+use urd_types::object::Object;
 use urd_types::path::RepoPath;
 use urd_types::shard::{Fetch, NewObject, ReadError};
 
@@ -168,7 +170,11 @@ fn now<T>(future: impl Future<Output = T>) -> T {
 fn patch_id(parents: &[ChangesetId], changes: &Changes) -> PatchId {
     let (built, store) = build(parents, changes);
     let cs = changeset(parents, built.file_changes.clone());
-    assert_eq!(cs.patch_id(reader(&store)), Ok(built.patch_id), "the changeset's");
+    assert_eq!(
+        cs.patch_id(reader(&store)),
+        Ok(built.patch_id),
+        "the changeset's"
+    );
     assert_eq!(
         cs.file_changes.patch_id(parents, reader(&store)),
         Ok(built.patch_id),
@@ -263,6 +269,14 @@ fn parents_and_others(n: usize) -> (Vec<ChangesetId>, Vec<ChangesetId>) {
     (ids(0), ids(100))
 }
 
+/// Whether `changes` obey the rules of a changeset whose parents are `parents`.
+fn obeys_the_rules(parents: &[ChangesetId], changes: &Changes) -> bool {
+    let mut rules = FileChangeRules::new(parents);
+    changes
+        .iter()
+        .all(|(path, change)| rules.check(path, change).is_ok())
+}
+
 /// One edit of a file of a list.
 #[derive(Clone, Debug)]
 enum Edit {
@@ -317,12 +331,14 @@ fn edited(changes: &Changes, parents: &[ChangesetId], at: usize, edit: &Edit) ->
     let (path, change) = match (edit, change) {
         (Edit::Dropped, _) => return changes,
         (Edit::Moved, change) => (RepoPath::new("zz/moved").unwrap(), change),
-        (Edit::Deleted, FileChange::Delete) => (path, file(0, 0)),
-        (Edit::Deleted | Edit::Uncopied, FileChange::Change { copy_from: None, .. }) => {
-            (path, FileChange::Delete)
-        }
         (_, FileChange::Delete) => (path, file(0, 0)),
-        (Edit::Deleted, FileChange::Change { .. }) => (path, FileChange::Delete),
+        (
+            Edit::Deleted | Edit::Uncopied,
+            FileChange::Change {
+                copy_from: None, ..
+            },
+        )
+        | (Edit::Deleted, FileChange::Change { .. }) => (path, FileChange::Delete),
         (
             edit,
             FileChange::Change {
@@ -420,6 +436,8 @@ proptest! {
         let (parents, _) = parents_and_others(2);
         let other = edited(&changes, &parents, at.index(changes.len()), &edit);
         prop_assume!(other != changes);
+        // A deletion made a file may now hold the paths below it: such a list is no list.
+        prop_assume!(obeys_the_rules(&parents, &other));
         prop_assert_ne!(patch_id(&parents, &changes), patch_id(&parents, &other));
     }
 
@@ -513,12 +531,10 @@ fn the_patch_id_of_an_inline_list_is_the_hash_of_its_encoding_with_each_copy_by_
         (path("c"), copy(0x33, 7, "a", id(0xbb))),
     ]
     .into();
-    let expected = PatchId::of(&hex(
-        "83 \
+    let expected = PatchId::of(&hex("83 \
          82 6161 a3 00 5820 {22*32} 01 05 02 00 \
          82 6162 a0 \
-         82 6163 a4 00 5820 {33*32} 01 07 02 00 03 82 6161 01",
-    ));
+         82 6163 a4 00 5820 {33*32} 01 07 02 00 03 82 6161 01"));
     assert_eq!(patch_id(&parents, &changes), expected);
     // Without a copy, the hash of the list as the changeset holds it, as it always was.
     let plain: Changes = [(path("a"), file(0x22, 5)), (path("b"), FileChange::Delete)].into();
@@ -530,7 +546,7 @@ fn the_patch_id_of_an_inline_list_is_the_hash_of_its_encoding_with_each_copy_by_
     // Frozen: if this changes, the definition changed.
     assert_eq!(
         expected.to_string(),
-        "c1f5bfb2c7f3baf1a8e8f2c26fa3cbd17d1e6bc1e1c1c88dbb4ab1fc7e3a0f9e"
+        "50da713644ad0154871fe7d0549733efc35908f9e8da60fc30af465ca68cd6ba"
     );
 }
 
@@ -559,9 +575,10 @@ fn the_patch_id_of_a_sharded_list_is_the_hash_of_its_changes_after_the_tag_of_it
         bytes.extend_from_slice(&item(&parents, path, change));
     }
     assert_eq!(patch_id(&parents, &changes), PatchId::of(&bytes));
+    // Frozen: if this changes, the definition changed.
     assert_eq!(
         built.patch_id.to_string(),
-        "0000000000000000000000000000000000000000000000000000000000000000"
+        "8cc92367f1c98a154754043e82ddbea15f51500c1006230e2b633ecab311eef2"
     );
     let top = match built.file_changes {
         FileChanges::Sharded(top) => top,
@@ -584,12 +601,18 @@ fn head(major: u8, n: u64) -> Vec<u8> {
     let major = major << 5;
     match n {
         0..=23 => vec![major | u8::try_from(n).unwrap()],
-        24..=0xff => vec![major | 24, u8::try_from(n).unwrap()],
-        0x100..=0xffff => [vec![major | 25], u16::try_from(n).unwrap().to_be_bytes().to_vec()].concat(),
-        0x1_0000..=0xffff_ffff => {
-            [vec![major | 26], u32::try_from(n).unwrap().to_be_bytes().to_vec()].concat()
-        }
-        _ => [vec![major | 27], n.to_be_bytes().to_vec()].concat(),
+        24..=0xff => vec![major | 0x18, u8::try_from(n).unwrap()],
+        0x100..=0xffff => [
+            vec![major | 0x19],
+            u16::try_from(n).unwrap().to_be_bytes().to_vec(),
+        ]
+        .concat(),
+        0x1_0000..=0xffff_ffff => [
+            vec![major | 0x1a],
+            u32::try_from(n).unwrap().to_be_bytes().to_vec(),
+        ]
+        .concat(),
+        _ => [vec![major | 0x1b], n.to_be_bytes().to_vec()].concat(),
     }
 }
 

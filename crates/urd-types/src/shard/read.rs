@@ -49,15 +49,6 @@ pub(crate) async fn fetch_object<F: Fetch>(
     }
 }
 
-/// [`fetch_object`] from a function that has the bytes at hand.
-pub(crate) fn read_object<R: FnMut(Hash) -> Option<Vec<u8>>>(
-    read: &mut R,
-    hash: Hash,
-    ty: ObjectType,
-) -> Result<Vec<u8>, ReadError> {
-    now(fetch_object(&mut Ready(read), hash, ty)).map_err(infallible)
-}
-
 /// A node read: its hash, its bytes, checked alone, and where its items are in them.
 pub(crate) struct View<M: Map> {
     hash: Hash,
