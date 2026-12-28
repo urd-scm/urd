@@ -520,7 +520,7 @@ mod tests {
     use urd_types::tree::Entry;
 
     use super::*;
-    use crate::request::{OpenFlags, ROOT, RequestFs};
+    use crate::request::{OpenFlags, ROOT, RenameFlags, RequestFs};
     use crate::{MemSource, MoveLabels, StoreOverlay};
 
     type SimVfs = Vfs<SimEnv, MemSource, StoreOverlay<SimEnv, MemMeta>>;
@@ -624,6 +624,12 @@ mod tests {
                 .map_err(failed)?;
             let f = walk(&vfs, "d/e/f.txt").await;
             assert_eq!(read(&vfs, f).await, b"one");
+            // A directory moved below itself is refused: it would hang from itself.
+            let e = walk(&vfs, "d/e").await;
+            let below = vfs
+                .rename(ROOT, b"d", e, b"d", RenameFlags::default())
+                .await;
+            assert_eq!(below, Err(Errno::Inval));
             let (entry, opened) = vfs
                 .create(ROOT, b"w", 0o644, OpenFlags::read_write())
                 .await

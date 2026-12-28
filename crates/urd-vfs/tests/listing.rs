@@ -333,3 +333,49 @@ fn a_listing_goes_on_from_a_cookie_after_the_directory_changed() {
     });
     place.remove();
 }
+
+#[test]
+fn a_listing_stops_where_it_is_told_and_one_with_attributes_counts_a_lookup_of_each_entry() {
+    let place = place("plus-lookups", Lookups::Counted);
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        let dir = vfs.lookup(ROOT, b"dir").await.unwrap().attr.ino;
+        // `.` refused: nothing more is handed on.
+        let mut calls = 0;
+        let refused = vfs
+            .list(dir, 0, false, &mut |_| {
+                calls += 1;
+                false
+            })
+            .await;
+        assert_eq!((refused, calls), (Ok(false), 1));
+        // All taken: the end, in one call.
+        let mut taken = 0;
+        let all = vfs
+            .list(dir, 0, false, &mut |group| {
+                taken += group.len();
+                true
+            })
+            .await;
+        assert_eq!((all, taken), (Ok(true), 2 + FILES + 2));
+
+        // An entry handed on with its attributes is looked up: a forget of the lookup
+        // after it doesn't let it go.
+        assert_eq!(vfs.list(dir, 0, true, &mut |_| true).await, Ok(true));
+        let loaded = vfs.loaded_inodes();
+        let f = vfs.lookup(dir, b"f0001").await.unwrap().attr.ino;
+        vfs.forget(f, 1);
+        assert_eq!(vfs.loaded_inodes(), loaded);
+
+        // So with `readdir`.
+        let sub = vfs.lookup(dir, b"sub").await.unwrap().attr.ino;
+        let fh = vfs.opendir(sub).await.unwrap();
+        vfs.readdir(sub, fh, 0, true, &mut |_| true).await.unwrap();
+        vfs.releasedir(sub, fh).await.unwrap();
+        let loaded = vfs.loaded_inodes();
+        let x = vfs.lookup(sub, b"x").await.unwrap().attr.ino;
+        vfs.forget(x, 1);
+        assert_eq!(vfs.loaded_inodes(), loaded);
+    });
+    place.remove();
+}

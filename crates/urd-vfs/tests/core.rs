@@ -596,3 +596,337 @@ fn lookups_that_ignore_case_find_an_entry_whatever_its_case() {
     });
     place.remove();
 }
+
+#[test]
+fn handles_names_and_dot_dot_are_checked_and_the_totals_are_the_core_s_own() {
+    let (source, base) = base(&[("d/e/f", file(b"f")), ("g", file(b"g"))]);
+    let place = Place::new("checks", source, base, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        let (d, e) = (
+            walk(&vfs, "d").await.unwrap(),
+            walk(&vfs, "d/e").await.unwrap(),
+        );
+        let (f, g) = (
+            walk(&vfs, "d/e/f").await.unwrap(),
+            walk(&vfs, "g").await.unwrap(),
+        );
+
+        // A name of the longest length is looked for; a longer one is refused.
+        let longest = "n".repeat(255);
+        assert_eq!(
+            vfs.lookup(ROOT, longest.as_bytes()).await.err(),
+            Some(Errno::NoEnt)
+        );
+        let longer = "n".repeat(256);
+        let refused = vfs.lookup(ROOT, longer.as_bytes()).await.err();
+        assert_eq!(refused, Some(Errno::NameTooLong));
+
+        // `..` of the top is the top; of another directory, its directory.
+        assert_eq!(vfs.lookup(ROOT, b"..").await.unwrap().attr.ino, ROOT);
+        assert_eq!(vfs.lookup(e, b"..").await.unwrap().attr.ino, d);
+        assert_eq!(vfs.lookup(d, b"..").await.unwrap().attr.ino, ROOT);
+
+        // A handle is of one inode.
+        let opened = vfs.open(f, OpenFlags::read_only()).await.unwrap();
+        assert_eq!(vfs.read(g, opened.fh, 0, 8).await.err(), Some(Errno::BadF));
+        assert_eq!(vfs.read(f, opened.fh, 0, 8).await.unwrap(), b"f");
+        vfs.release(f, opened.fh).await.unwrap();
+
+        // A file made to write only is not read through its handle.
+        let write_only = OpenFlags {
+            read: false,
+            ..OpenFlags::read_write()
+        };
+        let (made, opened) = vfs.create(ROOT, b"w", 0o644, write_only).await.unwrap();
+        let made = made.attr.ino;
+        vfs.write(made, opened.fh, 0, b"w").await.unwrap();
+        assert_eq!(
+            vfs.read(made, opened.fh, 0, 8).await.err(),
+            Some(Errno::BadF)
+        );
+        vfs.release(made, opened.fh).await.unwrap();
+
+        // Each open directory has a handle of its own, which goes at its release.
+        let first = vfs.opendir(d).await.unwrap();
+        let second = vfs.opendir(e).await.unwrap();
+        assert_ne!(first, second);
+        let names = |fh| {
+            let vfs = &vfs;
+            async move {
+                let mut names = Vec::new();
+                let listed = vfs
+                    .readdir(d, fh, 0, false, &mut |entry| {
+                        names.push(entry.name.to_owned());
+                        true
+                    })
+                    .await;
+                listed.map(|()| names)
+            }
+        };
+        assert_eq!(names(first).await, Ok(vec!["e".to_owned()]));
+        vfs.releasedir(d, first).await.unwrap();
+        assert_eq!(names(first).await, Err(Errno::BadF));
+        vfs.releasedir(e, second).await.unwrap();
+
+        let totals = vfs.statfs(ROOT).await.unwrap();
+        assert_eq!(
+            totals,
+            urd_vfs::StatFs {
+                block_size: 4096,
+                blocks: 1 << 30,
+                blocks_free: 1 << 29,
+                blocks_available: 1 << 29,
+                files: 1 << 30,
+                files_free: 1 << 29,
+                name_max: 255,
+            }
+        );
+    });
+    place.remove();
+}
+
+#[test]
+fn a_change_of_the_entries_of_a_directory_changes_its_times() {
+    let (source, base) = base(&[("a/x", file(b"x")), ("b/y", file(b"y"))]);
+    let place = Place::new("dir-times", source, base, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        let (a, b) = (
+            walk(&vfs, "a").await.unwrap(),
+            walk(&vfs, "b").await.unwrap(),
+        );
+        let created = vfs.getattr(a).await.unwrap().mtime;
+        assert_eq!(vfs.getattr(b).await.unwrap().mtime, created);
+        vfs.mkdir(a, b"made", 0o755).await.unwrap();
+        let made = vfs.getattr(a).await.unwrap().mtime;
+        assert!(made > created);
+        // Moved from one directory to another: both change.
+        vfs.rename(a, b"x", b, b"x", RenameFlags::default())
+            .await
+            .unwrap();
+        assert!(vfs.getattr(a).await.unwrap().mtime > made);
+        assert!(vfs.getattr(b).await.unwrap().mtime > made);
+    });
+    place.remove();
+}
+
+#[test]
+fn the_times_writes_change_reach_the_record_at_a_flush_or_a_sync() {
+    let (source, base) = base(&[("kept", file(b"kept"))]);
+    let place = Place::new("write-times", source, base, Options::default());
+    runtime().block_on(async {
+        let written = async |vfs: &MemVfs, name: &[u8]| {
+            let (entry, opened) = vfs
+                .create(ROOT, name, 0o644, OpenFlags::read_write())
+                .await
+                .unwrap();
+            let ino = entry.attr.ino;
+            vfs.write(ino, opened.fh, 0, b"data").await.unwrap();
+            let mtime = vfs.getattr(ino).await.unwrap().mtime;
+            assert!(mtime > entry.attr.mtime);
+            (ino, opened.fh, mtime)
+        };
+        // A flush, and nothing after: no release, no sync.
+        let vfs = place.open().await;
+        let (flushed, fh, flushed_at) = written(&vfs, b"flushed").await;
+        vfs.flush(flushed, fh).await.unwrap();
+        drop(vfs);
+        let vfs = place.open().await;
+        assert_eq!(vfs.getattr(flushed).await.unwrap().mtime, flushed_at);
+        // A sync while the handle is open.
+        let (synced, _, synced_at) = written(&vfs, b"synced").await;
+        vfs.sync().await.unwrap();
+        drop(vfs);
+        let vfs = place.open().await;
+        assert_eq!(vfs.getattr(synced).await.unwrap().mtime, synced_at);
+    });
+    place.remove();
+}
+
+#[test]
+fn word_of_a_change_below_the_top_names_the_entry_in_its_directory_and_records_no_base_file() {
+    let (source, base) = base(&[("a/b", file(b"b")), ("c", file(b"c"))]);
+    let place = Place::new("notify-below", source, base, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        let (a, b) = (
+            walk(&vfs, "a").await.unwrap(),
+            walk(&vfs, "a/b").await.unwrap(),
+        );
+        vfs.notify_changed(&RepoPath::new("a/b").unwrap())
+            .await
+            .unwrap();
+        let invalidations = vfs.take_invalidations();
+        let entry = Invalidation::Entry {
+            parent: a,
+            name: Name::new("b").unwrap(),
+        };
+        assert!(invalidations.contains(&entry), "{invalidations:?}");
+        assert!(invalidations.contains(&Invalidation::Inode { ino: b }));
+        // A file of the base, unchanged: the overlay holds no record of it.
+        vfs.sync().await.unwrap();
+        assert!(!vfs.is_changed(b));
+        let snapshot = vfs.overlay().load().await.unwrap();
+        assert!(!snapshot.nodes.contains_key(&b));
+    });
+    place.remove();
+}
+
+#[test]
+fn trees_past_the_bound_are_let_go_but_those_a_directory_in_memory_holds() {
+    let (source, base) = base(&[
+        ("one/f", file(b"same")),
+        ("two/f", file(b"same")),
+        ("three/f", file(b"same")),
+        ("other/g", file(b"g")),
+        ("more/h", file(b"h")),
+    ]);
+    let options = Options {
+        max_trees: 2,
+        ..Options::default()
+    };
+    let place = Place::new("max-trees", source.clone(), base, options);
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        // The tree of `one` read, then held by no directory in memory: each lookup forgotten.
+        let (one, f) = (
+            walk(&vfs, "one").await.unwrap(),
+            walk(&vfs, "one/f").await.unwrap(),
+        );
+        vfs.forget(f, 1);
+        vfs.forget(one, 2);
+        // A tree past the bound: that of `one` goes.
+        walk(&vfs, "other/g").await.unwrap();
+        let before = source.node_reads();
+        walk(&vfs, "two/f").await.unwrap();
+        assert!(
+            source.node_reads() > before,
+            "the tree of `two`, that of `one`, read again"
+        );
+        // Another past the bound: those of `other` and `two`, in memory, stay.
+        walk(&vfs, "more/h").await.unwrap();
+        let before = source.node_reads();
+        walk(&vfs, "three/f").await.unwrap();
+        assert_eq!(
+            source.node_reads(),
+            before,
+            "the tree of `three`, that of `two`, still in memory"
+        );
+    });
+    place.remove();
+}
+
+#[test]
+fn unchanged_inodes_past_the_bound_are_dropped_down_to_nine_tenths_of_it() {
+    let source = MemSource::new();
+    let items: Vec<(String, BaseItem)> = (0..400)
+        .map(|n| (format!("d/f{n:03}"), file(b"f")))
+        .collect();
+    let (base, _) = build_base(&source, &items);
+    let options = Options {
+        max_clean_nodes: 100,
+        ..Options::default()
+    };
+    let place = Place::new("sweep", source, base, options);
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        let d = walk(&vfs, "d").await.unwrap();
+        let lookup = async |n: usize| {
+            let name = format!("f{n:03}");
+            vfs.lookup(d, name.as_bytes()).await.unwrap().attr.ino
+        };
+        // Unchanged, and held: the bound, then nine tenths of it.
+        let mut unchanged = 1;
+        for n in 300..330 {
+            lookup(n).await;
+            unchanged += 1;
+            assert_eq!(vfs.loaded_inodes(), 1 + unchanged, "the top, and those");
+        }
+        // Changed: d with the first; not counted any more.
+        let mut changed = Vec::new();
+        for n in 0..20 {
+            let ino = lookup(n).await;
+            let set = SetAttr {
+                perm: Some(0o600),
+                ..SetAttr::default()
+            };
+            vfs.setattr(ino, None, set).await.unwrap();
+            changed.push(ino);
+        }
+        unchanged -= 1;
+        // Removed, and forgotten: gone.
+        for (n, ino) in changed.iter().enumerate().take(10) {
+            vfs.unlink(d, format!("f{n:03}").as_bytes()).await.unwrap();
+            vfs.forget(*ino, 1);
+        }
+        // Unchanged, looked up and forgotten: gone.
+        for n in 200..210 {
+            let ino = lookup(n).await;
+            vfs.forget(ino, 1);
+        }
+        let held = 1 + 1 + 10;
+        assert_eq!(vfs.loaded_inodes(), held + unchanged);
+        for n in 30..200 {
+            lookup(n).await;
+            unchanged += 1;
+            if unchanged > 100 {
+                unchanged = 90;
+            }
+            assert_eq!(vfs.loaded_inodes(), held + unchanged, "after f{n:03}");
+        }
+    });
+    place.remove();
+}
+
+#[test]
+fn numbers_given_past_the_reserve_are_never_given_again_after_a_reopen() {
+    let source = MemSource::new();
+    // More entries than the numbers reserved at a time.
+    let items: Vec<(String, BaseItem)> = (0..4200)
+        .map(|n| (format!("wide/f{n:04}"), file(b"w")))
+        .collect();
+    let (base, _) = build_base(&source, &items);
+    let place = Place::new("high-water", source, base, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        let run = vfs.token().run;
+        let wide = walk(&vfs, "wide").await.unwrap();
+        let listed: Vec<u64> = list(&vfs, wide, false)
+            .await
+            .into_iter()
+            .map(|(_, ino, _)| ino)
+            .collect();
+        assert_eq!(listed.len(), 4200);
+        drop(vfs);
+        let vfs = place.open().await;
+        assert_eq!(
+            vfs.token().run,
+            run + 1,
+            "a reopening is the journal's next run"
+        );
+        let fresh = vfs.mkdir(ROOT, b"fresh", 0o755).await.unwrap().attr.ino;
+        assert!(
+            listed.iter().all(|ino| *ino < fresh),
+            "the number {fresh} was given before"
+        );
+    });
+    place.remove();
+}
+
+#[test]
+fn a_directory_removed_takes_its_block_of_numbers_with_it() {
+    let (source, base) = base(&[("e/z", file(b"z")), ("k", file(b"k"))]);
+    let place = Place::new("block-gone", source, base, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        let e = walk(&vfs, "e").await.unwrap();
+        assert_eq!(list(&vfs, e, false).await.len(), 1);
+        let blocks = async || vfs.overlay().load().await.unwrap().blocks;
+        assert!(blocks().await.contains_key(&e));
+        vfs.unlink(e, b"z").await.unwrap();
+        vfs.rmdir(ROOT, b"e").await.unwrap();
+        assert!(!blocks().await.contains_key(&e));
+    });
+    place.remove();
+}
