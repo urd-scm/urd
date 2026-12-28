@@ -13,7 +13,8 @@
 //! for tests (`CARGO_TARGET_TMPDIR`), and removed after each run. `URD_OPS_RUNS` sets the
 //! runs (5 by default); each times every call once, on a workspace of its own made at the
 //! head. The same is done in memory too, which shows what the engine computes without a
-//! disk.
+//! disk. Beside them, as what a store's writes cost whoever builds the changeset, the
+//! creation of a changeset of 10 small files that a client built, its contents put before.
 
 #![allow(
     clippy::unwrap_used,
@@ -72,7 +73,8 @@ fn write(bytes: &[u8]) -> FileChange {
 }
 
 /// The history: the contents and the nodes to put, the changesets, parents first; the
-/// changeset reverted, of the line; the one grafted, off it; the head of the line.
+/// changeset reverted, of the line; the one grafted, off it; the head of the line; and for
+/// each run, a changeset of 10 small files on the head, which a client built, not put.
 struct History {
     contents: Vec<Vec<u8>>,
     nodes: Vec<Vec<u8>>,
@@ -80,6 +82,7 @@ struct History {
     reverted: ChangesetId,
     grafted: ChangesetId,
     head: ChangesetId,
+    built: Vec<Vec<u8>>,
 }
 
 /// What a history puts: the contents, the nodes of the lists of changes, the changesets.
@@ -132,6 +135,22 @@ fn history() -> History {
             .collect();
         head = add(&mut parts, &[head], &files, version);
     }
+    let built = (0..runs())
+        .map(|run| {
+            let mut changes = BTreeMap::new();
+            for n in 0..WRITTEN {
+                let bytes = format!("a file a client built, {n}, of run {run}\n").into_bytes();
+                changes.insert(path(&format!("built/{n}.txt")), write(&bytes));
+                parts.contents.push(bytes);
+            }
+            let (file_changes, made) = build_changes(&[head], &changes);
+            parts.nodes.extend(made.into_iter().map(|node| node.bytes));
+            let millis = i64::try_from(10_000 + run).unwrap();
+            let mut made = changeset(&[head], BTreeMap::new(), millis);
+            made.file_changes = file_changes;
+            encoded(&made).0
+        })
+        .collect();
     History {
         contents: parts.contents,
         nodes: parts.nodes,
@@ -139,6 +158,7 @@ fn history() -> History {
         reverted,
         grafted,
         head,
+        built,
     }
 }
 
@@ -155,21 +175,23 @@ async fn put<A: RepoApi>(engine: &A, history: &History) {
     }
 }
 
-/// The times of a revert, a graft and a commit of files, each on a workspace of its own
-/// made at the head of `history`, the `run`th.
-async fn timed<A: RepoApi>(engine: &A, history: &History, run: usize) -> [Duration; 3] {
+/// The times of a revert, a graft, a commit of files and the creation of a changeset a
+/// client built, each on a workspace of its own made at the head of `history`, the `run`th.
+async fn timed<A: RepoApi>(engine: &A, history: &History, run: usize) -> [Duration; 4] {
     let at_head = |what: &str| ws(&format!("{what}-{run}"));
-    for what in ["revert", "graft", "files"] {
-        engine
+    let mut versions = Vec::new();
+    for what in ["revert", "graft", "files", "built"] {
+        let made = engine
             .make_workspace(&at_head(what), Some(history.head))
             .await
             .unwrap();
+        versions.push(made.workspace().version);
     }
     let start = Instant::now();
     let reverted = engine
         .revert(Revert {
             workspace: at_head("revert"),
-            expected: 1,
+            expected: versions[0],
             changeset: history.reverted,
             parent: None,
             author: None,
@@ -182,7 +204,7 @@ async fn timed<A: RepoApi>(engine: &A, history: &History, run: usize) -> [Durati
     engine
         .graft(Graft {
             workspace: at_head("graft"),
-            expected: 1,
+            expected: versions[1],
             changeset: history.grafted,
             parent: None,
         })
@@ -203,7 +225,7 @@ async fn timed<A: RepoApi>(engine: &A, history: &History, run: usize) -> [Durati
     engine
         .commit_files(CommitFiles {
             workspace: at_head("files"),
-            expected: 1,
+            expected: versions[2],
             base: None,
             edits,
             message: "ten small files".to_owned(),
@@ -211,7 +233,17 @@ async fn timed<A: RepoApi>(engine: &A, history: &History, run: usize) -> [Durati
         })
         .await
         .unwrap();
-    [revert, graft, start.elapsed()]
+    let files = start.elapsed();
+    let start = Instant::now();
+    engine
+        .create_changesets(
+            &at_head("built"),
+            vec![history.built[run].clone()],
+            versions[3],
+        )
+        .await
+        .unwrap();
+    [revert, graft, files, start.elapsed()]
 }
 
 /// The folder of the runs on a disk.
@@ -249,13 +281,15 @@ fn median(mut times: Vec<Duration>) -> Duration {
 }
 
 /// Prints the medians of `times`, measured `where_`.
-fn report(where_: &str, times: &[[Duration; 3]]) {
+fn report(where_: &str, times: &[[Duration; 4]]) {
     let of = |call: usize| median(times.iter().map(|run| run[call]).collect());
     println!(
-        "{where_}: revert {:?}, graft {:?}, commit of {WRITTEN} files {:?} (medians of {})",
+        "{where_}: revert {:?}, graft {:?}, commit of {WRITTEN} files {:?}, creation of a \
+         changeset a client built {:?} (medians of {})",
         of(0),
         of(1),
         of(2),
+        of(3),
         times.len()
     );
 }
@@ -274,7 +308,7 @@ fn a_revert_a_graft_and_a_commit_of_files_made_by_a_server() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
     std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
-    let on_disk: Vec<[Duration; 3]> = runtime.block_on(async {
+    let on_disk: Vec<[Duration; 4]> = runtime.block_on(async {
         let env = RealEnv::new();
         let local = Local::init(env.clone(), &dir, Options::default())
             .await
@@ -293,7 +327,7 @@ fn a_revert_a_graft_and_a_commit_of_files_made_by_a_server() {
         times
     });
     std::fs::remove_dir_all(&dir).unwrap();
-    let in_memory: Vec<[Duration; 3]> = runtime.block_on(async {
+    let in_memory: Vec<[Duration; 4]> = runtime.block_on(async {
         let (engine, _) = Engine::init(RealEnv::new(), MemObjects::new(), MemMeta::new())
             .await
             .unwrap();
