@@ -522,4 +522,583 @@ mod tests {
         assert_eq!(Followed::parse("main"), None);
         assert_eq!(Followed::parse("branch main"), None);
     }
+
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use urd_engine::{Engine, Initialised, Region, RegionMap, RegionState};
+    use urd_env::{Fs as _, Listener as _, Net as _, RealEnv};
+    use urd_meta::MemMeta;
+    use urd_store::{MemObjects, RegionId};
+    use urd_types::changeset::{Changeset, FileChange, FileChangeList, FileChanges, FileKind};
+    use urd_types::path::Name;
+    use urd_types::tree::{Entry, Tree};
+    use urd_vfs::{FileCache, MemSource, Options, StoreOverlay};
+
+    type MemEngine = Engine<RealEnv, MemObjects, MemMeta>;
+    type MemVfs = Vfs<RealEnv, MemSource, StoreOverlay<RealEnv, MemMeta>>;
+
+    fn path(text: &str) -> RepoPath {
+        RepoPath::new(text).unwrap()
+    }
+
+    /// A repository on a server of the loopback, and the calls it took, by method.
+    struct Upstream {
+        engine: Arc<MemEngine>,
+        client: RemoteClient,
+        calls: Arc<Mutex<BTreeMap<String, usize>>>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl Upstream {
+        async fn start() -> Self {
+            let env = RealEnv::new();
+            let (engine, made) = Engine::init(env.clone(), MemObjects::new(), MemMeta::new())
+                .await
+                .unwrap();
+            assert_eq!(made, Initialised::Made);
+            let engine = Arc::new(engine);
+            let served = Arc::clone(&engine);
+            let calls = Arc::new(Mutex::new(BTreeMap::new()));
+            let counted = Arc::clone(&calls);
+            let router =
+                urd_rpc::router(move |name: &str| (name == "mono").then(|| Arc::clone(&served)))
+                    .layer(axum::middleware::from_fn(
+                        move |request: axum::extract::Request, next: axum::middleware::Next| {
+                            let method = request
+                                .uri()
+                                .path()
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or("")
+                                .to_owned();
+                            *counted
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .entry(method)
+                                .or_default() += 1;
+                            next.run(request)
+                        },
+                    ));
+            let listener = env.net().bind(0).await.unwrap();
+            let port = listener.local_port().unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            tokio::spawn(urd_rpc::serve(listener, router, async move {
+                drop(stopped.await);
+            }));
+            let client = RemoteClient::new(&env, &format!("http://127.0.0.1:{port}/mono")).unwrap();
+            Self {
+                engine,
+                client,
+                calls,
+                stop: Some(stop),
+            }
+        }
+
+        /// How many calls of `method` it took since the last time it was asked.
+        fn calls(&self, method: &str) -> usize {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(method)
+                .unwrap_or(0)
+        }
+
+        /// A changeset on `parents` that writes `bytes` at `at`, made known: its contents
+        /// put first.
+        async fn changeset(
+            &self,
+            parents: &[ChangesetId],
+            at: &str,
+            bytes: &[u8],
+        ) -> (Vec<u8>, ChangesetId) {
+            self.engine
+                .put_contents(vec![bytes.to_vec()])
+                .await
+                .unwrap();
+            let mut changeset = Changeset::new(
+                Person {
+                    name: "Ada".into(),
+                    email: "ada@example.com".into(),
+                },
+                Timestamp {
+                    millis: 1,
+                    offset_minutes: 0,
+                },
+            );
+            changeset.parents = parents.to_vec();
+            changeset.file_changes = FileChanges::Inline(BTreeMap::from([(
+                path(at),
+                FileChange::Change {
+                    content: ContentId::of(bytes),
+                    size: bytes.len() as u64,
+                    kind: FileKind::Regular,
+                    copy_from: None,
+                },
+            )]));
+            let bytes = changeset.to_bytes();
+            let id = ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes));
+            (bytes, id)
+        }
+
+        /// The same, made known.
+        async fn known(&self, parents: &[ChangesetId], at: &str, bytes: &[u8]) -> ChangesetId {
+            let (encoded, id) = self.changeset(parents, at, bytes).await;
+            self.engine.put_changesets(vec![encoded]).await.unwrap();
+            id
+        }
+    }
+
+    impl Drop for Upstream {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                stop.send(()).ok();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_whose_answer_was_lost_was_taken_if_the_head_is_it_or_comes_after_it() {
+        let up = Upstream::start().await;
+        let ada = Followed::Workspace(WorkspaceName::new("ada").unwrap());
+        let (first, c1) = up.changeset(&[], "a", b"one").await;
+        assert_eq!(
+            taken(&up.client, &ada, c1, 0).await.unwrap(),
+            None,
+            "no workspace"
+        );
+        let name = WorkspaceName::new("ada").unwrap();
+        let made = up
+            .engine
+            .create_changesets(&name, vec![first], 0)
+            .await
+            .unwrap();
+        // The head is it: the version it moved to.
+        assert_eq!(
+            taken(&up.client, &ada, c1, 0).await.unwrap(),
+            Some(made.version)
+        );
+        assert_ne!(made.version, 0);
+        // Another moved the workspace on since: the version the commit was made at.
+        let (second, c2) = up.changeset(&[c1], "a", b"two").await;
+        let moved = up
+            .engine
+            .create_changesets(&name, vec![second], made.version)
+            .await
+            .unwrap();
+        assert_ne!(moved.version, 7);
+        assert_eq!(taken(&up.client, &ada, c1, 7).await.unwrap(), Some(7));
+        // A changeset the head does not come after, or one the server does not know.
+        let beside = up.known(&[c1], "b", b"beside").await;
+        assert_eq!(taken(&up.client, &ada, beside, 7).await.unwrap(), None);
+        let (_, unknown) = up.changeset(&[c2], "c", b"unknown").await;
+        assert_eq!(taken(&up.client, &ada, unknown, 7).await.unwrap(), None);
+        // A ref's commit is taken once the server knows it: the next version.
+        let main = Followed::Ref(RefName::new("main").unwrap());
+        assert_eq!(taken(&up.client, &main, beside, 4).await.unwrap(), Some(5));
+        assert_eq!(taken(&up.client, &main, unknown, 4).await.unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ref_followed_moves_forward_to_a_commit_and_stays_where_another_moved_it() {
+        let up = Upstream::start().await;
+        let c1 = up.known(&[], "a", b"one").await;
+        let c2 = up.known(&[c1], "a", b"two").await;
+        let c3 = up.known(&[c2], "a", b"three").await;
+        let beside = up.known(&[c1], "b", b"beside").await;
+        let head = |name: &str| {
+            let name = RefName::new(name).unwrap();
+            let engine = Arc::clone(&up.engine);
+            async move {
+                engine
+                    .reference(&name)
+                    .await
+                    .unwrap()
+                    .map(|found| found.head)
+            }
+        };
+        let main = RefName::new("main").unwrap();
+        // Missing: made at the commit.
+        assert_eq!(
+            follow_ref(&up.client, &main, c1, c2).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(head("main").await, Some(c2));
+        // At the commit already: it stays.
+        assert_eq!(
+            follow_ref(&up.client, &main, c1, c2).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(head("main").await, Some(c2));
+        // At what the commit was made on: moved to it.
+        assert_eq!(
+            follow_ref(&up.client, &main, c2, c3).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(head("main").await, Some(c3));
+        // Behind what the commit was made on: moved to it too.
+        let rules = RefRules {
+            moves: Moves::Forward,
+        };
+        let behind = RefName::new("behind").unwrap();
+        up.engine.make_ref(&behind, c1, rules).await.unwrap();
+        assert_eq!(
+            follow_ref(&up.client, &behind, c2, c3).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(head("behind").await, Some(c3));
+        // Moved by another where the commit is not: it stays, and the warning says so.
+        let topic = RefName::new("topic").unwrap();
+        up.engine.make_ref(&topic, beside, rules).await.unwrap();
+        let warnings = follow_ref(&up.client, &topic, c2, c3).await;
+        assert_eq!(
+            warnings,
+            [format!(
+                "`topic` moved on the server to {beside}, which this commit is not on: the ref \
+                 stays there, and the working copy at the commit"
+            )]
+        );
+        assert_eq!(head("topic").await, Some(beside));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_nodes_of_a_sharded_list_go_in_calls_of_at_most_the_items_a_call_takes() {
+        let up = Upstream::start().await;
+        put_nodes(&up.client, Vec::new()).await.unwrap();
+        assert_eq!(up.calls("PutChangeLists"), 0);
+        let nodes: Vec<Vec<u8>> = (0..=MAX_ITEMS)
+            .map(|n| {
+                FileChangeList::Changes(BTreeMap::from([(
+                    path(&format!("f{n}")),
+                    FileChange::Delete,
+                )]))
+                .to_bytes()
+            })
+            .collect();
+        put_nodes(&up.client, nodes[..2].to_vec()).await.unwrap();
+        assert_eq!(up.calls("PutChangeLists"), 1, "a few in one call");
+        put_nodes(&up.client, nodes).await.unwrap();
+        assert_eq!(
+            up.calls("PutChangeLists"),
+            2,
+            "the most in a call, then the rest"
+        );
+    }
+
+    #[test]
+    fn a_change_in_a_region_the_user_does_not_write_is_refused_naming_the_region() {
+        let region = |id: &str, readers: &[&str]| Region {
+            id: RegionId::new(id).unwrap(),
+            folder: path(id),
+            readers: readers.iter().map(|&user| user.to_owned()).collect(),
+            writers: BTreeSet::new(),
+            state: RegionState::Active,
+        };
+        let removed = |at: &str| urd_wc::Change::Removed {
+            path: path(at),
+            was: FileState {
+                content: ContentId::of(b""),
+                size: 0,
+                kind: FileKind::Regular,
+            },
+        };
+        let none = RegionAccess::of(RegionMap::new(), Some("ada"));
+        assert_eq!(not_written(&[removed("hr/pay")], &none), None);
+        let map = RegionMap::new()
+            .with(region("hr", &["ada"]))
+            .with(region("ops", &[]));
+        let access = RegionAccess::of(map, Some("ada"));
+        assert_eq!(not_written(&[removed("a"), removed("b/c")], &access), None);
+        assert_eq!(
+            not_written(
+                &[removed("a"), removed("hr/pay"), removed("ops/x")],
+                &access
+            ),
+            Some(pn::Refused {
+                refusal: pn::Refusal::REFUSAL_DENIED.into(),
+                message: "`hr/pay` is written only by the writers of region hr, and you are not \
+                          one: it can't be committed"
+                    .to_owned(),
+                path: "hr/pay".to_owned(),
+                region: "hr".to_owned(),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            not_written(&[removed("ops/x")], &access),
+            Some(pn::Refused {
+                refusal: pn::Refusal::REFUSAL_DENIED.into(),
+                message: "`ops/x` is in region ops, whose files you don't read: it can't be \
+                          committed"
+                    .to_owned(),
+                path: "ops/x".to_owned(),
+                region: "ops".to_owned(),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            refused(pn::Refusal::REFUSAL_MOVED, "moved".to_owned()),
+            pn::Refused {
+                refusal: pn::Refusal::REFUSAL_MOVED.into(),
+                message: "moved".to_owned(),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_change_of_the_core_is_the_working_copy_s_of_its_two_sides() {
+        let info = |bytes: &[u8], kind| urd_vfs::FileInfo {
+            kind,
+            content: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let state = |bytes: &[u8], kind| FileState {
+            content: ContentId::of(bytes),
+            size: bytes.len() as u64,
+            kind,
+        };
+        let change = |before, after| urd_vfs::Change {
+            path: path("a"),
+            before,
+            after,
+        };
+        let (was, now) = (
+            info(b"was", FileKind::Regular),
+            info(b"now!", FileKind::Executable),
+        );
+        assert_eq!(
+            wc_change(&change(None, Some(now.clone()))),
+            Some(urd_wc::Change::Added {
+                path: path("a"),
+                now: state(b"now!", FileKind::Executable)
+            })
+        );
+        assert_eq!(
+            wc_change(&change(Some(was.clone()), None)),
+            Some(urd_wc::Change::Removed {
+                path: path("a"),
+                was: state(b"was", FileKind::Regular)
+            })
+        );
+        assert_eq!(
+            wc_change(&change(Some(was), Some(now))),
+            Some(urd_wc::Change::Modified {
+                path: path("a"),
+                was: state(b"was", FileKind::Regular),
+                now: state(b"now!", FileKind::Executable)
+            })
+        );
+        assert_eq!(wc_change(&change(None, None)), None);
+    }
+
+    /// A working copy in the folder `dir`, on a base of `files`, its state in memory.
+    async fn working_copy(dir: &Path, files: &[(&str, &[u8])]) -> MemVfs {
+        let env = RealEnv::new();
+        let source = MemSource::new();
+        let mut tree = Tree::default();
+        for (name, bytes) in files {
+            tree.entries.insert(
+                Name::new(*name).unwrap(),
+                Entry::File {
+                    content: source.put_content(bytes),
+                    size: bytes.len() as u64,
+                    kind: FileKind::Regular,
+                },
+            );
+        }
+        let base = tree.build(|object| source.put_node(object));
+        let overlay = StoreOverlay::new(env.clone(), &dir.join("ws"), MemMeta::new())
+            .await
+            .unwrap();
+        let cache = FileCache::open(env.clone(), &dir.join("cache"))
+            .await
+            .unwrap();
+        Vfs::open(env, source, overlay, cache, base, Options::default())
+            .await
+            .unwrap()
+    }
+
+    /// Writes `bytes` in the file `name` of the top of `vfs`, made if it is not there.
+    async fn write_top(vfs: &MemVfs, name: &str, bytes: &[u8]) {
+        let truncate = OpenFlags {
+            truncate: true,
+            ..OpenFlags::read_write()
+        };
+        let (entry, opened) = vfs
+            .create(ROOT, name.as_bytes(), 0o644, truncate)
+            .await
+            .unwrap();
+        vfs.write(entry.attr.ino, opened.fh, 0, bytes)
+            .await
+            .unwrap();
+        vfs.flush(entry.attr.ino, opened.fh).await.unwrap();
+        vfs.release(entry.attr.ino, opened.fh).await.unwrap();
+        vfs.forget(entry.attr.ino, 1);
+    }
+
+    /// A new, empty folder in the system's temporary folder, named after `what`.
+    fn scratch(env: &RealEnv, what: &str) -> PathBuf {
+        let name = format!("urd-commit-{what}-{:016x}", env.random_u64().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        env.fs().create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A request to commit the changes of a working copy at `paths`, all if none.
+    fn request(paths: &[&str]) -> pn::CommitRequest {
+        pn::CommitRequest {
+            message: "a commit".to_owned(),
+            author_name: "Ada".to_owned(),
+            author_email: "ada@example.com".to_owned(),
+            millis: 1_000,
+            change_id: vec![9; ChangeId::LEN],
+            paths: paths.iter().map(|&path| path.to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// What `prepare` made of `vfs`'s changes at `paths`, within a time a commit takes.
+    async fn prepared(
+        vfs: &MemVfs,
+        up: &Upstream,
+        parent: ChangesetId,
+        paths: &[&str],
+    ) -> Prepared {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            prepare(vfs, &up.client, parent, &request(paths)),
+        )
+        .await
+        .expect("a commit reads its files within a minute")
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_sends_the_contents_the_server_lacks_and_counts_what_it_changes() {
+        let env = RealEnv::new();
+        let dir = scratch(&env, "prepare");
+        let up = Upstream::start().await;
+        let parent = up.known(&[], "kept", b"kept").await;
+        let vfs = working_copy(&dir, &[("a", b"one"), ("gone", b"bye"), ("kept", b"kept")]).await;
+        write_top(&vfs, "a", b"ONE").await;
+        write_top(&vfs, "new", b"new file").await;
+        vfs.symlink(ROOT, b"link", b"a").await.unwrap();
+        vfs.unlink(ROOT, b"gone").await.unwrap();
+
+        // At paths no change is at: nothing to commit.
+        let Prepared::Refused(refusal) = prepared(&vfs, &up, parent, &["kept", "nowhere"]).await
+        else {
+            panic!("nothing to commit is refused");
+        };
+        assert_eq!(
+            refusal,
+            refused(
+                pn::Refusal::REFUSAL_NOTHING_TO_COMMIT,
+                "nothing to commit: no file differs from the head at the paths given".to_owned()
+            )
+        );
+        assert_eq!(up.calls("PutContents"), 0);
+
+        // At a path, the change at it alone.
+        let Prepared::Made(made) = prepared(&vfs, &up, parent, &["a"]).await else {
+            panic!("a change is committed");
+        };
+        assert_eq!((made.added, made.modified, made.removed), (0, 1, 0));
+        assert_eq!(made.parents, [parent]);
+        assert_eq!(up.calls("PutContents"), 1);
+        assert_eq!(
+            up.engine.read_content(ContentId::of(b"ONE")).await.unwrap(),
+            Some(b"ONE".to_vec())
+        );
+
+        // All: each content the server lacks is sent, in one call, read whole from the file
+        // or the link.
+        let Prepared::Made(made) = prepared(&vfs, &up, parent, &[]).await else {
+            panic!("the changes are committed");
+        };
+        assert_eq!((made.added, made.modified, made.removed), (2, 1, 1));
+        assert_eq!(
+            made.id,
+            ChangesetId::from_hash(ObjectType::Changeset.hash(&made.bytes))
+        );
+        assert_eq!(up.calls("PutContents"), 1);
+        for bytes in [&b"new file"[..], b"a"] {
+            assert_eq!(
+                up.engine.read_content(ContentId::of(bytes)).await.unwrap(),
+                Some(bytes.to_vec())
+            );
+        }
+        // Sent again, none is.
+        let Prepared::Made(_) = prepared(&vfs, &up, parent, &[]).await else {
+            panic!("the changes are committed again");
+        };
+        assert_eq!(up.calls("PutContents"), 0);
+        crate::place::remove_tree(env.fs(), &dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_that_holds_what_the_status_did_not_say_is_refused_as_changed() {
+        let env = RealEnv::new();
+        let dir = scratch(&env, "changed");
+        let up = Upstream::start().await;
+        let vfs = working_copy(&dir, &[]).await;
+        write_top(&vfs, "a", b"what it holds").await;
+        let added = |at: &str, bytes: &[u8]| urd_wc::Change::Added {
+            path: path(at),
+            now: FileState {
+                content: ContentId::of(bytes),
+                size: bytes.len() as u64,
+                kind: FileKind::Regular,
+            },
+        };
+        let access = RegionAccess::of(RegionMap::new(), None);
+        for at in ["a", "gone"] {
+            let changes = [added(at, b"what the status said")];
+            let refusal = put_contents(&vfs, &up.client, &changes, &access)
+                .await
+                .unwrap();
+            assert_eq!(
+                refusal,
+                Some(pn::Refused {
+                    refusal: pn::Refusal::REFUSAL_CHANGED_DURING_READ.into(),
+                    message: format!("{at} changed while the commit read it"),
+                    path: at.to_owned(),
+                    ..Default::default()
+                })
+            );
+        }
+        assert_eq!(up.calls("PutContents"), 0);
+        let changes = [added("a", b"what it holds")];
+        assert_eq!(
+            put_contents(&vfs, &up.client, &changes, &access)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(up.calls("PutContents"), 1);
+        crate::place::remove_tree(env.fs(), &dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_contents_of_a_commit_go_in_calls_within_the_bounds_of_a_call() {
+        let env = RealEnv::new();
+        let dir = scratch(&env, "bounds");
+        let up = Upstream::start().await;
+        let vfs = working_copy(&dir, &[]).await;
+        // One more file than a call takes.
+        for n in 0..=MAX_ITEMS {
+            write_top(&vfs, &format!("f{n}"), format!("file {n}").as_bytes()).await;
+        }
+        let parent = up.known(&[], "kept", b"kept").await;
+        let Prepared::Made(made) = prepared(&vfs, &up, parent, &[]).await else {
+            panic!("the changes are committed");
+        };
+        assert_eq!(made.added, MAX_ITEMS as u64 + 1);
+        assert_eq!(up.calls("PutContents"), 2);
+        assert_eq!(up.calls("HasContents"), 2);
+        crate::place::remove_tree(env.fs(), &dir).unwrap();
+    }
 }
