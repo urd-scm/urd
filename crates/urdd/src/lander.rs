@@ -28,6 +28,9 @@ struct Waiting<E, O, M> {
     answer: oneshot::Sender<Result<Landed, Error>>,
 }
 
+/// The queue of a ref, where its task takes the lands waiting.
+type Queue<E, O, M> = mpsc::UnboundedSender<Waiting<E, O, M>>;
+
 /// The landers of one repository: see the [module documentation](self).
 pub(crate) struct Landers<E, O, M> {
     shared: Arc<Shared<E, O, M>>,
@@ -38,7 +41,7 @@ struct Shared<E, O, M> {
     /// The most lands a batch takes, at least one.
     batch: usize,
     /// The queue of each ref whose task runs.
-    queues: Mutex<BTreeMap<RefName, mpsc::UnboundedSender<Waiting<E, O, M>>>>,
+    queues: Mutex<BTreeMap<RefName, Queue<E, O, M>>>,
     /// How many batches of each size were landed.
     sizes: Mutex<BTreeMap<usize, u64>>,
 }
@@ -132,13 +135,11 @@ impl<E: Env, M: MetaBackend> Shared<E, Local<E>, M> {
             if batch.is_empty() {
                 let mut queues = lock(&shared.queues);
                 // A land queued after the last look, before the lock.
-                match taken.try_recv() {
-                    Ok(waiting) => batch.push(waiting),
-                    Err(_) => {
-                        queues.remove(&onto);
-                        return;
-                    }
-                }
+                let Ok(waiting) = taken.try_recv() else {
+                    queues.remove(&onto);
+                    return;
+                };
+                batch.push(waiting);
             }
             *lock(&shared.sizes).entry(batch.len()).or_default() += 1;
             let (members, answers): (Vec<_>, Vec<_>) = batch
