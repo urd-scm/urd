@@ -256,6 +256,52 @@ mod tests {
     }
 
     #[test]
+    fn a_restricted_file_says_how_its_mode_changed_and_what_each_side_holds() {
+        let sealed = |kind, byte: u8| Sealed {
+            kind,
+            size: 3,
+            content: ContentId::of(&[byte; 3]),
+        };
+        let text = |was, now| {
+            let mut out = Vec::new();
+            write_restricted(&mut out, &path("s"), was, now).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let (a, b) = (ContentId::of(&[1; 3]), ContentId::of(&[2; 3]));
+        let regular = |byte| Some(sealed(FileKind::Regular, byte));
+        let executable = |byte| Some(sealed(FileKind::Executable, byte));
+        assert_eq!(text(None, None), "");
+        assert_eq!(
+            text(None, regular(2)),
+            format!(
+                "diff --git a/s b/s\nnew file mode 100644\nRestricted files /dev/null and b/s (3 \
+                 bytes, {b}) differ\n"
+            )
+        );
+        assert_eq!(
+            text(executable(1), None),
+            format!(
+                "diff --git a/s b/s\ndeleted file mode 100755\nRestricted files a/s (3 bytes, \
+                 {a}) and /dev/null differ\n"
+            )
+        );
+        assert_eq!(
+            text(regular(1), executable(2)),
+            format!(
+                "diff --git a/s b/s\nold mode 100644\nnew mode 100755\nRestricted files a/s (3 \
+                 bytes, {a}) and b/s (3 bytes, {b}) differ\n"
+            )
+        );
+        assert_eq!(
+            text(regular(1), regular(2)),
+            format!(
+                "diff --git a/s b/s\nRestricted files a/s (3 bytes, {a}) and b/s (3 bytes, {b}) \
+                 differ\n"
+            )
+        );
+    }
+
+    #[test]
     fn plain_names_are_as_they_are() {
         assert_eq!(name("a/", &path("src/lib.rs")), "a/src/lib.rs");
         assert_eq!(name("b/", &path("with space")), "b/with space");

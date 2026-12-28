@@ -27,20 +27,20 @@ crates/urd-cli/src/commands/log.rs --lib --test=documents --test=read_cost --tes
 crates/urd-cli/src/commands/login.rs --test=remote
 crates/urd-cli/src/commands/ls.rs --test=documents --test=model --test=reading --test=remote
 crates/urd-cli/src/commands/mod.rs --test=documents
-crates/urd-cli/src/commands/node.rs --test=remote
+crates/urd-cli/src/commands/node.rs --lib --test=remote
 crates/urd-cli/src/commands/promote.rs --test=remote --test=workspaces
 crates/urd-cli/src/commands/publish.rs --test=remote
-crates/urd-cli/src/commands/redirect.rs --test=redirect --test=remote
+crates/urd-cli/src/commands/redirect.rs --lib --test=redirect --test=remote
 crates/urd-cli/src/commands/refs.rs --test=refs
-crates/urd-cli/src/commands/region.rs --test=remote
+crates/urd-cli/src/commands/region.rs --lib --test=remote
 crates/urd-cli/src/commands/remote.rs --test=remote
 crates/urd-cli/src/commands/show.rs --test=documents --test=model --test=reading
 crates/urd-cli/src/commands/status.rs --test=commit --test=nested --test=remote --test=status
 crates/urd-cli/src/commands/switch.rs --test=remote --test=workspaces
-crates/urd-cli/src/commands/sync.rs --test=remote --test=workspaces
+crates/urd-cli/src/commands/sync.rs --lib --test=remote --test=workspaces
 crates/urd-cli/src/commands/tags.rs --test=refs
 crates/urd-cli/src/commands/undo.rs --test=workspaces
-crates/urd-cli/src/commands/unmount.rs --test=remote
+crates/urd-cli/src/commands/unmount.rs --lib --test=remote
 crates/urd-cli/src/commands/verify.rs --test=import_verify
 crates/urd-cli/src/commands/version.rs --test=binary --test=output
 crates/urd-cli/src/commands/ws.rs --lib --test=remote --test=workspaces
@@ -53,7 +53,7 @@ crates/urd-cli/src/git/configuration.rs --lib --test=git_rules
 crates/urd-cli/src/lib.rs --lib --test=binary --test=export_git --test=import --test=import_stream --test=output --test=parts --test=refs --test=remote
 crates/urd-cli/src/main.rs --test=binary
 crates/urd-cli/src/materialize.rs --lib --test=remote --test=workspaces
-crates/urd-cli/src/mounted.rs --test=config --test=nested --test=remote
+crates/urd-cli/src/mounted.rs --lib --test=config --test=nested --test=remote
 crates/urd-cli/src/names.rs --test=refs
 crates/urd-cli/src/node.rs --lib --test=remote
 crates/urd-cli/src/output.rs --lib --test=output --test=parts

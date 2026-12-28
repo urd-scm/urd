@@ -671,3 +671,122 @@ fn diverged(reference: &RefName, base: Option<ChangesetId>, head: ChangesetId) -
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use urd_types::changeset::FileKind;
+    use urd_types::path::RepoPath;
+    use urd_wc::FileState;
+
+    use super::*;
+
+    fn sync(action: &'static str, mounted: bool, conflicts: Vec<ConflictEntry>) -> Sync {
+        Sync {
+            reference: None,
+            workspace: Some("main".to_owned()),
+            from: None,
+            to: Some("c0ffee".to_owned()),
+            action,
+            written: 2,
+            removed: 1,
+            merged: Vec::new(),
+            conflicts,
+            resolved: Vec::new(),
+            regenerated: Vec::new(),
+            refused: Vec::new(),
+            mounted,
+        }
+    }
+
+    fn text(answer: &Sync) -> String {
+        let mut out = Vec::new();
+        answer.write_text(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn conflict(path: &str) -> ConflictEntry {
+        ConflictEntry {
+            path: path.to_owned(),
+            kind: "markers",
+            base: None,
+            local: None,
+            other: None,
+        }
+    }
+
+    #[test]
+    fn a_sync_says_what_it_did_and_a_virtual_working_copy_writes_no_file() {
+        assert_eq!(
+            text(&sync("forward", false, Vec::new())),
+            "main: moved to c0ffee: 2 files written, 1 removed\n"
+        );
+        assert_eq!(
+            text(&sync("forward", true, Vec::new())),
+            "main: moved to c0ffee\n"
+        );
+        assert_eq!(
+            text(&sync("ahead", false, Vec::new())),
+            "main: moved forward on the server to c0ffee\n"
+        );
+        assert_eq!(
+            text(&sync("made", false, Vec::new())),
+            "main: made on the server at c0ffee\n"
+        );
+        assert_eq!(
+            text(&sync("up-to-date", true, Vec::new())),
+            "main: up to date at c0ffee\n"
+        );
+    }
+
+    #[test]
+    fn a_sync_of_a_virtual_working_copy_lists_its_conflicts_and_counts_them() {
+        let markers = "both sides changed it: it holds both, between conflict markers";
+        assert_eq!(
+            text(&sync("forward", true, vec![conflict("a")])),
+            format!(
+                "main: moved to c0ffee\nC  a: {markers}\n1 conflict: settle each, then commit\n"
+            )
+        );
+        assert_eq!(
+            text(&sync("forward", true, vec![conflict("a"), conflict("b")])),
+            format!(
+                "main: moved to c0ffee\nC  a: {markers}\nC  b: {markers}\n2 conflicts: settle \
+                 each, then commit\n"
+            )
+        );
+    }
+
+    fn added(n: usize) -> Change {
+        Change::Added {
+            path: RepoPath::new(&format!("f{n:02}")).unwrap(),
+            now: FileState::of(b"x", FileKind::Regular),
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_first_changes_and_says_when_there_are_more() {
+        let changes: Vec<Change> = (0..=SHOWN_PATHS).map(added).collect();
+        let refs = |n: usize| changes.iter().take(n).collect::<Vec<_>>();
+        assert!(refuse(&[], "a sync", true).is_ok());
+        let one = refuse(&refs(1), "a sync", true).unwrap_err();
+        assert_eq!(
+            one.message,
+            "the working copy holds 1 changes, which a sync would overwrite: f00"
+        );
+        let all = refuse(&refs(SHOWN_PATHS), "a sync", true).unwrap_err();
+        assert!(
+            all.message
+                .ends_with(": f00, f01, f02, f03, f04, f05, f06, f07, f08, f09")
+        );
+        let more = refuse(&refs(SHOWN_PATHS + 1), "a sync", true).unwrap_err();
+        assert!(
+            more.message
+                .ends_with(": f00, f01, f02, f03, f04, f05, f06, f07, f08, f09, …")
+        );
+        let unnamed = refuse(&refs(2), "a sync", false).unwrap_err();
+        assert_eq!(
+            unnamed.message,
+            "the working copy holds 2 changes, which a sync would overwrite"
+        );
+    }
+}

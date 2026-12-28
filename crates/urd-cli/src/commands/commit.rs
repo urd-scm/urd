@@ -939,6 +939,40 @@ fn refused_here(error: &dyn std::error::Error) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::failure::Code;
+
+    #[test]
+    fn a_change_is_among_the_paths_named_at_one_of_them_or_below() {
+        let path = |text: &str| RepoPath::new(text).unwrap();
+        let only = [path("a"), path("b/c")];
+        assert!(among(&only, &path("a")));
+        assert!(among(&only, &path("a/x")));
+        assert!(among(&only, &path("b/c/d")));
+        assert!(!among(&only, &path("b")));
+        assert!(!among(&only, &path("ab")));
+        assert!(among(&[], &path("ab")));
+    }
+
+    #[test]
+    fn each_refusal_of_the_daemon_is_the_failure_it_names() {
+        let location = Location::of_top(PathBuf::from("/wc"));
+        let code = |refusal| {
+            let refused = pn::Refused {
+                refusal: buffa::EnumValue::Known(refusal),
+                path: "a".to_owned(),
+                region: "hr".to_owned(),
+                message: "refused".to_owned(),
+                ..Default::default()
+            };
+            super::refusal(&refused, None, &location, Path::new("/wc")).code
+        };
+        assert_eq!(
+            code(pn::Refusal::REFUSAL_CHANGED_DURING_READ),
+            Code::ChangedDuringRead
+        );
+        assert_eq!(code(pn::Refusal::REFUSAL_DENIED), Code::Denied);
+        assert_eq!(code(pn::Refusal::REFUSAL_MOVED), Code::ChangedDuringCall);
+    }
 
     /// The calls that items of `lens` bytes are cut into: how many items in each.
     fn calls(lens: impl IntoIterator<Item = u64>) -> Vec<usize> {

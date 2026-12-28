@@ -431,3 +431,34 @@ async fn asked_to_stop() {
         std::future::pending::<()>().await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(redirected: u64) -> String {
+        let status = Status {
+            dir: "/node".to_owned(),
+            port: None,
+            bytes: 0,
+            caches: 1,
+            files: 0,
+            limit: 1 << 30,
+            redirected,
+            mounts: Vec::new(),
+        };
+        let mut out = Vec::new();
+        status.write_text(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn the_redirected_folders_are_said_only_when_they_take_something() {
+        assert!(!text(0).contains("redirected"), "{}", text(0));
+        assert!(
+            text(1).contains("its redirected folders take "),
+            "{}",
+            text(1)
+        );
+    }
+}
