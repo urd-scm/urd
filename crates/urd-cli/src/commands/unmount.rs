@@ -232,3 +232,61 @@ fn refused(changes: &[pn::Change]) -> Failure {
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(lazily: bool, discarded: u64) -> String {
+        let answer = Unmounted {
+            top: PathBuf::from("/wc"),
+            workspace: "w1".to_owned(),
+            lazily,
+            discarded,
+        };
+        let mut out = Vec::new();
+        answer.write_text(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn an_unmount_says_what_it_discarded_and_whether_it_waits_for_programs() {
+        assert_eq!(text(false, 0), "unmounted /wc\n");
+        assert_eq!(
+            text(false, 1),
+            "unmounted /wc, its change to 1 file discarded\n"
+        );
+        assert_eq!(
+            text(true, 3),
+            "unmounted /wc, its changes to 3 files discarded: gone once the programs that use \
+             it let go\n"
+        );
+    }
+
+    #[test]
+    fn an_unmount_refused_says_why() {
+        let failure = unreadable(Path::new("/wc"), Path::new("/node"), "no fuse".to_owned());
+        assert!(
+            failure.message.starts_with(
+                "/wc is not mounted, as its daemon could not mount it: no fuse; its changes"
+            ),
+            "{}",
+            failure.message
+        );
+        let change = |n: usize| pn::Change {
+            path: format!("f{n:02}"),
+            ..Default::default()
+        };
+        let changes: Vec<pn::Change> = (0..=SHOWN_PATHS).map(change).collect();
+        let all = refused(&changes[..SHOWN_PATHS]);
+        assert!(
+            all.message
+                .ends_with("lose: f00, f01, f02, f03, f04, f05, f06, f07, f08, f09")
+        );
+        let more = refused(&changes);
+        assert!(
+            more.message
+                .ends_with("lose: f00, f01, f02, f03, f04, f05, f06, f07, f08, f09, …")
+        );
+    }
+}

@@ -194,14 +194,16 @@ mod tests {
             map: RegionMap::new()
                 .with(region("hr", "people"))
                 .with(region("pay", "people/pay"))
-                .with(region("keys", "deploy/my keys")),
+                .with(region("keys", "deploy/my keys"))
+                .with(region("ops", "deploy/ops")),
             reads: [id("hr"), id("keys")].into(),
-            writes: [id("keys")].into(),
+            writes: [id("keys"), id("ops")].into(),
         };
         let text = text(&access);
         assert_eq!(
             text,
-            "region hr r- people\nregion keys rw deploy/my keys\nregion pay -- people/pay\n"
+            "region hr r- people\nregion keys rw deploy/my keys\nregion ops -w deploy/ops\n\
+             region pay -- people/pay\n"
         );
         assert_eq!(parse(&text), Ok(access));
         assert_eq!(parse(""), Ok(RegionAccess::default()));

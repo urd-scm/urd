@@ -487,3 +487,95 @@ fn kind_of(kind: &str) -> String {
 fn is_link(kind: &String) -> bool {
     kind == "link"
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_redirection_kept_already_says_so() {
+        let answer = Redirected {
+            action: "kept",
+            path: "target".to_owned(),
+            folder: PathBuf::from("/cache/target"),
+            discarded: false,
+            kind: "link".to_owned(),
+            warning: None,
+            shown: PathBuf::from("target"),
+            mounted: true,
+        };
+        let mut out = Vec::new();
+        answer.write_text(&mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "target is redirected already: a link to /cache/target\n"
+        );
+    }
+
+    #[test]
+    fn each_refusal_of_the_daemon_is_a_refusal_with_its_reason_and_hint() {
+        let path = RepoPath::new("target").unwrap();
+        let location = Location::of_top(PathBuf::from("/wc"));
+        let failure = |refusal, other: &str| {
+            let refused = pn::Refused {
+                refusal: buffa::EnumValue::Known(refusal),
+                path: other.to_owned(),
+                message: "refused".to_owned(),
+                ..Default::default()
+            };
+            refusal_failure(
+                &refused,
+                &path,
+                Path::new("target"),
+                &location,
+                Path::new("/wc"),
+            )
+        };
+        let cases = [
+            (
+                pn::Refusal::REFUSAL_TRACKED,
+                "tracked",
+                Some("as the folder of a build's output"),
+            ),
+            (
+                pn::Refusal::REFUSAL_UNTRACKED,
+                "untracked",
+                Some("a redirection would hide it"),
+            ),
+            (
+                pn::Refusal::REFUSAL_OVERLAPS,
+                "overlaps",
+                Some("redirect the one path only"),
+            ),
+            (pn::Refusal::REFUSAL_RESERVED, "reserved", None),
+            (
+                pn::Refusal::REFUSAL_NOT_REDIRECTED,
+                "not-redirected",
+                Some("lists the redirected"),
+            ),
+        ];
+        for (refusal, reason, hint) in cases {
+            let failure = failure(refusal, "target/out");
+            let other = (reason == "overlaps").then(|| "target/out".to_owned());
+            assert_eq!(
+                *failure.details,
+                Details::RedirectRefused {
+                    path: "target".to_owned(),
+                    reason,
+                    other,
+                },
+                "{reason}"
+            );
+            match hint {
+                Some(hint) => assert!(
+                    failure
+                        .hint
+                        .as_deref()
+                        .is_some_and(|said| said.contains(hint)),
+                    "{reason}: {failure:?}"
+                ),
+                None => assert_eq!(failure.hint, None, "{reason}"),
+            }
+        }
+    }
+}

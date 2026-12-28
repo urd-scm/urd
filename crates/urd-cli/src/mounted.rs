@@ -960,3 +960,68 @@ pub fn no_daemon(dir: Option<&Path>, what: &str) -> Failure {
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_kind_of_conflict_says_what_the_file_holds() {
+        let text = |kind| {
+            ConflictEntry {
+                path: "a/b".to_owned(),
+                kind,
+                base: None,
+                local: None,
+                other: None,
+            }
+            .text()
+        };
+        let said = [
+            (
+                "markers",
+                "both sides changed it: it holds both, between conflict markers",
+            ),
+            (
+                "binary",
+                "both sides changed it, and it is binary: it holds the working copy's",
+            ),
+            (
+                "too-large",
+                "both sides changed it, too large to merge: it holds the working copy's",
+            ),
+            (
+                "kind",
+                "both sides changed its kind: it holds the working copy's",
+            ),
+            (
+                "link",
+                "both sides changed the link: it holds the working copy's",
+            ),
+            (
+                "removed-locally",
+                "removed here, changed there: it stays removed",
+            ),
+            (
+                "removed-in-other",
+                "changed here, removed there: it holds the working copy's",
+            ),
+            (
+                "local-file-other-dir",
+                "a file here, a folder there: it holds the working copy's",
+            ),
+            (
+                "local-dir-other-file",
+                "a folder here, a file there: it holds the working copy's",
+            ),
+            (
+                "regenerate",
+                "both sides changed it, and its command failed: it holds the changeset's",
+            ),
+            ("later", "the sides clash"),
+        ];
+        for (kind, what) in said {
+            assert_eq!(text(kind), format!("C  a/b: {what}"), "{kind}");
+        }
+    }
+}

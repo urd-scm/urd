@@ -743,3 +743,116 @@ pub async fn remove<E: Env>(id: &RegionId, context: &mut Context<E>) -> Result<R
     }
     removed
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use urd_types::Hash;
+    use urd_types::id::ChangesetId;
+
+    use super::*;
+
+    fn region(state: RegionState) -> Region {
+        let mut region = Region::new(
+            RegionId::new("hr").unwrap(),
+            RepoPath::new("people").unwrap(),
+        )
+        .reading(["ada"])
+        .writing(["grace"]);
+        region.state = state;
+        region
+    }
+
+    fn copying(changesets: u64, known: u64, copied: u64, withdrawing: bool) -> RegionState {
+        RegionState::Copying(CopyProgress {
+            changesets,
+            known,
+            copied,
+            withdrawing,
+        })
+    }
+
+    #[test]
+    fn a_region_copying_says_how_far_its_copy_is_and_its_log_says_only_that_it_copies() {
+        let state = |state| RegionEntry::of(&region(state)).state_text();
+        assert_eq!(state(RegionState::Active), "active");
+        assert_eq!(
+            state(copying(3, 0, 2, false)),
+            "copying the history of its folder: 3 changesets read, 2 contents copied"
+        );
+        assert_eq!(
+            state(copying(3, 7, 2, false)),
+            "copying the history of its folder: 3 of 7 changesets read, 2 contents copied"
+        );
+        assert_eq!(
+            state(copying(7, 7, 5, true)),
+            "copying the history of its folder: 5 contents copied; withdrawing their public \
+             copies"
+        );
+        let logged = RegionEntry::logged(&region(copying(3, 7, 2, false)));
+        assert_eq!(logged.state, "copying");
+        assert_eq!(logged.progress, None);
+    }
+
+    #[test]
+    fn a_change_of_the_log_says_what_it_did() {
+        let change = |before: Option<Region>, after: Option<Region>| {
+            ChangeEntry::of(&RegionChange {
+                sequence: 1,
+                millis: 0,
+                by: None,
+                region: RegionId::new("hr").unwrap(),
+                before,
+                after,
+            })
+            .what()
+        };
+        let copy = region(copying(0, 0, 0, false));
+        let active = region(RegionState::Active);
+        assert_eq!(
+            change(None, Some(copy.clone())),
+            "made hr over people: read by ada; written by grace"
+        );
+        assert_eq!(change(Some(copy), Some(active.clone())), "hr is active");
+        let more = active.clone().reading(["bob"]);
+        assert_eq!(
+            change(Some(active.clone()), Some(more)),
+            "changed hr: read by ada, bob; written by grace"
+        );
+        assert_eq!(change(Some(active), None), "removed hr");
+    }
+
+    #[test]
+    fn a_region_over_a_folder_with_history_refused_by_an_earlier_server_says_so() {
+        let id = RegionId::new("hr").unwrap();
+        let folder = RepoPath::new("people").unwrap();
+        let changeset = ChangesetId::from_hash(Hash::from_bytes([7; 32]));
+        let error = Error::Refused(Refusal::Region {
+            region: id.clone(),
+            why: RegionRefusal::FolderInHistory { changeset },
+        });
+        let failure = region_failure(
+            &error,
+            &id,
+            Some(&folder),
+            &Location::of_top(PathBuf::from("/wc")),
+        );
+        assert_eq!(
+            *failure.details,
+            Details::Rejected {
+                reason: "folder-in-history",
+                changeset: Some(changeset.to_string()),
+                path: Some("people".to_owned()),
+            }
+        );
+        assert!(
+            failure
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("copies no history"),
+            "{failure:?}"
+        );
+    }
+}
