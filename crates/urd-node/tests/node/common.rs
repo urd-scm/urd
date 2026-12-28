@@ -41,13 +41,14 @@ impl<E: Env> Daemon<E> {
         let task = tokio::spawn(node.run(listener, async move {
             drop(stopped.await);
         }));
-        // The daemon writes where it is before it serves.
+        // The daemon writes where it is before it serves; one that ended first never will.
         let found = loop {
             if let Some(found) = urd_node::find(env, dir).await.unwrap()
                 && found.port == port
             {
                 break found;
             }
+            assert!(!task.is_finished(), "the daemon ended before it served");
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
         Self {
