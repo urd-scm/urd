@@ -278,11 +278,11 @@ fn lands_onto_a_ref_far_ahead_on_a_server() {
         grower.grow(&engine, 1).await;
         let old = grower.head.unwrap();
         grower.grow(&engine, 1_000).await;
-        let behind_1k = timed(&engine, "10 changesets, 1,000 behind", async |run| {
+        let behind_thousand = timed(&engine, "10 changesets, 1,000 behind", async |run| {
             stack(&engine, &format!("a{run}"), old, 10, 1).await
         })
         .await;
-        let ten_files_1k = timed(
+        let ten_files_thousand = timed(
             &engine,
             "1 changeset of 10 files, 1,000 behind",
             async |run| stack(&engine, &format!("t{run}"), old, 1, 10).await,
@@ -291,11 +291,11 @@ fn lands_onto_a_ref_far_ahead_on_a_server() {
         // The bases of these stacks are a thousand behind the ref when they land.
         let mid = grower.head.unwrap();
         grower.grow(&engine, 9_000).await;
-        let behind_10k = timed(&engine, "10 changesets, 10,000 behind", async |run| {
+        let behind_ten_thousand = timed(&engine, "10 changesets, 10,000 behind", async |run| {
             stack(&engine, &format!("b{run}"), old, 10, 1).await
         })
         .await;
-        let behind_9k = timed(&engine, "10 changesets, 9,000 behind", async |run| {
+        let behind_nine_thousand = timed(&engine, "10 changesets, 9,000 behind", async |run| {
             stack(&engine, &format!("c{run}"), mid, 10, 1).await
         })
         .await;
@@ -346,8 +346,8 @@ fn lands_onto_a_ref_far_ahead_on_a_server() {
         assert!(answers.iter().all(Result::is_ok));
         println!("a batch of 64 one-file stacks: {batch:?}");
         println!(
-            "summary: 1k behind {behind_1k:?} (10 files in one changeset: {ten_files_1k:?}), \
-             10k behind {behind_10k:?}, 9k behind {behind_9k:?}, 2,000 files {wide:?} / \
+            "summary: 1k behind {behind_thousand:?} (10 files in one changeset: {ten_files_thousand:?}), \
+             10k behind {behind_ten_thousand:?}, 9k behind {behind_nine_thousand:?}, 2,000 files {wide:?} / \
              {wide_behind:?}, batch of 64 {batch:?}"
         );
     });

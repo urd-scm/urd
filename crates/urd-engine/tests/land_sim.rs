@@ -57,6 +57,10 @@ fn trial(seed: u64, stacks: Vec<Stack>) -> Result<(), String> {
     sim.run().map_err(|error| error.to_string())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one simulation: the stacks made, landed at once, then every answer checked"
+)]
 async fn lands(env: SimEnv, stacks: Vec<Stack>) -> Result<(), String> {
     let local = Local::init(env.clone(), Path::new("/repo"), Options::default())
         .await

@@ -406,6 +406,57 @@ fn check_dirs<'a>(
     Ok(())
 }
 
+/// Whether the entry `moved` of a ref's log follows the entry before it, of `last_revision`,
+/// which left the ref at `at`: a move made by its cause, a land of at least one stack whose
+/// last changeset is where it moved the ref.
+fn fits(moved: &RefLogEntry, at: Option<ChangesetId>, last_revision: Option<u64>) -> bool {
+    match moved {
+        RefLogEntry::Move(moved) => {
+            let cause = if at.is_none() {
+                RefCause::Made
+            } else {
+                RefCause::Moved
+            };
+            moved.cause == cause
+        }
+        RefLogEntry::Land(land) => {
+            at.is_some()
+                && last_revision == Some(land.previous)
+                && !land.lands.is_empty()
+                && land
+                    .lands
+                    .iter()
+                    .rev()
+                    .find_map(|one| one.pairs.last())
+                    .is_some_and(|&(_, last)| last == land.after)
+        }
+    }
+}
+
+/// Checks that each changeset that `land`, the entry of `revision` of the log of the ref
+/// `name`, landed has the record of what it became: the changesets it became.
+fn landed_as_recorded(
+    state: &State,
+    name: &str,
+    revision: u64,
+    land: &urd_engine::state::RefLand,
+) -> Result<Vec<ChangesetId>, Problem> {
+    let mut made = Vec::new();
+    for one in &land.lands {
+        for (original, landed) in &one.pairs {
+            if state.landed.get(original) != Some(landed) {
+                return Err(broken(format!(
+                    "the ref {name} landed {original} as {landed} at {revision}, and its record \
+                     says {:?}",
+                    state.landed.get(original)
+                )));
+            }
+            made.push(*landed);
+        }
+    }
+    Ok(made)
+}
+
 /// Checks the refs, tags and map of `state`: each log of a ref a chain that starts where the
 /// ref was made and ends at its head, its last entry of the version of the ref; a ref that
 /// moves only forward moved only to descendants; no name the directory of another; every
@@ -424,45 +475,13 @@ pub async fn check_refs<O: ObjectBackend>(
         let mut at = None;
         let mut last_revision = None;
         for (revision, moved) in log {
-            let fits = match moved {
-                RefLogEntry::Move(moved) => {
-                    let cause = if at.is_none() {
-                        RefCause::Made
-                    } else {
-                        RefCause::Moved
-                    };
-                    moved.cause == cause
-                }
-                RefLogEntry::Land(land) => {
-                    at.is_some()
-                        && last_revision == Some(land.previous)
-                        && !land.lands.is_empty()
-                        && land
-                            .lands
-                            .iter()
-                            .rev()
-                            .find_map(|one| one.pairs.last())
-                            .is_some_and(|&(_, last)| last == land.after)
-                }
-            };
-            if moved.before() != at || !fits {
+            if moved.before() != at || !fits(moved, at, last_revision) {
                 return Err(broken(format!(
                     "the log of the ref {name} breaks at {revision}: {moved:?} after {at:?}"
                 )));
             }
             if let RefLogEntry::Land(land) = moved {
-                for one in &land.lands {
-                    for (original, landed) in &one.pairs {
-                        if state.landed.get(original) != Some(landed) {
-                            return Err(broken(format!(
-                                "the ref {name} landed {original} as {landed} at {revision}, \
-                                 and its record says {:?}",
-                                state.landed.get(original)
-                            )));
-                        }
-                        named.insert(*landed);
-                    }
-                }
+                named.extend(landed_as_recorded(state, name, *revision, land)?);
             }
             last_revision = Some(*revision);
             let moved_after = moved.after();
@@ -479,9 +498,8 @@ pub async fn check_refs<O: ObjectBackend>(
                 })?;
                 if !forward {
                     return Err(broken(format!(
-                        "the ref {name} moves only forward, and moved from {before} to {} at \
-                         {revision}",
-                        moved_after
+                        "the ref {name} moves only forward, and moved from {before} to \
+                         {moved_after} at {revision}"
                     )));
                 }
             }

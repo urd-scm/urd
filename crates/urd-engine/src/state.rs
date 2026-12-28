@@ -885,10 +885,9 @@ impl Move {
         };
         let consistent = match cause {
             Cause::Made => before.is_none(),
-            Cause::Created => after.is_some(),
+            Cause::Created | Cause::Landed => after.is_some(),
             Cause::Restored { .. } => true,
             Cause::Deleted => after.is_none(),
-            Cause::Landed => after.is_some(),
         };
         if !consistent {
             return Err(fields.error(StateProblem::Inconsistent));
