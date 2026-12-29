@@ -288,11 +288,11 @@ fn changed(rules: &RefRules, args: &RefRulesArgs) -> Result<RefRules, Failure> {
     {
         let mut approvals = match (rules.approvals.take(), args.approvals) {
             (Some(approvals), _) => approvals,
-            (None, Some(count)) => Approvals {
+            (None, Some(count)) => Box::new(Approvals {
                 count,
                 kind: AttestationKind::approval(),
                 paths: Vec::new(),
-            },
+            }),
             (None, None) => return Err(no_count()),
         };
         if let Some(count) = args.approvals {
@@ -376,9 +376,15 @@ mod tests {
         line.approvals = Some(2);
         line.squash = true;
         let set = changed(&none, &line).unwrap();
-        assert_eq!(set.tested.as_ref().map(ToString::to_string).as_deref(), Some("ci"));
+        assert_eq!(
+            set.tested.as_ref().map(ToString::to_string).as_deref(),
+            Some("ci")
+        );
         assert_eq!(set.approvals.as_ref().unwrap().count, 2);
-        assert_eq!(set.approvals.as_ref().unwrap().kind, AttestationKind::approval());
+        assert_eq!(
+            set.approvals.as_ref().unwrap().kind,
+            AttestationKind::approval()
+        );
         assert!(set.squash && !set.strict);
         // `--tested` again keeps the kind set; the paths alone change those of the rule.
         let mut again = args("main");
@@ -408,14 +414,17 @@ mod tests {
 
     #[test]
     fn markers_name_the_rules_that_are_on() {
-        assert!(RulesEntry::of(&RefRules::default()).markers().is_empty());
+        assert_eq!(
+            RulesEntry::of(&RefRules::default()).markers(),
+            Vec::<String>::new()
+        );
         let rules = RefRules {
             tested: Some(AttestationKind::new("ci").unwrap()),
-            approvals: Some(Approvals {
+            approvals: Some(Box::new(Approvals {
                 count: 2,
                 kind: AttestationKind::approval(),
                 paths: Vec::new(),
-            }),
+            })),
             strict: true,
             squash: true,
             ..RefRules::default()

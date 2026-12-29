@@ -6,8 +6,8 @@ use urd_engine::{
     Step, Unapproved,
 };
 use urd_proto::v1 as pb;
-use urd_types::id::PatchId;
 use urd_proto::v1::error as pe;
+use urd_types::id::PatchId;
 
 use crate::wire::{self, Bad, Read, count, id, id_bytes, size};
 
@@ -242,22 +242,20 @@ pub(crate) fn refused_message(why: &LandRefusal) -> Option<pe::LandRefused> {
         LandRefusal::Unsupported => W::Unsupported(Box::default()),
         LandRefusal::Busy => W::Busy(Box::default()),
         LandRefusal::SquashRequired => W::SquashRequired(Box::default()),
-        LandRefusal::Unapproved { kind, changesets } => {
-            W::Unapproved(Box::new(pe::Unapproved {
-                kind: kind.as_str().to_owned(),
-                changesets: changesets
-                    .iter()
-                    .map(|one| pe::UnapprovedChangeset {
-                        id: id_bytes(one.id),
-                        patch: one.patch.hash().as_bytes().to_vec(),
-                        approvals: one.approvals,
-                        needed: one.needed,
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
-            }))
-        }
+        LandRefusal::Unapproved { kind, changesets } => W::Unapproved(Box::new(pe::Unapproved {
+            kind: kind.as_str().to_owned(),
+            changesets: changesets
+                .iter()
+                .map(|one| pe::UnapprovedChangeset {
+                    id: id_bytes(one.id),
+                    patch: one.patch.hash().as_bytes().to_vec(),
+                    approvals: one.approvals,
+                    needed: one.needed,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })),
         LandRefusal::Untested { tree, kind } => W::Untested(Box::new(pe::Untested {
             tree: id_bytes(*tree),
             kind: kind.as_str().to_owned(),

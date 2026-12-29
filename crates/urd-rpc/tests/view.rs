@@ -862,7 +862,10 @@ fn an_ambiguous_revision_names_what_it_could_be() {
             ..RefRules::default()
         };
         let both = RefName::new("both").unwrap();
-        repo.engine.make_ref(&both, ids[0], anywhere.clone()).await.unwrap();
+        repo.engine
+            .make_ref(&both, ids[0], anywhere.clone())
+            .await
+            .unwrap();
         let tag = Tag {
             changeset: ids[1],
             annotation: None,

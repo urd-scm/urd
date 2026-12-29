@@ -217,7 +217,14 @@ pub(crate) async fn make_ref<A: RepoApi>(
                 })
         }
         None => api
-            .make_ref(name, changeset, RefRules { moves, ..RefRules::default() })
+            .make_ref(
+                name,
+                changeset,
+                RefRules {
+                    moves,
+                    ..RefRules::default()
+                },
+            )
             .await
             .map(|_| RefOutcome::Made { at: changeset }),
     };

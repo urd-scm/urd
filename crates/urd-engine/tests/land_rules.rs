@@ -52,7 +52,11 @@ async fn repository() -> (Repo, ChangesetId) {
     let mut repo = Repo::new().await;
     repo.engine = repo.engine.clone().with_committer(server());
     put_all(&repo.engine, &(0..100).map(content).collect::<Vec<_>>()).await;
-    put_all(&repo.engine, &[NOTES.to_vec(), OURS.to_vec(), THEIRS.to_vec()]).await;
+    put_all(
+        &repo.engine,
+        &[NOTES.to_vec(), OURS.to_vec(), THEIRS.to_vec()],
+    )
+    .await;
     let root = changeset(
         &[],
         changes([
@@ -245,11 +249,11 @@ fn tested() -> RefRules {
 
 fn approvals(count: u32, paths: &[&str]) -> RefRules {
     RefRules {
-        approvals: Some(Approvals {
+        approvals: Some(Box::new(Approvals {
             count,
             kind: kind("approval"),
             paths: paths.iter().map(|text| path(text)).collect(),
-        }),
+        })),
         ..RefRules::default()
     }
 }
@@ -277,23 +281,23 @@ fn rules_of_lands_are_kept_in_the_ref_and_read_with_it() {
         let all = RefRules {
             moves: Moves::Forward,
             tested: Some(kind("ci/linux")),
-            approvals: Some(Approvals {
+            approvals: Some(Box::new(Approvals {
                 count: 2,
                 kind: kind("review"),
                 // Kept in their order, each once.
                 paths: vec![path("src"), path("api/v1"), path("src")],
-            }),
+            })),
             strict: true,
             squash: true,
         };
         let name = RefName::new("release").unwrap();
         let made = engine.make_ref(&name, root, all.clone()).await.unwrap();
         let kept = RefRules {
-            approvals: Some(Approvals {
+            approvals: Some(Box::new(Approvals {
                 count: 2,
                 kind: kind("review"),
                 paths: vec![path("api/v1"), path("src")],
-            }),
+            })),
             ..all.clone()
         };
         assert_eq!(made.rules, kept);
@@ -380,7 +384,11 @@ fn rules_that_break_a_bound_are_refused() {
         let engine = &repo.engine;
         let version = main_now(engine).await.version;
         let refused = |rules: RefRules| async move {
-            let set = refusal(engine.set_ref_rules(&main_ref(), rules.clone(), version).await);
+            let set = refusal(
+                engine
+                    .set_ref_rules(&main_ref(), rules.clone(), version)
+                    .await,
+            );
             let name = RefName::new("other").unwrap();
             let made = refusal(engine.make_ref(&name, root, rules).await);
             assert_eq!(set, made);
@@ -415,11 +423,23 @@ fn rules_that_break_a_bound_are_refused() {
             .collect();
         let long: Vec<&str> = long.iter().map(String::as_str).collect();
         let name = RefName::new("long").unwrap();
-        let made = engine.make_ref(&name, root, approvals(1, &long)).await.unwrap();
-        assert_eq!(made.rules.approvals.unwrap().paths.len(), MAX_APPROVAL_PATHS);
+        let made = engine
+            .make_ref(&name, root, approvals(1, &long))
+            .await
+            .unwrap();
+        assert_eq!(
+            made.rules.approvals.unwrap().paths.len(),
+            MAX_APPROVAL_PATHS
+        );
         // Nothing changed.
         assert_eq!(main_now(engine).await.rules, RefRules::default());
-        assert_eq!(engine.reference(&RefName::new("other").unwrap()).await.unwrap(), None);
+        assert_eq!(
+            engine
+                .reference(&RefName::new("other").unwrap())
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(main_log(&repo).await.len(), 1);
     });
 }
@@ -429,7 +449,11 @@ fn a_ref_with_rules_of_lands_moves_only_by_a_land() {
     run(async {
         let (repo, root) = repository().await;
         let engine = &repo.engine;
-        let (bytes, next) = encoded(&work(root, vec![("a", write(&content(9)))], EPOCH_MILLIS + 1));
+        let (bytes, next) = encoded(&work(
+            root,
+            vec![("a", write(&content(9)))],
+            EPOCH_MILLIS + 1,
+        ));
         engine.put_changesets(vec![bytes]).await.unwrap();
         for rules in [
             tested(),
@@ -459,7 +483,10 @@ fn a_ref_with_rules_of_lands_moves_only_by_a_land() {
             },
         )
         .await;
-        let moved = engine.move_ref(&main_ref(), next, now.version).await.unwrap();
+        let moved = engine
+            .move_ref(&main_ref(), next, now.version)
+            .await
+            .unwrap();
         assert_eq!(moved.head, next);
     });
 }
@@ -519,7 +546,12 @@ fn strict_refuses_a_file_both_changed_even_where_the_merger_would_settle_it() {
             EPOCH_MILLIS + 10,
         )
         .await;
-        advance(&engine, vec![("notes.txt", write(THEIRS))], EPOCH_MILLIS + 20).await;
+        advance(
+            &engine,
+            vec![("notes.txt", write(THEIRS))],
+            EPOCH_MILLIS + 20,
+        )
+        .await;
         let landed = engine.land(request("merged", version)).await.unwrap();
         assert_eq!(landed.merged.len(), 1);
 
@@ -541,8 +573,12 @@ fn strict_refuses_a_file_both_changed_even_where_the_merger_would_settle_it() {
             EPOCH_MILLIS + 30,
         )
         .await;
-        let landed_there =
-            advance(&engine, vec![("notes.txt", write(NOTES))], EPOCH_MILLIS + 40).await;
+        let landed_there = advance(
+            &engine,
+            vec![("notes.txt", write(NOTES))],
+            EPOCH_MILLIS + 40,
+        )
+        .await;
         let found = conflicts(engine.land(request("strict", version)).await);
         assert_eq!(
             found,
@@ -563,7 +599,7 @@ fn strict_refuses_a_file_both_changed_even_where_the_merger_would_settle_it() {
         )
         .await;
         let landed = engine.land(request("apart", version)).await.unwrap();
-        assert!(landed.merged.is_empty());
+        assert_eq!(landed.merged, Vec::new());
         check_rules(&repo.objects, &repo.meta).await.unwrap();
     });
 }
@@ -593,22 +629,37 @@ fn approvals_count_once_per_user_other_than_the_author_and_only_while_they_hold(
                 needed: 2,
             }]
         };
-        assert_eq!(unapproved(dave.land(request("w", version)).await), lacking(0));
+        assert_eq!(
+            unapproved(dave.land(request("w", version)).await),
+            lacking(0)
+        );
         // The author, by name or email, the owner of the workspace, who lands it: none
         // counts.
         for user in ["Ada", "ada@example.com", "carol", "dave"] {
             approve(&repo, ids[0], user).await;
         }
-        assert_eq!(unapproved(dave.land(request("w", version)).await), lacking(0));
+        assert_eq!(
+            unapproved(dave.land(request("w", version)).await),
+            lacking(0)
+        );
         // Bob's counts, once, however often he approves.
         approve(&repo, ids[0], "bob").await;
         approve(&repo, ids[0], "bob").await;
-        assert_eq!(unapproved(dave.land(request("w", version)).await), lacking(1));
+        assert_eq!(
+            unapproved(dave.land(request("w", version)).await),
+            lacking(1)
+        );
         // Expired, revoked, or of another kind: none counts.
         repo.engine
             .clone()
             .acting_for("erin")
-            .attest(ids[0], About::Change, &kind("approval"), None, Some(LAND_MILLIS))
+            .attest(
+                ids[0],
+                About::Change,
+                &kind("approval"),
+                None,
+                Some(LAND_MILLIS),
+            )
             .await
             .unwrap();
         approve(&repo, ids[0], "frank").await;
@@ -624,7 +675,10 @@ fn approvals_count_once_per_user_other_than_the_author_and_only_while_they_hold(
             .attest(ids[0], About::Change, &kind("review"), None, None)
             .await
             .unwrap();
-        assert_eq!(unapproved(dave.land(request("w", version)).await), lacking(1));
+        assert_eq!(
+            unapproved(dave.land(request("w", version)).await),
+            lacking(1)
+        );
         // A second user: it lands.
         approve(&repo, ids[0], "hana").await;
         let landed = dave.land(request("w", version)).await.unwrap();
@@ -675,7 +729,10 @@ fn a_clean_rebase_keeps_approvals_and_a_merge_inside_a_file_is_refused() {
             &engine,
             "clean",
             root,
-            vec![vec![("a", write(&content(10)))], vec![("dir/y", write(&content(11)))]],
+            vec![
+                vec![("a", write(&content(10)))],
+                vec![("dir/y", write(&content(11)))],
+            ],
             EPOCH_MILLIS + 10,
         )
         .await;
@@ -774,7 +831,11 @@ fn a_tested_ref_lands_once_the_tree_it_moves_to_is_attested() {
         assert_eq!(main_now(engine).await, before);
         // The tree is stored: CI reads it by its id.
         let listing = engine.list_tree(tree, None, 100).await.unwrap();
-        let names: Vec<&str> = listing.entries.iter().map(|(name, _)| name.as_str()).collect();
+        let names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         assert_eq!(names, ["a", "b", "dir", "notes.txt"]);
         // Attested of another kind: no.
         attest_tree(&repo, tree, "ci-bot", "build", None).await;
@@ -805,7 +866,12 @@ fn the_ref_moving_meanwhile_makes_a_new_tree_which_is_refused_again() {
         advance(engine, vec![("b", write(&content(12)))], EPOCH_MILLIS + 20).await;
         let tree = untested(engine.land(request("w", version)).await);
         attest_tree(&repo, tree, "ci-bot", "ci", None).await;
-        advance(engine, vec![("dir/z", write(&content(13)))], EPOCH_MILLIS + 30).await;
+        advance(
+            engine,
+            vec![("dir/z", write(&content(13)))],
+            EPOCH_MILLIS + 30,
+        )
+        .await;
         let again = untested(engine.land(request("w", version)).await);
         assert_ne!(again, tree);
         attest_tree(&repo, again, "ci-bot", "ci", None).await;
@@ -889,7 +955,10 @@ fn the_tree_a_land_makes_is_the_same_whatever_the_time_merged_or_not() {
             &engine,
             "rebased",
             root,
-            vec![vec![("a", write(&content(10)))], vec![("dir/y", write(&content(11)))]],
+            vec![
+                vec![("a", write(&content(10)))],
+                vec![("dir/y", write(&content(11)))],
+            ],
             EPOCH_MILLIS + 10,
         )
         .await;
@@ -911,15 +980,26 @@ fn the_tree_a_land_makes_is_the_same_whatever_the_time_merged_or_not() {
         let first_merged = untested(engine.land(request("merged", merged)).await);
         // An hour later, with another committer time: the same trees.
         repo.clock.set(LAND_MILLIS + 3_600_000);
-        assert_eq!(untested(engine.land(request("rebased", rebased)).await), first);
-        assert_eq!(untested(engine.land(request("merged", merged)).await), first_merged);
+        assert_eq!(
+            untested(engine.land(request("rebased", rebased)).await),
+            first
+        );
+        assert_eq!(
+            untested(engine.land(request("merged", merged)).await),
+            first_merged
+        );
         // Attested, the merged land lands, at that tree, its file merged.
         attest_tree(&repo, first_merged, "ci-bot", "ci", None).await;
         let landed = engine.land(request("merged", merged)).await.unwrap();
         assert_eq!(landed.merged.len(), 1);
-        assert_eq!(engine.root_tree(landed.after.head).await.unwrap(), first_merged);
-        let Some(urd_types::tree::Entry::File { content, .. }) =
-            engine.entry(landed.after.head, &path("notes.txt")).await.unwrap()
+        assert_eq!(
+            engine.root_tree(landed.after.head).await.unwrap(),
+            first_merged
+        );
+        let Some(urd_types::tree::Entry::File { content, .. }) = engine
+            .entry(landed.after.head, &path("notes.txt"))
+            .await
+            .unwrap()
         else {
             panic!("no notes");
         };
@@ -956,7 +1036,12 @@ fn every_rule_together_lets_through_a_land_that_meets_them_all() {
             EPOCH_MILLIS + 10,
         )
         .await;
-        advance(&engine, vec![("notes.txt", write(THEIRS))], EPOCH_MILLIS + 20).await;
+        advance(
+            &engine,
+            vec![("notes.txt", write(THEIRS))],
+            EPOCH_MILLIS + 20,
+        )
+        .await;
         // Not squashed; then a file both changed; once synced, unapproved; then untested.
         assert_eq!(
             land_refusal(engine.land(request("w", version)).await),
@@ -1012,7 +1097,7 @@ fn a_change_of_the_rules_while_a_land_is_about_to_move_the_ref_sends_it_round_ag
             .await
             .unwrap()
             .with_committer(server());
-        let (landed, ()) = tokio::join!(lander.land(request("w", version)), async {
+        let (answer, ()) = tokio::join!(lander.land(request("w", version)), async {
             reached.await.unwrap();
             set_rules(
                 &repo.engine,
@@ -1025,7 +1110,7 @@ fn a_change_of_the_rules_while_a_land_is_about_to_move_the_ref_sends_it_round_ag
             go.send(()).unwrap();
         });
         // Its transaction lost to the change; the next round read the new rules.
-        assert_eq!(land_refusal(landed), LandRefusal::SquashRequired);
+        assert_eq!(land_refusal(answer), LandRefusal::SquashRequired);
         assert_eq!(main_now(&repo.engine).await.head, root);
         check_rules(&repo.objects, &repo.meta).await.unwrap();
     });

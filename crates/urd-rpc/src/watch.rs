@@ -27,8 +27,8 @@ use connectrpc::{
 use futures_util::stream::{self, Stream};
 use tokio::sync::mpsc;
 use urd_engine::{
-    Approvals, AttestationKind, Error, MAX_ITEMS, MAX_PAGE, Moves, Ref, RefName, RefRules,
-    RepoApi, TransportKind,
+    Approvals, AttestationKind, Error, MAX_ITEMS, MAX_PAGE, Moves, Ref, RefName, RefRules, RepoApi,
+    TransportKind,
 };
 use urd_proto::watch::v1 as pw;
 
@@ -98,7 +98,7 @@ impl RefFeed {
 
     /// Tells every watch that the ref `name` is now `now`. A watch too far behind to take
     /// it is ended.
-    pub fn moved(&self, name: &RefName, now: Ref) {
+    pub fn moved(&self, name: &RefName, now: &Ref) {
         let mut feed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         feed.watchers.retain(
             |watcher| match watcher.moves.try_send((name.clone(), now.clone())) {
@@ -260,7 +260,7 @@ impl<A: RepoApi + 'static> Watch<A> {
                 .map_err(|error| to_connect(&error))?;
             let last = page.refs.last().map(|(name, _)| name.clone());
             for (name, now) in page.refs {
-                part.refs.push(self.give(&name, Some(now)));
+                part.refs.push(self.give(&name, Some(&now)));
             }
             match last {
                 Some(last) if page.more => Some(Heads::After(Some(last), 0)),
@@ -275,7 +275,7 @@ impl<A: RepoApi + 'static> Watch<A> {
                     .reference(&name)
                     .await
                     .map_err(|error| to_connect(&error))?;
-                part.refs.push(self.give(&name, now));
+                part.refs.push(self.give(&name, now.as_ref()));
             }
             (end < self.names.len()).then_some(Heads::After(None, end))
         };
@@ -326,15 +326,15 @@ impl<A: RepoApi + 'static> Watch<A> {
                 .get(&name)
                 .is_none_or(|given| *given < now.version);
             if wanted && newer {
-                part.refs.push(self.give(&name, Some(now)));
+                part.refs.push(self.give(&name, Some(&now)));
             }
         }
         Ok(Some(part))
     }
 
     /// The ref `name` as `now` says, noted as given.
-    fn give(&mut self, name: &RefName, now: Option<Ref>) -> pw::RefState {
-        if let Some(now) = &now {
+    fn give(&mut self, name: &RefName, now: Option<&Ref>) -> pw::RefState {
+        if let Some(now) = now {
             self.given.insert(name.clone(), now.version);
         }
         state_message(name, now)
@@ -342,8 +342,8 @@ impl<A: RepoApi + 'static> Watch<A> {
 }
 
 /// The ref `name`, as `now` says, for the wire.
-fn state_message(name: &RefName, now: Option<Ref>) -> pw::RefState {
-    let rules = now.as_ref().map(|now| &now.rules);
+fn state_message(name: &RefName, now: Option<&Ref>) -> pw::RefState {
+    let rules = now.map(|now| &now.rules);
     let approvals = rules
         .and_then(|rules| rules.approvals.as_ref())
         .map(|approvals| pw::ApprovalRule {
@@ -358,12 +358,12 @@ fn state_message(name: &RefName, now: Option<Ref>) -> pw::RefState {
         });
     pw::RefState {
         name: name.as_str().to_owned(),
-        head: now.as_ref().map(|now| wire::id_bytes(now.head)),
+        head: now.map(|now| wire::id_bytes(now.head)),
         moves: buffa::EnumValue::Known(match rules.map(|rules| rules.moves) {
             Some(Moves::Anywhere) => pw::Moves::MOVES_ANYWHERE,
             Some(Moves::Forward) | None => pw::Moves::MOVES_FORWARD,
         }),
-        version: now.as_ref().map_or(0, |now| now.version),
+        version: now.map_or(0, |now| now.version),
         tested: rules
             .and_then(|rules| rules.tested.as_ref())
             .map(|kind| kind.as_str().to_owned()),
@@ -395,7 +395,7 @@ fn state(message: &pw::__buffa::view::RefStateView<'_>) -> Read<(RefName, Option
     };
     let approvals = match message.approvals.as_option() {
         None => None,
-        Some(approvals) => Some(Approvals {
+        Some(approvals) => Some(Box::new(Approvals {
             count: approvals.count,
             kind: kind(approvals.kind, "approvals.kind")?,
             paths: approvals
@@ -403,7 +403,7 @@ fn state(message: &pw::__buffa::view::RefStateView<'_>) -> Read<(RefName, Option
                 .iter()
                 .map(|text| wire::path(text, "approvals.paths"))
                 .collect::<Read<_>>()?,
-        }),
+        })),
     };
     let now = Ref {
         head: wire::id(head, "head")?,

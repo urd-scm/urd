@@ -192,6 +192,40 @@ fn median(mut times: Vec<Duration>) -> Duration {
     times[times.len() / 2]
 }
 
+/// Lands, unmeasured, the stack of the workspaces `names` at `versions` through `lander`:
+/// the third onto the ref `scratch`, which is then moved back, and the second onto `ruled`,
+/// refused for want of an attestation of its tree, which `ci` then attests.
+async fn probe<E, O, M>(
+    engine: &Engine<E, O, M>,
+    lander: &Engine<E, O, M>,
+    ci: &Engine<E, O, M>,
+    names: [&str; 3],
+    versions: &[u64],
+) where
+    E: urd_env::Env,
+    O: ObjectBackend,
+    M: MetaBackend,
+{
+    let before = engine.reference(&name("scratch")).await.unwrap().unwrap();
+    let probed = lander
+        .land(request(names[2], versions[2], "scratch"))
+        .await
+        .unwrap();
+    engine
+        .move_ref(&name("scratch"), before.head, probed.after.version)
+        .await
+        .unwrap();
+    match lander.land(request(names[1], versions[1], "ruled")).await {
+        Err(Error::Refused(Refusal::Land(why))) => match *why {
+            LandRefusal::Untested { tree, .. } => {
+                ci.attest_tree(tree, &kind("ci"), None, None).await.unwrap();
+            }
+            other => panic!("not untested: {other:?}"),
+        },
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
 #[test]
 #[ignore = "a measurement, run by hand in release"]
 fn every_rule_on_costs_a_land_of_ten_changesets_little() {
@@ -222,11 +256,11 @@ fn every_rule_on_costs_a_land_of_ten_changesets_little() {
         let every = RefRules {
             moves: Moves::Forward,
             tested: Some(kind("ci")),
-            approvals: Some(Approvals {
+            approvals: Some(Box::new(Approvals {
                 count: 1,
                 kind: kind("approval"),
                 paths: Vec::new(),
-            }),
+            })),
             strict: true,
             squash: true,
         };
@@ -253,26 +287,7 @@ fn every_rule_on_costs_a_land_of_ten_changesets_little() {
                     .await
                     .unwrap();
             }
-            // Unmeasured: onto the third ref, moved back after.
-            let before = engine.reference(&name("scratch")).await.unwrap().unwrap();
-            let probed = lander
-                .land(request(names[2], versions[2], "scratch"))
-                .await
-                .unwrap();
-            engine
-                .move_ref(&name("scratch"), before.head, probed.after.version)
-                .await
-                .unwrap();
-            // Unmeasured: refused for want of a tested tree, which is then attested.
-            match lander.land(request(names[1], versions[1], "ruled")).await {
-                Err(Error::Refused(Refusal::Land(why))) => match *why {
-                    LandRefusal::Untested { tree, .. } => {
-                        ci.attest_tree(tree, &kind("ci"), None, None).await.unwrap();
-                    }
-                    other => panic!("not untested: {other:?}"),
-                },
-                other => panic!("not refused: {other:?}"),
-            }
+            probe(&engine, &lander, &ci, names, &versions).await;
             let start = Instant::now();
             lander
                 .land(request(names[0], versions[0], "plain"))
@@ -285,7 +300,12 @@ fn every_rule_on_costs_a_land_of_ten_changesets_little() {
                 .await
                 .unwrap();
             ruled.push(start.elapsed());
-            head = engine.reference(&name("plain")).await.unwrap().unwrap().head;
+            head = engine
+                .reference(&name("plain"))
+                .await
+                .unwrap()
+                .unwrap()
+                .head;
         }
         let (plain_median, ruled_median) = (median(plain.clone()), median(ruled.clone()));
         println!("no rules: median {plain_median:?} of {plain:?}");

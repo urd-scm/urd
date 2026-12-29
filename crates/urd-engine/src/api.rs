@@ -93,8 +93,9 @@ pub struct RefRules {
     /// when it lands, of the tree the ref would move to: the tree of the last changeset it
     /// lands, after the rebase and any merge. `None`: no such need.
     pub tested: Option<crate::AttestationKind>,
-    /// A land needs approvals of the changesets of its stack: see [`Approvals`].
-    pub approvals: Option<Approvals>,
+    /// A land needs approvals of the changesets of its stack: see [`Approvals`]. Boxed, so
+    /// that a ref, which an error may hold, stays small.
+    pub approvals: Option<Box<Approvals>>,
     /// A land is refused for any file that both its stack and what landed on the ref since
     /// its base changed, even one a merge would settle.
     pub strict: bool,

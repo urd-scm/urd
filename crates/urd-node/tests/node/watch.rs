@@ -74,11 +74,17 @@ fn a_move_on_the_server_reaches_the_daemon_within_100_ms() {
             moves: Moves::Forward,
             ..RefRules::default()
         };
-        let made = direct.make_ref(&main_ref(), first, rules.clone()).await.unwrap();
+        let made = direct
+            .make_ref(&main_ref(), first, rules.clone())
+            .await
+            .unwrap();
         let daemon = Daemon::start(&guarded.env, &scratch.dir.join("node"), options()).await;
         let origin = format!("http://127.0.0.1:{}", guarded.server.port);
         let through = daemon.client(&guarded.url("mono")).with_token(&token);
-        assert_eq!(through.reference(&main_ref()).await.unwrap(), Some(made.clone()));
+        assert_eq!(
+            through.reference(&main_ref()).await.unwrap(),
+            Some(made.clone())
+        );
         // The first read starts the watch.
         assert!(
             until(Duration::from_secs(10), || async {
@@ -101,7 +107,10 @@ fn a_move_on_the_server_reaches_the_daemon_within_100_ms() {
             assert!(reached, "the move to {next} never reached the daemon");
             slowest = slowest.max(start.elapsed());
             // Read through the daemon, it is the head now.
-            assert_eq!(through.reference(&main_ref()).await.unwrap(), Some(moved.clone()));
+            assert_eq!(
+                through.reference(&main_ref()).await.unwrap(),
+                Some(moved.clone())
+            );
             let page = through.refs(None, 10).await.unwrap();
             (head, version) = (next, moved.version);
             assert_eq!(page.refs, [(main_ref(), moved)]);

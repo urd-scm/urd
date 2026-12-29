@@ -211,7 +211,7 @@ fn a_watcher_too_slow_to_keep_up_is_ended_with_resource_exhausted() {
         let mut now = made.clone();
         for _ in 0..(MOVES_BEHIND * 8) {
             now.version += 1;
-            watched.feed.moved(&name("main"), now.clone());
+            watched.feed.moved(&name("main"), &now);
         }
         let ended = loop {
             match watch.next().await {
@@ -328,11 +328,11 @@ fn a_change_of_the_rules_of_a_ref_comes_to_its_watch_with_every_rule() {
         let rules = RefRules {
             moves: Moves::Forward,
             tested: Some(urd_engine::AttestationKind::new("ci").unwrap()),
-            approvals: Some(urd_engine::Approvals {
+            approvals: Some(Box::new(urd_engine::Approvals {
                 count: 2,
                 kind: urd_engine::AttestationKind::approval(),
                 paths: vec![path("src")],
-            }),
+            })),
             strict: true,
             squash: true,
         };

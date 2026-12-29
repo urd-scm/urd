@@ -119,7 +119,10 @@ pub(super) async fn move_ref<M: MetaBackend>(
     let Some(to) = lock(record).target(draw, now.as_ref().map(|r| r.head)) else {
         return true;
     };
-    let rules = RefRules { moves, ..RefRules::default() };
+    let rules = RefRules {
+        moves,
+        ..RefRules::default()
+    };
     let Some(now) = now else {
         let answer = engine.make_ref(&name, to, rules.clone()).await;
         let mut record = lock(record);
@@ -155,7 +158,15 @@ pub(super) async fn move_ref<M: MetaBackend>(
         .filter(|other| twice && *other != to);
     let Some(other) = other else {
         let answer = engine.move_ref(&name, to, expected).await;
-        return check_move(&mut lock(record), &name, rules, to, expected, floor, answer);
+        return check_move(
+            &mut lock(record),
+            &name,
+            &rules,
+            to,
+            expected,
+            floor,
+            answer,
+        );
     };
     let (first, second) = tokio::join!(
         engine.move_ref(&name, to, expected),
@@ -163,8 +174,8 @@ pub(super) async fn move_ref<M: MetaBackend>(
     );
     // Both moving it breaks its log: the check after the next opening finds it.
     let mut record = lock(record);
-    check_move(&mut record, &name, rules.clone(), to, expected, floor, first)
-        && check_move(&mut record, &name, rules, other, expected, floor, second)
+    check_move(&mut record, &name, &rules, to, expected, floor, first)
+        && check_move(&mut record, &name, &rules, other, expected, floor, second)
 }
 
 /// Checks the answer to a move of the ref `name`, of `rules`, to `to` from version
@@ -173,7 +184,7 @@ pub(super) async fn move_ref<M: MetaBackend>(
 fn check_move(
     record: &mut Record,
     name: &RefName,
-    rules: RefRules,
+    rules: &RefRules,
     to: ChangesetId,
     expected: u64,
     floor: Option<(u64, ChangesetId)>,
@@ -181,7 +192,7 @@ fn check_move(
 ) -> bool {
     let text = name.as_str();
     match answer {
-        Ok(there) if there.head == to && there.rules == rules => {
+        Ok(there) if there.head == to && there.rules == *rules => {
             record.stats.ref_moves += 1;
             record.answer_ref(text, there.version, to);
             true
@@ -189,7 +200,10 @@ fn check_move(
         Err(Error::RefMoved { now: found }) => {
             record.stats.ref_races += 1;
             // A ref is never removed, and was read.
-            if found.as_ref().is_none_or(|r| r.version == expected && r.head != to) {
+            if found
+                .as_ref()
+                .is_none_or(|r| r.version == expected && r.head != to)
+            {
                 record.violation(format!(
                     "a lost race on the ref {text} at {expected} found it there: {found:?}"
                 ));

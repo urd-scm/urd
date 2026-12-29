@@ -192,7 +192,10 @@ fn a_ref_moves_forward_under_its_version_and_logs_each_move() {
             ref_moved(engine.move_ref(&main, c[1], made.version).await),
             Some(to_2.clone())
         );
-        assert_eq!(ref_moved(engine.move_ref(&main, c[1], 0).await), Some(to_2.clone()));
+        assert_eq!(
+            ref_moved(engine.move_ref(&main, c[1], 0).await),
+            Some(to_2.clone())
+        );
         // No such ref.
         assert_eq!(
             ref_moved(engine.move_ref(&name("nope"), c[1], 1).await),

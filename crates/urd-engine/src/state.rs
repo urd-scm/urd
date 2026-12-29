@@ -337,7 +337,10 @@ pub fn map_key(source: &SourceName, id: &SourceId) -> Vec<u8> {
 /// assert_eq!(decode_ref(b"ref/main", &bytes), Ok((head, RefRules::default())));
 /// ```
 pub fn encode_ref(head: ChangesetId, rules: &RefRules) -> Vec<u8> {
-    encode(&Value::Map(vec![(0, id_value(head)), (1, rules_value(rules))]))
+    encode(&Value::Map(vec![
+        (0, id_value(head)),
+        (1, rules_value(rules)),
+    ]))
 }
 
 /// The rules of a ref, as its value and its log hold them: the map `{0: how it moves, 1:
@@ -427,7 +430,7 @@ fn decode_rules(fields: &Fields<'_>, n: u64, value: Value) -> Result<RefRules, S
                 decoded.tested = Some(AttestationKind::new(kind).map_err(|_| malformed())?);
             }
             (2, Value::Map(entry)) => {
-                decoded.approvals = Some(decode_approvals(entry).ok_or_else(malformed)?);
+                decoded.approvals = Some(Box::new(decode_approvals(entry).ok_or_else(malformed)?));
             }
             (3, Value::Bool(true)) => decoded.strict = true,
             (4, Value::Bool(true)) => decoded.squash = true,
@@ -471,7 +474,10 @@ fn decode_approvals(entry: Vec<(u64, Value)>) -> Option<Approvals> {
         }
         Some(_) => return None,
     };
-    entry.next().is_none().then_some(Approvals { count, kind, paths })
+    entry
+        .next()
+        .is_none()
+        .then_some(Approvals { count, kind, paths })
 }
 
 /// One move of a ref: an entry of its log.

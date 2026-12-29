@@ -54,7 +54,10 @@ pub(super) async fn approvals<E: Env, O: ObjectBackend, M: MetaBackend>(
         patches.push(patch_of(nodes, &stacked.changeset).await?);
     }
     let engine = context.engine;
-    let subjects: Vec<Subject> = patches.iter().map(|patch| Subject::Change(*patch)).collect();
+    let subjects: Vec<Subject> = patches
+        .iter()
+        .map(|patch| Subject::Change(*patch))
+        .collect();
     let read = join_all(
         subjects
             .iter()
@@ -68,9 +71,7 @@ pub(super) async fn approvals<E: Env, O: ObjectBackend, M: MetaBackend>(
         let users: BTreeSet<&str> = found
             .iter()
             .filter(|attestation| attestation.holds_at(context.millis))
-            .filter(|attestation| {
-                !authored(attestation, &stacked.changeset.author, owner, lander)
-            })
+            .filter(|attestation| !authored(attestation, &stacked.changeset.author, owner, lander))
             .map(|attestation| attestation.by.as_str())
             .collect();
         let approvals = u32::try_from(users.len()).unwrap_or(u32::MAX);
@@ -116,9 +117,9 @@ async fn patch_of<O: ObjectBackend>(
                 Error::damaged(Damage::ChangeList { top: *top, error })
             }
             // An inline list reads no node.
-            (FetchError::Read(error), FileChanges::Inline(_)) => {
-                Error::damaged(Damage::Objects(urd_store::StoreError::failed(error.to_string())))
-            }
+            (FetchError::Read(error), FileChanges::Inline(_)) => Error::damaged(Damage::Objects(
+                urd_store::StoreError::failed(error.to_string()),
+            )),
         })
 }
 

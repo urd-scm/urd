@@ -21,8 +21,7 @@ use urd_auth::{Grant, Op, Repos, RootKey, Token, Verifier};
 use urd_engine::state::{RefLogEntry, ref_log_prefix};
 use urd_engine::{
     About, Approvals, AttestationKind, Engine, Error, LandRefusal, LandRequest, Moves, RefName,
-    RefRules, RefRulesRefusal, Refusal, RepoApi, Subject, TransportKind, Unapproved,
-    WorkspaceName,
+    RefRules, RefRulesRefusal, Refusal, RepoApi, Subject, TransportKind, Unapproved, WorkspaceName,
 };
 use urd_env::{Env, RealEnv};
 use urd_meta::{KeyRange, MemMeta, MetaBackend};
@@ -158,11 +157,11 @@ fn all_rules() -> RefRules {
     RefRules {
         moves: Moves::Forward,
         tested: Some(kind("ci/linux")),
-        approvals: Some(Approvals {
+        approvals: Some(Box::new(Approvals {
             count: 2,
             kind: kind("review"),
             paths: vec![path("api/v1"), path("src")],
-        }),
+        })),
         strict: true,
         squash: true,
     }
@@ -217,16 +216,25 @@ fn rules_are_set_by_an_admin_alone_and_come_back_as_the_repository_keeps_them() 
             ),
             TransportKind::Denied
         );
-        assert_eq!(writer.reference(&main()).await.unwrap(), Some(before.clone()));
+        assert_eq!(
+            writer.reference(&main()).await.unwrap(),
+            Some(before.clone())
+        );
         // An admin's: set, the answer the ref as it is, logged as the admin's.
         let set = admin
             .set_ref_rules(&main(), all_rules(), before.version)
             .await
             .unwrap();
         assert_eq!(set.rules, all_rules());
-        assert_eq!(checked.engine.reference(&main()).await.unwrap(), Some(set.clone()));
+        assert_eq!(
+            checked.engine.reference(&main()).await.unwrap(),
+            Some(set.clone())
+        );
         assert_eq!(writer.reference(&main()).await.unwrap(), Some(set.clone()));
-        assert_eq!(writer.refs(None, 10).await.unwrap().refs, [(main(), set.clone())]);
+        assert_eq!(
+            writer.refs(None, 10).await.unwrap().refs,
+            [(main(), set.clone())]
+        );
         let log = checked
             .meta
             .scan(KeyRange::prefix(&ref_log_prefix(&main())), usize::MAX)
@@ -238,7 +246,10 @@ fn rules_are_set_by_an_admin_alone_and_come_back_as_the_repository_keeps_them() 
             panic!("not a change of the rules");
         };
         assert_eq!(change.by.as_deref(), Some("root"));
-        assert_eq!((change.before, change.after), (RefRules::default(), all_rules()));
+        assert_eq!(
+            (change.before, change.after),
+            (RefRules::default(), all_rules())
+        );
         // A version gone: the ref as it is.
         match admin
             .set_ref_rules(&main(), RefRules::default(), before.version)
@@ -249,11 +260,11 @@ fn rules_are_set_by_an_admin_alone_and_come_back_as_the_repository_keeps_them() 
         }
         // A bound broken: the engine's refusal.
         let none = RefRules {
-            approvals: Some(Approvals {
+            approvals: Some(Box::new(Approvals {
                 count: 0,
                 kind: kind("approval"),
                 paths: Vec::new(),
-            }),
+            })),
             ..RefRules::default()
         };
         assert_eq!(
@@ -294,11 +305,11 @@ fn the_lands_the_rules_refuse_come_back_as_the_engine_refuses_them() {
         let now = admin.reference(&main()).await.unwrap().unwrap();
         let rules = RefRules {
             tested: Some(kind("ci")),
-            approvals: Some(Approvals {
+            approvals: Some(Box::new(Approvals {
                 count: 1,
                 kind: kind("approval"),
                 paths: Vec::new(),
-            }),
+            })),
             squash: true,
             ..RefRules::default()
         };
@@ -342,9 +353,18 @@ fn the_lands_the_rules_refuse_come_back_as_the_engine_refuses_them() {
             panic!("not untested: {why:?}");
         };
         assert_eq!(which, kind("ci"));
-        assert!(!ci.list_tree(tree, None, 10).await.unwrap().entries.is_empty());
+        let listed = ci.list_tree(tree, None, 10).await.unwrap();
+        let names: Vec<&str> = listed
+            .entries
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["README", "src"]);
         // Attested by its id, then revoked: still untested; attested again: it lands.
-        let attested = ci.attest_tree(tree, &kind("ci"), Some("green"), None).await.unwrap();
+        let attested = ci
+            .attest_tree(tree, &kind("ci"), Some("green"), None)
+            .await
+            .unwrap();
         assert_eq!(attested.subject, Subject::Tree(tree));
         assert_eq!(attested.by, "ci-bot");
         let revoked = ci.revoke_tree(tree, &kind("ci"), "ci-bot").await.unwrap();
