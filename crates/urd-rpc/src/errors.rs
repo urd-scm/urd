@@ -101,6 +101,7 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             R::UnknownRegion(_) => ErrorCode::NotFound,
             R::ChangedDuringCall(_) => ErrorCode::Aborted,
             R::Attestation(refused) => attestation_code(refused)?,
+            R::Attachment(refused) => attachment_code(refused)?,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
@@ -135,6 +136,23 @@ fn attestation_code(refused: &pe::AttestationRefused) -> Option<ErrorCode> {
         W::NoteTooLong(_) => ErrorCode::InvalidArgument,
         W::Missing(_) => ErrorCode::NotFound,
         W::NotAuthor(_) => ErrorCode::PermissionDenied,
+    })
+}
+
+/// The Connect code of a refused call on attachments: one the repository does not serve,
+/// one for what the call holds, one for what the repository holds, one for who calls, one
+/// for what is not there, one for a lost race.
+fn attachment_code(refused: &pe::AttachmentRefused) -> Option<ErrorCode> {
+    use pe::attachment_refused::Why as W;
+    Some(match refused.why.as_ref()? {
+        W::NotKept(_) => ErrorCode::Unimplemented,
+        W::NoUser(_) | W::BadUser(_) | W::MissingContent(_) | W::TooMany(_) => {
+            ErrorCode::FailedPrecondition
+        }
+        W::TooLarge(_) | W::NoReason(_) | W::ReasonTooLong(_) => ErrorCode::InvalidArgument,
+        W::NoWorkspace(_) | W::Missing(_) => ErrorCode::NotFound,
+        W::Conflict(_) => ErrorCode::Aborted,
+        W::NotAdmin(_) => ErrorCode::PermissionDenied,
     })
 }
 
@@ -568,6 +586,7 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         | Refusal::MergeNeedsParent { .. }
         | Refusal::CopyFromMissing { .. }
         | Refusal::Conflicts { .. } => made_refusal_message(refusal)?,
+        Refusal::Attachment(why) => R::Attachment(Box::new(attachment_refused_message(why)?)),
         _ => return None,
     };
     Some(pe::Refusal {
@@ -790,6 +809,119 @@ fn attestation_refused(message: &pe::AttestationRefused) -> Read<urd_engine::Att
     })
 }
 
+/// A refused call on attachments, for the wire.
+fn attachment_refused_message(
+    why: &urd_engine::AttachmentRefusal,
+) -> Option<pe::AttachmentRefused> {
+    use pe::attachment_refused::Why as W;
+    use urd_engine::{AttachSubject, AttachmentRefusal};
+    let why = match why {
+        AttachmentRefusal::NotKept => W::NotKept(empty()),
+        AttachmentRefusal::NoUser => W::NoUser(empty()),
+        AttachmentRefusal::BadUser { user } => W::BadUser(user.clone()),
+        AttachmentRefusal::MissingContent { content } => W::MissingContent(id_bytes(*content)),
+        AttachmentRefusal::TooLarge { size, max } => W::TooLarge(Box::new(pe::TooManyItems {
+            count: *size,
+            max: *max,
+            ..Default::default()
+        })),
+        AttachmentRefusal::TooMany { max } => W::TooMany(count(*max)),
+        AttachmentRefusal::NoWorkspace { name } => W::NoWorkspace(name.as_str().to_owned()),
+        AttachmentRefusal::Missing {
+            subject,
+            kind,
+            name,
+        } => {
+            use pe::missing_attachment::Subject as S;
+            let subject = match subject {
+                AttachSubject::Repo => S::Repo(empty()),
+                AttachSubject::Workspace(name) => S::Workspace(name.as_str().to_owned()),
+                AttachSubject::Change(change) => S::Change(change.as_bytes().to_vec()),
+            };
+            W::Missing(Box::new(pe::MissingAttachment {
+                subject: Some(subject),
+                kind: kind.as_str().to_owned(),
+                name: name.as_str().to_owned(),
+                ..Default::default()
+            }))
+        }
+        AttachmentRefusal::Conflict { expected, found } => {
+            W::Conflict(Box::new(pe::AttachmentConflict {
+                expected: *expected,
+                found: *found,
+                ..Default::default()
+            }))
+        }
+        AttachmentRefusal::NoReason => W::NoReason(empty()),
+        AttachmentRefusal::ReasonTooLong { len, max } => {
+            W::ReasonTooLong(Box::new(pe::TooManyItems {
+                count: count(*len),
+                max: count(*max),
+                ..Default::default()
+            }))
+        }
+        AttachmentRefusal::NotAdmin => W::NotAdmin(empty()),
+        _ => return None,
+    };
+    Some(pe::AttachmentRefused {
+        why: Some(why),
+        ..Default::default()
+    })
+}
+
+/// A refused call on attachments, from the wire.
+fn attachment_refused(message: &pe::AttachmentRefused) -> Read<urd_engine::AttachmentRefusal> {
+    use pe::attachment_refused::Why as W;
+    use urd_engine::{AttachSubject, AttachmentKind, AttachmentName, AttachmentRefusal};
+    use urd_types::id::ChangeId;
+    Ok(match case(message.why.as_ref(), "why")? {
+        W::NotKept(_) => AttachmentRefusal::NotKept,
+        W::NoUser(_) => AttachmentRefusal::NoUser,
+        W::BadUser(user) => AttachmentRefusal::BadUser { user: user.clone() },
+        W::MissingContent(content) => AttachmentRefusal::MissingContent {
+            content: id(content, "missing_content")?,
+        },
+        W::TooLarge(too) => AttachmentRefusal::TooLarge {
+            size: too.count,
+            max: too.max,
+        },
+        W::TooMany(max) => AttachmentRefusal::TooMany { max: size(*max) },
+        W::NoWorkspace(name) => AttachmentRefusal::NoWorkspace {
+            name: wire::workspace_name(name)?,
+        },
+        W::Missing(missing) => {
+            use pe::missing_attachment::Subject as S;
+            let subject = match case(missing.subject.as_ref(), "subject")? {
+                S::Repo(_) => AttachSubject::Repo,
+                S::Workspace(name) => AttachSubject::Workspace(wire::workspace_name(name)?),
+                S::Change(bytes) => AttachSubject::Change(ChangeId::from_bytes(
+                    bytes
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Bad::new("change", "a change id of 16 bytes"))?,
+                )),
+            };
+            AttachmentRefusal::Missing {
+                subject,
+                kind: AttachmentKind::new(missing.kind.as_str())
+                    .map_err(|error| Bad::new("kind", error))?,
+                name: AttachmentName::new(missing.name.as_str())
+                    .map_err(|error| Bad::new("name", error))?,
+            }
+        }
+        W::Conflict(conflict) => AttachmentRefusal::Conflict {
+            expected: conflict.expected,
+            found: conflict.found,
+        },
+        W::NoReason(_) => AttachmentRefusal::NoReason,
+        W::ReasonTooLong(too) => AttachmentRefusal::ReasonTooLong {
+            len: size(too.count),
+            max: size(too.max),
+        },
+        W::NotAdmin(_) => AttachmentRefusal::NotAdmin,
+    })
+}
+
 /// A refusal of a call on a workspace, for the wire.
 fn workspace_refusal_message(refusal: &Refusal) -> Option<pe::refusal::Refusal> {
     use pe::refusal::Refusal as R;
@@ -921,6 +1053,7 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
         R::ChangedDuringCall(_) => Refusal::ChangedDuringCall,
         R::Attestation(refused) => Refusal::Attestation(attestation_refused(refused)?),
         R::Land(refused) => Refusal::Land(Box::new(crate::landing::refused(refused)?)),
+        R::Attachment(refused) => Refusal::Attachment(attachment_refused(refused)?),
         refusal @ (R::NoSuchParent(_)
         | R::MergeNeedsParent(_)
         | R::CopyFromMissing(_)

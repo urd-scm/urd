@@ -1553,6 +1553,65 @@ impl RepoApi for RemoteClient {
             landed: self::answer(wire::maybe_landed(&answer.landed))?,
         })
     }
+
+    async fn set_attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        content: ContentId,
+        expected: Option<u64>,
+    ) -> Result<urd_engine::Attachment, Error> {
+        self.set_attachment_remotely(subject, kind, name, content, expected)
+            .await
+    }
+
+    async fn attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+    ) -> Result<Option<urd_engine::Attachment>, Error> {
+        self.attachment_remotely(subject, kind, name).await
+    }
+
+    async fn attachments(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: Option<&urd_engine::AttachmentKind>,
+    ) -> Result<Vec<urd_engine::Attachment>, Error> {
+        self.attachments_remotely(subject, kind).await
+    }
+
+    async fn remove_attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        expected: Option<u64>,
+    ) -> Result<urd_engine::Attachment, Error> {
+        self.remove_attachment_remotely(subject, kind, name, expected)
+            .await
+    }
+
+    async fn redact_attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        reason: &str,
+    ) -> Result<urd_engine::Redacted, Error> {
+        self.redact_attachment_remotely(subject, kind, name, reason)
+            .await
+    }
+
+    async fn attachment_log(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::AttachmentLogPage, Error> {
+        self.attachment_log_remotely(after, limit).await
+    }
 }
 
 /// The workspace a write of one answers with, which it must hold.

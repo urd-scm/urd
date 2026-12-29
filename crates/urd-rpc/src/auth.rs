@@ -26,6 +26,12 @@
 //! An attestation is revoked by its author, or with a token that administers the
 //! repository: the guard checks a revocation's token for administration in the same way,
 //! and its handler refuses a caller who is neither.
+//!
+//! An attachment is set or removed by a token that writes the repository; one of the
+//! repository with a token that administers it, and one of a workspace with a token that
+//! writes that workspace, as above. The guard checks the token of a set or a removal for
+//! administration in the same way, and its handler refuses the others. A redaction needs a
+//! token that administers the repository.
 
 use std::sync::Arc;
 
@@ -59,6 +65,16 @@ const ATTEST: &str = urd_proto::ATTEST_SERVICE;
 /// The methods of the service of attestations whose handler needs to know whether the token
 /// administers the repository: a revocation of another user's attestation is an admin's.
 const ATTEST_ADMINISTERED: &[&str] = &["Revoke"];
+
+/// The service of attachments: any reader reads them and their log, a writer sets and
+/// removes those of a change (and of a workspace it writes), a token that administers the
+/// repository those of the repository, and redacts any.
+const ATTACH: &str = urd_proto::ATTACH_SERVICE;
+
+/// The methods of the service of attachments whose handler needs to know whether the token
+/// administers the repository: a write of an attachment of the repository is an admin's,
+/// and of a workspace its owner's or an admin's.
+const ATTACH_ADMINISTERED: &[&str] = &["Set", "Remove"];
 
 /// Every method of every service of a repository, with what it needs: `(service, method,
 /// operation)`. A read gives what the repository holds; a write adds to it or moves what
@@ -128,6 +144,12 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (ATTEST, "List", Op::Read),
     (ATTEST, "Revoke", Op::Read),
     (ATTEST, "Log", Op::Read),
+    (ATTACH, "Set", Op::Write),
+    (ATTACH, "Get", Op::Read),
+    (ATTACH, "List", Op::Read),
+    (ATTACH, "Remove", Op::Write),
+    (ATTACH, "Redact", Op::Admin),
+    (ATTACH, "Log", Op::Read),
 ];
 
 /// The methods of the service of a repository that write a workspace, which only its owner
@@ -143,8 +165,8 @@ pub const OWNED: &[&str] = &[
 ];
 
 /// Whether the token of a call administers the repository it names: what a guard leaves in
-/// the extensions of a call of a method of [`OWNED`], and of a revocation of an
-/// attestation.
+/// the extensions of a call of a method of [`OWNED`], of a revocation of an attestation,
+/// and of a set or a removal of an attachment.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Administers(pub(crate) bool);
 
@@ -227,7 +249,8 @@ impl<E: Env> Interceptor for Guard<E> {
                     ))
                 })?;
                 owned = (service == REPO && OWNED.contains(&method))
-                    || (service == ATTEST && ATTEST_ADMINISTERED.contains(&method));
+                    || (service == ATTEST && ATTEST_ADMINISTERED.contains(&method))
+                    || (service == ATTACH && ATTACH_ADMINISTERED.contains(&method));
                 let repo = head
                     .extensions()
                     .get::<RepoName>()
