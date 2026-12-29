@@ -15,6 +15,8 @@
 //! | `land.max_file_bytes` | integer | 2 GiB | the largest file a land takes |
 //! | `land.max_files` | integer | 1,000,000 | the most files the stack of a land changes |
 //! | `land.batch` | integer | 64 | the most lands onto one ref in one transaction |
+//! | `land.merge_ms` | integer | 10,000 | the longest a land may take to merge the files its stack and the ref both changed |
+//! | `land.spares` | integer | 2 | the workers of the syntax-tree merge started ahead, each for one land, from 0 to 16 |
 //!
 //! `tls` gives both keys or neither. Without it the server speaks plain HTTP, which it does
 //! only on a loopback address unless told otherwise at its start (see
@@ -70,6 +72,12 @@ pub struct Land {
     pub max_files: u64,
     /// The most lands onto one ref that one transaction takes.
     pub batch: u32,
+    /// The longest a land may take to merge the files its stack and the ref both changed,
+    /// its attempts together: past it, the files left are conflicts.
+    pub merge_time: Duration,
+    /// How many workers of the syntax-tree merge the server keeps started ahead, each to
+    /// serve one land and then be retired: so that a land does not wait for one to start.
+    pub spares: u32,
 }
 
 impl Default for Land {
@@ -79,6 +87,8 @@ impl Default for Land {
             max_file_bytes: limits.max_file_bytes,
             max_files: limits.max_files,
             batch: 64,
+            merge_time: limits.merge_time,
+            spares: 2,
         }
     }
 }
@@ -225,12 +235,17 @@ impl Config {
                 "land" => {
                     for (name, value) in table_of(name, value.get_ref())? {
                         let full = format!("land.{}", name.get_ref());
-                        let n = positive(&full, value.get_ref())?;
                         let land = &mut config.land;
+                        if name.get_ref() == "spares" {
+                            land.spares = spares(&full, value.get_ref())?;
+                            continue;
+                        }
+                        let n = positive(&full, value.get_ref())?;
                         match name.get_ref().as_ref() {
                             "max_file_bytes" => land.max_file_bytes = n,
                             "max_files" => land.max_files = n,
                             "batch" => land.batch = batch(&full, n)?,
+                            "merge_ms" => land.merge_time = Duration::from_millis(n),
                             _ => return Err(bad(&full, "unknown key")),
                         }
                     }
@@ -299,7 +314,12 @@ impl Config {
              max_file_bytes = {max_file_bytes}\n\
              max_files = {max_files}\n\
              # The most lands onto one ref that one transaction takes.\n\
-             batch = {batch}\n",
+             batch = {batch}\n\
+             # The longest a land may take to merge the files its stack and the ref both\n\
+             # changed, in milliseconds: past it, the files left are conflicts.\n\
+             merge_ms = {merge_ms}\n\
+             # The workers of the syntax-tree merge started ahead, each for one land.\n\
+             spares = {spares}\n",
             listen = self.listen,
             admin = self.admin,
             calls = limits.calls,
@@ -314,6 +334,8 @@ impl Config {
             max_file_bytes = self.land.max_file_bytes,
             max_files = self.land.max_files,
             batch = self.land.batch,
+            merge_ms = self.land.merge_time.as_millis(),
+            spares = self.land.spares,
         )
     }
 }
@@ -350,6 +372,18 @@ fn batch(key: &str, n: u64) -> Result<u32, ConfigError> {
         return Err(bad(key, format!("must be at most {MAX}")));
     }
     u32::try_from(n).map_err(|_| bad(key, format!("must be at most {MAX}")))
+}
+
+/// The number of spares `value`, of `key`: from 0 to 16.
+fn spares(key: &str, value: &DeValue<'_>) -> Result<u32, ConfigError> {
+    const MAX: u32 = 16;
+    let DeValue::Integer(integer) = value else {
+        return Err(bad(key, "must be an integer"));
+    };
+    match u32::from_str_radix(integer.as_str(), integer.radix()) {
+        Ok(n) if n <= MAX => Ok(n),
+        _ => Err(bad(key, format!("must be an integer from 0 to {MAX}"))),
+    }
 }
 
 /// `text` as a TOML basic string.

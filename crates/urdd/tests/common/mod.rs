@@ -136,8 +136,24 @@ impl Running {
 
     /// As [`Running::start`], with `options`.
     pub async fn start_with(dir: &Path, options: Options) -> Self {
+        let server = Server::open(RealEnv::new(), dir, options).await.unwrap();
+        Self::serve(server, dir).await
+    }
+
+    /// As [`Running::start`], the syntax-tree merge of its lands in workers that run
+    /// `program`, its spares started.
+    pub async fn start_with_syntax(dir: &Path, program: PathBuf) -> Self {
+        let server = Server::open(RealEnv::new(), dir, Options::default())
+            .await
+            .unwrap()
+            .with_syntax(Some(program));
+        server.prepare_syntax();
+        Self::serve(server, dir).await
+    }
+
+    /// Serves `server`, of the data folder `dir`, on free ports of the loopback.
+    pub async fn serve(server: Server<RealEnv>, dir: &Path) -> Self {
         let env = RealEnv::new();
-        let server = Server::open(env.clone(), dir, options).await.unwrap();
         let revocations = server.revocations();
         let token = tokens::mint(
             &env,

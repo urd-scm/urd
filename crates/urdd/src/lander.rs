@@ -168,7 +168,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    use urd_engine::{Engine, LandRequest, Landed, RefRules, RepoApi, WorkspaceName};
+    use urd_engine::{
+        Engine, LandMerger, LandRefusal, LandRequest, Landed, RefRules, RepoApi, SyntaxFuture,
+        WorkspaceName,
+    };
     use urd_env::sim::{SimBuilder, SimEnv};
     use urd_local::Options;
     use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
@@ -351,6 +354,83 @@ mod tests {
             assert_eq!(landed.before, main);
             assert_eq!(landers.sizes(), BTreeMap::from([(1, 2), (3, 2)]));
             assert_eq!(landers.running(), 0);
+        });
+    }
+
+    /// A merger whose every merge takes `0` of the simulation's time before its files merge,
+    /// with no syntax-tree step.
+    struct Slow(std::time::Duration);
+
+    impl LandMerger for Slow {
+        fn syntax(&self) -> SyntaxFuture {
+            let takes = self.0;
+            Box::pin(async move {
+                tokio::time::sleep(takes).await;
+                None
+            })
+        }
+    }
+
+    /// Lands `requests` on `engine` at once, each in a task of its own: how long after
+    /// `start` the last answered.
+    async fn all_at_once<M: MetaBackend + 'static>(
+        engine: &TestEngine<M>,
+        requests: Vec<LandRequest>,
+        start: tokio::time::Instant,
+    ) -> std::time::Duration {
+        let mut lands = Vec::new();
+        for request in requests {
+            let engine = engine.clone();
+            lands.push(tokio::spawn(async move { engine.land(request).await }));
+        }
+        for land in lands {
+            land.await.unwrap().unwrap();
+        }
+        start.elapsed()
+    }
+
+    #[test]
+    fn a_slow_merge_holds_back_no_other_land_of_the_ref() {
+        simulated(|env| async move {
+            const MERGE: std::time::Duration = std::time::Duration::from_secs(10);
+            let (engine, root) = repository(&env).await;
+            let landers = Arc::new(Landers::new(64));
+            let engine = engine
+                .with_lander(landers.clone())
+                .with_merger(Arc::new(Slow(MERGE)));
+            // A stack that changes the file the ref changed meanwhile: merged, for ten
+            // seconds of the simulation.
+            let slow = work(&engine, "slow", root, "base", 1).await;
+            let moved = work(&engine, "mover", root, "base", 2).await;
+            engine.land(moved).await.unwrap();
+            let mut first = Vec::new();
+            let mut then = Vec::new();
+            for n in 0..100 {
+                first.push(work(&engine, &format!("d{n}"), root, &format!("f{n}"), 3).await);
+                then.push(work(&engine, &format!("e{n}"), root, &format!("g{n}"), 4).await);
+            }
+            // A hundred lands alone, then a hundred while the slow land merges.
+            let alone = all_at_once(&engine, first, tokio::time::Instant::now()).await;
+            let start = tokio::time::Instant::now();
+            let slow = tokio::spawn({
+                let engine = engine.clone();
+                async move { (engine.land(slow).await, start.elapsed()) }
+            });
+            // The slow land is in its merge before the others come.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let beside = all_at_once(&engine, then, start).await;
+            let (answer, slow_took) = slow.await.unwrap();
+            // The one line of the file, changed on both sides, does not merge.
+            assert!(
+                matches!(&answer, Err(Error::Refused(Refusal::Land(why)))
+                    if matches!(&**why, LandRefusal::Conflicts(_))),
+                "{answer:?}"
+            );
+            assert!(slow_took >= MERGE, "{slow_took:?}");
+            assert!(
+                beside < MERGE / 2 && beside <= alone * 3 / 2,
+                "the lands took {beside:?} beside a merge of ten seconds, {alone:?} alone"
+            );
         });
     }
 }

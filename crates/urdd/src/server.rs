@@ -26,7 +26,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use urd_auth::{Op, Verifier};
-use urd_engine::{Engine, LandLimits, RepoApi};
+use urd_engine::{Engine, LandLimits, LandMerger, RepoApi};
 use urd_env::{Env, Listener, LockOf};
 use urd_local::Local;
 use urd_meta::MetaBackend;
@@ -122,6 +122,8 @@ pub struct Server<E: Env> {
     config: Config,
     tls: Option<TlsAcceptor>,
     options: Options,
+    /// What merges the files of the lands of every repository by syntax trees.
+    syntax: Arc<Syntax>,
     /// What checks the token of each call.
     verifier: Arc<Verifier>,
     /// The data folder's lock, held until the server is dropped.
@@ -172,15 +174,41 @@ impl<E: Env> Server<E> {
             ),
             None => None,
         };
+        let syntax = Arc::new(Syntax::without(NO_WORKERS));
         Ok(Self {
             env,
             dir: dir.to_path_buf(),
             config,
             tls,
             options,
+            syntax,
             verifier,
             _lock: lock,
         })
+    }
+
+    /// The same server, its lands merging by syntax trees in workers that run `program`,
+    /// or the running program if `None`: a program that calls
+    /// [`run_worker_if_asked`](crate::syntax::run_worker_if_asked) first thing, as `urdd`
+    /// does. Without it, the lands merge without the syntax step. Where the sandbox is not
+    /// built, there are no workers to run, which the log says once.
+    #[must_use]
+    pub fn with_syntax(mut self, program: Option<PathBuf>) -> Self {
+        self.syntax = Arc::new(Syntax::of_land(&self.config.land, program));
+        self
+    }
+
+    /// Starts the workers of the syntax-tree merge kept ahead for lands (`land.spares`),
+    /// and waits until they are ready or none can start, which the log says once: on a
+    /// thread that may block, once, before the server serves.
+    pub fn prepare_syntax(&self) {
+        self.syntax.prepare();
+    }
+
+    /// Why the server's lands merge without the syntax-tree step, if they do: known once a
+    /// worker started or failed to, or at once where the sandbox is not built.
+    pub fn syntax_off(&self) -> Option<String> {
+        self.syntax.off()
     }
 
     /// What reads the data folder's list of revoked tokens again, while the server runs.
@@ -209,10 +237,14 @@ impl<E: Env> Server<E> {
         F: Future<Output = ()> + Send,
     {
         let (committer, land) = (self.config.committer.clone(), self.config.land.clone());
+        // One merger for every repository: a worker serves one land, of one of them.
+        let merger: Arc<dyn LandMerger> = self.syntax.clone();
         let repos = Arc::new(Repos::new(
             self.env.clone(),
             &self.dir,
-            Box::new(move |env, local| open_engine(env, local, committer.clone(), &land)),
+            Box::new(move |env, local| {
+                open_engine(env, local, committer.clone(), &land, Arc::clone(&merger))
+            }),
             acting,
         ));
         self.serve(repos, listener, admin, stop).await
@@ -396,7 +428,8 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
 }
 
 /// The engine over the store `local`, opening: committing what it lands and grafts as
-/// `committer`, within the bounds `land`, its lands onto each ref in batches; with each
+/// `committer`, within the bounds `land`, its lands onto each ref in batches, the files
+/// both a stack and its ref changed merged with `merger`; with each
 /// removal of a region that stopped half way finished first, or left for the next opening
 /// if the store fails; and, in the background, the copies of the history of regions'
 /// folders, each time a region needs one and at the opening, for those a stop or a failure
@@ -406,12 +439,13 @@ fn open_engine<E: Env>(
     local: Local<E>,
     committer: Person,
     land: &Land,
+    merger: Arc<dyn LandMerger>,
 ) -> Opening<Engine<E, Local<E>, impl MetaBackend + use<E>>> {
     let meta = local.meta().clone();
     let limits = LandLimits {
         max_file_bytes: land.max_file_bytes,
         max_files: land.max_files,
-        ..LandLimits::default()
+        merge_time: land.merge_time,
     };
     let batch = usize::try_from(land.batch).unwrap_or(usize::MAX);
     Box::pin(async move {
@@ -422,6 +456,7 @@ fn open_engine<E: Env>(
             .on_region_copy(move || woken.notify_one())
             .with_committer(committer)
             .with_land_limits(limits)
+            .with_merger(merger)
             .with_lander(Arc::new(Landers::new(batch)));
         match engine.finish_region_removals().await {
             Ok(dropped) => {
@@ -523,5 +558,65 @@ async fn connection<S>(
     }
     if let Some(left) = returned.take() {
         linger::linger(left, wound(winding)).await;
+    }
+}
+
+/// Why a server's lands merge without the syntax step when it was given no workers.
+const NO_WORKERS: &str = "the server was given no workers of the syntax merge";
+
+/// The syntax-tree step of the merges of lands: workers of the program, where the sandbox
+/// is built.
+#[cfg(target_os = "linux")]
+type Syntax = crate::syntax::Merger;
+
+#[cfg(target_os = "linux")]
+impl Syntax {
+    /// The merger of lands bounded by `land`, its workers running `program` (the running
+    /// program if `None`).
+    fn of_land(land: &Land, program: Option<PathBuf>) -> Self {
+        let spares = usize::try_from(land.spares).unwrap_or(usize::MAX);
+        let workers = crate::syntax::default_workers().max(spares);
+        Self::new(crate::syntax::workers(
+            workers,
+            crate::syntax::DEFAULT_TIMEOUT,
+            spares,
+            program,
+        ))
+    }
+}
+
+/// The syntax-tree step of the merges of lands, where the sandbox is not built: none, said
+/// once in the log; the lands merge without it.
+#[cfg(not(target_os = "linux"))]
+struct Syntax(&'static str);
+
+#[cfg(not(target_os = "linux"))]
+impl Syntax {
+    const OFF: &'static str = "the sandbox of the syntax merge is built on Linux only";
+
+    fn of_land(_: &Land, _: Option<PathBuf>) -> Self {
+        tracing::warn!(why = Self::OFF, "lands merge without the syntax step");
+        Self(Self::OFF)
+    }
+
+    fn without(why: &'static str) -> Self {
+        Self(why)
+    }
+
+    #[allow(
+        clippy::unused_self,
+        reason = "the same calls as where the sandbox is built"
+    )]
+    fn prepare(&self) {}
+
+    fn off(&self) -> Option<String> {
+        Some(self.0.to_owned())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl LandMerger for Syntax {
+    fn syntax(&self) -> urd_engine::SyntaxFuture {
+        Box::pin(std::future::ready(None))
     }
 }

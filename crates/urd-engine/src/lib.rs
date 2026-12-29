@@ -565,6 +565,9 @@ pub use urd_derive::NoGitTree;
 /// The id of a git object, by which [`RepoApi::contents_of_git_blobs`] finds contents:
 /// re-exported from `urd-git`, so that a caller names it through this crate.
 pub use urd_git::oid::Oid;
+/// The syntax-tree step of the merges of a land, which a [`LandMerger`] gives: re-exported
+/// from `urd-text`, so that a caller names it through this crate.
+pub use urd_text::SyntaxMerge;
 /// What a step of the resolver settled in a file a revert or a graft merged, and the step:
 /// re-exported from `urd-text`, so that a caller names them through this crate.
 pub use urd_text::{Settled, Step};
