@@ -1741,10 +1741,11 @@ pub trait RepoApi: Send + Sync {
     /// for `reason` (1 to [`MAX_REASON`](crate::MAX_REASON) bytes), and says what it did
     /// ([`Redacted`](crate::Redacted)).
     ///
-    /// The attachment is removed, if it is there. Every entry of the log that names it keeps
-    /// who did what and when, and gains who redacted it, when and why, but no longer names
-    /// its contents; one more entry logs the redaction. Each of the contents those entries
-    /// and the attachment named is deleted: no read by its id finds it
+    /// The attachment is removed, if it is there. Every entry of the log that names it, and
+    /// every version of its history, keeps who did what and when, and gains who redacted
+    /// it, when and why, but no longer names its contents; one more entry logs the
+    /// redaction, and one more version, if it has a history. Each of the contents those
+    /// entries and the attachment named is deleted: no read by its id finds it
     /// ([`read_content`](Self::read_content), [`has_contents`](Self::has_contents),
     /// [`content_infos`](Self::content_infos), [`withdrawn`](Self::withdrawn)) until its
     /// bytes are put again. Unless another attachment holds it, or a file at a public path
@@ -1752,8 +1753,9 @@ pub trait RepoApi: Send + Sync {
     /// the answer says why. An attachment removed before is redacted all the same. Sent
     /// again, it finds nothing left to do.
     ///
-    /// One transaction, or one for each 128 contents or 512 entries past those; the first
-    /// removes the attachment and logs the redaction. Each is made on the conditions
+    /// One transaction, or one for each 128 contents or 256 entries past those, each with
+    /// the versions of its history the entries made; the first removes the attachment and
+    /// logs the redaction. Each is made on the conditions
     /// that no attachment came to hold what it deletes, and that no changeset was made known
     /// and no region changed since the walk: else it reads again. A server lets only a
     /// token that administers the repository redact.
@@ -1773,6 +1775,59 @@ pub trait RepoApi: Send + Sync {
         reason: &str,
     ) -> impl Future<Output = Result<crate::Redacted, Error>> + Send {
         let _ = (subject, kind, name, reason);
+        std::future::ready(Err(attachments_not_kept()))
+    }
+
+    /// A page of the history of the attachment of `subject` of the kind `kind` named
+    /// `name`, the newest first: every version it had, each as the transaction of that
+    /// version left it ([`AttachmentVersion`](crate::AttachmentVersion)), before the
+    /// version `before` if given, at most `limit`, cut to [`MAX_PAGE`].
+    ///
+    /// A set, a removal and a redaction are each a version, and an attachment removed keeps
+    /// its history, which a new set continues. A redaction strips every version of it of
+    /// its contents, as it strips the log. The history of a workspace's attachments goes
+    /// with it: a workspace made again under its name starts with none. One scan, and one
+    /// read more for a page that starts before a version.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Refusal::Attachment`](crate::Refusal::Attachment) with
+    /// [`AttachmentRefusal::NoSuchVersion`](crate::AttachmentRefusal::NoSuchVersion) if
+    /// `before` is no version of its history; [`Error::Failed`] if the store fails;
+    /// [`Error::Damaged`] if a version does not decode. The default keeps no attachments.
+    fn attachment_history(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> impl Future<Output = Result<crate::AttachmentHistoryPage, Error>> + Send {
+        let _ = (subject, kind, name, before, limit);
+        std::future::ready(Err(attachments_not_kept()))
+    }
+
+    /// The attachment of `subject` of the kind `kind` named `name` as it was at the version
+    /// `version` of its history: the contents a set of that version gave it, its author and
+    /// time. Two reads, three for an attachment of a workspace.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Attachment`](crate::Refusal::Attachment) with
+    /// [`AttachmentRefusal::NoSuchVersion`](crate::AttachmentRefusal::NoSuchVersion) for
+    /// a version it never had, a removal or a redaction, and with
+    /// [`AttachmentRefusal::Redacted`](crate::AttachmentRefusal::Redacted) for one whose
+    /// contents were redacted; [`Error::Failed`] if the store fails; [`Error::Damaged`] if
+    /// what it reads does not decode. The default keeps no attachments.
+    fn attachment_version(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+        version: u64,
+    ) -> impl Future<Output = Result<crate::Attachment, Error>> + Send {
+        let _ = (subject, kind, name, version);
         std::future::ready(Err(attachments_not_kept()))
     }
 

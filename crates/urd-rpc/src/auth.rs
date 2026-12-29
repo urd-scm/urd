@@ -66,9 +66,9 @@ const ATTEST: &str = urd_proto::ATTEST_SERVICE;
 /// administers the repository: a revocation of another user's attestation is an admin's.
 const ATTEST_ADMINISTERED: &[&str] = &["Revoke"];
 
-/// The service of attachments: any reader reads them and their log, a writer sets and
-/// removes those of a change (and of a workspace it writes), a token that administers the
-/// repository those of the repository, and redacts any.
+/// The service of attachments: any reader reads them, their history and their log, a
+/// writer sets and removes those of a change (and of a workspace it writes), a token that
+/// administers the repository those of the repository, and redacts any.
 const ATTACH: &str = urd_proto::ATTACH_SERVICE;
 
 /// The methods of the service of attachments whose handler needs to know whether the token
@@ -150,6 +150,7 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (ATTACH, "Remove", Op::Write),
     (ATTACH, "Redact", Op::Admin),
     (ATTACH, "Log", Op::Read),
+    (ATTACH, "History", Op::Read),
 ];
 
 /// The methods of the service of a repository that write a workspace, which only its owner

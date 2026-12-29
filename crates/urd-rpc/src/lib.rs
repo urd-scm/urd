@@ -61,9 +61,10 @@
 //!
 //! And `urd.attach.v1.Attachments` (`/mono/urd.attach.v1.Attachments/List`): named contents
 //! tied to the repository, to a workspace or to a change by its change id, set, read,
-//! listed, removed, redacted and logged. Any reader reads them; a writer writes those of a
-//! change, and of a workspace it writes; a token that administers the repository writes
-//! those of the repository and redacts any.
+//! listed, removed, redacted and logged, each version of each kept in its history and read
+//! back. Any reader reads them; a writer writes those of a change, and of a workspace it
+//! writes; a token that administers the repository writes those of the repository and
+//! redacts any.
 //!
 //! # Connections
 //!

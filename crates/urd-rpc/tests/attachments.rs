@@ -1,9 +1,10 @@
 //! The attachments over the wire, `urd.attach.v1.Attachments`: on a server that checks
 //! tokens and whose repository acts for each caller, an attachment is set by the token's
-//! user; any token that reads reads them and their log; a token that writes writes those of
-//! a change, those of a workspace its owner or an admin, those of the repository an admin
-//! alone, and an admin alone redacts; and every answer and refusal is the engine's, as a
-//! client in the server's process would have it.
+//! user; any token that reads reads them, their history, their old versions and their log;
+//! a token that writes writes those of a change, those of a workspace its owner or an
+//! admin, those of the repository an admin alone, and an admin alone redacts; every answer
+//! and refusal is the engine's, as a client in the server's process would have it; and a
+//! server of an earlier version, which keeps no history, is read as one.
 
 #![allow(
     clippy::unwrap_used,
@@ -26,6 +27,7 @@ use urd_engine::{
 };
 use urd_env::{Env, RealEnv};
 use urd_meta::MemMeta;
+use urd_proto::attach::v1 as pt;
 use urd_rpc::{Guard, RemoteClient, Resolve, ServiceOptions};
 use urd_store::MemObjects;
 use urd_types::id::{ChangeId, ContentId};
@@ -636,5 +638,382 @@ fn a_server_whose_repository_acts_for_no_one_writes_no_attachment() {
             AttachmentRefusal::NoUser
         );
         server.stop().await;
+    });
+}
+
+/// Every version `local` keeps of the attachment `kind` `name` of `subject`, and every page
+/// of its history, read through `remote` as `local` reads them.
+async fn history_is_the_engines<A: RepoApi>(
+    remote: &RemoteClient,
+    local: &A,
+    subject: &AttachSubject,
+    kind: &AttachmentKind,
+    name: &AttachmentName,
+) -> usize {
+    let mut all = Vec::new();
+    for limit in [1, 2, 10] {
+        let mut before = None;
+        let mut read = Vec::new();
+        loop {
+            let here = remote
+                .attachment_history(subject, kind, name, before, limit)
+                .await
+                .unwrap();
+            assert_eq!(
+                here,
+                local
+                    .attachment_history(subject, kind, name, before, limit)
+                    .await
+                    .unwrap()
+            );
+            read.extend(here.versions.iter().map(|v| v.version));
+            match (here.more, here.versions.last()) {
+                (true, Some(last)) => before = Some(last.version),
+                _ => break,
+            }
+        }
+        all = read;
+    }
+    // Each version, and one of none, read as the engine reads it, or refused as it refuses.
+    let none = all.first().map_or(1, |newest| newest + 1);
+    for version in all.iter().copied().chain([none]) {
+        assert_eq!(
+            format!(
+                "{:?}",
+                remote
+                    .attachment_version(subject, kind, name, version)
+                    .await
+            ),
+            format!(
+                "{:?}",
+                local.attachment_version(subject, kind, name, version).await
+            )
+        );
+    }
+    all.len()
+}
+
+#[test]
+fn the_history_and_the_old_versions_over_the_wire_are_the_engines() {
+    run(async {
+        let env = RealEnv::new();
+        let (engine, _) = Engine::init(env.clone(), MemObjects::new(), MemMeta::new())
+            .await
+            .unwrap();
+        let local = Arc::new(engine.acting_for("ada"));
+        local.make_workspace(&feature(), None).await.unwrap();
+        let server = Server::start(&env, vec![("mono", Arc::clone(&local))]).await;
+        let remote = server.client(&env, "mono");
+        let (plan, notes) = (name("dir/plan.md"), name("notes.md"));
+        let subjects = [
+            AttachSubject::Repo,
+            AttachSubject::Workspace(feature()),
+            change(9),
+        ];
+        for subject in &subjects {
+            let mut version = None;
+            for n in 0..3_u8 {
+                let content = put(&remote, &[b'a' + n; 10]).await;
+                let set = remote
+                    .set_attachment(subject, &kind("plan"), &plan, content, version)
+                    .await
+                    .unwrap();
+                version = Some(set.version);
+            }
+            let content = put(&remote, b"notes\n").await;
+            remote
+                .set_attachment(subject, &kind("notes"), &notes, content, None)
+                .await
+                .unwrap();
+        }
+        // Removed, set again; redacted; and gone with its workspace.
+        remote
+            .remove_attachment(&subjects[0], &kind("plan"), &plan, None)
+            .await
+            .unwrap();
+        let content = put(&remote, b"again\n").await;
+        remote
+            .set_attachment(&subjects[0], &kind("plan"), &plan, content, None)
+            .await
+            .unwrap();
+        remote
+            .redact_attachment(&subjects[2], &kind("plan"), &plan, "a key in it")
+            .await
+            .unwrap();
+        assert_eq!(
+            history_is_the_engines(&remote, &*local, &subjects[0], &kind("plan"), &plan).await,
+            5
+        );
+        assert_eq!(
+            history_is_the_engines(&remote, &*local, &subjects[2], &kind("plan"), &plan).await,
+            4
+        );
+        assert_eq!(
+            history_is_the_engines(&remote, &*local, &subjects[1], &kind("notes"), &notes).await,
+            1
+        );
+        // A redacted version, refused as the engine refuses it.
+        let redacted = remote
+            .attachment_history(&subjects[2], &kind("plan"), &plan, None, 10)
+            .await
+            .unwrap();
+        let first = redacted.versions.last().unwrap();
+        assert!(first.content.is_none() && first.redaction.is_some());
+        assert!(matches!(
+            attachment_refused(
+                remote
+                    .attachment_version(&subjects[2], &kind("plan"), &plan, first.version)
+                    .await
+            ),
+            AttachmentRefusal::Redacted(redaction) if redaction.reason == "a key in it"
+        ));
+        local
+            .delete_workspace(
+                &feature(),
+                local
+                    .workspace_info(&feature())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .version,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            history_is_the_engines(&remote, &*local, &subjects[1], &kind("plan"), &plan).await,
+            0
+        );
+        // The log names the version each entry made, as the engine's.
+        let log = remote.attachment_log(None, 100).await.unwrap();
+        assert_eq!(log, local.attachment_log(None, 100).await.unwrap());
+        assert!(log.entries.iter().all(|entry| {
+            entry
+                .attachments
+                .iter()
+                .all(|a| a.version == entry.sequence)
+        }));
+        assert_eq!(
+            refused(
+                remote
+                    .attachment_history(&subjects[0], &kind("plan"), &plan, None, 0)
+                    .await
+            ),
+            Refusal::ZeroLimit
+        );
+        server.stop().await;
+    });
+}
+
+#[test]
+fn the_history_and_the_old_versions_are_read_with_a_token_that_reads() {
+    run(async {
+        let checked = Checked::start().await;
+        let ci = checked.client("ci", Op::Write);
+        let content = put(&ci, b"# plan\n").await;
+        let set = ci
+            .set_attachment(&change(1), &kind("plan"), &name("plan.md"), content, None)
+            .await
+            .unwrap();
+        let reader = checked.client("grace", Op::Read);
+        let history = reader
+            .attachment_history(&change(1), &kind("plan"), &name("plan.md"), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(history.versions.len(), 1);
+        assert_eq!(history.versions[0].version, set.version);
+        assert_eq!(history.versions[0].by, "ci");
+        assert_eq!(
+            reader
+                .attachment_version(&change(1), &kind("plan"), &name("plan.md"), set.version)
+                .await
+                .unwrap(),
+            set
+        );
+        // Without a token, or with one of another repository: neither.
+        let anonymous = checked.server.client(&checked.env, "mono");
+        let token = checked.token("ada", "other", Op::Admin);
+        let elsewhere = checked
+            .server
+            .client(&checked.env, "mono")
+            .with_token(&token);
+        for (client, refused) in [
+            (&anonymous, TransportKind::Unauthenticated),
+            (&elsewhere, TransportKind::Denied),
+        ] {
+            assert_eq!(
+                transport(
+                    client
+                        .attachment_history(&change(1), &kind("plan"), &name("plan.md"), None, 1)
+                        .await
+                ),
+                refused
+            );
+            assert_eq!(
+                transport(
+                    client
+                        .attachment_version(
+                            &change(1),
+                            &kind("plan"),
+                            &name("plan.md"),
+                            set.version
+                        )
+                        .await
+                ),
+                refused
+            );
+        }
+        checked.server.stop().await;
+    });
+}
+
+/// The attachments of a server of an earlier version: it does not read the version a `Get`
+/// asks for, and answers with `attachment`, the attachment as it is now, or none; and it
+/// does not know `History`, which its guard of tokens, when it has one, has no class for.
+struct Earlier {
+    attachment: Option<(u64, String)>,
+}
+
+#[allow(
+    refining_impl_trait,
+    reason = "each answer is of the call's own message"
+)]
+impl pt::Attachments for Earlier {
+    fn set(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, pt::SetRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<pt::SetResponse>> + Send {
+        std::future::ready(Err(connectrpc::ConnectError::unimplemented("not told")))
+    }
+
+    fn get(
+        &self,
+        _: connectrpc::RequestContext,
+        request: connectrpc::ServiceRequest<'_, pt::GetRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<pt::GetResponse>> + Send {
+        let request = request.to_owned_message();
+        let attachment = self
+            .attachment
+            .as_ref()
+            .map(|(version, by)| pt::Attachment {
+                subject: request.subject.clone(),
+                kind: request.kind.clone(),
+                name: request.name.clone(),
+                content: ContentId::of(b"now").hash().as_bytes().to_vec(),
+                size: 3,
+                version: *version,
+                by: by.clone(),
+                millis: 1,
+                ..Default::default()
+            });
+        std::future::ready(connectrpc::Response::ok(pt::GetResponse {
+            attachment: attachment
+                .map_or_else(buffa::MessageField::none, buffa::MessageField::some),
+            ..Default::default()
+        }))
+    }
+
+    fn list(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, pt::ListRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<pt::ListResponse>> + Send {
+        std::future::ready(Err(connectrpc::ConnectError::unimplemented("not told")))
+    }
+
+    fn remove(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, pt::RemoveRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<pt::RemoveResponse>> + Send {
+        std::future::ready(Err(connectrpc::ConnectError::unimplemented("not told")))
+    }
+
+    fn redact(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, pt::RedactRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<pt::RedactResponse>> + Send {
+        std::future::ready(Err(connectrpc::ConnectError::unimplemented("not told")))
+    }
+
+    fn log(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, pt::LogRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<pt::LogResponse>> + Send {
+        std::future::ready(Err(connectrpc::ConnectError::unimplemented("not told")))
+    }
+
+    // What the guard of tokens of a server of an earlier version answers.
+    fn history(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, pt::HistoryRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<pt::HistoryResponse>> + Send {
+        std::future::ready(Err(connectrpc::ConnectError::permission_denied(
+            "no token allows urd.attach.v1.Attachments/History, which has no class",
+        )))
+    }
+}
+
+#[test]
+fn a_server_of_an_earlier_version_keeps_no_history_and_no_old_version() {
+    run(async {
+        let env = RealEnv::new();
+        let (plan, notes) = (kind("plan"), name("plan.md"));
+        for attachment in [Some((7, "ada".to_owned())), None] {
+            let service = || {
+                connectrpc::ConnectRpcService::new(pt::AttachmentsServer::new(Earlier {
+                    attachment: attachment.clone(),
+                }))
+            };
+            // One that routes `Get` alone, as one that does not know `History`; and one
+            // whose guard refuses it.
+            let routes_get = axum::Router::new().nest_service(
+                "/mono",
+                axum::Router::new().route_service("/urd.attach.v1.Attachments/Get", service()),
+            );
+            let guarded = axum::Router::new().nest_service("/mono", service());
+            for router in [routes_get, guarded] {
+                let server = Server::with_router(&env, router).await;
+                let remote = server.client(&env, "mono");
+                assert_eq!(
+                    attachment_refused(
+                        remote
+                            .attachment_history(&change(1), &plan, &notes, None, 10)
+                            .await
+                    ),
+                    AttachmentRefusal::NotKept
+                );
+                // An earlier version than the attachment's: an earlier server reads none.
+                assert_eq!(
+                    attachment_refused(
+                        remote
+                            .attachment_version(&change(1), &plan, &notes, 3)
+                            .await
+                    ),
+                    AttachmentRefusal::NotKept
+                );
+                // Its version now: what the earlier server answers is that version.
+                let now = remote
+                    .attachment_version(&change(1), &plan, &notes, 7)
+                    .await;
+                match &attachment {
+                    Some(_) => assert_eq!(now.unwrap().version, 7),
+                    None => assert_eq!(attachment_refused(now), AttachmentRefusal::NotKept),
+                }
+                // The attachment as it is now reads as before.
+                assert_eq!(
+                    remote
+                        .attachment(&change(1), &plan, &notes)
+                        .await
+                        .unwrap()
+                        .map(|a| a.version),
+                    attachment.as_ref().map(|(version, _)| *version)
+                );
+                server.stop().await;
+            }
+        }
     });
 }

@@ -523,10 +523,11 @@ pub use api::{
     MAX_INLINE_BYTES, MAX_MERGE_LINES, MergedFile, Revert,
 };
 pub use attach::{
-    AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentLogEntry,
-    AttachmentLogPage, AttachmentName, AttachmentRefusal, InvalidAttachmentKind,
-    InvalidAttachmentName, KeepAttachments, KeptBy, LoggedAttachment, MAX_ATTACHMENT_BYTES,
-    MAX_ATTACHMENTS, MAX_REASON, Redacted, RedactedContent, Redaction, keep_attachments,
+    AttachSubject, Attachment, AttachmentAction, AttachmentHistoryPage, AttachmentKind,
+    AttachmentLogEntry, AttachmentLogPage, AttachmentName, AttachmentRefusal, AttachmentVersion,
+    InvalidAttachmentKind, InvalidAttachmentName, KeepAttachments, KeptBy, LoggedAttachment,
+    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_REASON, Redacted, RedactedContent, Redaction,
+    keep_attachments,
 };
 pub use attest::{
     About, Attestation, AttestationKind, AttestationLogEntry, AttestationLogPage,

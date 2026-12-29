@@ -409,7 +409,13 @@ pub(crate) async fn delete<E: Env, O: ObjectBackend, M: MetaBackend>(
             .await
             .map_err(Error::meta)?
         {
-            Outcome::Committed { .. } => return Ok(()),
+            Outcome::Committed { revision } => {
+                // The history of its attachments, hidden by the transaction, deleted now. A
+                // failure leaves it to the next deletion of the name: the workspace is
+                // deleted all the same.
+                let _ = crate::attach::sweep(engine, name, revision).await;
+                return Ok(());
+            }
             Outcome::Conflict { failed } if failed.contains(&0) => {
                 return Err(lost(engine, name).await);
             }

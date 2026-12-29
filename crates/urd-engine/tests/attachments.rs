@@ -580,12 +580,14 @@ fn the_attachments_of_a_workspace_go_with_it_and_its_log_says_so() {
                 LoggedAttachment {
                     kind: kind("notes"),
                     name: name("n"),
+                    version: last.sequence,
                     content: Some(second),
                     redaction: None,
                 },
                 LoggedAttachment {
                     kind: kind("plan"),
                     name: name("plan.md"),
+                    version: last.sequence,
                     content: Some(first),
                     redaction: None,
                 },
@@ -844,6 +846,7 @@ fn a_redaction_removes_the_attachment_strips_its_log_and_deletes_its_contents() 
             vec![LoggedAttachment {
                 kind: set.kind.clone(),
                 name: set.name.clone(),
+                version: last.sequence,
                 content: None,
                 redaction: Some(stamp),
             }]

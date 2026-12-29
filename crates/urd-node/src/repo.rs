@@ -684,4 +684,33 @@ impl<E: Env> RepoApi for NodeRepo<E> {
     ) -> Result<urd_engine::AttachmentLogPage, Error> {
         self.noted(self.upstream.attachment_log(after, limit).await)
     }
+
+    async fn attachment_history(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::AttachmentHistoryPage, Error> {
+        self.noted(
+            self.upstream
+                .attachment_history(subject, kind, name, before, limit)
+                .await,
+        )
+    }
+
+    async fn attachment_version(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        version: u64,
+    ) -> Result<urd_engine::Attachment, Error> {
+        self.noted(
+            self.upstream
+                .attachment_version(subject, kind, name, version)
+                .await,
+        )
+    }
 }

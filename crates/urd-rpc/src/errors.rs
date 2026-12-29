@@ -154,7 +154,9 @@ fn attachment_code(refused: &pe::AttachmentRefused) -> Option<ErrorCode> {
             ErrorCode::FailedPrecondition
         }
         W::TooLarge(_) | W::NoReason(_) | W::ReasonTooLong(_) => ErrorCode::InvalidArgument,
-        W::NoWorkspace(_) | W::Missing(_) => ErrorCode::NotFound,
+        W::NoWorkspace(_) | W::Missing(_) | W::NoSuchVersion(_) | W::Redacted(_) => {
+            ErrorCode::NotFound
+        }
         W::Conflict(_) => ErrorCode::Aborted,
         W::NotAdmin(_) => ErrorCode::PermissionDenied,
     })
@@ -865,6 +867,13 @@ fn attachment_refused_message(
             }))
         }
         AttachmentRefusal::NotAdmin => W::NotAdmin(empty()),
+        AttachmentRefusal::NoSuchVersion { version } => W::NoSuchVersion(*version),
+        AttachmentRefusal::Redacted(redaction) => W::Redacted(Box::new(pe::AttachmentRedacted {
+            by: redaction.by.clone(),
+            millis: redaction.millis,
+            reason: redaction.reason.clone(),
+            ..Default::default()
+        })),
         _ => return None,
     };
     Some(pe::AttachmentRefused {
@@ -923,6 +932,17 @@ fn attachment_refused(message: &pe::AttachmentRefused) -> Read<urd_engine::Attac
             max: size(too.max),
         },
         W::NotAdmin(_) => AttachmentRefusal::NotAdmin,
+        W::NoSuchVersion(version) => AttachmentRefusal::NoSuchVersion { version: *version },
+        W::Redacted(redacted) => {
+            if !urd_engine::is_user_name(&redacted.by) {
+                return Err(Bad::new("redacted", "a redaction by a user"));
+            }
+            AttachmentRefusal::Redacted(urd_engine::Redaction {
+                by: redacted.by.clone(),
+                millis: redacted.millis,
+                reason: redacted.reason.clone(),
+            })
+        }
     })
 }
 
