@@ -180,6 +180,13 @@ message AttachmentRefused {
     // A write of an attachment of the repository, or a redaction, by a token that does not
     // administer the repository. Its code is `permission_denied`.
     Empty not_admin = 12;
+    // A read of a version that is none of the attachment's history with contents: one it
+    // never had, a removal, a redaction, or one of a workspace deleted since. The version.
+    // Its code is `not_found`.
+    uint64 no_such_version = 13;
+    // A read of a version whose contents were redacted: who did, when and why. Its code is
+    // `not_found`.
+    AttachmentRedacted redacted = 14;
   }
 }
 
@@ -206,6 +213,16 @@ message AttachmentConflict {
   optional uint64 expected = 1;
   // The version found; absent for none there.
   optional uint64 found = 2;
+}
+
+// Who redacted the contents of an attachment, when and why.
+message AttachmentRedacted {
+  // The user of the token that did.
+  string by = 1;
+  // When, in milliseconds since the Unix epoch, by the server's clock.
+  int64 millis = 2;
+  // Why.
+  string reason = 3;
 }
 
 // A call on attestations that breaks a rule of attestations.

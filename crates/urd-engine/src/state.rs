@@ -30,7 +30,9 @@
 //! | `attachn/`, then the subject ([`attachment_count_key`]) | how many attachments the subject has, never none ([`encode_attachment_count`]) |
 //! | `attachuse/`, then the 32 bytes of a content's id ([`attachment_use_key`]) | how many attachments hold the content, never none ([`encode_attachment_count`]) |
 //! | `attachlog/`, then 8 bytes ([`ATTACHMENT_LOG_PREFIX`]) | what one call did to attachments ([`encode_attachment_entry`]) |
-//! | `attachhist/`, the subject, the kind, the byte 0, the name, the byte 0, then 8 bytes ([`attachment_history_prefix`]) | empty: the entry of the log of that revision names the attachment |
+//! | `attachhist/`, the subject, the kind, the byte 0, the name, the byte 0, then 8 bytes ([`attachment_history_prefix`]) | the entry of the log of that revision names the attachment: the place of its version in the history, or empty for none ([`encode_attachment_note`]) |
+//! | `attachgen/<name>` ([`attachment_generation_key`]) | the generation of the history of the attachments of the workspace ([`encode_attachment_generation`]) |
+//! | `attachver/`, the subject, the generation in 8 bytes, the kind, the byte 0, the name, the byte 0, the place in 8 bytes, then 8 bytes ([`attachment_versions_prefix`]) | one version of an attachment, the revision that made it last ([`encode_attachment_version`]) |
 //!
 //! A workspace's name has no `/` (see [`WorkspaceName`]), so the keys of one workspace
 //! never start with those of another: `wslog/a/` is not a prefix of `wslog/a.b/`. The keys
@@ -97,6 +99,20 @@
 //! public copy of each content that no other attachment and no public path holds, with a
 //! key `withdrawn/<id>` whose value is empty ([`REDACTED_VALUE`]).
 //!
+//! The versions of an attachment are kept under `attachver/`, one key each, appended in the
+//! transaction of the write with its entry of the log and its note. Their place, the count
+//! of versions before and that one, follows the prefix of the attachment as its complement,
+//! so that a scan of the prefix finds the newest first; the revision follows it, so that
+//! the key says the version. The note of the entry holds the place, so that a version is
+//! found from its number. A write reads the newest place after the count of its subject,
+//! on whose version its transaction is made: no other write of the subject takes the same
+//! place. The versions of a workspace's attachments are under its generation, the revision
+//! at which a write of its attachments first found none, kept in `attachgen/<name>`; a
+//! deletion of the workspace removes the generation in its transaction, which hides them
+//! all at once, and then deletes them, a transaction at a time. A workspace made again
+//! under the name gets a later generation, whose versions are those of the new workspace
+//! alone.
+//!
 //! Values are canonical CBOR (see [`urd_types::cbor`]): maps with small unsigned keys, a
 //! field left out when it has no value; but a key of `withdrawn/` holds the id of its
 //! region as it is, in ASCII, or nothing for a redaction. Decoding is strict: bytes that are not canonical,
@@ -118,9 +134,9 @@ use urd_types::path::RepoPath;
 use crate::regions::is_user_name;
 use crate::{
     Annotation, AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentLogEntry,
-    AttachmentName, Attestation, AttestationKind, CopyProgress, LandMergedFile, LoggedAttachment,
-    Moves, Redaction, RefName, RefRules, Region, RegionChange, RegionMap, RegionState, Revoked,
-    SourceId, SourceName, Subject, Tag, Tagger, WorkspaceName,
+    AttachmentName, AttachmentVersion, Attestation, AttestationKind, CopyProgress, LandMergedFile,
+    LoggedAttachment, Moves, Redaction, RefName, RefRules, Region, RegionChange, RegionMap,
+    RegionState, Revoked, SourceId, SourceName, Subject, Tag, Tagger, WorkspaceName,
 };
 
 /// The key of the format of the engine's state.
@@ -184,6 +200,14 @@ pub const ATTACHMENT_LOG_PREFIX: &[u8] = b"attachlog/";
 /// What the key that notes an entry of the log naming an attachment starts with: the
 /// attachment and the entry's revision follow ([`attachment_history_prefix`]).
 pub const ATTACHMENT_HISTORY_PREFIX: &[u8] = b"attachhist/";
+
+/// What the key of the generation of the history of a workspace's attachments starts with:
+/// the workspace's name follows ([`attachment_generation_key`]).
+pub const ATTACHMENT_GENERATION_PREFIX: &[u8] = b"attachgen/";
+
+/// What the key of a version of an attachment starts with: the attachment, its generation,
+/// the place of the version and its revision follow ([`attachment_versions_prefix`]).
+pub const ATTACHMENT_VERSION_PREFIX: &[u8] = b"attachver/";
 
 /// The value of an entry of the index of changesets: empty. The metadata store takes an
 /// empty value as a value.
@@ -1357,6 +1381,204 @@ pub fn attachment_history_prefix(
     .concat()
 }
 
+/// The bytes of a note of an entry of the log ([`attachment_history_prefix`]): the place
+/// of the version the entry made in the history of the attachment, the map `{0: place}`;
+/// empty for an entry with no version there (a workspace deleted, which takes the history
+/// with it, or a redaction of an attachment with no history).
+pub fn encode_attachment_note(place: Option<u64>) -> Vec<u8> {
+    match place {
+        None => Vec::new(),
+        Some(place) => encode(&Value::Map(vec![(0, Value::Unsigned(place))])),
+    }
+}
+
+/// The place a note at `key` holds: the reverse of [`encode_attachment_note`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not what [`encode_attachment_note`]
+/// writes: a place is never 0.
+pub fn decode_attachment_note(key: &[u8], bytes: &[u8]) -> Result<Option<u64>, StateError> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let mut fields = Fields::decode(key, bytes)?;
+    let place = fields.unsigned(0)?;
+    fields.finish()?;
+    if place == 0 {
+        return Err(fields.error(StateProblem::Malformed(0)));
+    }
+    Ok(Some(place))
+}
+
+/// The key of the generation of the history of the attachments of the workspace `name`:
+/// [`ATTACHMENT_GENERATION_PREFIX`], then the name.
+pub fn attachment_generation_key(name: &WorkspaceName) -> Vec<u8> {
+    [ATTACHMENT_GENERATION_PREFIX, name.as_str().as_bytes()].concat()
+}
+
+/// The bytes of a generation: the map `{0: generation}`, a revision, never 0.
+pub fn encode_attachment_generation(generation: u64) -> Vec<u8> {
+    encode(&Value::Map(vec![(0, Value::Unsigned(generation))]))
+}
+
+/// The generation whose bytes, at `key`, are `bytes`: the reverse of
+/// [`encode_attachment_generation`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not what [`encode_attachment_generation`]
+/// writes.
+pub fn decode_attachment_generation(key: &[u8], bytes: &[u8]) -> Result<u64, StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let generation = fields.unsigned(0)?;
+    fields.finish()?;
+    if generation == 0 {
+        return Err(fields.error(StateProblem::Malformed(0)));
+    }
+    Ok(generation)
+}
+
+/// The prefix of the keys of the versions of the attachment of `subject` of the kind `kind`
+/// named `name`, of the generation `generation`: [`ATTACHMENT_VERSION_PREFIX`], the
+/// subject's bytes ([`attach_subject_bytes`]), the generation in 8 bytes, big-endian, the
+/// kind, the byte 0, the name, the byte 0. The generation of a workspace's attachments is
+/// that of its key ([`attachment_generation_key`]); the repository and a change have one,
+/// 0. Each version's place follows ([`attachment_version_prefix`]), then its revision.
+pub fn attachment_versions_prefix(
+    subject: &AttachSubject,
+    generation: u64,
+    kind: &AttachmentKind,
+    name: &AttachmentName,
+) -> Vec<u8> {
+    [
+        ATTACHMENT_VERSION_PREFIX,
+        &attach_subject_bytes(subject),
+        &generation.to_be_bytes(),
+        kind.as_str().as_bytes(),
+        &[NAME_END],
+        name.as_str().as_bytes(),
+        &[NAME_END],
+    ]
+    .concat()
+}
+
+/// The prefix of the versions of the workspace `name`'s attachments of every generation:
+/// [`ATTACHMENT_VERSION_PREFIX`] and the workspace's bytes; the generation follows.
+pub fn workspace_versions_prefix(name: &WorkspaceName) -> Vec<u8> {
+    [
+        ATTACHMENT_VERSION_PREFIX,
+        &attach_subject_bytes(&AttachSubject::Workspace(name.clone())),
+    ]
+    .concat()
+}
+
+/// The prefix to which the version of place `place` of an attachment whose versions start
+/// with `versions` ([`attachment_versions_prefix`]) is appended: `versions`, then the
+/// complement of the place in 8 bytes, big-endian, so that the newest sorts first.
+pub fn attachment_version_prefix(versions: &[u8], place: u64) -> Vec<u8> {
+    [versions, &(!place).to_be_bytes()].concat()
+}
+
+/// The place and the revision a key of a version under `versions` says; `None` if it is not
+/// such a key.
+pub fn attachment_version_of(versions: &[u8], key: &[u8]) -> Option<(u64, u64)> {
+    let rest = key.strip_prefix(versions)?;
+    let place = <[u8; 8]>::try_from(rest.get(..8)?).ok()?;
+    let version = <[u8; 8]>::try_from(rest.get(8..)?).ok()?;
+    Some((!u64::from_be_bytes(place), u64::from_be_bytes(version)))
+}
+
+/// The bytes of `version`, a version of an attachment; its number is that of its key.
+///
+/// They are the map `{0: action, 1: by, 2: time, 3: contents, 4: size, 5: redacted by, 6:
+/// redacted at, 7: reason}`: what was done, as [`encode_attachment_entry`] writes it; who,
+/// a text; when, in milliseconds since the Unix epoch; the 32 bytes of the contents' id and
+/// their length, left out for none; who redacted it, when and why, left out until then.
+pub fn encode_attachment_version(version: &AttachmentVersion) -> Vec<u8> {
+    let mut fields = vec![
+        (0, Value::Unsigned(action_code(version.action))),
+        (1, Value::Text(version.by.clone())),
+        (2, Value::int(version.millis)),
+    ];
+    if let Some(content) = version.content {
+        fields.push((3, Value::Bytes(content.hash().as_bytes().to_vec())));
+    }
+    if let Some(size) = version.size {
+        fields.push((4, Value::Unsigned(size)));
+    }
+    if let Some(redaction) = &version.redaction {
+        fields.push((5, Value::Text(redaction.by.clone())));
+        fields.push((6, Value::int(redaction.millis)));
+        fields.push((7, Value::Text(redaction.reason.clone())));
+    }
+    encode(&Value::Map(fields))
+}
+
+/// The version of an attachment whose bytes, at `key` under `versions`, are `bytes`, and
+/// its place: the reverse of [`encode_attachment_version`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `key` is not a key of a version under `versions`, or
+/// if `bytes` are not exactly what [`encode_attachment_version`] writes: contents with
+/// their size and no redaction, or a redaction with neither.
+pub fn decode_attachment_version(
+    versions: &[u8],
+    key: &[u8],
+    bytes: &[u8],
+) -> Result<(u64, AttachmentVersion), StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let (place, number) = attachment_version_of(versions, key)
+        .ok_or_else(|| fields.error(StateProblem::Inconsistent))?;
+    let code = fields.unsigned(0)?;
+    let action = action_of(&fields, code)?;
+    let by = fields
+        .text(1)?
+        .filter(|by| is_user_name(by))
+        .ok_or_else(|| fields.error(StateProblem::Malformed(1)))?;
+    let millis = fields.millis(2)?;
+    let content = fields.hash(3)?.map(ContentId::from_hash);
+    let size = fields.optional_unsigned(4)?;
+    let redacted_by = fields.text(5)?;
+    let redacted_at = fields.optional_millis(6)?;
+    let reason = fields.text(7)?;
+    fields.finish()?;
+    let redaction = match (redacted_by, redacted_at, reason) {
+        (Some(by), Some(millis), Some(reason)) if is_user_name(&by) => {
+            Some(Redaction { by, millis, reason })
+        }
+        (None, None, None) => None,
+        _ => return Err(fields.error(StateProblem::Malformed(5))),
+    };
+    if content.is_some() != size.is_some() || content.is_some() == redaction.is_some() {
+        return Err(fields.error(StateProblem::Inconsistent));
+    }
+    Ok((
+        place,
+        AttachmentVersion {
+            version: number,
+            action,
+            by,
+            millis,
+            content,
+            size,
+            redaction,
+        },
+    ))
+}
+
+/// The action whose code is `code`, as [`action_code`] gives it.
+fn action_of(fields: &Fields<'_>, code: u64) -> Result<AttachmentAction, StateError> {
+    match code {
+        0 => Ok(AttachmentAction::Set),
+        1 => Ok(AttachmentAction::Removed),
+        2 => Ok(AttachmentAction::WentWithWorkspace),
+        3 => Ok(AttachmentAction::Redacted),
+        code => Err(fields.error(StateProblem::UnknownCause(code))),
+    }
+}
+
 /// The value of the field of a subject that says it is the repository.
 const SUBJECT_REPO: u64 = 0;
 
@@ -1530,13 +1752,8 @@ pub fn decode_attachment_entry(
     sequence: u64,
 ) -> Result<AttachmentLogEntry, StateError> {
     let mut fields = Fields::decode(key, bytes)?;
-    let action = match fields.unsigned(0)? {
-        0 => AttachmentAction::Set,
-        1 => AttachmentAction::Removed,
-        2 => AttachmentAction::WentWithWorkspace,
-        3 => AttachmentAction::Redacted,
-        code => return Err(fields.error(StateProblem::UnknownCause(code))),
-    };
+    let code = fields.unsigned(0)?;
+    let action = action_of(&fields, code)?;
     let subject = fields.subject(1)?;
     let by = fields.text(3)?;
     if by.as_deref().is_some_and(|by| !is_user_name(by)) {
@@ -1550,7 +1767,7 @@ pub fn decode_attachment_entry(
     let attachments = items
         .into_iter()
         .map(|item| match item {
-            Value::Map(item) => decode_logged(item),
+            Value::Map(item) => decode_logged(item, sequence),
             _ => None,
         })
         .collect::<Option<Vec<_>>>()
@@ -1565,9 +1782,10 @@ pub fn decode_attachment_entry(
     })
 }
 
-/// An attachment of an entry of the log, from the fields of its map; `None` if they are not
-/// what [`encode_attachment_entry`] writes.
-fn decode_logged(fields: Vec<(u64, Value)>) -> Option<LoggedAttachment> {
+/// An attachment of an entry of the log of the sequence `sequence`, the version it made,
+/// from the fields of its map; `None` if they are not what [`encode_attachment_entry`]
+/// writes.
+fn decode_logged(fields: Vec<(u64, Value)>, sequence: u64) -> Option<LoggedAttachment> {
     let mut kind = None;
     let mut name = None;
     let mut content = None;
@@ -1601,6 +1819,7 @@ fn decode_logged(fields: Vec<(u64, Value)>) -> Option<LoggedAttachment> {
     Some(LoggedAttachment {
         kind: kind?,
         name: name?,
+        version: sequence,
         content,
         redaction,
     })

@@ -2844,6 +2844,17 @@ impl ::buffa::Message for AttachmentRefused {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::attachment_refused::Why::NoSuchVersion(v) => {
+                    size += 1u64 + ::buffa::types::uint64_encoded_len(*v) as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::Redacted(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -2929,6 +2940,17 @@ impl ::buffa::Message for AttachmentRefused {
                 __buffa::oneof::attachment_refused::Why::NotAdmin(x) => {
                     ::buffa::types::put_len_delimited_header(
                         12u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::NoSuchVersion(x) => {
+                    ::buffa::types::put_uint64_field(13u32, *x, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::Redacted(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        14u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -3150,6 +3172,37 @@ impl ::buffa::Message for AttachmentRefused {
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.why = ::core::option::Option::Some(
                         __buffa::oneof::attachment_refused::Why::NotAdmin(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            13u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::NoSuchVersion(
+                        ::buffa::types::decode_uint64(buf)?,
+                    ),
+                );
+            }
+            14u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::Redacted(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attachment_refused::Why::Redacted(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
@@ -3522,6 +3575,145 @@ impl ::buffa::Message for AttachmentConflict {
 }
 impl ::buffa::ExtensionSet for AttachmentConflict {
     const PROTO_FQN: &'static str = "urd.repo.v1.AttachmentConflict";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// Who redacted the contents of an attachment, when and why.
+#[derive(Clone, PartialEq, Default)]
+pub struct AttachmentRedacted {
+    /// The user of the token that did.
+    ///
+    /// Field 1: `by`
+    pub by: ::buffa::alloc::string::String,
+    /// When, in milliseconds since the Unix epoch, by the server's clock.
+    ///
+    /// Field 2: `millis`
+    pub millis: i64,
+    /// Why.
+    ///
+    /// Field 3: `reason`
+    pub reason: ::buffa::alloc::string::String,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AttachmentRedacted {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AttachmentRedacted")
+            .field("by", &self.by)
+            .field("millis", &self.millis)
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+impl AttachmentRedacted {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.AttachmentRedacted";
+}
+::buffa::impl_default_instance!(AttachmentRedacted);
+impl ::buffa::MessageName for AttachmentRedacted {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "AttachmentRedacted";
+    const FULL_NAME: &'static str = "urd.repo.v1.AttachmentRedacted";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.AttachmentRedacted";
+}
+impl ::buffa::Message for AttachmentRedacted {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.by.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.by) as u64;
+        }
+        if self.millis != 0i64 {
+            size += 1u64 + ::buffa::types::int64_encoded_len(self.millis) as u64;
+        }
+        if !self.reason.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.reason) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.by.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.by, buf);
+        }
+        if self.millis != 0i64 {
+            ::buffa::types::put_int64_field(2u32, self.millis, buf);
+        }
+        if !self.reason.is_empty() {
+            ::buffa::types::put_string_field(3u32, &self.reason, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.by, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.millis = ::buffa::types::decode_int64(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.reason, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.by.clear();
+        self.millis = 0i64;
+        self.reason.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AttachmentRedacted {
+    const PROTO_FQN: &'static str = "urd.repo.v1.AttachmentRedacted";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -18861,6 +19053,10 @@ pub mod __buffa {
                     ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
                 ),
                 NotAdmin(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                NoSuchVersion(u64),
+                Redacted(
+                    ::buffa::alloc::boxed::Box<super::super::super::AttachmentRedacted>,
+                ),
             }
             impl ::buffa::Oneof for Why {}
             impl From<super::super::super::MissingAttachment> for Why {
@@ -18882,6 +19078,17 @@ pub mod __buffa {
             impl From<super::super::super::AttachmentConflict>
             for ::core::option::Option<Why> {
                 fn from(v: super::super::super::AttachmentConflict) -> Self {
+                    Self::Some(Why::from(v))
+                }
+            }
+            impl From<super::super::super::AttachmentRedacted> for Why {
+                fn from(v: super::super::super::AttachmentRedacted) -> Self {
+                    Self::Redacted(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::AttachmentRedacted>
+            for ::core::option::Option<Why> {
+                fn from(v: super::super::super::AttachmentRedacted) -> Self {
                     Self::Some(Why::from(v))
                 }
             }

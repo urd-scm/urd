@@ -14,14 +14,23 @@
 //! acts for, which a server whose repository acts for the caller
 //! ([`Resolve::resolve_for`](crate::Resolve::resolve_for)) sets from the token: no request
 //! names it.
+//!
+//! The history of an attachment and its old versions came after the rest. A client asks
+//! them of a server of an earlier version, which does not know them, and reads its answer
+//! as [`AttachmentRefusal::NotKept`]: the history with a method that server answers
+//! `unimplemented`, or refuses as one it has no class for; an old version with a field it
+//! does not read, and answers with the attachment as it is now, if it is there, which is
+//! the version asked for or not.
 
 use std::future::Future;
 
-use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
+use connectrpc::{
+    ConnectError, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
+};
 use urd_engine::{
-    AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentLogEntry,
-    AttachmentLogPage, AttachmentName, AttachmentRefusal, Error, KeptBy, LoggedAttachment,
-    Redacted, RedactedContent, Redaction, Refusal, RepoApi,
+    AttachSubject, Attachment, AttachmentAction, AttachmentHistoryPage, AttachmentKind,
+    AttachmentLogEntry, AttachmentLogPage, AttachmentName, AttachmentRefusal, AttachmentVersion,
+    Error, KeptBy, LoggedAttachment, Redacted, RedactedContent, Redaction, Refusal, RepoApi,
 };
 use urd_proto::attach::v1 as pt;
 use urd_types::id::{ChangeId, ContentId};
@@ -63,6 +72,7 @@ handlers! {
     remove: RemoveRequest => RemoveResponse,
     redact: RedactRequest => RedactResponse,
     log: LogRequest => LogResponse,
+    history: HistoryRequest => HistoryResponse,
 }
 
 /// Who a call is from, as the guard left it.
@@ -129,7 +139,7 @@ type Answer<T> = Result<T, ConnectError>;
 mod calls {
     use super::{
         Answer, RepoApi, Who, attachment_message, entry_message, kind, name, redacted_message,
-        subject, to_connect, wire,
+        subject, to_connect, version_message, wire,
     };
     use urd_proto::attach::v1 as pt;
 
@@ -161,10 +171,17 @@ mod calls {
         let subject = subject(request.subject.as_option())?;
         let kind = kind(&request.kind)?;
         let name = name(&request.name)?;
-        let found = repo
-            .attachment(&subject, &kind, &name)
-            .await
-            .map_err(|error| to_connect(&error))?;
+        let found = match request.version {
+            Some(version) => Some(
+                repo.attachment_version(&subject, &kind, &name, version)
+                    .await
+                    .map_err(|error| to_connect(&error))?,
+            ),
+            None => repo
+                .attachment(&subject, &kind, &name)
+                .await
+                .map_err(|error| to_connect(&error))?,
+        };
         Ok(pt::GetResponse {
             attachment: found
                 .as_ref()
@@ -237,6 +254,31 @@ mod calls {
             .map_err(|error| to_connect(&error))?;
         Ok(pt::LogResponse {
             entries: page.entries.iter().map(entry_message).collect(),
+            more: page.more,
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn history<A: RepoApi>(
+        repo: &A,
+        _: &Who,
+        request: pt::HistoryRequest,
+    ) -> Answer<pt::HistoryResponse> {
+        let subject = subject(request.subject.as_option())?;
+        let kind = kind(&request.kind)?;
+        let name = name(&request.name)?;
+        let page = repo
+            .attachment_history(
+                &subject,
+                &kind,
+                &name,
+                request.before,
+                wire::size(request.limit),
+            )
+            .await
+            .map_err(|error| to_connect(&error))?;
+        Ok(pt::HistoryResponse {
+            versions: page.versions.iter().map(version_message).collect(),
             more: page.more,
             ..Default::default()
         })
@@ -377,17 +419,8 @@ fn entry_message(entry: &AttachmentLogEntry) -> pt::LogEntry {
                 kind: item.kind.as_str().to_owned(),
                 name: item.name.as_str().to_owned(),
                 content: item.content.map(wire::id_bytes),
-                redaction: item.redaction.as_ref().map_or_else(
-                    buffa::MessageField::none,
-                    |redaction| {
-                        buffa::MessageField::some(pt::Redaction {
-                            by: redaction.by.clone(),
-                            millis: redaction.millis,
-                            reason: redaction.reason.clone(),
-                            ..Default::default()
-                        })
-                    },
-                ),
+                redaction: redaction_message(item.redaction.as_ref()),
+                version: item.version,
                 ..Default::default()
             })
             .collect(),
@@ -395,7 +428,35 @@ fn entry_message(entry: &AttachmentLogEntry) -> pt::LogEntry {
     }
 }
 
-/// An entry of the log, from the wire.
+/// A redaction, for the wire: absent for none.
+fn redaction_message(
+    redaction: Option<&Redaction>,
+) -> buffa::MessageField<pt::Redaction, buffa::Inline<pt::Redaction>> {
+    redaction.map_or_else(buffa::MessageField::none, |redaction| {
+        buffa::MessageField::some(pt::Redaction {
+            by: redaction.by.clone(),
+            millis: redaction.millis,
+            reason: redaction.reason.clone(),
+            ..Default::default()
+        })
+    })
+}
+
+/// A redaction, from the wire: by a user.
+fn redaction(message: &pt::Redaction) -> Read<Redaction> {
+    if urd_engine::is_user_name(&message.by) {
+        Ok(Redaction {
+            by: message.by.clone(),
+            millis: message.millis,
+            reason: message.reason.clone(),
+        })
+    } else {
+        Err(Bad::new("redaction", "a redaction by a user"))
+    }
+}
+
+/// An entry of the log, from the wire. The version of each attachment is the entry's
+/// sequence; a server of an earlier version leaves it out.
 fn entry(message: &pt::LogEntry) -> Read<AttachmentLogEntry> {
     if message
         .by
@@ -408,30 +469,19 @@ fn entry(message: &pt::LogEntry) -> Read<AttachmentLogEntry> {
         .attachments
         .iter()
         .map(|item| {
-            let redaction = item
-                .redaction
-                .as_option()
-                .map(|redaction| {
-                    if urd_engine::is_user_name(&redaction.by) {
-                        Ok(Redaction {
-                            by: redaction.by.clone(),
-                            millis: redaction.millis,
-                            reason: redaction.reason.clone(),
-                        })
-                    } else {
-                        Err(Bad::new("redaction", "a redaction by a user"))
-                    }
-                })
-                .transpose()?;
+            if item.version != 0 && item.version != message.sequence {
+                return Err(Bad::new("version", "the sequence of its entry"));
+            }
             Ok(LoggedAttachment {
                 kind: kind(&item.kind)?,
                 name: name(&item.name)?,
+                version: message.sequence,
                 content: item
                     .content
                     .as_deref()
                     .map(|bytes| wire::id(bytes, "content"))
                     .transpose()?,
-                redaction,
+                redaction: item.redaction.as_option().map(redaction).transpose()?,
             })
         })
         .collect::<Read<Vec<_>>>()?;
@@ -443,6 +493,68 @@ fn entry(message: &pt::LogEntry) -> Read<AttachmentLogEntry> {
         millis: message.millis,
         attachments,
     })
+}
+
+/// A version of an attachment, for the wire.
+fn version_message(version: &AttachmentVersion) -> pt::AttachmentVersion {
+    pt::AttachmentVersion {
+        version: version.version,
+        action: action_message(version.action),
+        by: version.by.clone(),
+        millis: version.millis,
+        content: version.content.map(wire::id_bytes),
+        size: version.size,
+        redaction: redaction_message(version.redaction.as_ref()),
+        ..Default::default()
+    }
+}
+
+/// A version of an attachment, from the wire: by a user, with contents and their size, or
+/// a redaction.
+fn version(message: &pt::AttachmentVersion) -> Read<AttachmentVersion> {
+    if !urd_engine::is_user_name(&message.by) {
+        return Err(Bad::new("by", "a user's name"));
+    }
+    let content = message
+        .content
+        .as_deref()
+        .map(|bytes| wire::id(bytes, "content"))
+        .transpose()?;
+    let redaction = message.redaction.as_option().map(redaction).transpose()?;
+    if content.is_some() != message.size.is_some() || content.is_some() == redaction.is_some() {
+        return Err(Bad::new(
+            "content",
+            "contents with their size and no redaction, or a redaction alone",
+        ));
+    }
+    Ok(AttachmentVersion {
+        version: message.version,
+        action: action(message.action)?,
+        by: message.by.clone(),
+        millis: message.millis,
+        content,
+        size: message.size,
+        redaction,
+    })
+}
+
+/// Whether `error` is what a server of an earlier version answers a call of a method it
+/// does not know: `unimplemented`, with no repository's error, from its service; or, from
+/// its guard of tokens, `permission_denied` for a method it has no class for.
+fn unknown_method(error: &ConnectError) -> bool {
+    let detail = error
+        .details
+        .iter()
+        .any(|detail| detail.type_url.rsplit('/').next() == Some(urd_proto::ERROR_DETAIL));
+    !detail
+        && match error.code {
+            ErrorCode::Unimplemented => true,
+            ErrorCode::PermissionDenied => error
+                .message
+                .as_deref()
+                .is_some_and(|message| message.ends_with("which has no class")),
+            _ => false,
+        }
 }
 
 /// What a redaction did, for the wire.
@@ -560,6 +672,86 @@ impl RemoteClient {
             .await?
             .into_owned();
         self::answer(answer.attachment.as_option().map(attachment).transpose())
+    }
+
+    /// [`RepoApi::attachment_version`], asked of the server. A server of an earlier version
+    /// does not read the version asked for, and answers with the attachment as it is now,
+    /// if it is there: that version, if it is the one asked for, and else
+    /// [`AttachmentRefusal::NotKept`].
+    pub(crate) async fn attachment_version_remotely(
+        &self,
+        subject: &AttachSubject,
+        kind: &AttachmentKind,
+        name: &AttachmentName,
+        version: u64,
+    ) -> Result<Attachment, Error> {
+        let request = pt::GetRequest {
+            subject: buffa::MessageField::some(subject_message(subject)),
+            kind: kind.as_str().to_owned(),
+            name: name.as_str().to_owned(),
+            version: Some(version),
+            ..Default::default()
+        };
+        let client = self.attach_client();
+        let answer = self
+            .call(client.get_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        let found = self::answer(answer.attachment.as_option().map(attachment).transpose())?;
+        match found {
+            Some(found)
+                if found.version == version
+                    && found.subject == *subject
+                    && found.kind == *kind
+                    && found.name == *name =>
+            {
+                Ok(found)
+            }
+            _ => Err(refusal(AttachmentRefusal::NotKept)),
+        }
+    }
+
+    /// [`RepoApi::attachment_history`], asked of the server. A server of an earlier version
+    /// does not know the call: [`AttachmentRefusal::NotKept`].
+    pub(crate) async fn attachment_history_remotely(
+        &self,
+        subject: &AttachSubject,
+        kind: &AttachmentKind,
+        name: &AttachmentName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<AttachmentHistoryPage, Error> {
+        let request = pt::HistoryRequest {
+            subject: buffa::MessageField::some(subject_message(subject)),
+            kind: kind.as_str().to_owned(),
+            name: name.as_str().to_owned(),
+            before,
+            limit: wire::count(limit),
+            ..Default::default()
+        };
+        let client = self.attach_client();
+        let sent = client.history_with_options(request, self.options());
+        let answer = self
+            .call(async move {
+                sent.await.map_err(|error| {
+                    if unknown_method(&error) {
+                        to_connect(&refusal(AttachmentRefusal::NotKept))
+                    } else {
+                        error
+                    }
+                })
+            })
+            .await?
+            .into_owned();
+        let versions = answer
+            .versions
+            .iter()
+            .map(version)
+            .collect::<Read<Vec<_>>>();
+        Ok(AttachmentHistoryPage {
+            versions: self::answer(versions)?,
+            more: answer.more,
+        })
     }
 
     /// [`RepoApi::attachments`], asked of the server.

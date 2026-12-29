@@ -17,7 +17,13 @@
 // none, and is refused with `aborted` if it finds another. Who set it last is the user of
 // the caller's token (its `user` fact), which the server stamps: no request names it.
 //
-// Any token that reads the repository reads its attachments and their log. Setting or
+// Each set, removal and redaction of an attachment is a version of it, the revision of the
+// transaction that made it: its history keeps every one, newest first, and any version
+// that set contents reads back as it was. A removed attachment keeps its history, which a
+// new set continues; a redaction strips every version of its contents, as it strips the
+// log; a workspace deleted takes the history of its attachments with it.
+//
+// Any token that reads the repository reads its attachments, their history and their log. Setting or
 // removing an attachment of a workspace needs to write that workspace (its owner, or a
 // token that administers the repository, or any writer for a workspace with no owner); of a
 // change, to write the repository; of the repository, to administer it. Redacting one needs
@@ -37,7 +43,7 @@ service Attachments {
   // Sets an attachment, for the caller, if it is at the version the request expects. Needs
   // `write`, and to write its subject.
   rpc Set(SetRequest) returns (SetResponse);
-  // An attachment, if it is there. Needs `read`.
+  // An attachment, if it is there; or one version of it. Needs `read`.
   rpc Get(GetRequest) returns (GetResponse);
   // The attachments of a subject, by kind then by name. Needs `read`.
   rpc List(ListRequest) returns (ListResponse);
@@ -47,6 +53,8 @@ service Attachments {
   rpc Redact(RedactRequest) returns (RedactResponse);
   // A page of the log of attachments, the oldest first. Needs `read`.
   rpc Log(LogRequest) returns (LogResponse);
+  // A page of the history of an attachment, the newest first. Needs `read`.
+  rpc History(HistoryRequest) returns (HistoryResponse);
 }
 
 // The repository, as a subject.
@@ -115,11 +123,18 @@ message GetRequest {
   string kind = 2;
   // Its name.
   string name = 3;
+  // The version of its history to read, which a set made; absent for the attachment there
+  // now. A version it never had, a removal or a redaction is refused (`no_such_version`),
+  // and one whose contents were redacted too (`redacted`). A server of an earlier version
+  // reads the attachment there now, whatever version is asked: an answer at another
+  // version, or none, comes from one.
+  optional uint64 version = 4;
 }
 
-// The attachment, if it is there.
+// The attachment, if it is there; or the version asked for.
 message GetResponse {
-  // The attachment; absent if there is none.
+  // The attachment; absent if there is none. With a version asked for, it is there, at
+  // that version.
   Attachment attachment = 1;
 }
 
@@ -237,6 +252,9 @@ message LoggedAttachment {
   optional bytes content = 3;
   // Who redacted it, when and why; absent until it is.
   Redaction redaction = 4;
+  // The version of it the entry made: the sequence of the entry, which its history names
+  // too. 0 from a server of an earlier version.
+  uint64 version = 5;
 }
 
 // One entry of the log: what one call did.
@@ -262,5 +280,47 @@ message LogResponse {
   // The entries, the oldest first.
   repeated LogEntry entries = 1;
   // Whether more follow: ask again after the sequence of the last.
+  bool more = 2;
+}
+
+// A page of the history of an attachment.
+message HistoryRequest {
+  // What it is tied to.
+  Subject subject = 1;
+  // Its kind.
+  string kind = 2;
+  // Its name.
+  string name = 3;
+  // The version of its history before which the page starts; absent to start at the
+  // newest. One that is no version of it is refused (`no_such_version`).
+  optional uint64 before = 4;
+  // The most versions the page holds: at least 1, cut to the largest page.
+  uint64 limit = 5;
+}
+
+// One version of an attachment: what the transaction of that version did to it.
+message AttachmentVersion {
+  // The version: the revision of the transaction, the sequence of its entry of the log.
+  uint64 version = 1;
+  // What was done: set, removed or redacted.
+  Action action = 2;
+  // Who did it: the user of the token that did.
+  string by = 3;
+  // When.
+  int64 millis = 4;
+  // The 32 bytes of the id of the contents set or removed; absent for a redaction, and once
+  // redacted.
+  optional bytes content = 5;
+  // Their length, in bytes; absent with no contents.
+  optional uint64 size = 6;
+  // Who redacted it, when and why: for a version redacted, and for the redaction itself.
+  Redaction redaction = 7;
+}
+
+// A page of the history of an attachment.
+message HistoryResponse {
+  // The versions, the newest first.
+  repeated AttachmentVersion versions = 1;
+  // Whether older ones follow: ask again before the version of the last.
   bool more = 2;
 }

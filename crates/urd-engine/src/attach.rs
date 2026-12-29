@@ -15,11 +15,18 @@
 //! it checked. Who may write the attachments of which subject is the server's to check, as
 //! it knows the caller's token; nothing here enforces it.
 //!
-//! The attachments of a workspace go when it is deleted, in the same transaction. A
-//! redaction removes an attachment, keeps who did what in its log entries but no longer the
-//! contents, and deletes each of its contents, by withdrawing their public copy, unless
-//! another attachment or a file at a public path of a changeset holds them. A put of the same
-//! bytes makes them readable again: whoever puts the bytes has them.
+//! Each set, removal and redaction is a version of the attachment, the revision of its
+//! transaction, kept in its history with who did it, when, and the contents set or
+//! removed, in the transaction of the write: the history lists them newest first, and any
+//! version a set made reads back as it was. A removed attachment keeps its history, which a
+//! new set continues.
+//!
+//! The attachments of a workspace go when it is deleted, in the same transaction, and the
+//! history of each with them; the log keeps its record. A redaction removes an attachment,
+//! keeps who did what in its log entries and its history but no longer the contents, and
+//! deletes each of its contents, by withdrawing their public copy, unless another
+//! attachment or a file at a public path of a changeset holds them. A put of the same bytes
+//! makes them readable again: whoever puts the bytes has them.
 //!
 //! [`Engine::acting_for`]: crate::Engine::acting_for
 
@@ -40,10 +47,13 @@ use crate::region_copy::{Changesets, PublicWalk};
 use crate::regions::is_user_name;
 use crate::state::{
     ATTACHMENT_LOG_PREFIX, KNOWN_KEY, REDACTED_VALUE, REGIONS_KEY, StateError, StateProblem,
-    attachment_count_key, attachment_history_prefix, attachment_key, attachment_prefix,
-    attachment_use_key, decode_attachment, decode_attachment_count, decode_attachment_entry,
-    encode_attachment, encode_attachment_count, encode_attachment_entry, withdrawn_key,
-    workspace_key,
+    attachment_count_key, attachment_generation_key, attachment_history_prefix, attachment_key,
+    attachment_prefix, attachment_use_key, attachment_version_of, attachment_version_prefix,
+    attachment_versions_prefix, decode_attachment, decode_attachment_count,
+    decode_attachment_entry, decode_attachment_generation, decode_attachment_note,
+    decode_attachment_version, encode_attachment, encode_attachment_count, encode_attachment_entry,
+    encode_attachment_generation, encode_attachment_note, encode_attachment_version, withdrawn_key,
+    workspace_key, workspace_versions_prefix,
 };
 use crate::{Damage, Error, InvalidWorkspaceName, Refusal, RepoApi, WorkspaceName};
 
@@ -66,8 +76,12 @@ const SCAN_PAGE: usize = 256;
 /// The most contents one transaction of a redaction deletes or keeps.
 const CONTENTS_PER_TXN: usize = 128;
 
-/// The most entries of the log one transaction of a redaction rewrites.
-const ENTRIES_PER_TXN: usize = 512;
+/// The most entries of the log one transaction of a redaction rewrites, with the version of
+/// the history each made: with the contents, under the limits of a transaction.
+const ENTRIES_PER_TXN: usize = 256;
+
+/// The most versions of a deleted workspace's attachments one transaction deletes.
+const SWEEP_PER_TXN: usize = 512;
 
 /// What an attachment is tied to.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -316,6 +330,9 @@ pub struct LoggedAttachment {
     pub kind: AttachmentKind,
     /// Its name.
     pub name: AttachmentName,
+    /// The version of it the entry made: the sequence of the entry, which its history
+    /// ([`RepoApi::attachment_history`]) names too.
+    pub version: u64,
     /// The contents set or removed; `None` once redacted.
     pub content: Option<ContentId>,
     /// Who redacted it, when and why, once it is.
@@ -340,6 +357,36 @@ pub struct AttachmentLogEntry {
     /// The attachments, by kind then by name: one, but for a workspace deleted, which names
     /// every attachment that went with it.
     pub attachments: Vec<LoggedAttachment>,
+}
+
+/// One version of an attachment, as its history keeps it: what the transaction of that
+/// version did to it ([`RepoApi::attachment_history`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AttachmentVersion {
+    /// The version: the revision of the transaction, the sequence of its entry of the log.
+    pub version: u64,
+    /// What was done: set, removed or redacted. A workspace deleted takes the history of
+    /// its attachments with it, so no history says one went with its workspace.
+    pub action: AttachmentAction,
+    /// Who did it: the user the engine acted for.
+    pub by: String,
+    /// When, in milliseconds since the Unix epoch.
+    pub millis: i64,
+    /// The contents set or removed; `None` for a redaction, and once redacted.
+    pub content: Option<ContentId>,
+    /// Their length, in bytes; `None` with no contents.
+    pub size: Option<u64>,
+    /// Who redacted it, when and why: for a version redacted, and for the redaction itself.
+    pub redaction: Option<Redaction>,
+}
+
+/// A page of the history of an attachment, the newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AttachmentHistoryPage {
+    /// The versions of the page, each older than the one before.
+    pub versions: Vec<AttachmentVersion>,
+    /// Whether older ones follow: ask again before the version of the last.
+    pub more: bool,
 }
 
 /// A page of the log of attachments, the oldest first.
@@ -457,6 +504,14 @@ pub enum AttachmentRefusal {
     /// does not administer the repository: a server's refusal, which an engine in the
     /// caller's process never gives.
     NotAdmin,
+    /// A read of a version that is none of the attachment's history with contents: one it
+    /// never had, a removal, a redaction, or one of a workspace deleted since.
+    NoSuchVersion {
+        /// The version asked for.
+        version: u64,
+    },
+    /// A read of a version whose contents were redacted: who did, when and why.
+    Redacted(Redaction),
 }
 
 impl fmt::Display for AttachmentRefusal {
@@ -504,6 +559,14 @@ impl fmt::Display for AttachmentRefusal {
             Self::NotAdmin => f.write_str(
                 "only a token that administers the repository writes its own attachments or \
                  redacts one",
+            ),
+            Self::NoSuchVersion { version } => {
+                write!(f, "the attachment has no version {version} with contents")
+            }
+            Self::Redacted(redaction) => write!(
+                f,
+                "that version of the attachment was redacted by {}: {}",
+                redaction.by, redaction.reason
             ),
         }
     }
@@ -587,16 +650,26 @@ async fn read_keys<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     keys: &[Vec<u8>],
 ) -> Result<Vec<Option<Entry>>, Error> {
+    Ok(read_keys_at(engine, keys).await?.1)
+}
+
+/// The entries of `keys`, read a page at a time, and the revision of the last page read.
+async fn read_keys_at<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    keys: &[Vec<u8>],
+) -> Result<(u64, Vec<Option<Entry>>), Error> {
     let mut entries = Vec::with_capacity(keys.len());
+    let mut revision = 0;
     for part in keys.chunks(SCAN_PAGE) {
         let read = engine
             .meta
             .get_many(part.to_vec())
             .await
             .map_err(Error::meta)?;
+        revision = read.revision;
         entries.extend(read.value);
     }
-    Ok(entries)
+    Ok((revision, entries))
 }
 
 /// The counts of the attachments of each of `contents`, in their order.
@@ -632,22 +705,122 @@ async fn size_of<E: Env, O: ObjectBackend, M: MetaBackend>(
 }
 
 /// The writes that log `entry`: appended to the log, and noted under the history of each of
-/// its attachments.
-fn logged(entry: &AttachmentLogEntry) -> Vec<Write> {
+/// its attachments, with the place of the version it makes in the history (`None` for an
+/// entry that makes none there).
+fn logged(entry: &AttachmentLogEntry, place: Option<u64>) -> Vec<Write> {
     let mut writes = vec![Write::Append {
         prefix: ATTACHMENT_LOG_PREFIX.to_vec(),
         value: encode_attachment_entry(entry),
     }];
     writes.extend(entry.attachments.iter().map(|item| Write::Append {
         prefix: attachment_history_prefix(&entry.subject, &item.kind, &item.name),
-        value: Vec::new(),
+        value: encode_attachment_note(place),
     }));
     writes
 }
 
+/// Where the versions of an attachment are kept: the prefix of their keys, under the
+/// generation of its subject, with the conditions that the generation is as read and the
+/// write that makes it, for a workspace that had none.
+struct Lineage {
+    /// The prefix of the keys of its versions.
+    versions: Vec<u8>,
+    /// That the generation is as read.
+    conditions: Vec<Cond>,
+    /// The write of a new generation.
+    writes: Vec<Write>,
+}
+
+impl Lineage {
+    /// The write of the version `version` of the attachment, at the place after `newest`.
+    fn version(&self, newest: u64, version: &AttachmentVersion) -> Write {
+        Write::Append {
+            prefix: attachment_version_prefix(&self.versions, newest + 1),
+            value: encode_attachment_version(version),
+        }
+    }
+}
+
+/// The key of the generation of the history of `subject`'s attachments: a workspace's
+/// alone, as a workspace made again under a name starts its history again. The repository
+/// and a change have one generation, 0.
+fn generation_key(subject: &AttachSubject) -> Option<Vec<u8>> {
+    match subject {
+        AttachSubject::Workspace(name) => Some(attachment_generation_key(name)),
+        AttachSubject::Repo | AttachSubject::Change(_) => None,
+    }
+}
+
+/// Where the versions of the attachment `kind` `name` of `subject` are kept, from the entry
+/// of the key of its subject's generation, read at the revision `revision`: for a
+/// workspace that has no generation, a new one, `revision`, if `make`, and else none.
+///
+/// A new generation is the revision of a read that found the workspace there: later than
+/// the deletion of any workspace of the name before it, whose versions are under
+/// generations earlier than their deletion.
+fn lineage(
+    subject: &AttachSubject,
+    kind: &AttachmentKind,
+    name: &AttachmentName,
+    generation: Option<Entry>,
+    revision: u64,
+    make: bool,
+) -> Result<Option<Lineage>, Error> {
+    let Some(key) = generation_key(subject) else {
+        return Ok(Some(Lineage {
+            versions: attachment_versions_prefix(subject, 0, kind, name),
+            conditions: Vec::new(),
+            writes: Vec::new(),
+        }));
+    };
+    Ok(match generation {
+        Some(entry) => Some(Lineage {
+            versions: attachment_versions_prefix(
+                subject,
+                decode_attachment_generation(&key, &entry.value)?,
+                kind,
+                name,
+            ),
+            conditions: vec![Cond::VersionEq(key, entry.version)],
+            writes: Vec::new(),
+        }),
+        None if make => Some(Lineage {
+            versions: attachment_versions_prefix(subject, revision, kind, name),
+            conditions: vec![Cond::Absent(key.clone())],
+            writes: vec![Write::Put(key, encode_attachment_generation(revision))],
+        }),
+        None => None,
+    })
+}
+
+/// The place of the newest version under `versions`: 0 for none. A write reads it after the
+/// count of its subject, on whose version it is made: another write of the subject between
+/// changes the count, and the write reads again.
+async fn newest_place<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    versions: &[u8],
+) -> Result<u64, Error> {
+    let read = engine
+        .meta
+        .scan(KeyRange::prefix(versions), 1)
+        .await
+        .map_err(Error::meta)?;
+    match read.value.first() {
+        None => Ok(0),
+        Some((key, _)) => attachment_version_of(versions, key)
+            .map(|(place, _)| place)
+            .ok_or_else(|| Error::damaged(Damage::LogEntry { key: key.clone() })),
+    }
+}
+
+/// The refusal of a read of the version `version`, which is none with contents.
+fn no_such_version(version: u64) -> Error {
+    refused(AttachmentRefusal::NoSuchVersion { version })
+}
+
 /// What a set reads, and the conditions that it is as read: the attachment there, the counts
-/// of its subject and of its contents, whether its contents are withdrawn, and the version
-/// of its workspace.
+/// of its subject and of its contents, whether its contents are withdrawn, the version of
+/// its workspace, and the generation of its workspace's history.
 struct ForSet {
     /// The attachment there, if any.
     old: Option<Attachment>,
@@ -657,6 +830,10 @@ struct ForSet {
     used: Count,
     /// That each read is as it was.
     conditions: Vec<Cond>,
+    /// The entry of the generation of its workspace's history, if any.
+    generation: Option<Entry>,
+    /// The revision of the read.
+    revision: u64,
 }
 
 /// What a set of the attachment at `key` of `subject` to `content` reads.
@@ -677,8 +854,11 @@ async fn read_for_set<E: Env, O: ObjectBackend, M: MetaBackend>(
         attachment_use_key(content),
         withdrawn_key(content),
     ];
-    keys.extend(workspace.as_ref().map(|(_, key)| key.clone()));
-    let mut read = read_keys(engine, &keys).await?.into_iter();
+    if let Some((name, ws_key)) = &workspace {
+        keys.extend([ws_key.clone(), attachment_generation_key(name)]);
+    }
+    let (revision, read) = read_keys_at(engine, &keys).await?;
+    let mut read = read.into_iter();
     let (record, count, used, withdrawn) = (read.next(), read.next(), read.next(), read.next());
     let mut conditions = Vec::new();
     if let Some((name, ws_key)) = &workspace {
@@ -689,6 +869,7 @@ async fn read_for_set<E: Env, O: ObjectBackend, M: MetaBackend>(
         };
         conditions.push(Cond::VersionEq(ws_key.clone(), entry.version));
     }
+    let generation = read.next().flatten();
     let old = record
         .flatten()
         .map(|entry| decode_attachment(key, &entry.value, entry.version))
@@ -709,6 +890,8 @@ async fn read_for_set<E: Env, O: ObjectBackend, M: MetaBackend>(
         count,
         used,
         conditions,
+        generation,
+        revision,
     })
 }
 
@@ -730,6 +913,8 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
             count,
             used,
             mut conditions,
+            generation,
+            revision,
         } = read_for_set(engine, subject, &key, content).await?;
         let found = old.as_ref().map(|old| old.version);
         if found != expected {
@@ -765,19 +950,41 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
             conditions.push(before.condition());
             writes.push(before.write(before.n.saturating_sub(1)));
         }
-        writes.extend(logged(&AttachmentLogEntry {
-            sequence: 0,
-            action: AttachmentAction::Set,
-            subject: subject.clone(),
-            by: Some(by.clone()),
-            millis: attachment.millis,
-            attachments: vec![LoggedAttachment {
-                kind: kind.clone(),
-                name: name.clone(),
+        // Read after the count of the subject, as `newest_place` says.
+        let lineage = lineage(subject, kind, name, generation, revision, true)?
+            .ok_or_else(|| Error::damaged(Damage::LogEntry { key: key.clone() }))?;
+        let newest = newest_place(engine, &lineage.versions).await?;
+        writes.push(lineage.version(
+            newest,
+            &AttachmentVersion {
+                version: 0,
+                action: AttachmentAction::Set,
+                by: by.clone(),
+                millis: attachment.millis,
                 content: Some(content),
+                size: Some(size),
                 redaction: None,
-            }],
-        }));
+            },
+        ));
+        conditions.extend(lineage.conditions);
+        writes.extend(lineage.writes);
+        writes.extend(logged(
+            &AttachmentLogEntry {
+                sequence: 0,
+                action: AttachmentAction::Set,
+                subject: subject.clone(),
+                by: Some(by.clone()),
+                millis: attachment.millis,
+                attachments: vec![LoggedAttachment {
+                    kind: kind.clone(),
+                    name: name.clone(),
+                    version: 0,
+                    content: Some(content),
+                    redaction: None,
+                }],
+            },
+            Some(newest + 1),
+        ));
         match engine
             .meta
             .txn(Txn::new(conditions, writes))
@@ -852,11 +1059,13 @@ pub(crate) async fn remove<E: Env, O: ObjectBackend, M: MetaBackend>(
     let by = author(engine)?;
     let key = attachment_key(subject, kind, name);
     let count_key = attachment_count_key(subject);
+    let mut keys = vec![key.clone(), count_key.clone()];
+    keys.extend(generation_key(subject));
     for _ in 0..ATTEMPTS {
-        let mut read = read_keys(engine, &[key.clone(), count_key.clone()])
-            .await?
-            .into_iter();
+        let (revision, read) = read_keys_at(engine, &keys).await?;
+        let mut read = read.into_iter();
         let (record, count) = (read.next().flatten(), read.next().flatten());
+        let generation = read.next().flatten();
         let Some(old) = record
             .map(|entry| decode_attachment(&key, &entry.value, entry.version))
             .transpose()?
@@ -877,29 +1086,52 @@ pub(crate) async fn remove<E: Env, O: ObjectBackend, M: MetaBackend>(
         }
         let count = Count::of(count_key.clone(), count)?;
         let used = uses(engine, &[old.content]).await?.remove(0);
+        let millis = engine.millis();
+        // An attachment there was set in its workspace as it is: the workspace is there.
+        let lineage = lineage(subject, kind, name, generation, revision, true)?
+            .ok_or_else(|| Error::damaged(Damage::LogEntry { key: key.clone() }))?;
+        let newest = newest_place(engine, &lineage.versions).await?;
         let mut writes = vec![
             Write::Delete(key.clone()),
             count.write(count.n.saturating_sub(1)),
             used.write(used.n.saturating_sub(1)),
+            lineage.version(
+                newest,
+                &AttachmentVersion {
+                    version: 0,
+                    action: AttachmentAction::Removed,
+                    by: by.clone(),
+                    millis,
+                    content: Some(old.content),
+                    size: Some(old.size),
+                    redaction: None,
+                },
+            ),
         ];
-        writes.extend(logged(&AttachmentLogEntry {
-            sequence: 0,
-            action: AttachmentAction::Removed,
-            subject: subject.clone(),
-            by: Some(by.clone()),
-            millis: engine.millis(),
-            attachments: vec![LoggedAttachment {
-                kind: kind.clone(),
-                name: name.clone(),
-                content: Some(old.content),
-                redaction: None,
-            }],
-        }));
-        let conditions = vec![
+        writes.extend(lineage.writes);
+        writes.extend(logged(
+            &AttachmentLogEntry {
+                sequence: 0,
+                action: AttachmentAction::Removed,
+                subject: subject.clone(),
+                by: Some(by.clone()),
+                millis,
+                attachments: vec![LoggedAttachment {
+                    kind: kind.clone(),
+                    name: name.clone(),
+                    version: 0,
+                    content: Some(old.content),
+                    redaction: None,
+                }],
+            },
+            Some(newest + 1),
+        ));
+        let mut conditions = vec![
             condition(&key, Some(old.version)),
             count.condition(),
             used.condition(),
         ];
+        conditions.extend(lineage.conditions);
         match engine
             .meta
             .txn(Txn::new(conditions, writes))
@@ -934,17 +1166,24 @@ pub(crate) async fn going_with<E: Env, O: ObjectBackend, M: MetaBackend>(
 ) -> Result<Going, Error> {
     let subject = AttachSubject::Workspace(name.clone());
     let count_key = attachment_count_key(&subject);
-    let entry = engine
-        .meta
-        .get(&count_key)
-        .await
-        .map_err(Error::meta)?
-        .value;
+    let generation_key = attachment_generation_key(name);
+    let mut read = read_keys(engine, &[count_key.clone(), generation_key.clone()])
+        .await?
+        .into_iter();
+    let (entry, generation) = (read.next().flatten(), read.next().flatten());
     let count = Count::of(count_key, entry)?;
     let mut going = Going {
-        conditions: vec![count.condition()],
+        conditions: vec![
+            count.condition(),
+            condition(&generation_key, generation.as_ref().map(|g| g.version)),
+        ],
         writes: Vec::new(),
     };
+    // The history of its attachments goes with it: without its generation, no read finds
+    // it, and `sweep` deletes it after.
+    if generation.is_some() {
+        going.writes.push(Write::Delete(generation_key));
+    }
     if count.version.is_none() {
         return Ok(going);
     }
@@ -968,23 +1207,74 @@ pub(crate) async fn going_with<E: Env, O: ObjectBackend, M: MetaBackend>(
             .iter()
             .map(|a| Write::Delete(attachment_key(&subject, &a.kind, &a.name))),
     );
-    going.writes.extend(logged(&AttachmentLogEntry {
-        sequence: 0,
-        action: AttachmentAction::WentWithWorkspace,
-        subject,
-        by: by.map(str::to_owned),
-        millis,
-        attachments: attachments
-            .into_iter()
-            .map(|a| LoggedAttachment {
-                kind: a.kind,
-                name: a.name,
-                content: Some(a.content),
-                redaction: None,
-            })
-            .collect(),
-    }));
+    going.writes.extend(logged(
+        &AttachmentLogEntry {
+            sequence: 0,
+            action: AttachmentAction::WentWithWorkspace,
+            subject,
+            by: by.map(str::to_owned),
+            millis,
+            attachments: attachments
+                .into_iter()
+                .map(|a| LoggedAttachment {
+                    kind: a.kind,
+                    name: a.name,
+                    version: 0,
+                    content: Some(a.content),
+                    redaction: None,
+                })
+                .collect(),
+        },
+        None,
+    ));
     Ok(going)
+}
+
+/// Deletes the versions of the attachments of every workspace named `name` deleted before
+/// the revision `deleted`, a transaction of [`SWEEP_PER_TXN`] at a time: what a deletion of
+/// the workspace at `deleted` does once done. No read finds them since: their generations
+/// are earlier than their workspace's deletion, and gone with it. Those of a workspace made
+/// again since are under a later generation, and stay.
+///
+/// # Errors
+///
+/// If the store fails: what is left is deleted by the next deletion of a workspace of the
+/// name.
+pub(crate) async fn sweep<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    name: &WorkspaceName,
+    deleted: u64,
+) -> Result<(), Error> {
+    let prefix = workspace_versions_prefix(name);
+    let end = [&prefix[..], &deleted.to_be_bytes()].concat();
+    loop {
+        let range = KeyRange::new(
+            Bound::Included(prefix.clone()),
+            Bound::Excluded(end.clone()),
+        );
+        let read = engine
+            .meta
+            .scan(range, SWEEP_PER_TXN)
+            .await
+            .map_err(Error::meta)?;
+        let more = read.value.len() == SWEEP_PER_TXN;
+        if read.value.is_empty() {
+            return Ok(());
+        }
+        let writes = read
+            .value
+            .into_iter()
+            .map(|(key, _)| Write::Delete(key))
+            .collect();
+        engine
+            .meta
+            .txn(Txn::new(Vec::new(), writes))
+            .await
+            .map_err(Error::meta)?;
+        if !more {
+            return Ok(());
+        }
+    }
 }
 
 /// The walk of the public paths of every changeset for some contents: which of them a file
@@ -1061,6 +1351,12 @@ struct Redactable {
     known: bool,
     /// The entries of its history that still name contents of it.
     targets: Vec<AttachmentLogEntry>,
+    /// The place of the version each entry made, by the entry's sequence: those of a
+    /// workspace deleted since are no longer there.
+    places: BTreeMap<u64, u64>,
+    /// Where its versions are kept: none for an attachment of a workspace with no
+    /// generation, deleted or with no history since it was made.
+    lineage: Option<Lineage>,
 }
 
 /// What the redaction of the attachment of `key`, whose history starts with `history`,
@@ -1073,10 +1369,12 @@ async fn redactable<E: Env, O: ObjectBackend, M: MetaBackend>(
 ) -> Result<Redactable, Error> {
     let key = attachment_key(subject, kind, name);
     let count_key = attachment_count_key(subject);
-    let mut read = read_keys(engine, &[key.clone(), count_key.clone()])
-        .await?
-        .into_iter();
+    let mut keys = vec![key.clone(), count_key.clone()];
+    keys.extend(generation_key(subject));
+    let (revision, read) = read_keys_at(engine, &keys).await?;
+    let mut read = read.into_iter();
     let (record, count) = (read.next().flatten(), read.next().flatten());
+    let lineage = lineage(subject, kind, name, read.next().flatten(), revision, false)?;
     let record = record
         .map(|entry| decode_attachment(&key, &entry.value, entry.version))
         .transpose()?;
@@ -1086,6 +1384,7 @@ async fn redactable<E: Env, O: ObjectBackend, M: MetaBackend>(
     let end = KeyRange::prefix(&history).end;
     let mut start = Bound::Included(history.clone());
     let mut sequences = Vec::new();
+    let mut places = BTreeMap::new();
     loop {
         let read = engine
             .meta
@@ -1094,12 +1393,15 @@ async fn redactable<E: Env, O: ObjectBackend, M: MetaBackend>(
             .map_err(Error::meta)?;
         let more = read.value.len() == SCAN_PAGE;
         let mut last = None;
-        for (note, _) in read.value {
+        for (note, entry) in read.value {
             let sequence = note
                 .strip_prefix(&history[..])
                 .and_then(|rest| <[u8; 8]>::try_from(rest).ok())
                 .map(u64::from_be_bytes)
                 .ok_or_else(|| Error::damaged(Damage::LogEntry { key: note.clone() }))?;
+            if let Some(place) = decode_attachment_note(&note, &entry.value)? {
+                places.insert(sequence, place);
+            }
             sequences.push(sequence);
             last = Some(note);
         }
@@ -1141,7 +1443,50 @@ async fn redactable<E: Env, O: ObjectBackend, M: MetaBackend>(
         count,
         known: !sequences.is_empty(),
         targets,
+        places,
+        lineage,
     })
+}
+
+/// The writes that strip the versions `rewritten` entries made of their contents, each
+/// stamped by `stamp`, in the history `lineage` holds: those still there, that still name
+/// contents.
+async fn stripped_versions<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    lineage: &Lineage,
+    places: &BTreeMap<u64, u64>,
+    rewritten: &[&AttachmentLogEntry],
+    stamp: &Redaction,
+) -> Result<Vec<Write>, Error> {
+    let keys: Vec<Vec<u8>> = rewritten
+        .iter()
+        .filter_map(|entry| {
+            let place = places.get(&entry.sequence)?;
+            Some(append_key(
+                &attachment_version_prefix(&lineage.versions, *place),
+                entry.sequence,
+            ))
+        })
+        .collect();
+    let mut writes = Vec::new();
+    for (key, entry) in keys.iter().zip(read_keys(engine, &keys).await?) {
+        // A note of an entry of a workspace deleted since names no version that is there.
+        let Some(entry) = entry else { continue };
+        let (_, version) = decode_attachment_version(&lineage.versions, key, &entry.value)?;
+        if version.content.is_some() {
+            let stripped = AttachmentVersion {
+                content: None,
+                size: None,
+                redaction: Some(stamp.clone()),
+                ..version
+            };
+            writes.push(Write::Put(
+                key.clone(),
+                encode_attachment_version(&stripped),
+            ));
+        }
+    }
+    Ok(writes)
 }
 
 /// The contents of the attachment `kind` `name` that `entry` names, if it names any.
@@ -1311,20 +1656,59 @@ pub(crate) async fn redact<E: Env, O: ObjectBackend, M: MetaBackend>(
                 encode_attachment_entry(&stripped),
             ));
         }
+        // Its history, as its log: the versions those entries made, stripped alike.
+        let mut place = None;
+        if let Some(lineage) = &found.lineage {
+            let stripped =
+                stripped_versions(engine, lineage, &found.places, &rewritten, &stamp).await?;
+            let mut history = !stripped.is_empty();
+            writes.extend(stripped);
+            if !logged_once {
+                // Read after the count of the subject, as `newest_place` says.
+                let newest = newest_place(engine, &lineage.versions).await?;
+                if newest > 0 {
+                    writes.push(lineage.version(
+                        newest,
+                        &AttachmentVersion {
+                            version: 0,
+                            action: AttachmentAction::Redacted,
+                            by: by.clone(),
+                            millis: stamp.millis,
+                            content: None,
+                            size: None,
+                            redaction: Some(stamp.clone()),
+                        },
+                    ));
+                    place = Some(newest + 1);
+                    history = true;
+                    if found.record.is_none() {
+                        // No other write of the subject takes the place meanwhile.
+                        conditions.push(found.count.condition());
+                    }
+                }
+            }
+            if history {
+                conditions.extend(lineage.conditions.iter().cloned());
+            }
+        }
         if !logged_once {
-            writes.extend(logged(&AttachmentLogEntry {
-                sequence: 0,
-                action: AttachmentAction::Redacted,
-                subject: subject.clone(),
-                by: Some(by.clone()),
-                millis: stamp.millis,
-                attachments: vec![LoggedAttachment {
-                    kind: kind.clone(),
-                    name: name.clone(),
-                    content: None,
-                    redaction: Some(stamp.clone()),
-                }],
-            }));
+            writes.extend(logged(
+                &AttachmentLogEntry {
+                    sequence: 0,
+                    action: AttachmentAction::Redacted,
+                    subject: subject.clone(),
+                    by: Some(by.clone()),
+                    millis: stamp.millis,
+                    attachments: vec![LoggedAttachment {
+                        kind: kind.clone(),
+                        name: name.clone(),
+                        version: 0,
+                        content: None,
+                        redaction: Some(stamp.clone()),
+                    }],
+                },
+                place,
+            ));
         }
         match engine
             .meta
@@ -1379,6 +1763,142 @@ pub(crate) async fn log<E: Env, O: ObjectBackend, M: MetaBackend>(
         entries.push(decode_attachment_entry(&key, &entry.value, sequence)?);
     }
     Ok(AttachmentLogPage { entries, more })
+}
+
+/// See [`RepoApi::attachment_history`](crate::RepoApi::attachment_history).
+///
+/// The versions kept start with this version of the engine: it writes no version for the
+/// writes before it, as no repository held attachments then. An attachment set before has a
+/// history that starts at its next write.
+pub(crate) async fn history<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    subject: &AttachSubject,
+    kind: &AttachmentKind,
+    name: &AttachmentName,
+    before: Option<u64>,
+    limit: usize,
+) -> Result<AttachmentHistoryPage, Error> {
+    let limit = page_limit(limit)?;
+    let note =
+        before.map(|before| append_key(&attachment_history_prefix(subject, kind, name), before));
+    let generation = generation_key(subject);
+    let keys: Vec<Vec<u8>> = generation.iter().cloned().chain(note.clone()).collect();
+    // The repository's and a change's newest page: a scan alone.
+    let (revision, read) = if keys.is_empty() {
+        (0, Vec::new())
+    } else {
+        read_keys_at(engine, &keys).await?
+    };
+    let mut read = read.into_iter();
+    let generation = generation.and_then(|_| read.next().flatten());
+    let lineage = lineage(subject, kind, name, generation, revision, false)?;
+    // Where the page starts: before the version `before`, at the place its note says.
+    let from = match (before, &note) {
+        (Some(before), Some(note)) => {
+            let place = read
+                .next()
+                .flatten()
+                .map(|entry| decode_attachment_note(note, &entry.value))
+                .transpose()?
+                .flatten()
+                .ok_or_else(|| no_such_version(before))?;
+            Some((place, before))
+        }
+        _ => None,
+    };
+    let Some(lineage) = lineage else {
+        // A workspace deleted, or none of its attachments written since it was made.
+        return match before {
+            Some(before) => Err(no_such_version(before)),
+            None => Ok(AttachmentHistoryPage::default()),
+        };
+    };
+    let versions = lineage.versions;
+    let skip = from
+        .map(|(place, number)| append_key(&attachment_version_prefix(&versions, place), number));
+    let start = skip
+        .clone()
+        .map_or_else(|| Bound::Included(versions.clone()), Bound::Included);
+    let range = KeyRange::new(start, KeyRange::prefix(&versions).end);
+    // One more than the page, to know whether more follow; and the version `before` first.
+    let wanted = limit + 1 + usize::from(skip.is_some());
+    let read = engine.meta.scan(range, wanted).await.map_err(Error::meta)?;
+    let mut found = read.value.into_iter().peekable();
+    if let Some(skip) = skip {
+        // A note of a workspace deleted since names a version no longer there.
+        if found.next_if(|(key, _)| *key == skip).is_none() {
+            return Err(no_such_version(before.unwrap_or_default()));
+        }
+    }
+    let found: Vec<(Vec<u8>, Entry)> = found.collect();
+    let more = found.len() > limit;
+    let versions = found
+        .into_iter()
+        .take(limit)
+        .map(|(key, entry)| {
+            decode_attachment_version(&versions, &key, &entry.value).map(|(_, version)| version)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(AttachmentHistoryPage { versions, more })
+}
+
+/// See [`RepoApi::attachment_version`](crate::RepoApi::attachment_version).
+pub(crate) async fn version<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    subject: &AttachSubject,
+    kind: &AttachmentKind,
+    name: &AttachmentName,
+    number: u64,
+) -> Result<Attachment, Error> {
+    let note = append_key(&attachment_history_prefix(subject, kind, name), number);
+    let mut keys = vec![note.clone()];
+    keys.extend(generation_key(subject));
+    let (revision, read) = read_keys_at(engine, &keys).await?;
+    let mut read = read.into_iter();
+    let place = read
+        .next()
+        .flatten()
+        .map(|entry| decode_attachment_note(&note, &entry.value))
+        .transpose()?
+        .flatten()
+        .ok_or_else(|| no_such_version(number))?;
+    let lineage = lineage(subject, kind, name, read.next().flatten(), revision, false)?
+        .ok_or_else(|| no_such_version(number))?;
+    let key = append_key(&attachment_version_prefix(&lineage.versions, place), number);
+    let entry = engine
+        .meta
+        .get(&key)
+        .await
+        .map_err(Error::meta)?
+        .value
+        // A note of a workspace deleted since names a version no longer there.
+        .ok_or_else(|| no_such_version(number))?;
+    let (_, found) = decode_attachment_version(&lineage.versions, &key, &entry.value)?;
+    match found {
+        AttachmentVersion {
+            action: AttachmentAction::Set,
+            content: Some(content),
+            size: Some(size),
+            by,
+            millis,
+            ..
+        } => Ok(Attachment {
+            subject: subject.clone(),
+            kind: kind.clone(),
+            name: name.clone(),
+            content,
+            size,
+            version: number,
+            by,
+            millis,
+        }),
+        AttachmentVersion {
+            action: AttachmentAction::Set,
+            redaction: Some(redaction),
+            ..
+        } => Err(refused(AttachmentRefusal::Redacted(redaction))),
+        _ => Err(no_such_version(number)),
+    }
 }
 
 /// Copies the attachments of the workspace `workspace` that `which` names to the change

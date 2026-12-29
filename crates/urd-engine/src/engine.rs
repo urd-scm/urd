@@ -1384,4 +1384,25 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     ) -> Result<crate::AttachmentLogPage, Error> {
         crate::attach::log(self, after, limit).await
     }
+
+    async fn attachment_history(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<crate::AttachmentHistoryPage, Error> {
+        crate::attach::history(self, subject, kind, name, before, limit).await
+    }
+
+    async fn attachment_version(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+        version: u64,
+    ) -> Result<crate::Attachment, Error> {
+        crate::attach::version(self, subject, kind, name, version).await
+    }
 }

@@ -6,12 +6,16 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use urd_engine::{Engine, RefName, Region, RepoApi, SourceId, SourceName, Tag, WorkspaceName};
+use urd_engine::{
+    AttachSubject, AttachmentKind, AttachmentName, AttachmentRefusal, Engine, Error, RefName,
+    Refusal, Region, RepoApi, SourceId, SourceName, Tag, WorkspaceName,
+};
 use urd_env::RealEnv;
 use urd_meta::MemMeta;
 use urd_store::{MemObjects, Namespace, RegionId};
 use urd_types::Hash;
 use urd_types::changeset::{FileChange, FileChanges};
+use urd_types::id::ChangeId;
 use urd_types::id::{ChangesetId, ContentId};
 
 use crate::common::{Daemon, options};
@@ -277,5 +281,74 @@ fn what_the_daemon_kept_it_serves_while_the_server_is_away() {
         server.stop().await;
         assert_eq!(read().await, before);
         daemon.stop().await;
+    });
+}
+
+#[test]
+fn the_history_of_an_attachment_and_its_old_versions_through_the_daemon_are_the_server_s() {
+    run(async {
+        let served = Served::start().await;
+        let (through, engine) = (served.through(), &*served.engine);
+        let ada = engine.clone().acting_for("ada");
+        let subject = AttachSubject::Change(ChangeId::from_bytes([5; 16]));
+        let (kind, name) = (
+            AttachmentKind::plan(),
+            AttachmentName::new("plan.md").unwrap(),
+        );
+        let mut versions = Vec::new();
+        for n in 0..3_u64 {
+            let bytes = content(500 + n);
+            let put = ada.put_contents(vec![bytes]).await.unwrap()[0];
+            let at = versions
+                .last()
+                .map(|set: &urd_engine::Attachment| set.version);
+            let set = ada
+                .set_attachment(&subject, &kind, &name, put, at)
+                .await
+                .unwrap();
+            versions.push(set);
+        }
+        ada.remove_attachment(&subject, &kind, &name, None)
+            .await
+            .unwrap();
+        for limit in [1, 2, 10] {
+            let mut before = None;
+            loop {
+                let here = through
+                    .attachment_history(&subject, &kind, &name, before, limit)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    here,
+                    engine
+                        .attachment_history(&subject, &kind, &name, before, limit)
+                        .await
+                        .unwrap()
+                );
+                match (here.more, here.versions.last()) {
+                    (true, Some(last)) => before = Some(last.version),
+                    _ => break,
+                }
+            }
+        }
+        for set in &versions {
+            let read = through
+                .attachment_version(&subject, &kind, &name, set.version)
+                .await
+                .unwrap();
+            assert_eq!(&read, set);
+        }
+        let never = versions[2].version + 1_000;
+        assert_eq!(
+            text(
+                &through
+                    .attachment_version(&subject, &kind, &name, never)
+                    .await
+            ),
+            text(&Err::<(), _>(Error::Refused(Refusal::Attachment(
+                AttachmentRefusal::NoSuchVersion { version: never }
+            ))))
+        );
+        served.stop().await;
     });
 }
