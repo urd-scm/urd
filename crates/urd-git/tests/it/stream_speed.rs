@@ -5,7 +5,8 @@
 //!
 //! ```sh
 //! URD_STREAM_BENCH_REPO=/path/to/git.git \
-//!   cargo test --release -p urd-git --test stream_speed -- --ignored --nocapture --test-threads 1
+//!   cargo test --release -p urd-git --test it -- --ignored --nocapture --test-threads 1 \
+//!     stream_speed::
 //! ```
 //!
 //! The measure of a whole repository reads the repository `URD_STREAM_BENCH_REPO` names,
