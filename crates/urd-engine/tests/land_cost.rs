@@ -1,0 +1,368 @@
+//! What a land costs, counted in the calls of the stores: a stack of one changeset, a stack
+//! of five, and a batch of 64 stacks of one, each changeset writing a file of its own, landed
+//! onto a ref 100 changesets past the base of their workspaces, then 10,000. A land makes
+//! the same calls of each kind at both distances: none grows with what the ref made since
+//! the stack's base. A land in a batch makes no more calls of any kind than a land alone.
+//! Each bound is asserted beside what was measured.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
+
+mod common;
+
+use std::fmt;
+
+use common::stores::{Counting, CountingMeta, Log, MetaLog};
+use common::{Clock, changeset, default_ws, encoded, path, run, write};
+use urd_engine::{
+    Engine, LandMember, LandRequest, Landed, RefName, RefRules, RepoApi, WorkspaceName,
+};
+use urd_meta::MemMeta;
+use urd_store::MemObjects;
+use urd_types::id::ChangesetId;
+
+type CountingEngine = Engine<Clock, Counting<MemObjects>, CountingMeta<MemMeta>>;
+
+/// The members of the batch.
+const BATCH: usize = 64;
+
+/// The changesets of the longer stack.
+const LONG: usize = 5;
+
+/// The distances the stacks land from, in changesets the ref made since their base.
+const NEAR: usize = 100;
+const FAR: usize = 10_000;
+
+/// The calls of each kind the stores saw.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Calls {
+    /// Objects read.
+    gets: usize,
+    /// Objects written.
+    puts: usize,
+    /// Objects looked for.
+    has: usize,
+    /// Calls that read one record.
+    record_reads: usize,
+    /// Calls that read several records together.
+    records_reads: usize,
+    /// Records written.
+    record_writes: usize,
+    /// Calls that read one key of the metadata.
+    meta_gets: usize,
+    /// Calls that read several keys of the metadata together.
+    meta_get_manys: usize,
+    /// Scans of the metadata.
+    scans: usize,
+    /// Transactions of the metadata.
+    txns: usize,
+    /// Graph records read, together or not: what the questions of ancestry read.
+    graph_records: usize,
+}
+
+impl Calls {
+    fn of(log: &Log, meta: &MetaLog) -> Self {
+        Self {
+            gets: log.gets.len(),
+            puts: log.puts.len(),
+            has: log.has,
+            record_reads: log.record_calls,
+            records_reads: log.records_calls,
+            record_writes: log.set_records.len(),
+            meta_gets: meta.gets.len() - meta.many_keys,
+            meta_get_manys: meta.get_manys,
+            scans: meta.scans,
+            txns: meta.txns,
+            graph_records: log.records_of(b"derived/graph/"),
+        }
+    }
+
+    /// Each kind, by name, in order; the graph records last, which are not calls.
+    fn kinds(&self) -> [(&'static str, usize); 11] {
+        [
+            ("object reads", self.gets),
+            ("object writes", self.puts),
+            ("object looks", self.has),
+            ("record reads", self.record_reads),
+            ("reads of several records", self.records_reads),
+            ("record writes", self.record_writes),
+            ("metadata reads", self.meta_gets),
+            ("metadata reads of several keys", self.meta_get_manys),
+            ("metadata scans", self.scans),
+            ("metadata transactions", self.txns),
+            ("graph records read", self.graph_records),
+        ]
+    }
+
+    /// The calls, all kinds together.
+    fn total(&self) -> usize {
+        self.kinds().iter().take(10).map(|(_, count)| count).sum()
+    }
+}
+
+impl fmt::Debug for Calls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} calls:", self.total())?;
+        for (name, count) in self.kinds() {
+            if count != 0 {
+                write!(f, " {name} {count},")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Setup {
+    engine: CountingEngine,
+    objects: Counting<MemObjects>,
+    meta: CountingMeta<MemMeta>,
+    main: RefName,
+    /// The base of every workspace: the ref's first head.
+    base: ChangesetId,
+    /// The changesets the history wrote, to number the next.
+    grown: usize,
+    /// The changesets the ref made since the base: the history's and those landed.
+    distance: usize,
+}
+
+impl Setup {
+    async fn new() -> Self {
+        let objects = Counting::new(MemObjects::new());
+        let meta = CountingMeta::new(MemMeta::new());
+        let (engine, _) = Engine::init(Clock::new(), objects.clone(), meta.clone())
+            .await
+            .unwrap();
+        let readme = b"read me\n".to_vec();
+        engine.put_contents(vec![readme.clone()]).await.unwrap();
+        let root = changeset(&[], [(path("README"), write(&readme))].into(), 0);
+        let (bytes, base) = encoded(&root);
+        let version = engine
+            .workspace(&default_ws())
+            .await
+            .unwrap()
+            .unwrap()
+            .version;
+        engine
+            .create_changesets(&default_ws(), vec![bytes], version)
+            .await
+            .unwrap();
+        let main = RefName::new("main").unwrap();
+        engine
+            .make_ref(&main, base, RefRules::default())
+            .await
+            .unwrap();
+        Self {
+            engine,
+            objects,
+            meta,
+            main,
+            base,
+            grown: 0,
+            distance: 0,
+        }
+    }
+
+    /// What the stores saw since the last call.
+    fn take(&self) -> Calls {
+        Calls::of(&self.objects.take(), &self.meta.take())
+    }
+
+    /// Makes the workspace `name` at the base, with a stack of `len` changesets each writing
+    /// a file of its own in the folder `phase`: the request to land it onto the ref.
+    async fn stack(&self, phase: &str, name: &str, len: usize) -> LandRequest {
+        let engine = &self.engine;
+        let workspace = WorkspaceName::new(format!("{phase}-{name}")).unwrap();
+        let info = engine
+            .make_workspace(&workspace, Some(self.base))
+            .await
+            .unwrap();
+        let mut parent = self.base;
+        let mut contents = Vec::new();
+        let mut changesets = Vec::new();
+        for n in 0..len {
+            let bytes = format!("{name} {n}\n").into_bytes();
+            let file = path(&format!("{phase}/{name}/c{n}"));
+            let (encoded, id) =
+                encoded(&changeset(&[parent], [(file, write(&bytes))].into(), 1_000));
+            contents.push(bytes);
+            changesets.push(encoded);
+            parent = id;
+        }
+        engine.put_contents(contents).await.unwrap();
+        let created = engine
+            .create_changesets(&workspace, changesets, info.version)
+            .await
+            .unwrap();
+        LandRequest {
+            workspace,
+            expected: created.version,
+            onto: self.main.clone(),
+            squash: false,
+            message: None,
+        }
+    }
+
+    /// Moves the ref `count` changesets on, each writing a file of the history.
+    async fn grow(&mut self, count: usize) {
+        let engine = &self.engine;
+        let now = engine.reference(&self.main).await.unwrap().unwrap();
+        let mut parent = now.head;
+        let mut contents = Vec::new();
+        let mut changesets = Vec::new();
+        for n in self.grown..self.grown + count {
+            let bytes = format!("history {n}\n").into_bytes();
+            let file = path(&format!("history/{:02}/f{n:05}", n % 100));
+            let millis = i64::try_from(n).unwrap();
+            let (encoded, id) = encoded(&changeset(
+                &[parent],
+                [(file, write(&bytes))].into(),
+                millis,
+            ));
+            contents.push(bytes);
+            changesets.push(encoded);
+            parent = id;
+        }
+        self.grown += count;
+        self.distance += count;
+        for chunk in contents.chunks(1_000) {
+            engine.put_contents(chunk.to_vec()).await.unwrap();
+        }
+        for chunk in changesets.chunks(1_000) {
+            engine.put_changesets(chunk.to_vec()).await.unwrap();
+        }
+        engine
+            .move_ref(&self.main, parent, now.version)
+            .await
+            .unwrap();
+    }
+
+    /// Lands `request`, a stack of `len` changesets, alone: what it cost.
+    async fn alone(&mut self, request: LandRequest, len: usize) -> Calls {
+        self.take();
+        let landed = self.engine.land(request).await.unwrap();
+        let calls = self.take();
+        landed_rebased(&landed, len);
+        self.distance += len;
+        calls
+    }
+
+    /// Lands `requests`, stacks of one, in one batch: what it cost, all together.
+    async fn batch(&mut self, requests: Vec<LandRequest>) -> Calls {
+        let count = requests.len();
+        let members = requests
+            .into_iter()
+            .map(|request| LandMember::new(self.engine.clone(), request))
+            .collect();
+        self.take();
+        let answers = self.engine.land_batch(&self.main, members).await;
+        let calls = self.take();
+        for answer in answers {
+            let landed = answer.answer().unwrap().unwrap();
+            landed_rebased(&landed, 1);
+        }
+        self.distance += count;
+        calls
+    }
+}
+
+/// Checks that `landed` landed a stack of `len` changesets, each rebased.
+fn landed_rebased(landed: &Landed, len: usize) {
+    assert_eq!(landed.landed.len(), len, "{landed:?}");
+    assert!(
+        landed
+            .landed
+            .iter()
+            .all(|(original, made)| original != made),
+        "{landed:?}"
+    );
+}
+
+/// What the lands of each kind cost at one distance.
+#[derive(Debug, PartialEq, Eq)]
+struct Costs {
+    one: Calls,
+    long: Calls,
+    batch: Calls,
+}
+
+/// The lands of one distance: a stack of one changeset, one of [`LONG`], and [`BATCH`] of
+/// one, each writing files in a folder of the distance's own, so that the trees the lands
+/// read have the same shapes at both distances.
+struct Requests {
+    one: LandRequest,
+    long: LandRequest,
+    batch: Vec<LandRequest>,
+}
+
+impl Requests {
+    async fn new(setup: &Setup, phase: &str) -> Self {
+        let mut batch = Vec::with_capacity(BATCH);
+        for member in 0..BATCH {
+            batch.push(setup.stack(phase, &format!("b{member}"), 1).await);
+        }
+        Self {
+            one: setup.stack(phase, "one", 1).await,
+            long: setup.stack(phase, "long", LONG).await,
+            batch,
+        }
+    }
+
+    /// Lands, at the ref as it is, the stack of one changeset, the longer stack, then the
+    /// batch: what each cost.
+    async fn land(self, setup: &mut Setup) -> Costs {
+        let one = setup.alone(self.one, 1).await;
+        let long = setup.alone(self.long, LONG).await;
+        let batch = setup.batch(self.batch).await;
+        Costs { one, long, batch }
+    }
+}
+
+#[test]
+fn a_land_makes_the_same_calls_however_far_the_ref_moved_since_its_base() {
+    run(async {
+        let mut setup = Setup::new().await;
+        // Every stack is made at the base first, as the clients of a server make theirs.
+        let near = Requests::new(&setup, "near").await;
+        let far = Requests::new(&setup, "far").await;
+        setup.grow(NEAR).await;
+        let near = near.land(&mut setup).await;
+        setup.grow(FAR - setup.distance).await;
+        assert_eq!(setup.distance, FAR);
+        let far = far.land(&mut setup).await;
+
+        for (what, near, far, members) in [
+            ("a stack of one changeset", near.one, far.one, 1),
+            ("a stack of five changesets", near.long, far.long, 1),
+            ("a batch of 64 stacks of one", near.batch, far.batch, BATCH),
+        ] {
+            eprintln!("{what}, {NEAR} behind: {near:?}");
+            eprintln!("{what}, {FAR} behind: {far:?}");
+            if members > 1 {
+                eprintln!(
+                    "  a land of it: {:.1} calls, {:.1} graph records",
+                    near.total() as f64 / members as f64,
+                    near.graph_records as f64 / members as f64
+                );
+            }
+        }
+
+        // A land in a batch makes no more calls of any kind than a land alone.
+        for (far_batch, alone) in far.batch.kinds().iter().zip(far.one.kinds()) {
+            assert!(
+                far_batch.1 <= BATCH * alone.1,
+                "a land in a batch makes more {} than one alone: {} for {BATCH} against {} \
+                 alone",
+                alone.0,
+                far_batch.1,
+                alone.1
+            );
+        }
+        // None grows with the history.
+        assert_eq!(near.one, far.one, "a stack of one changeset");
+        assert_eq!(near.long, far.long, "a stack of five changesets");
+        assert_eq!(near.batch, far.batch, "a batch of 64 stacks of one");
+    });
+}
