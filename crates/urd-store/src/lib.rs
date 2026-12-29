@@ -154,7 +154,7 @@ mod typed;
 
 pub use backend::{
     MAX_KEY_LEN, MAX_RECORDS_READ, MAX_VALUE_LEN, ObjectBackend, Put, SetOnce, Stored, check_key,
-    check_keys, check_namespace, check_object, check_record,
+    check_keys, check_namespace, check_object, check_record, check_records,
 };
 pub use error::StoreError;
 pub use faulty::{Call, Fault, Faulty, InjectedFault};
