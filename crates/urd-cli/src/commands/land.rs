@@ -10,7 +10,12 @@
 //!    is; else each changeset is made again on the ref's head, committed by the
 //!    repository, and the paths of the stack are checked against what landed meanwhile: a
 //!    path both changed is `conflict`, naming each path and the changesets that landed and
-//!    touched it, and nothing lands. A stack the rules of lands refuse (a merge or a
+//!    touched it, and nothing lands. A repository on a server merges such a file first,
+//!    with the steps that run no command (lines that align again, the rules of the
+//!    attributes file of the ref, the merge by syntax trees): the answer names each file it
+//!    merged and the step that settled it, and a conflict names the steps it tried; a land
+//!    the ref moved under while it merged, each time, is sent once more. A stack the rules
+//!    of lands refuse (a merge or a
 //!    snapshot in it, a changeset landed already, a file or a stack too large) is
 //!    `rejected`, naming the rule. With `--squash`, the stack lands as one changeset of its
 //!    net changes, its message the `-m` given, else the stack's messages joined. A ref that
@@ -35,14 +40,16 @@
 //! before and after the land, each changeset of the stack with the changeset it became,
 //! whether it landed squashed, what was done (`landed` or `up-to-date`), the attachments
 //! kept on the change, the changesets the working copy was and is at, the files written and
-//! removed, and, in a virtual working copy, what `urd.sync.v1` gives of the daemon's merge.
+//! removed, the files the server merged (`merged_on_server`: each path and the step that
+//! settled it, `null` when the lines merged alone), and, in a virtual working copy, what
+//! `urd.sync.v1` gives of the daemon's merge.
 
 use std::io;
 
 use serde::Serialize;
 use urd_engine::{
     ConflictKind, Error, KeepAttachments, LandRefusal, LandRequest, Landed, RefName, Refusal,
-    RepoApi, WorkspaceName,
+    RepoApi, Step, WorkspaceName,
 };
 use urd_env::Env;
 use urd_meta::MetaBackend;
@@ -97,6 +104,9 @@ pub struct Land {
     pub written: u64,
     /// The files removed.
     pub removed: u64,
+    /// The files the repository merged as it landed the stack, both the stack and the ref
+    /// having changed them.
+    pub merged_on_server: Vec<MergedOnServer>,
     /// The files whose changes in the working copy were merged with the changeset landed:
     /// in a virtual working copy only.
     pub merged: Vec<String>,
@@ -120,6 +130,17 @@ pub struct LandedEntry {
     pub original: String,
     /// The changeset it became: itself, when the stack landed as it was.
     pub landed: String,
+}
+
+/// A file the repository merged as it landed a stack.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MergedOnServer {
+    /// Its path.
+    pub path: String,
+    /// The highest step of the merge that settled it (`re-align`, `union`, `ours`,
+    /// `theirs`, `syntax`); `None` when the lines merged alone, or a side's whole file was
+    /// taken.
+    pub step: Option<&'static str>,
 }
 
 impl Document for Land {
@@ -161,6 +182,17 @@ impl Answer for Land {
             self.reference,
             short(&self.after)
         )?;
+        if !self.merged_on_server.is_empty() {
+            let files: Vec<String> = self
+                .merged_on_server
+                .iter()
+                .map(|file| match file.step {
+                    Some(step) => format!("{} ({step})", file.path),
+                    None => file.path.clone(),
+                })
+                .collect();
+            writeln!(out, "merged on the server: {}", files.join(", "))?;
+        }
         if let Some(first) = self.attachments.first() {
             let count = self.attachments.len();
             let what = if count == 1 {
@@ -298,9 +330,7 @@ async fn land<E: Env, M: MetaBackend>(
         squash: asked.squash,
         message: asked.message,
     };
-    let landed = opened
-        .engine
-        .land(request)
+    let landed = land_again_if_busy(&opened.engine, request)
         .await
         .map_err(|error| failure(&error, (&name, expected), &onto, location, remote))?;
     let attachments = kept(&opened.engine, &name, &landed, keep, warnings).await;
@@ -352,8 +382,7 @@ async fn of_mounted<E: Env>(
         squash: asked.squash,
         message: asked.message,
     };
-    let landed = client
-        .land(request)
+    let landed = land_again_if_busy(&client, request)
         .await
         .map_err(|error| failure(&error, (&name, kept.version), &onto, &location, true))?;
     let mut answer = answer(&name, &onto, &landed, Some(kept.changeset));
@@ -407,6 +436,17 @@ async fn kept<A: RepoApi>(
     }
 }
 
+/// Lands `request` on `api`, and once more if the ref moved under the files it merged each
+/// time it merged them: nothing landed, and sent again, it may.
+async fn land_again_if_busy<A: RepoApi>(api: &A, request: LandRequest) -> Result<Landed, Error> {
+    match api.land(request.clone()).await {
+        Err(Error::Refused(Refusal::Land(why))) if matches!(*why, LandRefusal::Busy) => {
+            api.land(request).await
+        }
+        answered => answered,
+    }
+}
+
 /// The answer of a land of the workspace `name` onto `onto` that did `landed`, from a
 /// working copy at `from`; no file moved yet.
 fn answer(
@@ -444,6 +484,14 @@ fn answer(
         to: to.map(|id| id.to_string()),
         written: 0,
         removed: 0,
+        merged_on_server: landed
+            .merged
+            .iter()
+            .map(|file| MergedOnServer {
+                path: file.path.as_str().to_owned(),
+                step: file.step.map(Step::word),
+            })
+            .collect(),
         merged: Vec::new(),
         conflicts: Vec::new(),
         resolved: Vec::new(),
@@ -499,6 +547,11 @@ fn conflict(name: &WorkspaceName, onto: &RefName, conflicts: &[urd_engine::Confl
                 ConflictKind::Nested => ("nested", None),
                 ConflictKind::Case { other } => ("case", Some(other.as_str().to_owned())),
                 ConflictKind::Reserved => ("reserved", None),
+                ConflictKind::Binary => ("binary", None),
+                ConflictKind::Kind => ("kind", None),
+                ConflictKind::TooLarge => ("too-large", None),
+                ConflictKind::TimeLimit => ("time-limit", None),
+                ConflictKind::NeedsCommand => ("needs-command", None),
                 // A kind of a later engine.
                 _ => ("other", None),
             };
@@ -507,9 +560,20 @@ fn conflict(name: &WorkspaceName, onto: &RefName, conflicts: &[urd_engine::Confl
                 kind,
                 other,
                 landed: conflict.landed.iter().map(ToString::to_string).collect(),
+                tried: conflict.tried.iter().map(|step| step.word()).collect(),
             }
         })
         .collect();
+    // A file the repository merged but could not settle, or had no time or no command
+    // for, may settle where the merge also runs the formatters, the commands of
+    // `regenerate` and the resolutions known before, which no server runs.
+    let mergeable = conflicts.iter().any(|conflict| {
+        !conflict.tried.is_empty()
+            || matches!(
+                conflict.kind,
+                ConflictKind::NeedsCommand | ConflictKind::TimeLimit
+            )
+    });
     let shown: Vec<&str> = entries
         .iter()
         .take(crate::commands::sync::SHOWN_PATHS)
@@ -528,10 +592,19 @@ fn conflict(name: &WorkspaceName, onto: &RefName, conflicts: &[urd_engine::Confl
             if entries.len() == 1 { "path" } else { "paths" },
             shown.join(", ")
         ),
-        Some(format!(
-            "nothing landed: redo the changes of these paths on the newest {onto} (`urd log \
-             {onto}` shows what landed), then land again"
-        )),
+        Some(if mergeable {
+            format!(
+                "nothing landed: `urd sync` merges in a working copy with the formatters, the \
+                 commands of `regenerate` and the resolutions known before, which a server \
+                 never runs, and may settle these paths; else redo their changes on the \
+                 newest {onto} (`urd log {onto}` shows what landed); then land again"
+            )
+        } else {
+            format!(
+                "nothing landed: redo the changes of these paths on the newest {onto} (`urd log \
+                 {onto}` shows what landed), then land again"
+            )
+        }),
         Details::Conflict {
             workspace: name.to_string(),
             reference: onto.to_string(),

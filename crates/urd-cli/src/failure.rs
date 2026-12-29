@@ -939,15 +939,22 @@ pub enum Details {
 pub struct LandConflictEntry {
     /// The path.
     pub path: String,
-    /// How: `both-changed` (the stack and the ref changed the file), `delete-change` (one
-    /// deleted it, the other changed it), `nested` (a file on one side, a folder on the
-    /// other), `case` (a name beside another that differs only in case: `other`), or
-    /// `reserved` (a name some systems can't hold).
+    /// How: `both-changed` (the stack and the ref changed the file, and a merge did not
+    /// settle it), `delete-change` (one deleted it, the other changed it), `nested` (a file
+    /// on one side, a folder on the other), `case` (a name beside another that differs only
+    /// in case: `other`), `reserved` (a name some systems can't hold), `binary` (both
+    /// changed a file that is not text), `kind` (both changed its kind, or a link),
+    /// `too-large` (both changed a file too large to merge), `time-limit` (left when the
+    /// land's time to merge ran out), or `needs-command` (both changed a file that its rule
+    /// makes again with a command, which a server never runs).
     pub kind: &'static str,
     /// For `case`, the other path.
     pub other: Option<String>,
     /// The changesets that landed on the ref and touched it, newest first.
     pub landed: Vec<String>,
+    /// The steps of the merge the repository tried on the file, in their order: none but
+    /// where it merged lines.
+    pub tried: Vec<&'static str>,
 }
 
 /// A file a merge does not settle, as a document writes it.

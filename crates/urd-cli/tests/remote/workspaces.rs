@@ -507,3 +507,90 @@ fn stacks_land_from_two_clones_the_second_rebased_and_another_user_can_t_land_a_
         server.stop().await;
     });
 }
+
+#[test]
+fn a_land_the_server_merged_names_the_files_and_a_clash_it_left_the_steps_tried() {
+    on_loopback(|env, root, server| async move {
+        let url = server.url();
+        let ada = person(&root.join("home"), false);
+        mkdir(&env, &root).await;
+        login(&env, &root, &ada, &url, &server.write).await;
+        // A repository whose first changeset holds a list the rules merge as a union, and
+        // lines anyone may change.
+        let p = root.join("p");
+        mkdir(&env, &p).await;
+        ok(&env, &p, &ada, &["init"]).await;
+        write(&env, &p.join(".urdattributes"), b"CHANGES union\n").await;
+        write(&env, &p.join("CHANGES"), b"a\nc\n").await;
+        write(&env, &p.join("notes.txt"), b"1\n2\n3\n4\n5\n").await;
+        ok(&env, &p, &ada, &["commit", "-m", "one"]).await;
+        ok(&env, &p, &ada, &["remote", "add", "origin", &url]).await;
+        ok(&env, &p, &ada, &["publish"]).await;
+        let (a, b, c, d) = (
+            root.join("a"),
+            root.join("b"),
+            root.join("c"),
+            root.join("d"),
+        );
+        for name in ["a", "b", "c", "d"] {
+            ok(&env, &root, &ada, &["clone", "--materialized", &url, name]).await;
+        }
+        write(&env, &a.join("CHANGES"), b"a\nb1\nc\n").await;
+        write(&env, &a.join("notes.txt"), b"one\n2\n3\n4\n5\n").await;
+        ok(&env, &a, &ada, &["commit", "-m", "a"]).await;
+        ok(&env, &a, &ada, &["land"]).await;
+
+        // Both changed both files: the server merges them.
+        write(&env, &b.join("CHANGES"), b"a\nb2\nc\n").await;
+        write(&env, &b.join("notes.txt"), b"1\n2\n3\n4\nfive\n").await;
+        ok(&env, &b, &ada, &["commit", "-m", "b"]).await;
+        let landed = doc(&ok(&env, &b, &ada, &["land", "--json"]).await);
+        assert_eq!(
+            landed["merged_on_server"],
+            serde_json::json!([
+                {"path": "CHANGES", "step": "union"},
+                {"path": "notes.txt", "step": null},
+            ]),
+            "{landed}"
+        );
+        let kept = files(&env, &b).await;
+        assert_eq!(kept[Path::new("CHANGES")], b"a\nb1\nb2\nc\n");
+        assert_eq!(kept[Path::new("notes.txt")], b"one\n2\n3\n4\nfive\n");
+
+        // The same line changed on both sides: a conflict, with the steps tried, and what a
+        // sync may settle more.
+        write(&env, &c.join("notes.txt"), b"ONE\n2\n3\n4\n5\n").await;
+        ok(&env, &c, &ada, &["commit", "-m", "c"]).await;
+        let ran = urd(&env, &c, &ada, &["land", "--json"]).await;
+        failed(&ran, "conflict", Exit::Conflict);
+        let refused = doc(&ran.out);
+        let conflicts = &refused["details"]["conflicts"];
+        assert_eq!(conflicts[0]["path"], "notes.txt", "{refused}");
+        assert_eq!(conflicts[0]["kind"], "both-changed", "{refused}");
+        assert_eq!(
+            conflicts[0]["tried"],
+            serde_json::json!(["re-align"]),
+            "{refused}"
+        );
+        assert!(
+            refused["hint"].as_str().unwrap().contains("urd sync"),
+            "{refused}"
+        );
+        let text = urd(&env, &c, &ada, &["land"]).await;
+        assert!(text.err.contains("urd sync"), "{text:?}");
+
+        // In text, the files merged and their steps.
+        write(&env, &d.join("CHANGES"), b"a\nb3\nc\n").await;
+        ok(&env, &d, &ada, &["commit", "-m", "d"]).await;
+        let text = ok(&env, &d, &ada, &["land"]).await;
+        assert!(
+            text.contains("\nmerged on the server: CHANGES (union)\n"),
+            "{text}"
+        );
+        assert_eq!(
+            files(&env, &d).await[Path::new("CHANGES")],
+            b"a\nb1\nb2\nb3\nc\n"
+        );
+        server.stop().await;
+    });
+}

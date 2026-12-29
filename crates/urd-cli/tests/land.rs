@@ -189,12 +189,15 @@ fn a_clash_is_a_conflict_that_names_the_path_and_what_landed_and_nothing_moves()
                 "kind": "both-changed",
                 "other": null,
                 "landed": [left],
+                "tried": [],
             }]),
             "{refused}"
         );
         let text = ran(&env, &["land"]).await;
         assert_eq!(text.exit, Exit::Conflict);
         assert!(text.err.contains("at 1 path: README"), "{text:?}");
+        // A repository that merges nothing: a sync would settle nothing more.
+        assert!(!text.err.contains("urd sync"), "{text:?}");
         // Nothing moved.
         assert_eq!(main_head(&env).await, left);
         assert_eq!(head(&env).await, right);
