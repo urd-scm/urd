@@ -731,7 +731,7 @@ fn with_function(text: &[u8], name: &str) -> Vec<u8> {
 async fn stack(
     repo: &RemoteClient,
     name: &str,
-    base: urd_types::id::ChangesetId,
+    base: ChangesetId,
     files: &[(&str, &[u8])],
 ) -> LandRequest {
     let workspace = WorkspaceName::new(name).unwrap();
@@ -757,7 +757,7 @@ async fn stack(
 }
 
 /// The head of `main` in `repo`.
-async fn main_head(repo: &RemoteClient) -> urd_types::id::ChangesetId {
+async fn main_head(repo: &RemoteClient) -> ChangesetId {
     repo.reference(&RefName::new("main").unwrap())
         .await
         .unwrap()
