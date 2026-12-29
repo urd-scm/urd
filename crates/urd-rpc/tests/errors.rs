@@ -254,16 +254,19 @@ fn land_refusals() -> Vec<LandRefusal> {
                 path: path("a"),
                 kind: ConflictKind::BothChanged,
                 landed: vec![changeset(30), changeset(31)],
+                tried: Vec::new(),
             },
             Conflict {
                 path: path("b"),
                 kind: ConflictKind::DeleteChange,
                 landed: vec![changeset(32)],
+                tried: Vec::new(),
             },
             Conflict {
                 path: path("c/d"),
                 kind: ConflictKind::Nested,
                 landed: Vec::new(),
+                tried: Vec::new(),
             },
             Conflict {
                 path: path("README.md"),
@@ -271,11 +274,13 @@ fn land_refusals() -> Vec<LandRefusal> {
                     other: path("Readme.md"),
                 },
                 landed: vec![changeset(33)],
+                tried: Vec::new(),
             },
             Conflict {
                 path: path("con.txt"),
                 kind: ConflictKind::Reserved,
                 landed: Vec::new(),
+                tried: Vec::new(),
             },
         ]),
         LandRefusal::Conflicts(Vec::new()),

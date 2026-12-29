@@ -1,0 +1,219 @@
+//! The merge of a land, outside the round of the ref's lands: the files its stack and the
+//! ref both changed, merged against the ref's head as the caller reads it, so that the
+//! member lands with them settled and the round checks only what landed since.
+//!
+//! A file merges as a working copy that moves merges it ([`crate::merge`]): ours is the
+//! stack's side, theirs what landed, the base the stack's base; the rules are those of the
+//! attributes file of the head merged against, read once; the syntax-tree merge is the one
+//! the engine's merger gives for this land, dropped once its files are merged. A file of
+//! more than [`MAX_MERGE_BYTES`] on a side is not merged, nor one left once the land's time
+//! to merge has run out.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use urd_env::Env;
+use urd_meta::MetaBackend;
+use urd_store::ObjectBackend;
+use urd_text::{Attributes, SyntaxMerge};
+use urd_types::changeset::FileChange;
+use urd_types::id::ChangesetId;
+use urd_types::path::RepoPath;
+use urd_types::tree::File;
+
+use super::{
+    Checks, ConflictKind, Context, Found, LandMember, LandMergedFile, LandRefusal, LandRequest,
+    MAX_MERGE_BYTES, MAX_OPS, Mode, Nodes, check, stack_of,
+};
+use crate::merge::{Decision, FileMerge, How, Place, Unsettled, both, decide, read_attributes};
+use crate::{Engine, Error, MergeConflictKind};
+
+/// The files of a stack merged outside the round, against a head of the ref.
+#[derive(Clone, Debug)]
+pub(crate) struct Premerged {
+    /// The head of the ref they were merged against.
+    pub(super) against: ChangesetId,
+    /// The base of the stack then.
+    pub(super) base: Option<ChangesetId>,
+    /// What lands at each path merged.
+    pub(super) files: BTreeMap<RepoPath, FileChange>,
+    /// The record of each file merged.
+    pub(super) merged: Vec<LandMergedFile>,
+}
+
+/// What a merge outside the round gives.
+pub(super) enum Outside {
+    /// The files merged: the member lands with them.
+    Merged(Premerged),
+    /// A refusal, with the files that did not settle.
+    Refused(LandRefusal),
+    /// Nothing to merge as things are: the workspace moved, the ref is gone, the stack is
+    /// refused. The member lands again as it is, and the round answers it.
+    Again,
+}
+
+/// Merges the files of the stack of `request` that it and the ref both changed, against
+/// the ref's head as read now, for the caller `engine` acts for; the files left after
+/// `deadline`, in milliseconds since the Unix epoch, are conflicts.
+pub(super) async fn outside<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    request: &LandRequest,
+    deadline: i64,
+) -> Result<Outside, Error> {
+    let Some(head) = crate::refs::reference(engine, &request.onto).await? else {
+        return Ok(Outside::Again);
+    };
+    let Some((record, version)) = engine.read_record(&request.workspace).await? else {
+        return Ok(Outside::Again);
+    };
+    let Some(top) = record.head.filter(|_| version == request.expected) else {
+        return Ok(Outside::Again);
+    };
+    let (stack, base) = match stack_of(engine, top, head.head).await? {
+        Ok(found) if !found.0.is_empty() => found,
+        _ => return Ok(Outside::Again),
+    };
+    let (regions, regions_version) = engine.read_regions().await?;
+    let attributes =
+        read_attributes(engine, &regions, Some(engine.tree_of(head.head).await?)).await?;
+    let syntax = match &engine.landing.merger {
+        Some(merger) => merger.syntax().await,
+        None => None,
+    };
+    let member = LandMember::new(engine.clone(), request.clone());
+    let context = Context {
+        engine,
+        member: &member,
+        head: &head,
+        tip: head.head,
+        regions: &regions,
+        regions_version,
+        millis: engine.millis(),
+        room: MAX_OPS,
+    };
+    let mut merging = Merging {
+        attributes,
+        syntax: syntax.as_ref(),
+        deadline,
+    };
+    let mut nodes = Nodes::new(&engine.objects);
+    let checks = check(
+        &context,
+        &mut nodes,
+        &stack,
+        base,
+        top,
+        Mode::Merge(&mut merging),
+    )
+    .await?;
+    Ok(match checks {
+        Checks::Done(checked) => Outside::Merged(Premerged {
+            against: head.head,
+            base,
+            files: checked
+                .resolved
+                .into_iter()
+                .map(|(path, (_, change))| (path, change))
+                .collect(),
+            merged: checked.merged,
+        }),
+        Checks::Refused(why) => Outside::Refused(why),
+        Checks::Merge => Outside::Again,
+    })
+}
+
+/// What the merges of one land use.
+pub(crate) struct Merging<'a> {
+    /// The rules of the attributes file of the head merged against.
+    attributes: Option<Arc<Attributes>>,
+    /// The syntax-tree merge of this land.
+    syntax: Option<&'a Arc<dyn SyntaxMerge>>,
+    /// When the time to merge runs out, in milliseconds since the Unix epoch.
+    deadline: i64,
+}
+
+impl Merging<'_> {
+    /// The merge of the file at `path`, whose versions `[base, landed, stack]` are those of
+    /// the stack's base, of the head merged against and of the stack's head: what lands at
+    /// the path, and its record if a merge settled it; or the conflict.
+    pub(super) async fn file<E: Env, O: ObjectBackend, M: MetaBackend>(
+        &mut self,
+        context: &Context<'_, E, O, M>,
+        path: &RepoPath,
+        [base, landed, stack]: [Option<File>; 3],
+    ) -> Result<Result<(FileChange, Option<LandMergedFile>), Found>, Error> {
+        let ours = stack.map_or(Place::Absent, Place::File);
+        let record = |step| {
+            Some(LandMergedFile {
+                path: path.clone(),
+                step,
+            })
+        };
+        let (base, ours, theirs) = match decide(base, &ours, landed) {
+            // The same file on both sides: nothing merged.
+            Decision::Same => return Ok(Ok((written(landed), None))),
+            Decision::Take(file) => return Ok(Ok((written(file), record(None)))),
+            Decision::Conflict(kind) => return Ok(Err((kind_of(kind, false), Vec::new()))),
+            Decision::Both { base, ours, theirs } => (base, ours, theirs),
+        };
+        let large = [base, Some(ours), Some(theirs)]
+            .iter()
+            .flatten()
+            .any(|file| file.size > MAX_MERGE_BYTES);
+        if large {
+            return Ok(Err((ConflictKind::TooLarge, Vec::new())));
+        }
+        if context.engine.millis() >= self.deadline {
+            return Ok(Err((ConflictKind::TimeLimit, Vec::new())));
+        }
+        let how = How {
+            attributes: self.attributes.as_ref(),
+            syntax: self.syntax,
+        };
+        // The caller's engine reads and stores the contents, as the caller may.
+        let engine = &context.member.engine;
+        let ns = context.regions.namespace_of(path);
+        Ok(
+            match both(engine, &ns, path, how, base, ours, theirs).await? {
+                FileMerge::Merged(file, settled) => {
+                    let step = settled.iter().map(|settled| settled.step).max();
+                    Ok((written(Some(file)), record(step)))
+                }
+                FileMerge::Conflict(Unsettled {
+                    kind,
+                    command,
+                    tried,
+                }) => Err((kind_of(kind, command), tried)),
+            },
+        )
+    }
+}
+
+/// The change that writes `file`, or deletes the path.
+fn written(file: Option<File>) -> FileChange {
+    match file {
+        Some(file) => FileChange::Change {
+            content: file.content,
+            size: file.size,
+            kind: file.kind,
+            copy_from: None,
+        },
+        None => FileChange::Delete,
+    }
+}
+
+/// The kind of a land's conflict for a merge's `kind`; `command` if the rule of the path is
+/// `regenerate`.
+fn kind_of(kind: MergeConflictKind, command: bool) -> ConflictKind {
+    match kind {
+        MergeConflictKind::Content | MergeConflictKind::Binary if command => {
+            ConflictKind::NeedsCommand
+        }
+        MergeConflictKind::Binary => ConflictKind::Binary,
+        MergeConflictKind::TooLarge => ConflictKind::TooLarge,
+        MergeConflictKind::Removed => ConflictKind::DeleteChange,
+        MergeConflictKind::Kind => ConflictKind::Kind,
+        MergeConflictKind::Directory => ConflictKind::Nested,
+        _ => ConflictKind::BothChanged,
+    }
+}

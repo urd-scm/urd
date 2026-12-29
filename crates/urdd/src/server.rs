@@ -411,6 +411,7 @@ fn open_engine<E: Env>(
     let limits = LandLimits {
         max_file_bytes: land.max_file_bytes,
         max_files: land.max_files,
+        ..LandLimits::default()
     };
     let batch = usize::try_from(land.batch).unwrap_or(usize::MAX);
     Box::pin(async move {
