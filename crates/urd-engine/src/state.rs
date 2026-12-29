@@ -117,9 +117,9 @@ use urd_types::path::RepoPath;
 use crate::regions::is_user_name;
 use crate::{
     Annotation, AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentLogEntry,
-    AttachmentName, Attestation, AttestationKind, CopyProgress, LoggedAttachment, Moves, RefName,
-    RefRules, Redaction, Region, RegionChange, RegionMap, RegionState, Revoked, SourceId,
-    SourceName, Subject, Tag, Tagger, WorkspaceName,
+    AttachmentName, Attestation, AttestationKind, CopyProgress, LoggedAttachment, Moves, Redaction,
+    RefName, RefRules, Region, RegionChange, RegionMap, RegionState, Revoked, SourceId, SourceName,
+    Subject, Tag, Tagger, WorkspaceName,
 };
 
 /// The key of the format of the engine's state.
@@ -1385,7 +1385,8 @@ fn subject_fields(n: u64, subject: &AttachSubject) -> Vec<(u64, Value)> {
 /// The bytes of `attachment`, the value of its key.
 ///
 /// They are the map `{0: subject, 1: workspace or change, 2: kind, 3: name, 4: contents, 5:
-/// size, 6: by, 7: time}`: the subject as [`subject_fields`] writes it; the kind and the
+/// size, 6: by, 7: time}`: the subject, `0` the repository, `1` a workspace, `2` a change,
+/// then its workspace's name, a text, or its change id's 16 bytes; the kind and the
 /// name, texts; the 32 bytes of the contents' id and their length; who set it, a text; when,
 /// in milliseconds since the Unix epoch. Its version is that of its key.
 pub fn encode_attachment(attachment: &Attachment) -> Vec<u8> {
@@ -1393,7 +1394,10 @@ pub fn encode_attachment(attachment: &Attachment) -> Vec<u8> {
     fields.extend([
         (2, Value::Text(attachment.kind.as_str().to_owned())),
         (3, Value::Text(attachment.name.as_str().to_owned())),
-        (4, Value::Bytes(attachment.content.hash().as_bytes().to_vec())),
+        (
+            4,
+            Value::Bytes(attachment.content.hash().as_bytes().to_vec()),
+        ),
         (5, Value::Unsigned(attachment.size)),
         (6, Value::Text(attachment.by.clone())),
         (7, Value::int(attachment.millis)),
@@ -1408,11 +1412,7 @@ pub fn encode_attachment(attachment: &Attachment) -> Vec<u8> {
 ///
 /// A [`StateError`] naming `key` if `bytes` are not exactly what [`encode_attachment`]
 /// writes, or name another attachment than the key.
-pub fn decode_attachment(
-    key: &[u8],
-    bytes: &[u8],
-    version: u64,
-) -> Result<Attachment, StateError> {
+pub fn decode_attachment(key: &[u8], bytes: &[u8], version: u64) -> Result<Attachment, StateError> {
     let mut fields = Fields::decode(key, bytes)?;
     let subject = fields.subject(0)?;
     let kind = fields.kind(2)?;
@@ -1482,7 +1482,7 @@ fn action_code(action: AttachmentAction) -> u64 {
 ///
 /// They are the map `{0: action, 1: subject, 2: workspace or change, 3: by, 4: time, 5:
 /// attachments}`: what was done, `0` set, `1` removed, `2` gone with its workspace, `3`
-/// redacted; the subject as [`subject_fields`] writes it; who did it, a text left out for
+/// redacted; the subject as [`encode_attachment`] writes it; who did it, a text left out for
 /// no one; when, in milliseconds since the Unix epoch; and the attachments, an array of
 /// maps `{0: kind, 1: name, 2: contents, 3: redacted by, 4: redacted at, 5: reason}`, the 32
 /// bytes of the contents left out once redacted, the last three left out until then.

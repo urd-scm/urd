@@ -414,7 +414,7 @@ impl Answer for Shown {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachAnswer {
     /// Set, removed or redacted.
-    Attached(Attached),
+    Attached(Box<Attached>),
     /// Written back.
     Shown(Box<Shown>),
 }
@@ -460,7 +460,7 @@ pub async fn run<E: Env>(
             let kind = args.kind.clone().unwrap_or_else(AttachmentKind::plan);
             return set(api, &named, &kind, &name, bytes, &location)
                 .await
-                .map(AttachAnswer::Attached);
+                .map(|attached| AttachAnswer::Attached(Box::new(attached)));
         }
         if let Some(name) = &args.show {
             let found = found(api, &named, args.kind.as_ref(), name, &location).await?;
@@ -474,7 +474,8 @@ pub async fn run<E: Env>(
                 .remove_attachment(&named.subject, &found.kind, &found.name, None)
                 .await
                 .map_err(|error| attach_failure(&error, &location))?;
-            return Ok(AttachAnswer::Attached(attached("removed", &named, Some(&removed))));
+            let answer = attached("removed", &named, Some(&removed));
+            return Ok(AttachAnswer::Attached(Box::new(answer)));
         }
         // The line holds a file, `--show`, `--remove` or `--redact`.
         let Some(name) = &args.redact else {
@@ -502,7 +503,7 @@ pub async fn run<E: Env>(
         answer.kind = kind.to_string();
         answer.name = name.to_string();
         answer.redaction = Some(RedactionEntry::of(&redacted));
-        Ok(AttachAnswer::Attached(answer))
+        Ok(AttachAnswer::Attached(Box::new(answer)))
     }
     .await;
     opened.close(context).await;
@@ -530,15 +531,17 @@ async fn set<A: RepoApi>(
         api.put_contents(vec![bytes]),
         api.attachment(&named.subject, kind, name)
     );
-    let content = put
-        .map_err(failure)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| Failure::new("the repository kept no contents", None, Details::Rejected {
-            reason: "other",
-            changeset: None,
-            path: None,
-        }))?;
+    let content = put.map_err(failure)?.into_iter().next().ok_or_else(|| {
+        Failure::new(
+            "the repository kept no contents",
+            None,
+            Details::Rejected {
+                reason: "other",
+                changeset: None,
+                path: None,
+            },
+        )
+    })?;
     let expected = current.map_err(failure)?.map(|current| current.version);
     let set = api
         .set_attachment(&named.subject, kind, name, content, expected)
@@ -552,8 +555,8 @@ fn attached(action: &'static str, named: &Named, attachment: Option<&Attachment>
     Attached {
         action,
         subject: named.entry(),
-        kind: attachment.map(|a| a.kind.to_string()).unwrap_or_default(),
-        name: attachment.map(|a| a.name.to_string()).unwrap_or_default(),
+        kind: attachment.map_or_else(String::new, |a| a.kind.to_string()),
+        name: attachment.map_or_else(String::new, |a| a.name.to_string()),
         attachment: attachment.map(AttachmentEntry::of),
         redaction: None,
         said: named.subject.to_string(),
@@ -640,10 +643,7 @@ async fn show<A: RepoApi>(
         })?;
     let (text, base64) = match std::str::from_utf8(&bytes) {
         Ok(text) => (Some(text.to_owned()), None),
-        Err(_) => (
-            None,
-            Some(crate::commands::cat::base64(&bytes)),
-        ),
+        Err(_) => (None, Some(crate::commands::cat::base64(&bytes))),
     };
     Ok(Shown {
         attachment: AttachmentEntry::of(found),

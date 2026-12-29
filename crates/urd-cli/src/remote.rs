@@ -1141,7 +1141,10 @@ impl<E: Env> RepoApi for Remote<E> {
         content: ContentId,
         expected: Option<u64>,
     ) -> Result<urd_engine::Attachment, Error> {
-        self.inner.client.set_attachment(subject, kind, name, content, expected).await
+        self.inner
+            .client
+            .set_attachment(subject, kind, name, content, expected)
+            .await
     }
 
     async fn attachment(
@@ -1168,7 +1171,10 @@ impl<E: Env> RepoApi for Remote<E> {
         name: &urd_engine::AttachmentName,
         expected: Option<u64>,
     ) -> Result<urd_engine::Attachment, Error> {
-        self.inner.client.remove_attachment(subject, kind, name, expected).await
+        self.inner
+            .client
+            .remove_attachment(subject, kind, name, expected)
+            .await
     }
 
     async fn redact_attachment(
@@ -1178,7 +1184,10 @@ impl<E: Env> RepoApi for Remote<E> {
         name: &urd_engine::AttachmentName,
         reason: &str,
     ) -> Result<urd_engine::Redacted, Error> {
-        self.inner.client.redact_attachment(subject, kind, name, reason).await
+        self.inner
+            .client
+            .redact_attachment(subject, kind, name, reason)
+            .await
     }
 
     async fn attachment_log(

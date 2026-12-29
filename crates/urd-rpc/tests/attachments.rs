@@ -20,9 +20,9 @@ use std::time::Duration;
 use common::{MemEngine, Server, run};
 use urd_auth::{Grant, Op, Repos, RootKey, Token, Verifier};
 use urd_engine::{
-    AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentName,
-    AttachmentRefusal, Engine, Error, KeptBy, MAX_ATTACHMENT_BYTES, Refusal, RepoApi, Transport,
-    TransportKind, WorkspaceName,
+    AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentName, AttachmentRefusal,
+    Engine, Error, KeptBy, MAX_ATTACHMENT_BYTES, Refusal, RepoApi, Transport, TransportKind,
+    WorkspaceName,
 };
 use urd_env::{Env, RealEnv};
 use urd_meta::MemMeta;
@@ -183,14 +183,14 @@ fn an_attachment_over_the_wire_is_the_token_users_and_any_reader_reads_it() {
         );
         assert_eq!(
             checked.engine.attachments(&change(1), None).await.unwrap(),
-            [set.clone()]
+            std::slice::from_ref(&set)
         );
         assert_eq!(
             reader
                 .attachments(&change(1), Some(&kind("plan")))
                 .await
                 .unwrap(),
-            [set.clone()]
+            std::slice::from_ref(&set)
         );
         let log = reader.attachment_log(None, 10).await.unwrap();
         assert_eq!(log.entries.len(), 1);
@@ -214,7 +214,12 @@ fn an_attachment_over_the_wire_is_the_token_users_and_any_reader_reads_it() {
             TransportKind::Denied
         );
         let removed = ci
-            .remove_attachment(&change(1), &kind("plan"), &name("plan.md"), Some(set.version))
+            .remove_attachment(
+                &change(1),
+                &kind("plan"),
+                &name("plan.md"),
+                Some(set.version),
+            )
             .await
             .unwrap();
         assert_eq!(removed, set);
@@ -262,7 +267,13 @@ fn a_workspaces_attachments_are_written_by_its_owner_or_an_admin_alone() {
             .unwrap();
         // An admin writes any.
         let replaced = root
-            .set_attachment(&subject, &kind("notes"), &name("n"), content, Some(set.version))
+            .set_attachment(
+                &subject,
+                &kind("notes"),
+                &name("n"),
+                content,
+                Some(set.version),
+            )
             .await
             .unwrap();
         assert_eq!(replaced.by, "root");
@@ -311,7 +322,13 @@ fn the_repositorys_attachments_are_written_by_an_admin_and_an_admin_alone_redact
             AttachmentRefusal::NotAdmin
         );
         let set = root
-            .set_attachment(&AttachSubject::Repo, &kind("rules"), &name("r"), content, None)
+            .set_attachment(
+                &AttachSubject::Repo,
+                &kind("rules"),
+                &name("r"),
+                content,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -367,7 +384,7 @@ fn redacted_bytes_are_read_back_by_no_one_over_the_wire_unless_shared() {
         assert_eq!(redacted.contents[0].content, secret);
         assert_eq!(redacted.contents[0].kept, None);
         assert_eq!(ada.read_content(secret).await.unwrap(), None);
-        assert!(ada.has_contents(&[secret]).await.unwrap() == [false]);
+        assert_eq!(ada.has_contents(&[secret]).await.unwrap(), [false]);
         // The log keeps who and why, and no longer names the contents.
         let log = ada.attachment_log(None, 10).await.unwrap();
         let first = &log.entries[0].attachments[0];
@@ -470,10 +487,7 @@ fn the_answers_and_refusals_over_the_wire_are_the_engines() {
                 .await
                 .unwrap();
             assert_eq!(
-                remote
-                    .attachments(subject, None)
-                    .await
-                    .unwrap(),
+                remote.attachments(subject, None).await.unwrap(),
                 local.attachments(subject, None).await.unwrap()
             );
             assert_eq!(
@@ -495,7 +509,18 @@ fn the_answers_and_refusals_over_the_wire_are_the_engines() {
             .unwrap();
         assert_eq!(redacted.attachment, Some(sets[2].clone()));
         assert_eq!(redacted.contents[0].kept, Some(KeptBy::Attachments(1)));
-        local.delete_workspace(&feature(), local.workspace_info(&feature()).await.unwrap().unwrap().version).await.unwrap();
+        local
+            .delete_workspace(
+                &feature(),
+                local
+                    .workspace_info(&feature())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .version,
+            )
+            .await
+            .unwrap();
         // The log, page by page, as the engine's.
         for limit in [1, 2, 10] {
             let mut after = None;
@@ -508,80 +533,88 @@ fn the_answers_and_refusals_over_the_wire_are_the_engines() {
                 }
             }
         }
-        // Each refusal, as the engine gives it.
-        let huge = vec![b'x'; usize::try_from(MAX_ATTACHMENT_BYTES).unwrap() + 1];
-        let too_large = put(&remote, &huge).await;
-        let absent = ContentId::of(b"never put");
-        let gone = AttachSubject::Workspace(feature());
-        let calls: Vec<(Result<Attachment, Error>, Result<Attachment, Error>)> = vec![
-            (
-                remote
-                    .set_attachment(&change(9), &kind("plan"), &name("p"), absent, None)
-                    .await,
-                local
-                    .set_attachment(&change(9), &kind("plan"), &name("p"), absent, None)
-                    .await,
-            ),
-            (
-                remote
-                    .set_attachment(&change(9), &kind("plan"), &name("p"), too_large, None)
-                    .await,
-                local
-                    .set_attachment(&change(9), &kind("plan"), &name("p"), too_large, None)
-                    .await,
-            ),
-            (
-                remote
-                    .set_attachment(&gone, &kind("plan"), &name("p"), content, None)
-                    .await,
-                local
-                    .set_attachment(&gone, &kind("plan"), &name("p"), content, None)
-                    .await,
-            ),
-            (
-                remote
-                    .set_attachment(&change(9), &kind("plan"), &name("q"), content, Some(3))
-                    .await,
-                local
-                    .set_attachment(&change(9), &kind("plan"), &name("q"), content, Some(3))
-                    .await,
-            ),
-            (
-                remote
-                    .remove_attachment(&change(9), &kind("plan"), &name("q"), None)
-                    .await,
-                local
-                    .remove_attachment(&change(9), &kind("plan"), &name("q"), None)
-                    .await,
-            ),
-        ];
-        for (remote, local) in calls {
-            assert_eq!(format!("{remote:?}"), format!("{local:?}"));
-            assert!(remote.is_err());
-        }
-        let reasons = [String::new(), "r".repeat(urd_engine::MAX_REASON + 1)];
-        for reason in &reasons {
-            assert_eq!(
-                format!(
-                    "{:?}",
-                    remote
-                        .redact_attachment(&change(9), &kind("plan"), &name("q"), reason)
-                        .await
-                ),
-                format!(
-                    "{:?}",
-                    local
-                        .redact_attachment(&change(9), &kind("plan"), &name("q"), reason)
-                        .await
-                )
-            );
-        }
-        assert_eq!(
-            refused(remote.attachment_log(None, 0).await),
-            Refusal::ZeroLimit
-        );
+        refusals_are_the_engines(&remote, &*local, content).await;
         server.stop().await;
     });
+}
+
+/// Each refusal of `remote`, as the engine `local` it serves gives it: `content` is put.
+async fn refusals_are_the_engines<A: RepoApi>(
+    remote: &RemoteClient,
+    local: &A,
+    content: ContentId,
+) {
+    let huge = vec![b'x'; usize::try_from(MAX_ATTACHMENT_BYTES).unwrap() + 1];
+    let too_large = put(remote, &huge).await;
+    let absent = ContentId::of(b"never put");
+    let gone = AttachSubject::Workspace(feature());
+    let calls: Vec<(Result<Attachment, Error>, Result<Attachment, Error>)> = vec![
+        (
+            remote
+                .set_attachment(&change(9), &kind("plan"), &name("p"), absent, None)
+                .await,
+            local
+                .set_attachment(&change(9), &kind("plan"), &name("p"), absent, None)
+                .await,
+        ),
+        (
+            remote
+                .set_attachment(&change(9), &kind("plan"), &name("p"), too_large, None)
+                .await,
+            local
+                .set_attachment(&change(9), &kind("plan"), &name("p"), too_large, None)
+                .await,
+        ),
+        (
+            remote
+                .set_attachment(&gone, &kind("plan"), &name("p"), content, None)
+                .await,
+            local
+                .set_attachment(&gone, &kind("plan"), &name("p"), content, None)
+                .await,
+        ),
+        (
+            remote
+                .set_attachment(&change(9), &kind("plan"), &name("q"), content, Some(3))
+                .await,
+            local
+                .set_attachment(&change(9), &kind("plan"), &name("q"), content, Some(3))
+                .await,
+        ),
+        (
+            remote
+                .remove_attachment(&change(9), &kind("plan"), &name("q"), None)
+                .await,
+            local
+                .remove_attachment(&change(9), &kind("plan"), &name("q"), None)
+                .await,
+        ),
+    ];
+    for (remote, local) in calls {
+        assert_eq!(format!("{remote:?}"), format!("{local:?}"));
+        assert!(remote.is_err());
+    }
+    let reasons = [String::new(), "r".repeat(urd_engine::MAX_REASON + 1)];
+    for reason in &reasons {
+        assert_eq!(
+            format!(
+                "{:?}",
+                remote
+                    .redact_attachment(&change(9), &kind("plan"), &name("q"), reason)
+                    .await
+            ),
+            format!(
+                "{:?}",
+                local
+                    .redact_attachment(&change(9), &kind("plan"), &name("q"), reason)
+                    .await
+            )
+        );
+    }
+    assert_eq!(
+        refused(remote.attachment_log(None, 0).await),
+        Refusal::ZeroLimit
+    );
 }
 
 #[test]
