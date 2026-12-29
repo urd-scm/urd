@@ -28,10 +28,16 @@ pub struct Log {
     pub records: Vec<Vec<u8>>,
     /// The calls that read one record.
     pub record_calls: usize,
+    /// The keys they read, in order.
+    pub single_records: Vec<Vec<u8>>,
     /// The calls that read several records together.
     pub records_calls: usize,
-    /// The keys of the records written, in order.
+    /// The keys of the records written, in order, one at a time or several together.
     pub set_records: Vec<Vec<u8>>,
+    /// The calls that wrote one record.
+    pub set_record_calls: usize,
+    /// The calls that wrote several records together.
+    pub set_records_calls: usize,
 }
 
 impl Log {
@@ -129,8 +135,21 @@ impl<B: ObjectBackend> ObjectBackend for Counting<B> {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send {
-        self.log.lock().unwrap().set_records.push(key.clone());
+        let mut log = self.log.lock().unwrap();
+        log.set_records.push(key.clone());
+        log.set_record_calls += 1;
         self.inner.set_record(key, value)
+    }
+
+    fn set_records(
+        &self,
+        records: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> impl Future<Output = Result<Vec<SetOnce>, StoreError>> + Send {
+        let mut log = self.log.lock().unwrap();
+        log.set_records
+            .extend(records.iter().map(|(key, _)| key.clone()));
+        log.set_records_calls += 1;
+        self.inner.set_records(records)
     }
 
     fn record(
@@ -139,6 +158,7 @@ impl<B: ObjectBackend> ObjectBackend for Counting<B> {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
         let mut log = self.log.lock().unwrap();
         log.records.push(key.to_vec());
+        log.single_records.push(key.to_vec());
         log.record_calls += 1;
         self.inner.record(key)
     }

@@ -146,6 +146,9 @@ pub(crate) struct Batch<'a, E, O, M> {
     /// The public contents of the changeset being checked, with their paths, to look for
     /// among the withdrawn copies.
     public: Vec<(RepoPath, ContentId)>,
+    /// Whether the changesets added are made by the caller as it adds them, so that none is
+    /// known yet: what a land rebases.
+    made_now: bool,
 }
 
 /// The refusal of changeset `index` of the batch, whose id is `id`, for `why`.
@@ -187,7 +190,22 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             version,
             withdrawn,
             public: Vec::new(),
+            made_now: false,
         })
+    }
+
+    /// Takes `id` as known, without looking: the head of the ref a land rebases onto, or a
+    /// changeset another member of its round made and checked against the same regions,
+    /// which the round's transaction makes known with the rest.
+    pub(crate) fn assume_known(&mut self, id: ChangesetId) {
+        self.known.insert(id);
+    }
+
+    /// Says that the changesets added are made by the caller as it adds them, so that none
+    /// is known yet, and none is looked up: what a land rebases. Each is checked as a new
+    /// one, as one stored without its index entry is.
+    pub(crate) fn made_now(&mut self) {
+        self.made_now = true;
     }
 
     /// Checks changeset `index` of the batch, whose bytes are `bytes`, and derives its tree
@@ -227,14 +245,16 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
         if self.known.contains(&id) {
             return Ok(id);
         }
-        match engine.known(id).await? {
-            Known::Indexed => {
-                self.known.insert(id);
-                return Ok(id);
+        if !self.made_now {
+            match engine.known(id).await? {
+                Known::Indexed => {
+                    self.known.insert(id);
+                    return Ok(id);
+                }
+                // Stored, without its entry: it was checked against regions that may have
+                // changed since, so it is checked again, as a new one.
+                Known::Unindexed | Known::No => {}
             }
-            // Stored, without its entry: it was checked against regions that may have
-            // changed since, so it is checked again, as a new one.
-            Known::Unindexed | Known::No => {}
         }
 
         for &parent in &changeset.parents {

@@ -48,6 +48,7 @@
 //! its workspace and answers the same.
 
 mod merge;
+mod overlay;
 mod rules;
 
 use std::fmt;
@@ -64,9 +65,10 @@ use urd_types::path::RepoPath;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
+use urd_derive::{GraphRecord, RootTree, mapping_key};
 use urd_env::Env;
-use urd_meta::{Cond, KeyRange, MetaBackend, Outcome, Txn, Write, append_key};
-use urd_store::{ObjectBackend, StoreError, StoreFetch};
+use urd_meta::{Cond, Entry as MetaEntry, KeyRange, MetaBackend, Outcome, Txn, Write, append_key};
+use urd_store::{MAX_RECORDS_READ, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges, Timestamp, file_changes_async};
 use urd_types::id::{FileChangeListId, PatchId, TreeId};
@@ -78,16 +80,18 @@ use urd_types::tree::{self, Entry, File};
 
 use crate::create::Batch;
 use crate::engine::tree_error;
+use crate::join::join_all;
 use crate::query::is_ancestor;
 use crate::state::{
     Cause, INDEX_VALUE, KNOWN_KEY, LandEntry, Move, REGIONS_KEY, RefLand, RefLogEntry,
-    WorkspaceRecord, decode_landed, encode_landed, encode_ref, encode_workspace, index_key,
-    landed_key, log_prefix, ref_key, ref_log_prefix, workspace_key,
+    WorkspaceRecord, decode_landed, decode_regions, decode_workspace, encode_landed, encode_ref,
+    encode_workspace, index_key, landed_key, log_prefix, ref_key, ref_log_prefix, workspace_key,
 };
 use crate::{
     AttestationKind, ChangesetRefusal, Damage, Engine, Error, MAX_PAGE, Ref, RefName, Refusal,
     RegionMap, Workspace, WorkspaceName,
 };
+use overlay::{Kept, Overlay};
 
 /// The most changesets a stack may hold: each costs a condition and a write of its land
 /// record, and the index entry of the changeset it became, in the one transaction of a
@@ -554,6 +558,8 @@ pub(crate) struct Landing<E, O, M> {
     pub(crate) merger: Option<Arc<dyn LandMerger>>,
     /// What lands in batches, if anything does.
     pub(crate) lander: Option<Arc<dyn Lander<E, O, M>>>,
+    /// The graph records its rounds read or wrote, shared by its clones.
+    pub(crate) kept: Kept,
 }
 
 impl<E, O, M> Clone for Landing<E, O, M> {
@@ -563,6 +569,7 @@ impl<E, O, M> Clone for Landing<E, O, M> {
             limits: self.limits,
             merger: self.merger.clone(),
             lander: self.lander.clone(),
+            kept: self.kept.clone(),
         }
     }
 }
@@ -574,6 +581,7 @@ impl<E, O, M> Default for Landing<E, O, M> {
             limits: LandLimits::default(),
             merger: None,
             lander: None,
+            kept: Kept::default(),
         }
     }
 }
@@ -815,8 +823,16 @@ fn committed(
     })
 }
 
-/// One round: reads the ref and the regions, prepares each member against the tip the ones
-/// before it left, and moves the ref in one transaction.
+/// One round: reads the ref, the regions and the members' workspaces together, finds each
+/// member's stack, reads what the stacks need together, prepares each member against the
+/// tip the ones before it left, writes what they made together, and moves the ref in one
+/// transaction.
+///
+/// The members read and write through the round's own store ([`Overlay`]): what one reads,
+/// the next finds in memory, the graph records of the questions of ancestry first among
+/// them, so that the walk from the head is paid once a round, and only for the records the
+/// rounds before it did not read or make ([`Kept`]); and what they make, objects and
+/// derived values, is written together once all are prepared, before the transaction.
 async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     onto: &RefName,
@@ -828,7 +844,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
         later: Vec::new(),
         lost: false,
     };
-    let Some(head) = crate::refs::reference(engine, onto).await? else {
+    let Some(read) = read_round(engine, onto, members, pending).await? else {
         done.answered = pending
             .iter()
             .map(|&index| {
@@ -840,14 +856,22 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             .collect();
         return Ok(done);
     };
-    let (regions, regions_version) = engine.read_regions().await?;
+    let ReadRound {
+        head,
+        regions,
+        regions_version,
+        workspaces,
+    } = read;
+    let overlay = Overlay::new(engine.objects.clone(), engine.landing.kept.clone());
+    let lands = engine.over(overlay.clone());
+    let found = found_all(&lands, members, pending, &head, workspaces).await?;
     let millis = engine.millis();
     let mut tip = head.head;
     let mut ops = BATCH_OPS;
     let mut landing: Vec<(usize, Prepared)> = Vec::new();
     let mut taken = BTreeSet::new();
-    let mut nodes = Nodes::new(&engine.objects);
-    for (place, &index) in pending.iter().enumerate() {
+    let mut nodes = Nodes::new(&overlay);
+    for (place, (&index, found)) in pending.iter().zip(found).enumerate() {
         let Some(member) = members.get(index) else {
             continue;
         };
@@ -856,9 +880,11 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             done.later.push(index);
             continue;
         }
+        let caller = member.engine.over(overlay.clone());
         let context = Context {
-            engine,
-            member,
+            engine: &lands,
+            caller: &caller,
+            request: &member.request,
             head: &head,
             tip,
             regions: &regions,
@@ -866,7 +892,8 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             millis,
             room: MAX_OPS.saturating_sub(ops),
         };
-        match Box::pin(prepare(context, &mut nodes)).await {
+        let merged = member.merged.as_ref();
+        match Box::pin(prepare(context, &mut nodes, found, merged)).await {
             Ok(Step::Answer(answer)) => done.answered.push((index, LandOutcome::answered(answer))),
             Ok(Step::Merge) => done.answered.push((index, LandOutcome(Fate::Merge))),
             Ok(Step::Land(prepared)) => {
@@ -880,6 +907,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             Ok(Step::Later) => done.later.push(index),
             // The regions changed while a changeset was made known: all again.
             Err(Error::Refused(Refusal::ChangedDuringCall)) => {
+                overlay.flush().await.map_err(Error::objects)?;
                 done.lost = true;
                 done.later.extend(landing.iter().map(|(index, _)| *index));
                 done.later.extend(pending.iter().skip(place));
@@ -891,6 +919,9 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
                 .push((index, LandOutcome::answered(Err(error)))),
         }
     }
+    // What the members made, stored before anything names it: also that of a member
+    // refused, whose changesets stay stored (a tree to attest is read by its id).
+    overlay.flush().await.map_err(Error::objects)?;
     if landing.is_empty() {
         return Ok(done);
     }
@@ -909,6 +940,240 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
         }
     }
     Ok(done)
+}
+
+/// What a round reads first, in one read: the ref, the regions with their version, and the
+/// workspace of each member, as its key holds it with its version.
+struct ReadRound {
+    head: Ref,
+    regions: RegionMap,
+    regions_version: Option<u64>,
+    workspaces: Vec<Result<Option<(WorkspaceRecord, u64)>, Error>>,
+}
+
+/// Reads the ref `onto`, the regions and the workspaces of the members `pending`, in one
+/// read: `None` if the ref is not there.
+async fn read_round<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    onto: &RefName,
+    members: &[LandMember<E, O, M>],
+    pending: &[usize],
+) -> Result<Option<ReadRound>, Error> {
+    let workspace_keys: Vec<Vec<u8>> = pending
+        .iter()
+        .filter_map(|&index| members.get(index))
+        .map(|member| workspace_key(&member.request.workspace))
+        .collect();
+    let ref_key = ref_key(onto);
+    let mut keys = vec![ref_key.clone(), REGIONS_KEY.to_vec()];
+    keys.extend(workspace_keys.iter().cloned());
+    let mut read = engine
+        .meta
+        .get_many(keys)
+        .await
+        .map_err(Error::meta)?
+        .value
+        .into_iter();
+    let Some(head) = read.next().flatten() else {
+        return Ok(None);
+    };
+    let head = crate::refs::decode(&ref_key, &head)?;
+    let (regions, regions_version) = match read.next().flatten() {
+        None => (RegionMap::new(), None),
+        Some(entry) => (
+            decode_regions(REGIONS_KEY, &entry.value)?,
+            Some(entry.version),
+        ),
+    };
+    let workspaces = workspace_keys
+        .iter()
+        .zip(read)
+        .map(|(key, entry)| {
+            entry
+                .map(|entry| Ok((decode_workspace(key, &entry.value)?, entry.version)))
+                .transpose()
+        })
+        .collect();
+    Ok(Some(ReadRound {
+        head,
+        regions,
+        regions_version,
+        workspaces,
+    }))
+}
+
+/// What a round finds of a member before any member lands: its answer already, or its
+/// stack, with the land records of the stack's changesets as read.
+enum Ahead {
+    /// Answered: its workspace moved or is up to date, its stack refused, or a read failed.
+    Answer(Box<Result<Landed, Error>>),
+    /// Its stack.
+    Stack(Box<Stack>),
+}
+
+impl Ahead {
+    fn answer(answer: Result<Landed, Error>) -> Self {
+        Self::Answer(Box::new(answer))
+    }
+}
+
+/// The stack of a member's workspace, as its round found it.
+struct Stack {
+    /// The workspace as read, and its version.
+    record: WorkspaceRecord,
+    version: u64,
+    /// Its head: the stack's top.
+    top: ChangesetId,
+    /// The stack, oldest first, and its base.
+    stacked: Vec<Stacked>,
+    base: Option<ChangesetId>,
+    /// The land record of each changeset of the stack, in its order; none read for a stack
+    /// too long for a round, which waits.
+    landed: Vec<Option<MetaEntry>>,
+}
+
+/// Finds the stack of each member `pending` from its workspace as read, over the round's
+/// engine `lands`; then reads together what the stacks need: the trees of their tops and
+/// of their bases, and the land records of their changesets.
+async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
+    lands: &Engine<E, Overlay<O>, M>,
+    members: &[LandMember<E, O, M>],
+    pending: &[usize],
+    head: &Ref,
+    workspaces: Vec<Result<Option<(WorkspaceRecord, u64)>, Error>>,
+) -> Result<Vec<Ahead>, Error> {
+    // The head's and the tops' graph records and trees in one read, and the tops at once:
+    // the questions of ancestry start from them, and the checks read the trees.
+    let tops: Vec<ChangesetId> = workspaces
+        .iter()
+        .filter_map(|read| read.as_ref().ok().and_then(Option::as_ref))
+        .filter_map(|(record, _)| record.head)
+        .collect();
+    let mut ids = vec![head.head];
+    ids.extend(&tops);
+    read_ahead(lands, &ids, true).await?;
+    for read in join_all(tops.iter().map(|top| lands.objects.get(top.hash()))).await {
+        read.map_err(Error::objects)?;
+    }
+    let mut found = Vec::with_capacity(pending.len());
+    for (&index, read) in pending.iter().zip(workspaces) {
+        let Some(member) = members.get(index) else {
+            found.push(Ahead::answer(Err(Error::Refused(
+                Refusal::ChangedDuringCall,
+            ))));
+            continue;
+        };
+        found.push(match stack(lands, &member.request, head, read).await {
+            Ok(found) => found,
+            Err(error) => Ahead::answer(Err(error)),
+        });
+    }
+    // The bases' trees in one read, and every land record in another.
+    let bases: Vec<ChangesetId> = found
+        .iter()
+        .filter_map(|found| match found {
+            Ahead::Stack(stack) => stack.base,
+            Ahead::Answer(_) => None,
+        })
+        .collect();
+    read_ahead(lands, &bases, false).await?;
+    // A stack too long for any round's transaction waits, unread: so the read is bounded.
+    let fits = |stack: &Stack| {
+        let len = stack.stacked.len();
+        member_ops(len, len) <= MAX_OPS - BATCH_OPS
+    };
+    let keys: Vec<Vec<u8>> = found
+        .iter()
+        .filter_map(|found| match found {
+            Ahead::Stack(stack) if fits(stack) => {
+                Some(stack.stacked.iter().map(|one| landed_key(one.id)))
+            }
+            Ahead::Stack(_) | Ahead::Answer(_) => None,
+        })
+        .flatten()
+        .collect();
+    let mut landed = lands
+        .meta
+        .get_many(keys)
+        .await
+        .map_err(Error::meta)?
+        .value
+        .into_iter();
+    for found in &mut found {
+        if let Ahead::Stack(stack) = found
+            && fits(stack)
+        {
+            stack.landed = landed.by_ref().take(stack.stacked.len()).collect();
+        }
+    }
+    Ok(found)
+}
+
+/// Reads together the trees of the changesets `ids`, and their graph records if `graph`,
+/// into the round's store, which keeps them for the round.
+async fn read_ahead<E: Env, O: ObjectBackend, M: MetaBackend>(
+    lands: &Engine<E, Overlay<O>, M>,
+    ids: &[ChangesetId],
+    graph: bool,
+) -> Result<(), Error> {
+    let ids: BTreeSet<ChangesetId> = ids.iter().copied().collect();
+    let mut keys: Vec<Vec<u8>> = ids.iter().map(|&id| mapping_key::<RootTree>(id)).collect();
+    if graph {
+        keys.extend(ids.iter().map(|&id| mapping_key::<GraphRecord>(id)));
+    }
+    for part in keys.chunks(MAX_RECORDS_READ) {
+        lands.objects.records(part).await.map_err(Error::objects)?;
+    }
+    Ok(())
+}
+
+/// What the round finds of the member landing `request`, whose workspace was read as
+/// `read`, for the ref at `head`: its answer, or its stack.
+async fn stack<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    request: &LandRequest,
+    head: &Ref,
+    read: Result<Option<(WorkspaceRecord, u64)>, Error>,
+) -> Result<Ahead, Error> {
+    let Some((record, version)) = read? else {
+        return Ok(Ahead::answer(Err(Error::Moved { now: None })));
+    };
+    if version != request.expected {
+        return Ok(Ahead::answer(
+            replay(engine, request, record.head, version).await,
+        ));
+    }
+    let up_to_date = || {
+        Ahead::answer(Ok(Landed {
+            before: head.clone(),
+            after: head.clone(),
+            landed: Vec::new(),
+            squashed: request.squash,
+            workspace: Workspace {
+                head: record.head,
+                version,
+            },
+            merged: Vec::new(),
+        }))
+    };
+    let Some(top) = record.head else {
+        return Ok(up_to_date());
+    };
+    let (stacked, base) = match stack_of(engine, top, head.head).await? {
+        Ok(found) => found,
+        Err(why) => return Ok(Ahead::answer(Err(refusal(why)))),
+    };
+    if stacked.is_empty() {
+        return Ok(up_to_date());
+    }
+    Ok(Ahead::Stack(Box::new(Stack {
+        record,
+        version,
+        top,
+        stacked,
+        base,
+        landed: Vec::new(),
+    })))
 }
 
 /// The transaction that lands `landing` onto `onto` from `head`.
@@ -1002,10 +1267,14 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
 
 /// What a member is prepared against.
 struct Context<'a, E, O, M> {
-    /// The engine that lands: its committer and its bounds.
+    /// The engine that lands: its committer and its bounds; in a round, over the round's
+    /// store.
     engine: &'a Engine<E, O, M>,
-    /// The member, whose engine checks its caller's rights.
-    member: &'a LandMember<E, O, M>,
+    /// The engine of the caller, which checks the caller's rights: in a round, over the
+    /// round's store too.
+    caller: &'a Engine<E, O, M>,
+    /// The request.
+    request: &'a LandRequest,
     /// The ref as read.
     head: &'a Ref,
     /// The tip: the ref's head, or the last changeset a member before it made.
@@ -1028,56 +1297,35 @@ struct Stacked {
 
 /// The refusal of a land for `why`.
 fn refused(why: LandRefusal) -> Step {
-    Step::Answer(Err(Error::Refused(Refusal::Land(Box::new(why)))))
+    Step::Answer(Err(refusal(why)))
 }
 
-/// Prepares a member: reads its workspace and its stack, checks the stack against the tip,
-/// and rebases it there.
-#[allow(
-    clippy::too_many_lines,
-    reason = "the steps of a land in their order, the checks of the ref's rules among them"
-)]
+/// The error that refuses a land for `why`.
+fn refusal(why: LandRefusal) -> Error {
+    Error::Refused(Refusal::Land(Box::new(why)))
+}
+
+/// Prepares a member whose round found `found`, its files merged outside the round if
+/// `merged`: checks its stack against the tip, and rebases it there.
 async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: Context<'_, E, O, M>,
     nodes: &mut Nodes<'_, O>,
+    found: Ahead,
+    merged: Option<&merge::Premerged>,
 ) -> Result<Step, Error> {
-    let Context {
-        engine,
-        member,
-        head,
-        tip,
-        ..
-    } = context;
-    let request = &member.request;
-    let Some((record, version)) = engine.read_record(&request.workspace).await? else {
-        return Ok(Step::Answer(Err(Error::Moved { now: None })));
+    let Context { request, tip, .. } = context;
+    let stack = match found {
+        Ahead::Answer(answer) => return Ok(Step::Answer(*answer)),
+        Ahead::Stack(stack) => stack,
     };
-    if version != request.expected {
-        return Ok(Step::Answer(
-            replay(engine, request, record.head, version).await,
-        ));
-    }
-    let up_to_date = Step::Answer(Ok(Landed {
-        before: head.clone(),
-        after: head.clone(),
-        landed: Vec::new(),
-        squashed: request.squash,
-        workspace: Workspace {
-            head: record.head,
-            version,
-        },
-        merged: Vec::new(),
-    }));
-    let Some(top) = record.head else {
-        return Ok(up_to_date);
-    };
-    let (stack, base) = match stack_of(engine, top, head.head).await? {
-        Ok(found) => found,
-        Err(why) => return Ok(refused(why)),
-    };
-    if stack.is_empty() {
-        return Ok(up_to_date);
-    }
+    let Stack {
+        record,
+        version,
+        top,
+        stacked: stack,
+        base,
+        landed,
+    } = *stack;
     if let Some(why) = rules::squash_required(&context) {
         return Ok(refused(why));
     }
@@ -1085,26 +1333,16 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
         return Ok(Step::Later);
     }
     // No changeset lands twice.
-    let records = crate::join::join_all(stack.iter().map(|stacked| {
-        let key = landed_key(stacked.id);
-        async move {
-            let read = engine.meta.get(&key).await.map_err(Error::meta)?;
-            read.value
-                .map(|entry| decode_landed(&key, &entry.value).map_err(Error::from))
-                .transpose()
-        }
-    }))
-    .await;
-    for (stacked, record) in stack.iter().zip(records) {
-        if let Some(landed) = record? {
+    for (stacked, entry) in stack.iter().zip(&landed) {
+        if let Some(entry) = entry {
+            let landed = decode_landed(&landed_key(stacked.id), &entry.value)?;
             return Ok(refused(LandRefusal::AlreadyLanded {
                 id: stacked.id,
                 landed,
             }));
         }
     }
-    let in_round = Mode::Round(member.merged.as_ref());
-    let checked = match check(&context, nodes, &stack, base, top, in_round).await? {
+    let checked = match check(&context, nodes, &stack, base, top, Mode::Round(merged)).await? {
         Checks::Done(checked) => checked,
         Checks::Refused(why) => return Ok(refused(why)),
         Checks::Merge => return Ok(Step::Merge),
@@ -1155,6 +1393,9 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
 /// The stack of a workspace at `top` for a ref at `head`: its first-parent chain down to,
 /// not including, the first changeset in the ref, oldest first, with its base, that
 /// changeset; or the refusal of a merge, a snapshot, or a stack too long.
+///
+/// Each changeset of the chain is known, as the head of a workspace and each of its
+/// ancestors are: it is read as it is stored.
 async fn stack_of<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     top: ChangesetId,
@@ -1175,7 +1416,12 @@ async fn stack_of<E: Env, O: ObjectBackend, M: MetaBackend>(
                 max: MAX_STACK,
             }));
         }
-        let changeset = engine.changeset(id).await?.ok_or(Error::Unknown(id))?;
+        let changeset = engine
+            .objects
+            .get_object::<Changeset>(id)
+            .await
+            .map_err(Error::objects)?
+            .ok_or(Error::Unknown(id))?;
         if changeset.parents.len() > 1 {
             return Ok(Err(LandRefusal::StackHasMerge { id }));
         }
@@ -1799,7 +2045,7 @@ fn rights<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
     stack: &[Stacked],
 ) -> Result<(), Error> {
-    let Some(user) = context.member.engine.checked_user() else {
+    let Some(user) = context.caller.checked_user() else {
         return Ok(());
     };
     for (index, stacked) in stack.iter().enumerate() {
@@ -1881,11 +2127,15 @@ async fn rebase<E: Env, O: ObjectBackend, M: MetaBackend>(
 ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, Error>, Error> {
     let engine = context.engine;
     let mut batch = Batch::with_regions(
-        &context.member.engine,
+        context.caller,
         context.regions.clone(),
         context.regions_version,
     )
     .await?;
+    // The tip is the ref's head or a changeset of the round, checked against the same
+    // regions; and what the land makes is new.
+    batch.assume_known(context.tip);
+    batch.made_now();
     let mut parent = context.tip;
     let mut pairs = Vec::with_capacity(stack.len());
     for (index, stacked) in stack.iter().enumerate() {
@@ -1978,7 +2228,7 @@ async fn squash<E: Env, O: ObjectBackend, M: MetaBackend>(
         changes.insert(path.clone(), change.clone());
     }
     let mut made = recommitted(context, &first.changeset, context.tip);
-    made.message = context.member.request.message.clone().unwrap_or_else(|| {
+    made.message = context.request.message.clone().unwrap_or_else(|| {
         stack
             .iter()
             .map(|stacked| stacked.changeset.message.trim_end_matches('\n'))
@@ -1988,11 +2238,13 @@ async fn squash<E: Env, O: ObjectBackend, M: MetaBackend>(
     made.extra = BTreeMap::new();
     made.file_changes = built(engine, context.tip, &changes, (0, first.id)).await?;
     let mut batch = Batch::with_regions(
-        &context.member.engine,
+        context.caller,
         context.regions.clone(),
         context.regions_version,
     )
     .await?;
+    batch.assume_known(context.tip);
+    batch.made_now();
     let id = match batch.add(0, made.to_bytes()).await {
         Ok(id) => id,
         Err(Error::Refused(Refusal::Changeset { why, .. })) => {

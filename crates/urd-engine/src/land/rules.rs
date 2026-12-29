@@ -24,8 +24,7 @@ use crate::{Attestation, Damage, Error, Subject};
 
 /// The refusal of a land that is not squashed onto a ref whose lands are.
 pub(super) fn squash_required<E, O, M>(context: &Context<'_, E, O, M>) -> Option<LandRefusal> {
-    (context.head.rules.squash && !context.member.request.squash)
-        .then_some(LandRefusal::SquashRequired)
+    (context.head.rules.squash && !context.request.squash).then_some(LandRefusal::SquashRequired)
 }
 
 /// The refusal of a stack, landing from a workspace of `owner`, whose changesets lack the
@@ -65,7 +64,7 @@ pub(super) async fn approvals<E: Env, O: ObjectBackend, M: MetaBackend>(
             .map(|subject| of_kind(engine, subject, &rule.kind)),
     )
     .await;
-    let lander = context.member.engine.actor();
+    let lander = context.caller.actor();
     let mut changesets = Vec::new();
     for ((stacked, patch), found) in needing.iter().zip(&patches).zip(read) {
         let found = found?;
