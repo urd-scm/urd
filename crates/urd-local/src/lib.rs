@@ -263,6 +263,9 @@
 //! sync fails, the metadata store is abandoned ([`LocalMeta::abandon`]): what it held back
 //! never becomes durable. A barrier with nothing held back syncs nothing.
 //!
+//! **A drop of a region is a barrier first**, and again before its folder goes: what it
+//! does to the disk is not undone by a power cut, so what came before it must not be either.
+//!
 //! **A close is a barrier first**: the objects synced and their entries written, then the
 //! metadata store's close commits all it held back in its own commit. If that fails, the
 //! close says so: a repository that held back writes never closes with `Ok` unless they are
@@ -1275,9 +1278,16 @@ impl<E: Env> ObjectBackend for Local<E> {
     /// Closes the region's store and moves its folder aside, durably; deletes the keys of
     /// its index and its records; then removes the folder. Stopped anywhere, what is left
     /// is named by [`regions_held`](Self::regions_held), and the drop done again finishes.
+    ///
+    /// A repository that defers makes what it holds back durable first: a crash does not
+    /// undo the move of the folder, so it must not undo what came before it either (the
+    /// region's contents copied out, the record that it is gone). It does again before it
+    /// removes the folder, so that a drop answered is whole after a crash, as in a
+    /// repository that does not defer.
     async fn drop_region(&self, region: &RegionId) -> Result<(), StoreError> {
         self.check_writable()?;
         let stores = &self.inner.stores;
+        stores.barrier().await?;
         stores.regions.set_aside(region).await?;
         delete_prefix(&stores.meta, &index_prefix(region)).await?;
         delete_prefix(
@@ -1285,6 +1295,7 @@ impl<E: Env> ObjectBackend for Local<E> {
             &record_key(&urd_store::region_records_prefix(region)),
         )
         .await?;
+        stores.barrier().await?;
         stores.regions.remove_aside(region).await
     }
 
