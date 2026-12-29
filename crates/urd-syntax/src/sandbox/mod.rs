@@ -37,6 +37,18 @@
 //! three versions as many times as some way of keeping and adding them gives, so that a
 //! worker taken over can't write into a merged file text none of them holds.
 //!
+//! # Leases
+//!
+//! A program that merges for many callers who don't trust each other (a server, for the
+//! lands of everyone who pushes) gives each its own worker: [`Pool::checkout`] gives a
+//! [`Lease`], whose first merge that needs a grammar takes a worker that served nothing (a
+//! spare started ahead, or a new one), whose next merges use that worker alone, and whose
+//! end retires it. A worker taken over by a crafted file of one caller so never sees
+//! another's file. The pool keeps [`Config::spares`] fresh workers started ahead, so that a
+//! lease does not wait for one to start, and starts a new spare as a lease takes one; the
+//! spares count toward [`Config::workers`]. A lease waits at most [`Config::timeout`] for a
+//! place; past it, its merge fails as a worker that fails does.
+//!
 //! The frames over the pipes are length-prefixed and bounded, with strict decoders on both
 //! sides: see [`protocol`].
 //!
@@ -134,17 +146,22 @@ pub struct Config {
     /// The program the workers run, with [`WORKER_ARG`]; `None` for the running program
     /// itself, which must call [`run_worker_if_asked`] first thing in `main`.
     pub program: Option<PathBuf>,
+    /// How many fresh workers the pool keeps started ahead for its leases (see
+    /// [`Pool::checkout`]); never more than [`workers`](Self::workers). None for a pool
+    /// whose workers serve request after request.
+    pub spares: usize,
 }
 
 impl Default for Config {
     /// Four workers at most, fewer on a machine with fewer processors; two seconds a
-    /// request; the running program.
+    /// request; the running program; no spare.
     fn default() -> Self {
         let processors = std::thread::available_parallelism().map_or(1, usize::from);
         Self {
             workers: processors.min(4),
             timeout: Duration::from_secs(2),
             program: None,
+            spares: 0,
         }
     }
 }
@@ -268,8 +285,18 @@ pub struct Stats {
     pub garbage: u64,
     /// Workers that could not be started.
     pub start_failed: u64,
-    /// Workers that live now.
+    /// Workers that live now: idle, spare, leased or busy.
     pub live: usize,
+    /// Workers handed to leases, each fresh: one for each lease that merged with a grammar,
+    /// and one more each time its worker failed.
+    pub leases: u64,
+    /// Workers ended once their lease ended, or to give their place to a lease.
+    pub retired: u64,
+    /// Workers handed to a lease after they served a request: none, ever. Counted so that
+    /// a program can show it.
+    pub reused: u64,
+    /// The time the workers started took to say they were ready, all together.
+    pub start_time: Duration,
 }
 
 /// Workers that merge files in sandboxed processes: see the [module documentation](self).
@@ -329,18 +356,33 @@ impl Pool {
     /// that `path` names, in workers: the same answers as [`crate::merge_path`] gives in
     /// process, but for [`Answer::Failed`].
     pub fn merge_path(&self, path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> Answer {
-        if let Some(merged) = crate::trivial(base, ours, theirs) {
-            return answer_of(merged);
+        merge_path_with(path, base, ours, theirs, |language, limits| {
+            self.merge_one(language, limits, base, ours, theirs)
+        })
+    }
+
+    /// A lease of a worker of its own, for the merges of one caller: see the [module
+    /// documentation](self#leases). It takes no worker until a merge needs a grammar.
+    pub fn checkout(&self) -> Lease {
+        Lease {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            inner: pool::Leased::new(self.inner.clone()),
         }
-        crate::by_path(
-            path,
-            |language, limits| self.merge_one(language, limits, base, ours, theirs),
-            |answer| match answer {
-                Answer::NotHandled(why) => Some(*why),
-                _ => None,
-            },
-        )
-        .unwrap_or_else(Answer::NotHandled)
+    }
+
+    /// Starts the spares the pool keeps ([`Config::spares`]) on this thread, and waits
+    /// until they are ready, or until none can start. A program calls it once, as it
+    /// starts, so that its first leases don't wait for a worker; after that, the pool
+    /// starts spares on a thread of its own as leases take them.
+    pub fn prepare(&self) {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        self.inner.prepare();
     }
 
     fn merge_one(
@@ -356,7 +398,8 @@ impl Pool {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         {
-            self.inner.merge(language, limits, base, ours, theirs)
+            self.inner
+                .merge(pool::Holder::Shared, language, limits, base, ours, theirs)
         }
         #[cfg(not(all(
             target_os = "linux",
@@ -442,6 +485,73 @@ impl Pool {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         {
+            self.inner.probe(pool::Holder::Shared, probe)
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _ = probe;
+            Err(Failure::Unavailable(Unavailable::Unsupported))
+        }
+    }
+}
+
+/// A worker of a [`Pool`] for the merges of one caller alone, taken at its first merge that
+/// needs a grammar, and retired when the lease is dropped: see the [module
+/// documentation](self#leases).
+pub struct Lease {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    inner: pool::Leased,
+}
+
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lease").finish_non_exhaustive()
+    }
+}
+
+impl Lease {
+    /// Merges `ours` and `theirs`, two versions of `base`, as source files of the language
+    /// that `path` names, in the lease's worker: the same answers as
+    /// [`Pool::merge_path`].
+    pub fn merge_path(&self, path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> Answer {
+        merge_path_with(path, base, ours, theirs, |language, limits| {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            {
+                self.inner.merge(language, limits, base, ours, theirs)
+            }
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            {
+                let _ = (language, limits);
+                Answer::Failed(Failure::Unavailable(Unavailable::Unsupported))
+            }
+        })
+    }
+
+    /// Sends a request that tests the sandbox to the lease's worker: its answer, or how it
+    /// failed. Only in builds with the feature `sandbox-test`.
+    ///
+    /// # Errors
+    ///
+    /// How the worker failed.
+    #[cfg(feature = "sandbox-test")]
+    pub fn probe(&self, probe: Probe) -> Result<u64, Failure> {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
             self.inner.probe(probe)
         }
         #[cfg(not(all(
@@ -453,6 +563,35 @@ impl Pool {
             Err(Failure::Unavailable(Unavailable::Unsupported))
         }
     }
+}
+
+/// The syntax-tree step of a merge ladder, in the lease's worker, as [`Pool`] is.
+impl urd_text::SyntaxMerge for Lease {
+    fn merge(&self, path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+        match self.merge_path(path, base, ours, theirs) {
+            Answer::Clean(merged) => Some(merged),
+            Answer::Conflicts | Answer::NotHandled(_) | Answer::Failed(_) => None,
+        }
+    }
+}
+
+/// The merge of the file at `path`, as [`crate::merge_path`] merges it, with `one` merging
+/// as one language within limits.
+fn merge_path_with(
+    path: &str,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    one: impl FnMut(Language, &Limits) -> Answer,
+) -> Answer {
+    if let Some(merged) = crate::trivial(base, ours, theirs) {
+        return answer_of(merged);
+    }
+    crate::by_path(path, one, |answer| match answer {
+        Answer::NotHandled(why) => Some(*why),
+        _ => None,
+    })
+    .unwrap_or_else(Answer::NotHandled)
 }
 
 fn answer_of(merged: crate::Merged) -> Answer {

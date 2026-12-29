@@ -1,5 +1,6 @@
 //! The pool: the side of the program that starts workers, hands them requests, keeps time,
-//! and replaces those that fail.
+//! and replaces those that fail; and, for leases, keeps fresh workers ahead and retires each
+//! once its lease ends.
 //!
 //! The rest of the crate reads no clock and starts nothing; the pool is a part of a program
 //! that runs real processes, so the calls that `clippy.toml` forbids elsewhere (starting a
@@ -34,11 +35,24 @@ const START_LIMIT: Duration = Duration::from_secs(10);
 const OWN_PROGRAM: &str = "/proc/self/exe";
 
 /// A worker that is ready: its process, and its two pipes.
-struct Worker {
+pub(super) struct Worker {
     id: u64,
     child: Arc<Mutex<Child>>,
     requests: ChildStdin,
     answers: ChildStdout,
+    /// Whether it was sent a request: a worker that served one never goes to a lease.
+    served: bool,
+}
+
+impl Worker {
+    /// Ends the worker: its input closed and killed, it ends at once.
+    fn end(self) -> Option<ExitStatus> {
+        drop(self.requests);
+        drop(self.answers);
+        let mut child = lock(&self.child);
+        let _ = child.kill();
+        child.wait().ok()
+    }
 }
 
 /// What the pool's lock guards.
@@ -46,7 +60,13 @@ struct Worker {
 struct State {
     /// The workers that wait for a request.
     idle: Vec<Worker>,
-    /// The workers that live: idle, busy, or starting.
+    /// The fresh workers kept ahead for leases, which served nothing.
+    spares: Vec<Worker>,
+    /// The spares starting now.
+    starting: usize,
+    /// Whether a thread starts spares now.
+    topping: bool,
+    /// The workers that live: idle, spare, leased, busy, or starting.
     live: usize,
     /// Why no worker can be started, once that is known.
     unavailable: Option<Unavailable>,
@@ -59,6 +79,7 @@ struct Shared {
     program: PathBuf,
     workers: usize,
     timeout: Duration,
+    spares: usize,
     state: Mutex<State>,
     /// Told when a worker is given back or a place frees.
     freed: Condvar,
@@ -82,18 +103,25 @@ struct Counts {
     timed_out: AtomicU64,
     garbage: AtomicU64,
     start_failed: AtomicU64,
+    leases: AtomicU64,
+    retired: AtomicU64,
+    reused: AtomicU64,
+    /// The time the workers started took to say they were ready, in microseconds.
+    start_micros: AtomicU64,
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
         self.watchdog.stop();
-        let idle = std::mem::take(&mut lock(&self.state).idle);
-        for worker in idle {
-            // Its input closed, a worker ends; killed, it ends at once.
-            drop(worker.requests);
-            let mut child = lock(&worker.child);
-            let _ = child.kill();
-            let _ = child.wait();
+        let (idle, spares) = {
+            let mut state = lock(&self.state);
+            (
+                std::mem::take(&mut state.idle),
+                std::mem::take(&mut state.spares),
+            )
+        };
+        for worker in idle.into_iter().chain(spares) {
+            worker.end();
         }
     }
 }
@@ -122,6 +150,7 @@ impl Inner {
             program: config.program.unwrap_or_else(|| PathBuf::from(OWN_PROGRAM)),
             workers: config.workers.max(1),
             timeout: config.timeout,
+            spares: config.spares.min(config.workers.max(1)),
             state: Mutex::new(State::default()),
             freed: Condvar::new(),
             watchdog: Arc::new(Watchdog::default()),
@@ -133,6 +162,7 @@ impl Inner {
 
     pub(super) fn merge(
         &self,
+        holder: Holder<'_>,
         language: Language,
         limits: &Limits,
         base: &[u8],
@@ -157,7 +187,7 @@ impl Inner {
             theirs,
         }));
         self.0.counts.merges.fetch_add(1, Ordering::Relaxed);
-        let answered = self.request(&frame, |body| match protocol::decode_reply(body)? {
+        let answered = self.request(holder, &frame, |body| match protocol::decode_reply(body)? {
             Reply::Clean(merged) if self.keeps_tokens(base, ours, theirs, merged) => {
                 Ok(Answer::Clean(merged.to_vec()))
             }
@@ -182,9 +212,9 @@ impl Inner {
     }
 
     #[cfg(feature = "sandbox-test")]
-    pub(super) fn probe(&self, probe: protocol::Probe) -> Result<u64, Failure> {
+    pub(super) fn probe(&self, holder: Holder<'_>, probe: protocol::Probe) -> Result<u64, Failure> {
         let frame = protocol::encode_request(&Request::Probe(probe));
-        self.request(&frame, |body| match protocol::decode_reply(body)? {
+        self.request(holder, &frame, |body| match protocol::decode_reply(body)? {
             Reply::Probed(value) => Ok(value),
             _ => Err(FrameError::UnknownCode),
         })
@@ -224,7 +254,166 @@ impl Inner {
             garbage: counts.garbage.load(Ordering::Relaxed),
             start_failed: counts.start_failed.load(Ordering::Relaxed),
             live: lock(&self.0.state).live,
+            leases: counts.leases.load(Ordering::Relaxed),
+            retired: counts.retired.load(Ordering::Relaxed),
+            reused: counts.reused.load(Ordering::Relaxed),
+            start_time: Duration::from_micros(counts.start_micros.load(Ordering::Relaxed)),
         }
+    }
+
+    /// Starts spares until [`Config::spares`](super::Config::spares) wait, or the bound of
+    /// workers is reached, or none can start: on this thread, and waits for each.
+    pub(super) fn prepare(&self) {
+        loop {
+            if self.take_place_for_spare() {
+                self.start_spare();
+                continue;
+            }
+            let state = lock(&self.0.state);
+            if state.starting == 0 || state.unavailable.is_some() {
+                return;
+            }
+            // Spares another thread starts: waited for, as if started here.
+            drop(
+                self.0
+                    .freed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+    }
+
+    /// Takes a place for a new spare, if one is wanted and the bound allows it.
+    fn take_place_for_spare(&self) -> bool {
+        let shared = &self.0;
+        let mut state = lock(&shared.state);
+        if state.unavailable.is_some()
+            || state.spares.len() + state.starting >= shared.spares
+            || state.live >= shared.workers
+        {
+            return false;
+        }
+        state.live += 1;
+        state.starting += 1;
+        true
+    }
+
+    /// Starts a spare in a place taken for it.
+    fn start_spare(&self) {
+        let started = self.start();
+        let mut state = lock(&self.0.state);
+        state.starting -= 1;
+        match started {
+            Ok(worker) => {
+                state.ready = true;
+                state.spares.push(worker);
+                drop(state);
+                self.0.freed.notify_all();
+            }
+            Err(failure) => {
+                drop(state);
+                self.start_failed(failure);
+            }
+        }
+    }
+
+    /// Starts spares on a thread of their own, if some are wanted and no thread starts
+    /// them now: a lease that takes one never waits for its replacement.
+    fn top_up(&self) {
+        let shared = &self.0;
+        {
+            let mut state = lock(&shared.state);
+            if state.topping
+                || state.unavailable.is_some()
+                || state.spares.len() + state.starting >= shared.spares
+                || state.live >= shared.workers
+            {
+                return;
+            }
+            state.topping = true;
+        }
+        // The thread holds the pool only while it starts a worker: the last handle dropped,
+        // the pool ends.
+        let pool = Arc::downgrade(&self.0);
+        let spawned = std::thread::Builder::new()
+            .name("urd-syntax-spares".to_owned())
+            .spawn(move || {
+                while let Some(shared) = pool.upgrade() {
+                    let inner = Self(shared);
+                    if !inner.take_place_for_spare() {
+                        lock(&inner.0.state).topping = false;
+                        return;
+                    }
+                    inner.start_spare();
+                }
+            });
+        if spawned.is_err() {
+            lock(&shared.state).topping = false;
+        }
+    }
+
+    /// A worker for a lease, which served nothing: a spare, or a new one, waiting for a
+    /// place at most the time of a request. A worker idle after a request of the pool
+    /// shared gives its place up to it.
+    fn fresh(&self) -> Result<Worker, Failure> {
+        let shared = &self.0;
+        let deadline = Instant::now() + shared.timeout;
+        let mut state = lock(&shared.state);
+        loop {
+            if let Some(why) = state.unavailable {
+                return Err(Failure::Unavailable(why));
+            }
+            if let Some(worker) = state.spares.pop() {
+                drop(state);
+                self.top_up();
+                return Ok(worker);
+            }
+            if state.live < shared.workers {
+                state.live += 1;
+                break;
+            }
+            if let Some(worker) = state.idle.pop() {
+                // It served others: retired, its place is the lease's.
+                drop(state);
+                worker.end();
+                shared.counts.retired.fetch_add(1, Ordering::Relaxed);
+                state = lock(&shared.state);
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Failure::Start(io::ErrorKind::TimedOut));
+            }
+            state = shared
+                .freed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(state);
+        match self.start() {
+            Ok(worker) => {
+                lock(&shared.state).ready = true;
+                Ok(worker)
+            }
+            Err(failure) => {
+                self.start_failed(failure);
+                Err(failure)
+            }
+        }
+    }
+
+    /// Retires the worker of a lease that ended: it served that lease alone.
+    pub(super) fn retire(&self, slot: &Mutex<Option<Worker>>) {
+        let Some(worker) = lock(slot).take() else {
+            return;
+        };
+        let shared = &self.0;
+        worker.end();
+        shared.counts.retired.fetch_add(1, Ordering::Relaxed);
+        lock(&shared.state).live -= 1;
+        shared.freed.notify_all();
+        self.top_up();
     }
 
     /// Sends `frame` to a worker, and reads its answer with `read`. A worker that dies
@@ -232,13 +421,14 @@ impl Inner {
     /// again, once.
     fn request<T>(
         &self,
+        holder: Holder<'_>,
         frame: &[u8],
         read: impl Fn(&[u8]) -> Result<T, FrameError>,
     ) -> Result<T, Failure> {
         let mut tries = 0;
         loop {
             tries += 1;
-            let mut worker = self.checkout()?;
+            let mut worker = self.take(holder)?;
             let deadline = Instant::now() + self.0.timeout;
             if self
                 .0
@@ -246,9 +436,10 @@ impl Inner {
                 .arm(worker.id, Arc::clone(&worker.child), deadline)
                 .is_err()
             {
-                self.give_back(worker);
+                self.put(holder, worker);
                 return Err(Failure::Start(io::ErrorKind::OutOfMemory));
             }
+            worker.served = true;
             let sent = worker.requests.write_all(frame);
             let answer = match &sent {
                 Ok(()) => protocol::read_frame(&mut worker.answers, MAX_ANSWER),
@@ -266,7 +457,7 @@ impl Inner {
             };
             match outcome {
                 Ok(value) if !late => {
-                    self.give_back(worker);
+                    self.put(holder, worker);
                     return Ok(value);
                 }
                 Ok(value) => {
@@ -284,6 +475,45 @@ impl Inner {
                     self.discard(worker, Fault::Died);
                 }
                 Err(fault) => return Err(self.discard(worker, fault)),
+            }
+        }
+    }
+
+    /// The worker for a request of `holder`: the lease's own, or a fresh one for it; or, for
+    /// the pool shared, one from [`checkout`](Self::checkout).
+    fn take(&self, holder: Holder<'_>) -> Result<Worker, Failure> {
+        match holder {
+            Holder::Shared => self.checkout(),
+            Holder::Lease(slot) => {
+                if let Some(worker) = lock(slot).take() {
+                    return Ok(worker);
+                }
+                let worker = self.fresh()?;
+                let counts = &self.0.counts;
+                counts.leases.fetch_add(1, Ordering::Relaxed);
+                if worker.served {
+                    // Never: a lease takes spares and new workers alone. Counted, so that
+                    // a server can show it stays so.
+                    counts.reused.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(worker)
+            }
+        }
+    }
+
+    /// Gives `worker` back to `holder` after a request it answered.
+    fn put(&self, holder: Holder<'_>, worker: Worker) {
+        match holder {
+            Holder::Shared => self.give_back(worker),
+            Holder::Lease(slot) => {
+                let extra = lock(slot).replace(worker);
+                if let Some(extra) = extra {
+                    // Two requests of one lease at once: each had a worker; one is kept.
+                    extra.end();
+                    self.0.counts.retired.fetch_add(1, Ordering::Relaxed);
+                    lock(&self.0.state).live -= 1;
+                    self.0.freed.notify_all();
+                }
             }
         }
     }
@@ -316,20 +546,27 @@ impl Inner {
                 Ok(worker)
             }
             Err(failure) => {
-                let mut state = lock(&shared.state);
-                state.live -= 1;
-                if let Failure::Unavailable(why) = failure {
-                    if state.unavailable.is_none() {
-                        tracing::warn!(%why, "the syntax merge is off: its workers can't start");
-                    }
-                    state.unavailable = Some(why);
-                }
-                drop(state);
-                shared.freed.notify_all();
-                shared.counts.start_failed.fetch_add(1, Ordering::Relaxed);
+                self.start_failed(failure);
                 Err(failure)
             }
         }
+    }
+
+    /// Frees the place of a worker that could not start, and says once why none can, if
+    /// that is why.
+    fn start_failed(&self, failure: Failure) {
+        let shared = &self.0;
+        let mut state = lock(&shared.state);
+        state.live -= 1;
+        if let Failure::Unavailable(why) = failure {
+            if state.unavailable.is_none() {
+                tracing::warn!(%why, "the syntax merge is off: its workers can't start");
+            }
+            state.unavailable = Some(why);
+        }
+        drop(state);
+        shared.freed.notify_all();
+        shared.counts.start_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     fn give_back(&self, worker: Worker) {
@@ -340,13 +577,7 @@ impl Inner {
     /// Ends a worker that failed, counts and says why, and frees its place.
     fn discard(&self, worker: Worker, fault: Fault) -> Failure {
         let shared = &self.0;
-        drop(worker.requests);
-        drop(worker.answers);
-        let status = {
-            let mut child = lock(&worker.child);
-            let _ = child.kill();
-            child.wait().ok()
-        };
+        let status = worker.end();
         lock(&shared.state).live -= 1;
         shared.freed.notify_one();
         let (counter, failure) = match fault {
@@ -361,6 +592,7 @@ impl Inner {
     /// Starts a worker and waits for its hello.
     fn start(&self) -> Result<Worker, Failure> {
         let shared = &self.0;
+        let began = Instant::now();
         let mut command = Command::new(&shared.program);
         command
             .arg(WORKER_ARG)
@@ -409,12 +641,20 @@ impl Inner {
             Ok(None) | Err(_) => Err(FrameError::NotHello),
         };
         match hello {
-            Ok(Hello::Ready) => Ok(Worker {
-                id,
-                child,
-                requests,
-                answers,
-            }),
+            Ok(Hello::Ready) => {
+                let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                shared
+                    .counts
+                    .start_micros
+                    .fetch_add(took, Ordering::Relaxed);
+                Ok(Worker {
+                    id,
+                    child,
+                    requests,
+                    answers,
+                    served: false,
+                })
+            }
             Ok(Hello::Failed { step, errno }) => {
                 end(&child);
                 Err(Failure::Unavailable(Unavailable::Setup { step, errno }))
@@ -463,6 +703,61 @@ impl Inner {
                 return false;
             }
         }
+    }
+}
+
+/// Whose request a worker serves: the pool shared, whose workers serve request after
+/// request, or a lease, whose worker serves its requests alone.
+#[derive(Clone, Copy)]
+pub(super) enum Holder<'a> {
+    /// The pool shared.
+    Shared,
+    /// A lease, and where it keeps its worker between requests.
+    Lease(&'a Mutex<Option<Worker>>),
+}
+
+/// The worker of a lease, kept between its requests: see [`Lease`](super::Lease).
+pub(super) struct Leased {
+    pool: Inner,
+    worker: Mutex<Option<Worker>>,
+}
+
+impl Leased {
+    pub(super) fn new(pool: Inner) -> Self {
+        pool.top_up();
+        Self {
+            pool,
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn merge(
+        &self,
+        language: Language,
+        limits: &Limits,
+        base: &[u8],
+        ours: &[u8],
+        theirs: &[u8],
+    ) -> Answer {
+        self.pool.merge(
+            Holder::Lease(&self.worker),
+            language,
+            limits,
+            base,
+            ours,
+            theirs,
+        )
+    }
+
+    #[cfg(feature = "sandbox-test")]
+    pub(super) fn probe(&self, probe: protocol::Probe) -> Result<u64, Failure> {
+        self.pool.probe(Holder::Lease(&self.worker), probe)
+    }
+}
+
+impl Drop for Leased {
+    fn drop(&mut self) {
+        self.pool.retire(&self.worker);
     }
 }
 

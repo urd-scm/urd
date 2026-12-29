@@ -39,6 +39,18 @@ fn pool_of(workers: usize, timeout: Duration) -> Pool {
         workers,
         timeout,
         program: Some(worker()),
+        spares: 0,
+    })
+    .unwrap()
+}
+
+/// A pool that keeps `spares` fresh workers ahead for its leases.
+fn pool_with_spares(workers: usize, spares: usize, timeout: Duration) -> Pool {
+    Pool::new(Config {
+        workers,
+        timeout,
+        program: Some(worker()),
+        spares,
     })
     .unwrap()
 }
@@ -387,4 +399,155 @@ fn the_corpus_merges_in_workers_as_in_process() {
     assert!(differ.is_empty(), "{}", differ.join("\n"));
     let stats = pool.stats();
     assert_eq!((stats.died, stats.timed_out, stats.garbage), (0, 0, 0));
+}
+
+#[test]
+fn a_lease_takes_a_fresh_worker_for_its_merges_and_retires_it_when_dropped() {
+    let pool = pool();
+    let lease = pool.checkout();
+    // A side unchanged needs no worker.
+    assert_eq!(
+        lease.merge_path("lib.rs", BASE, BASE, THEIRS),
+        Answer::Clean(THEIRS.to_vec())
+    );
+    assert_eq!(pool.stats().started, 0);
+    for _ in 0..3 {
+        assert_eq!(
+            lease.merge_path("lib.rs", BASE, OURS, THEIRS),
+            Answer::Clean(MERGED.to_vec())
+        );
+    }
+    let stats = pool.stats();
+    assert_eq!((stats.started, stats.leases, stats.live), (1, 1, 1));
+    drop(lease);
+    let stats = pool.stats();
+    assert_eq!((stats.retired, stats.live), (1, 0));
+    // The next lease has a worker of its own.
+    let lease = pool.checkout();
+    assert_eq!(
+        lease.merge_path("lib.rs", BASE, OURS, THEIRS),
+        Answer::Clean(MERGED.to_vec())
+    );
+    drop(lease);
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.started, stats.leases, stats.retired, stats.reused),
+        (2, 2, 2, 0)
+    );
+    // A lease that merged nothing took no worker.
+    drop(pool.checkout());
+    assert_eq!(pool.stats().leases, 2);
+}
+
+#[test]
+fn spares_are_started_ahead_and_a_lease_takes_one() {
+    let pool = pool_with_spares(4, 2, Duration::from_secs(10));
+    pool.prepare();
+    let stats = pool.stats();
+    assert_eq!((stats.started, stats.live), (2, 2));
+    assert!(stats.start_time > Duration::ZERO);
+    let lease = pool.checkout();
+    assert_eq!(
+        lease.merge_path("lib.rs", BASE, OURS, THEIRS),
+        Answer::Clean(MERGED.to_vec())
+    );
+    drop(lease);
+    // Taken and retired, a spare is replaced.
+    pool.prepare();
+    let stats = pool.stats();
+    assert_eq!(
+        (
+            stats.leases,
+            stats.retired,
+            stats.started,
+            stats.live,
+            stats.reused
+        ),
+        (1, 1, 3, 2, 0)
+    );
+    // Spares serve leases alone: a request of a shared pool starts a worker of its own.
+    assert_eq!(
+        pool.merge_path("lib.rs", BASE, OURS, THEIRS),
+        Answer::Clean(MERGED.to_vec())
+    );
+    assert_eq!(pool.stats().started, 4);
+}
+
+#[test]
+fn a_worker_that_fails_in_a_lease_is_replaced_by_a_fresh_one_for_the_next_file() {
+    let pool = pool();
+    let lease = pool.checkout();
+    assert_eq!(lease.probe(Probe::Echo), Ok(42));
+    assert!(matches!(lease.probe(Probe::Exit), Err(Failure::Died(_))));
+    assert_eq!(lease.probe(Probe::Garbage), Err(Failure::Garbage));
+    assert_eq!(
+        lease.merge_path("lib.rs", BASE, OURS, THEIRS),
+        Answer::Clean(MERGED.to_vec())
+    );
+    drop(lease);
+    let stats = pool.stats();
+    assert_eq!(
+        (
+            stats.started,
+            stats.died,
+            stats.garbage,
+            stats.retired,
+            stats.live
+        ),
+        (3, 1, 1, 1, 0)
+    );
+}
+
+#[test]
+fn a_lease_never_takes_a_worker_that_served_another() {
+    let pool = pool_of(1, Duration::from_secs(10));
+    assert_eq!(
+        pool.merge_path("lib.rs", BASE, OURS, THEIRS),
+        Answer::Clean(MERGED.to_vec())
+    );
+    assert_eq!(pool.stats().live, 1);
+    // The worker that served the request waits, idle, in the one place: the lease retires
+    // it and starts its own.
+    let lease = pool.checkout();
+    assert_eq!(
+        lease.merge_path("lib.rs", BASE, OURS, THEIRS),
+        Answer::Clean(MERGED.to_vec())
+    );
+    let stats = pool.stats();
+    assert_eq!((stats.started, stats.live, stats.reused), (2, 1, 0));
+    drop(lease);
+}
+
+#[test]
+fn a_lease_waits_for_a_place_at_most_its_time() {
+    let pool = pool_of(1, Duration::from_millis(300));
+    let first = pool.checkout();
+    assert_eq!(
+        first.merge_path("lib.rs", BASE, OURS, THEIRS),
+        Answer::Clean(MERGED.to_vec())
+    );
+    let second = pool.checkout();
+    let start = Instant::now();
+    assert!(matches!(
+        second.merge_path("lib.rs", BASE, OURS, THEIRS),
+        Answer::Failed(Failure::Start(_))
+    ));
+    assert!(start.elapsed() >= Duration::from_millis(300));
+    drop(first);
+    assert_eq!(
+        second.merge_path("lib.rs", BASE, OURS, THEIRS),
+        Answer::Clean(MERGED.to_vec())
+    );
+}
+
+#[test]
+fn a_lease_is_the_syntax_step_of_a_ladder() {
+    let pool = pool();
+    let lease = pool.checkout();
+    let ladder = urd_text::Ladder {
+        syntax: Some(&lease),
+        ..urd_text::Ladder::default()
+    };
+    let resolution = ladder.resolve("src/lib.rs", BASE, OURS, THEIRS).unwrap();
+    assert_eq!(resolution.content().as_deref(), Some(MERGED));
 }

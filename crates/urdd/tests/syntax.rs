@@ -18,6 +18,7 @@ fn urdd_started_as_a_worker_merges_in_its_sandbox() {
         workers: 1,
         timeout: Duration::from_secs(10),
         program: Some(PathBuf::from(env!("CARGO_BIN_EXE_urdd"))),
+        spares: 0,
     })
     .unwrap();
     assert_eq!(pool.check(), Ok(()));
