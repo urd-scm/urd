@@ -25,7 +25,8 @@ use urd_types::object::ObjectType;
 
 use crate::{
     Namespace, ObjectBackend, Put, REGION_RECORDS_PREFIX, RegionId, SetOnce, StoreError, Stored,
-    check_key, check_keys, check_namespace, check_object, check_record, region_records_prefix,
+    check_key, check_keys, check_namespace, check_object, check_record, check_records,
+    region_records_prefix,
 };
 
 /// A store in memory, and the reference model of [`ObjectBackend`]. It keeps regions: each
@@ -159,6 +160,14 @@ impl ObjectBackend for MemObjects {
         ready(check_key(key).map(|()| self.lock().records.get(key).cloned()))
     }
 
+    /// Under one lock: each in turn, as `set_record` would, until a conflict.
+    fn set_records(
+        &self,
+        records: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> impl Future<Output = Result<Vec<SetOnce>, StoreError>> + Send {
+        ready(self.set_records_now(records))
+    }
+
     fn put_in(
         &self,
         ns: &Namespace,
@@ -279,7 +288,28 @@ impl MemObjects {
 
     fn set_record_now(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
         check_record(&key, &value)?;
-        match self.lock().records.entry(key) {
+        Self::set_in(&mut self.lock().records, key, value)
+    }
+
+    fn set_records_now(
+        &self,
+        records: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<SetOnce>, StoreError> {
+        check_records(&records)?;
+        let mut inner = self.lock();
+        records
+            .into_iter()
+            .map(|(key, value)| Self::set_in(&mut inner.records, key, value))
+            .collect()
+    }
+
+    /// Sets the record `key` to `value` in `records`, once.
+    fn set_in(
+        records: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<SetOnce, StoreError> {
+        match records.entry(key) {
             Entry::Occupied(entry) if *entry.get() == value => Ok(SetOnce::Same),
             Entry::Occupied(entry) => Err(StoreError::RecordConflict {
                 existing: entry.get().clone(),

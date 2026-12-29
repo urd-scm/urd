@@ -60,7 +60,11 @@ pub const MAX_RECORDS_READ: usize = 1024;
 ///    error. Of several that set it at once to one value, all succeed and at least one
 ///    gets `Stored`. A key that is empty or longer than [`MAX_KEY_LEN`] is refused with
 ///    [`StoreError::InvalidKey`], a value longer than [`MAX_VALUE_LEN`] with
-///    [`StoreError::ValueTooLong`].
+///    [`StoreError::ValueTooLong`]. **[`set_records`](Self::set_records) sets many keys at
+///    once**: for each, in the order given, what `set_record` would do and say, until the
+///    first key that holds another value, which fails it, those after it left unset; a
+///    list that holds a record outside the limits is refused whole. A record it set is
+///    durable only with every record before it.
 /// 7. **[`record`](Self::record) returns the value or nothing.** An empty value is a value,
 ///    not nothing. A key outside the limits of promise 6 is refused with
 ///    [`StoreError::InvalidKey`], since no record can have it. **[`records`](Self::records)
@@ -202,6 +206,39 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send;
+
+    /// Sets each record of `records`, `(key, value)`, once, in the order given (promise 6):
+    /// for each what [`set_record`](Self::set_record) would do and say, one after the other,
+    /// for a writer of many records at once, such as the derived values of a batch of
+    /// changesets.
+    ///
+    /// A store writes them together, where a write of each would wait for the one before:
+    /// in [`MemObjects`](crate::MemObjects), under one lock; on a disk, in one transaction
+    /// for many. It makes them durable in their order: after a crash, a record set has every
+    /// record before it set too. The default sets one after the other with
+    /// [`set_record`](Self::set_record): it is for a store that wraps another in tests, such
+    /// as [`Faulty`](crate::Faulty), never for a store of data.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidKey`] and [`StoreError::ValueTooLong`] for the first record
+    /// outside the limits, before anything is set; [`StoreError::RecordConflict`] for the
+    /// first key that holds another value, every record before it set and none after;
+    /// [`StoreError::Failed`] if the store fails, after which each record may be set or not,
+    /// in their order, and setting them again is safe.
+    fn set_records(
+        &self,
+        records: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> impl Future<Output = Result<Vec<SetOnce>, StoreError>> + Send {
+        async move {
+            check_records(&records)?;
+            let mut answers = Vec::with_capacity(records.len());
+            for (key, value) in records {
+                answers.push(self.set_record(key, value).await?);
+            }
+            Ok(answers)
+        }
+    }
 
     /// The value of the record `key`, or `None` if it has none (promise 7).
     ///
@@ -572,6 +609,19 @@ pub fn check_keys(keys: &[Vec<u8>]) -> Result<(), StoreError> {
         });
     }
     keys.iter().try_for_each(|key| check_key(key))
+}
+
+/// Checks the records given to [`set_records`](ObjectBackend::set_records) against the
+/// limits of promise 6, in order.
+///
+/// # Errors
+///
+/// For the first record outside them, [`StoreError::InvalidKey`] or
+/// [`StoreError::ValueTooLong`], as [`check_record`] says.
+pub fn check_records(records: &[(Vec<u8>, Vec<u8>)]) -> Result<(), StoreError> {
+    records
+        .iter()
+        .try_for_each(|(key, value)| check_record(key, value))
 }
 
 /// Checks a record given to [`set_record`](ObjectBackend::set_record) against the limits of
