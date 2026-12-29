@@ -1,0 +1,607 @@
+//! The attachments over the wire, `urd.attach.v1.Attachments`: on a server that checks
+//! tokens and whose repository acts for each caller, an attachment is set by the token's
+//! user; any token that reads reads them and their log; a token that writes writes those of
+//! a change, those of a workspace its owner or an admin, those of the repository an admin
+//! alone, and an admin alone redacts; and every answer and refusal is the engine's, as a
+//! client in the server's process would have it.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests"
+)]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{MemEngine, Server, run};
+use urd_auth::{Grant, Op, Repos, RootKey, Token, Verifier};
+use urd_engine::{
+    AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentName,
+    AttachmentRefusal, Engine, Error, KeptBy, MAX_ATTACHMENT_BYTES, Refusal, RepoApi, Transport,
+    TransportKind, WorkspaceName,
+};
+use urd_env::{Env, RealEnv};
+use urd_meta::MemMeta;
+use urd_rpc::{Guard, RemoteClient, Resolve, ServiceOptions};
+use urd_store::MemObjects;
+use urd_types::id::{ChangeId, ContentId};
+
+/// The repository `mono`, served to each caller as an engine that acts for them, as the
+/// daemon serves it.
+struct Acting {
+    engine: Arc<MemEngine<RealEnv>>,
+}
+
+impl Resolve for Acting {
+    type Repo = MemEngine<RealEnv>;
+
+    fn resolve(&self, name: &str) -> Option<Arc<Self::Repo>> {
+        (name == "mono").then(|| Arc::clone(&self.engine))
+    }
+
+    fn resolve_for(&self, name: &str, extensions: &http::Extensions) -> Option<Arc<Self::Repo>> {
+        let engine = self.resolve(name)?;
+        Some(match extensions.get::<urd_auth::Caller>() {
+            Some(caller) => Arc::new((*engine).clone().checked_for(caller.user.clone())),
+            None => engine,
+        })
+    }
+}
+
+/// A server of `mono` that checks the tokens of its key, with the workspace `feature` of
+/// ada.
+struct Checked {
+    env: RealEnv,
+    key: RootKey,
+    engine: Arc<MemEngine<RealEnv>>,
+    server: Server,
+}
+
+impl Checked {
+    async fn start() -> Self {
+        let env = RealEnv::new();
+        let key = RootKey::generate(&env).unwrap();
+        let verifier = Arc::new(Verifier::new(key.public()));
+        let (engine, _) = Engine::init(env.clone(), MemObjects::new(), MemMeta::new())
+            .await
+            .unwrap();
+        engine
+            .clone()
+            .acting_for("ada")
+            .make_workspace(&feature(), None)
+            .await
+            .unwrap();
+        let engine = Arc::new(engine);
+        let options = ServiceOptions::default().with_interceptor(Arc::new(Guard::repositories(
+            env.clone(),
+            Arc::clone(&verifier),
+        )));
+        let acting = Acting {
+            engine: Arc::clone(&engine),
+        };
+        let server = Server::with_router(&env, urd_rpc::router_with(acting, &options)).await;
+        Self {
+            env,
+            key,
+            engine,
+            server,
+        }
+    }
+
+    /// A token of `user` for `repo` that allows `op`.
+    fn token(&self, user: &str, repo: &str, op: Op) -> Token {
+        self.key
+            .mint(
+                &self.env,
+                &Grant {
+                    user: user.to_owned(),
+                    repos: Repos::One(repo.to_owned()),
+                    op,
+                    expires: self.env.now() + Duration::from_hours(1),
+                },
+            )
+            .unwrap()
+    }
+
+    /// A client of `mono` with a token of `user` that allows `op`.
+    fn client(&self, user: &str, op: Op) -> RemoteClient {
+        let token = self.token(user, "mono", op);
+        self.server.client(&self.env, "mono").with_token(&token)
+    }
+}
+
+fn feature() -> WorkspaceName {
+    WorkspaceName::new("feature").unwrap()
+}
+
+fn kind(text: &str) -> AttachmentKind {
+    AttachmentKind::new(text).unwrap()
+}
+
+fn name(text: &str) -> AttachmentName {
+    AttachmentName::new(text).unwrap()
+}
+
+fn change(n: u8) -> AttachSubject {
+    AttachSubject::Change(ChangeId::from_bytes([n; 16]))
+}
+
+/// `bytes` put through `api`, and their id.
+async fn put<A: RepoApi>(api: &A, bytes: &[u8]) -> ContentId {
+    api.put_contents(vec![bytes.to_vec()]).await.unwrap();
+    ContentId::of(bytes)
+}
+
+/// The refusal of a call of a repository.
+fn refused<T: std::fmt::Debug>(result: Result<T, Error>) -> Refusal {
+    match result {
+        Err(Error::Refused(refusal)) => refusal,
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
+/// The refusal of a call on attachments.
+fn attachment_refused<T: std::fmt::Debug>(result: Result<T, Error>) -> AttachmentRefusal {
+    match refused(result) {
+        Refusal::Attachment(why) => why,
+        other => panic!("not a refusal of attachments: {other:?}"),
+    }
+}
+
+/// The kind of the failure of a call that failed on its way.
+fn transport<T: std::fmt::Debug>(result: Result<T, Error>) -> TransportKind {
+    match result {
+        Err(Error::Transport(Transport { kind, .. })) => kind,
+        other => panic!("not a failure on the way: {other:?}"),
+    }
+}
+
+#[test]
+fn an_attachment_over_the_wire_is_the_token_users_and_any_reader_reads_it() {
+    run(async {
+        let checked = Checked::start().await;
+        let ci = checked.client("ci", Op::Write);
+        let content = put(&ci, b"# plan\n").await;
+        let set = ci
+            .set_attachment(&change(1), &kind("plan"), &name("plan.md"), content, None)
+            .await
+            .unwrap();
+        assert_eq!(set.by, "ci");
+        assert_eq!(set.size, 7);
+        // Kept as the repository keeps it, and read by any reader.
+        let reader = checked.client("grace", Op::Read);
+        assert_eq!(
+            reader
+                .attachment(&change(1), &kind("plan"), &name("plan.md"))
+                .await
+                .unwrap(),
+            Some(set.clone())
+        );
+        assert_eq!(
+            checked.engine.attachments(&change(1), None).await.unwrap(),
+            [set.clone()]
+        );
+        assert_eq!(
+            reader
+                .attachments(&change(1), Some(&kind("plan")))
+                .await
+                .unwrap(),
+            [set.clone()]
+        );
+        let log = reader.attachment_log(None, 10).await.unwrap();
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].by.as_deref(), Some("ci"));
+        assert_eq!(log.entries[0].action, AttachmentAction::Set);
+        // A reader writes none.
+        assert_eq!(
+            transport(
+                reader
+                    .set_attachment(&change(1), &kind("plan"), &name("other"), content, None)
+                    .await
+            ),
+            TransportKind::Denied
+        );
+        assert_eq!(
+            transport(
+                reader
+                    .remove_attachment(&change(1), &kind("plan"), &name("plan.md"), None)
+                    .await
+            ),
+            TransportKind::Denied
+        );
+        let removed = ci
+            .remove_attachment(&change(1), &kind("plan"), &name("plan.md"), Some(set.version))
+            .await
+            .unwrap();
+        assert_eq!(removed, set);
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn a_workspaces_attachments_are_written_by_its_owner_or_an_admin_alone() {
+    run(async {
+        let checked = Checked::start().await;
+        let subject = AttachSubject::Workspace(feature());
+        let ada = checked.client("ada", Op::Write);
+        let bob = checked.client("bob", Op::Write);
+        let root = checked.client("root", Op::Admin);
+        let content = put(&ada, b"notes\n").await;
+        let set = ada
+            .set_attachment(&subject, &kind("notes"), &name("n"), content, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            refused(
+                bob.set_attachment(&subject, &kind("notes"), &name("b"), content, None)
+                    .await
+            ),
+            Refusal::NotOwner {
+                name: feature(),
+                owner: Some("ada".to_owned()),
+            }
+        );
+        assert_eq!(
+            refused(
+                bob.remove_attachment(&subject, &kind("notes"), &name("n"), None)
+                    .await
+            ),
+            Refusal::NotOwner {
+                name: feature(),
+                owner: Some("ada".to_owned()),
+            }
+        );
+        // The default workspace has no owner: any writer writes its attachments.
+        let default = AttachSubject::Workspace(WorkspaceName::default_workspace());
+        bob.set_attachment(&default, &kind("notes"), &name("b"), content, None)
+            .await
+            .unwrap();
+        // An admin writes any.
+        let replaced = root
+            .set_attachment(&subject, &kind("notes"), &name("n"), content, Some(set.version))
+            .await
+            .unwrap();
+        assert_eq!(replaced.by, "root");
+        // A workspace not there is the repository's to refuse.
+        let missing = AttachSubject::Workspace(WorkspaceName::new("gone").unwrap());
+        assert_eq!(
+            attachment_refused(
+                bob.set_attachment(&missing, &kind("notes"), &name("b"), content, None)
+                    .await
+            ),
+            AttachmentRefusal::NoWorkspace {
+                name: WorkspaceName::new("gone").unwrap()
+            }
+        );
+        assert_eq!(
+            checked
+                .engine
+                .attachments(&subject, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn the_repositorys_attachments_are_written_by_an_admin_and_an_admin_alone_redacts() {
+    run(async {
+        let checked = Checked::start().await;
+        let ada = checked.client("ada", Op::Write);
+        let root = checked.client("root", Op::Admin);
+        let content = put(&ada, b"house rules\n").await;
+        assert_eq!(
+            attachment_refused(
+                ada.set_attachment(
+                    &AttachSubject::Repo,
+                    &kind("rules"),
+                    &name("r"),
+                    content,
+                    None
+                )
+                .await
+            ),
+            AttachmentRefusal::NotAdmin
+        );
+        let set = root
+            .set_attachment(&AttachSubject::Repo, &kind("rules"), &name("r"), content, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            attachment_refused(
+                ada.remove_attachment(&AttachSubject::Repo, &kind("rules"), &name("r"), None)
+                    .await
+            ),
+            AttachmentRefusal::NotAdmin
+        );
+        assert_eq!(
+            transport(
+                ada.redact_attachment(&AttachSubject::Repo, &kind("rules"), &name("r"), "no")
+                    .await
+            ),
+            TransportKind::Denied
+        );
+        assert_eq!(
+            checked
+                .engine
+                .attachments(&AttachSubject::Repo, None)
+                .await
+                .unwrap(),
+            [set]
+        );
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn redacted_bytes_are_read_back_by_no_one_over_the_wire_unless_shared() {
+    run(async {
+        let checked = Checked::start().await;
+        let ada = checked.client("ada", Op::Write);
+        let root = checked.client("root", Op::Admin);
+        let secret = put(&ada, b"token=hunter2\n").await;
+        let shared = put(&ada, b"shared notes\n").await;
+        let subject = change(4);
+        ada.set_attachment(&subject, &kind("context"), &name("session"), secret, None)
+            .await
+            .unwrap();
+        ada.set_attachment(&subject, &kind("context"), &name("notes"), shared, None)
+            .await
+            .unwrap();
+        ada.set_attachment(&change(5), &kind("context"), &name("notes"), shared, None)
+            .await
+            .unwrap();
+        let redacted = root
+            .redact_attachment(&subject, &kind("context"), &name("session"), "a secret")
+            .await
+            .unwrap();
+        assert_eq!(redacted.entries, 1);
+        assert_eq!(redacted.contents.len(), 1);
+        assert_eq!(redacted.contents[0].content, secret);
+        assert_eq!(redacted.contents[0].kept, None);
+        assert_eq!(ada.read_content(secret).await.unwrap(), None);
+        assert!(ada.has_contents(&[secret]).await.unwrap() == [false]);
+        // The log keeps who and why, and no longer names the contents.
+        let log = ada.attachment_log(None, 10).await.unwrap();
+        let first = &log.entries[0].attachments[0];
+        assert_eq!(first.content, None);
+        let redaction = first.redaction.as_ref().unwrap();
+        assert_eq!(
+            (redaction.by.as_str(), redaction.reason.as_str()),
+            ("root", "a secret")
+        );
+        assert_eq!(
+            log.entries.last().unwrap().action,
+            AttachmentAction::Redacted
+        );
+        // Contents another attachment holds are kept, and the answer says so.
+        let kept = root
+            .redact_attachment(&subject, &kind("context"), &name("notes"), "noise")
+            .await
+            .unwrap();
+        assert_eq!(kept.contents[0].kept, Some(KeptBy::Attachments(1)));
+        assert_eq!(
+            ada.read_content(shared).await.unwrap(),
+            Some(b"shared notes\n".to_vec())
+        );
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn a_call_without_a_token_that_reads_the_repository_reads_and_writes_no_attachment() {
+    run(async {
+        let checked = Checked::start().await;
+        let anonymous = checked.server.client(&checked.env, "mono");
+        let id = ContentId::of(b"x");
+        assert_eq!(
+            transport(anonymous.attachments(&change(1), None).await),
+            TransportKind::Unauthenticated
+        );
+        let token = checked.token("ada", "other", Op::Admin);
+        let elsewhere = checked
+            .server
+            .client(&checked.env, "mono")
+            .with_token(&token);
+        assert_eq!(
+            transport(
+                elsewhere
+                    .set_attachment(&change(1), &kind("plan"), &name("p"), id, None)
+                    .await
+            ),
+            TransportKind::Denied
+        );
+        assert_eq!(
+            transport(
+                elsewhere
+                    .attachment(&change(1), &kind("plan"), &name("p"))
+                    .await
+            ),
+            TransportKind::Denied
+        );
+        assert_eq!(
+            transport(elsewhere.attachments(&change(1), None).await),
+            TransportKind::Denied
+        );
+        assert_eq!(
+            transport(elsewhere.attachment_log(None, 1).await),
+            TransportKind::Denied
+        );
+        assert_eq!(
+            transport(
+                elsewhere
+                    .redact_attachment(&change(1), &kind("plan"), &name("p"), "r")
+                    .await
+            ),
+            TransportKind::Denied
+        );
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn the_answers_and_refusals_over_the_wire_are_the_engines() {
+    run(async {
+        let env = RealEnv::new();
+        let (engine, _) = Engine::init(env.clone(), MemObjects::new(), MemMeta::new())
+            .await
+            .unwrap();
+        let local = Arc::new(engine.acting_for("ada"));
+        local.make_workspace(&feature(), None).await.unwrap();
+        let server = Server::start(&env, vec![("mono", Arc::clone(&local))]).await;
+        let remote = server.client(&env, "mono");
+        let content = put(&remote, b"# plan\n").await;
+        let subjects = [
+            AttachSubject::Repo,
+            AttachSubject::Workspace(feature()),
+            change(9),
+        ];
+        let mut sets: Vec<Attachment> = Vec::new();
+        for subject in &subjects {
+            let set = remote
+                .set_attachment(subject, &kind("plan"), &name("dir/plan.md"), content, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                remote
+                    .attachments(subject, None)
+                    .await
+                    .unwrap(),
+                local.attachments(subject, None).await.unwrap()
+            );
+            assert_eq!(
+                remote
+                    .attachment(subject, &kind("plan"), &name("dir/plan.md"))
+                    .await
+                    .unwrap(),
+                Some(set.clone())
+            );
+            sets.push(set);
+        }
+        remote
+            .remove_attachment(&subjects[0], &kind("plan"), &name("dir/plan.md"), None)
+            .await
+            .unwrap();
+        let redacted = remote
+            .redact_attachment(&subjects[2], &kind("plan"), &name("dir/plan.md"), "why")
+            .await
+            .unwrap();
+        assert_eq!(redacted.attachment, Some(sets[2].clone()));
+        assert_eq!(redacted.contents[0].kept, Some(KeptBy::Attachments(1)));
+        local.delete_workspace(&feature(), local.workspace_info(&feature()).await.unwrap().unwrap().version).await.unwrap();
+        // The log, page by page, as the engine's.
+        for limit in [1, 2, 10] {
+            let mut after = None;
+            loop {
+                let here = remote.attachment_log(after, limit).await.unwrap();
+                assert_eq!(here, local.attachment_log(after, limit).await.unwrap());
+                match (here.more, here.entries.last()) {
+                    (true, Some(last)) => after = Some(last.sequence),
+                    _ => break,
+                }
+            }
+        }
+        // Each refusal, as the engine gives it.
+        let huge = vec![b'x'; usize::try_from(MAX_ATTACHMENT_BYTES).unwrap() + 1];
+        let too_large = put(&remote, &huge).await;
+        let absent = ContentId::of(b"never put");
+        let gone = AttachSubject::Workspace(feature());
+        let calls: Vec<(Result<Attachment, Error>, Result<Attachment, Error>)> = vec![
+            (
+                remote
+                    .set_attachment(&change(9), &kind("plan"), &name("p"), absent, None)
+                    .await,
+                local
+                    .set_attachment(&change(9), &kind("plan"), &name("p"), absent, None)
+                    .await,
+            ),
+            (
+                remote
+                    .set_attachment(&change(9), &kind("plan"), &name("p"), too_large, None)
+                    .await,
+                local
+                    .set_attachment(&change(9), &kind("plan"), &name("p"), too_large, None)
+                    .await,
+            ),
+            (
+                remote
+                    .set_attachment(&gone, &kind("plan"), &name("p"), content, None)
+                    .await,
+                local
+                    .set_attachment(&gone, &kind("plan"), &name("p"), content, None)
+                    .await,
+            ),
+            (
+                remote
+                    .set_attachment(&change(9), &kind("plan"), &name("q"), content, Some(3))
+                    .await,
+                local
+                    .set_attachment(&change(9), &kind("plan"), &name("q"), content, Some(3))
+                    .await,
+            ),
+            (
+                remote
+                    .remove_attachment(&change(9), &kind("plan"), &name("q"), None)
+                    .await,
+                local
+                    .remove_attachment(&change(9), &kind("plan"), &name("q"), None)
+                    .await,
+            ),
+        ];
+        for (remote, local) in calls {
+            assert_eq!(format!("{remote:?}"), format!("{local:?}"));
+            assert!(remote.is_err());
+        }
+        let reasons = [String::new(), "r".repeat(urd_engine::MAX_REASON + 1)];
+        for reason in &reasons {
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    remote
+                        .redact_attachment(&change(9), &kind("plan"), &name("q"), reason)
+                        .await
+                ),
+                format!(
+                    "{:?}",
+                    local
+                        .redact_attachment(&change(9), &kind("plan"), &name("q"), reason)
+                        .await
+                )
+            );
+        }
+        assert_eq!(
+            refused(remote.attachment_log(None, 0).await),
+            Refusal::ZeroLimit
+        );
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_server_whose_repository_acts_for_no_one_writes_no_attachment() {
+    run(async {
+        let env = RealEnv::new();
+        let (engine, _) = Engine::init(env.clone(), MemObjects::new(), MemMeta::new())
+            .await
+            .unwrap();
+        let server = Server::start(&env, vec![("mono", Arc::new(engine))]).await;
+        let remote = server.client(&env, "mono");
+        let content = put(&remote, b"x").await;
+        assert_eq!(
+            attachment_refused(
+                remote
+                    .set_attachment(&change(1), &kind("plan"), &name("p"), content, None)
+                    .await
+            ),
+            AttachmentRefusal::NoUser
+        );
+        server.stop().await;
+    });
+}
