@@ -3,7 +3,8 @@
 //! release:
 //!
 //! ```text
-//! cargo test --release -p urd-types --test read_speed -- --ignored --nocapture --test-threads 1
+//! cargo test --release -p urd-types --test it -- --ignored --nocapture --test-threads 1 \
+//!   read_speed::
 //! ```
 //!
 //! - **A lookup over 1, 2 and 3 levels of nodes**: in a flat directory of 25 files, in a
