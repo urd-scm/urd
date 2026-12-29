@@ -23,7 +23,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{MemEngine, Repo, Server, path, run};
+use common::{Frozen, MemEngine, Repo, Server, Stores, path, run};
 use urd_derive::Refusal as TreeRefusal;
 use urd_engine::{
     Applied, Base, ChangesetRefusal, CommitFiles, Contents, Edit, Error, GRAFT_FROM, Graft,
@@ -32,7 +32,7 @@ use urd_engine::{
     WorkspaceName,
 };
 use urd_env::{Boot, Env, RealEnv};
-use urd_store::RegionId;
+use urd_store::{MemObjects, RegionId};
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::object::{Object, ObjectError};
@@ -289,6 +289,7 @@ fn commit(
         edits,
         message: "edit files\n\nby a bot".to_owned(),
         author: None,
+        land: None,
     }
 }
 
@@ -749,6 +750,7 @@ fn revert(workspace: &WorkspaceName, expected: u64, changeset: ChangesetId) -> R
         changeset,
         parent: None,
         author: None,
+        land: None,
     }
 }
 
@@ -1240,6 +1242,7 @@ fn graft(workspace: &WorkspaceName, expected: u64, changeset: ChangesetId) -> Gr
         expected,
         changeset,
         parent: None,
+        land: None,
     }
 }
 
@@ -1612,4 +1615,260 @@ async fn many_conflicts<A: RepoApi>(side: &Side<A>) -> Vec<String> {
 #[test]
 fn a_refusal_names_the_first_conflicts_and_says_more_follow() {
     in_both_modes!(many_conflicts);
+}
+
+// ---------------------------------------------------------------------------------------
+// Landing in the same call.
+
+fn main_ref() -> RefName {
+    RefName::new("main").unwrap()
+}
+
+/// The changeset a call made lands onto the ref the call names, in the same call: as it
+/// is onto a ref that did not move, rebased onto one that did, committed then by the
+/// repository; the answer holds what landed, and the workspace is where the land left it.
+async fn lands_in_the_same_call<A: RepoApi>(side: &Side<A>) -> Vec<String> {
+    let repo = &side.repo;
+    let mut said = Vec::new();
+    let base = make(
+        repo,
+        &default(),
+        &[],
+        &[("a", Some(b"a\n")), ("b", Some(b"b\n"))],
+        "base",
+        0,
+    )
+    .await;
+    repo.make_ref(&main_ref(), base, RefRules::default())
+        .await
+        .unwrap();
+
+    // A bot's files on a new workspace from main, landed as they are: main moves to them.
+    side.clock.set(1000);
+    let mut call = commit(&ws("bot"), 0, edits(vec![("c", put("c\n"))]));
+    call.base = Some(Base::Ref(main_ref()));
+    call.land = Some(main_ref());
+    let made = repo.commit_files(call).await.unwrap();
+    said.push(format!("{made:?}"));
+    let landed = made.landed.clone().expect("the call lands");
+    assert_eq!(landed.landed, vec![(made.head, made.head)]);
+    assert_eq!(landed.before.head, base);
+    assert_eq!(landed.after.head, made.head);
+    assert_eq!(
+        repo.reference(&main_ref())
+            .await
+            .unwrap()
+            .map(|now| now.head),
+        Some(made.head)
+    );
+    assert_eq!(now(repo, &ws("bot")).await, Some(landed.workspace));
+    assert_ne!(landed.workspace.version, made.version);
+    // Taken as it is: the changeset made, with no committer.
+    assert_eq!(changeset(repo, made.head).await.committer, None);
+
+    // A commit on a workspace still at the base, landed rebased onto main's head: the
+    // changeset landed is committed by the repository.
+    side.clock.set(2000);
+    let info = repo.make_workspace(&ws("w"), Some(base)).await.unwrap();
+    let mut call = commit(&ws("w"), info.version, edits(vec![("b", put("bee\n"))]));
+    call.land = Some(main_ref());
+    let edited = repo.commit_files(call).await.unwrap();
+    said.push(format!("{edited:?}"));
+    let rebased = edited.landed.clone().expect("the call lands");
+    assert_eq!(rebased.landed.len(), 1);
+    assert_eq!(rebased.landed[0].0, edited.head);
+    let tip = rebased.landed[0].1;
+    assert_ne!(tip, edited.head);
+    assert_eq!(rebased.after.head, tip);
+    assert_eq!(rebased.workspace.head, Some(tip));
+    let landed_one = changeset(repo, tip).await;
+    assert_eq!(landed_one.parents, vec![made.head]);
+    assert_eq!(
+        landed_one.committer,
+        Some(urd_engine::land::default_committer())
+    );
+    assert_eq!(file(repo, tip, "b").await.as_deref(), Some("bee\n"));
+    assert_eq!(file(repo, tip, "c").await.as_deref(), Some("c\n"));
+
+    // A revert of the bot's changeset from its workspace, landed onto main, which moved
+    // past it: rebased, main loses the file.
+    side.clock.set(3000);
+    let bot = version(repo, &ws("bot")).await;
+    let mut call = revert(&ws("bot"), bot, made.head);
+    call.land = Some(main_ref());
+    let reverted = repo.revert(call).await.unwrap();
+    said.push(format!("{reverted:?}"));
+    let landed = reverted.landed.clone().expect("the call lands");
+    let head = landed.after.head;
+    assert_eq!(landed.landed[0].0, reverted.head);
+    assert_eq!(changeset(repo, head).await.parents, vec![tip]);
+    assert_eq!(file(repo, head, "c").await, None);
+    assert_eq!(file(repo, head, "b").await.as_deref(), Some("bee\n"));
+
+    // A graft of the edit of `b` onto a new line of its own, from the base, landed onto
+    // a ref of its own that is at the base: as it is.
+    side.clock.set(4000);
+    repo.make_ref(&RefName::new("release").unwrap(), base, RefRules::default())
+        .await
+        .unwrap();
+    let info = repo
+        .make_workspace(&ws("hotfix"), Some(base))
+        .await
+        .unwrap();
+    let mut call = graft(&ws("hotfix"), info.version, tip);
+    call.land = Some(RefName::new("release").unwrap());
+    let grafted = repo.graft(call).await.unwrap();
+    said.push(format!("{grafted:?}"));
+    let landed = grafted.landed.clone().expect("the call lands");
+    assert_eq!(landed.landed, vec![(grafted.head, grafted.head)]);
+    let one = changeset(repo, grafted.head).await;
+    assert_eq!(one.committer, Some(urd_engine::land::default_committer()));
+    assert_eq!(
+        file(repo, grafted.head, "b").await.as_deref(),
+        Some("bee\n")
+    );
+    said
+}
+
+#[test]
+fn a_changeset_made_lands_in_the_same_call_as_it_is_or_rebased() {
+    in_both_modes!(lands_in_the_same_call);
+}
+
+/// A land the repository refuses answers with the land's refusal, and the workspace keeps
+/// the changeset made; a land onto a ref that is not there is refused before anything is
+/// made; a call that landed, sent again, answers as it did; one whose land was refused,
+/// sent again, makes nothing new and tries the land again.
+async fn land_refused<A: RepoApi>(side: &Side<A>) -> Vec<String> {
+    let repo = &side.repo;
+    let mut said = Vec::new();
+    let base = make(repo, &default(), &[], &[("a", Some(b"a\n"))], "base", 0).await;
+    repo.make_ref(&main_ref(), base, RefRules::default())
+        .await
+        .unwrap();
+    side.clock.set(1000);
+    let first = repo.make_workspace(&ws("one"), Some(base)).await.unwrap();
+    let mut call = commit(&ws("one"), first.version, edits(vec![("a", put("one\n"))]));
+    call.land = Some(main_ref());
+    let landed = repo.commit_files(call.clone()).await.unwrap();
+    said.push(format!("{landed:?}"));
+    let main_now = landed.landed.clone().expect("the call lands").after;
+
+    // Sent again after its land: the same answer, and nothing moves.
+    let again = repo.commit_files(call).await.unwrap();
+    assert_eq!(again, landed);
+    assert_eq!(repo.reference(&main_ref()).await.unwrap(), Some(main_now));
+
+    // The same file changed on another workspace from the base: the land is refused as
+    // a conflict, and the workspace keeps its new changeset.
+    side.clock.set(2000);
+    let second = repo.make_workspace(&ws("two"), Some(base)).await.unwrap();
+    let mut call = commit(&ws("two"), second.version, edits(vec![("a", put("two\n"))]));
+    call.land = Some(main_ref());
+    let refused = repo.commit_files(call.clone()).await.unwrap_err();
+    said.push(format!("{refused:?}"));
+    let Error::Refused(Refusal::Land(why)) = &refused else {
+        panic!("{refused:?}");
+    };
+    let urd_engine::LandRefusal::Conflicts(conflicts) = why.as_ref() else {
+        panic!("{why:?}");
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].path, path("a"));
+    let kept = now(repo, &ws("two")).await.unwrap();
+    assert_ne!(kept.version, second.version);
+    let made = kept.head.unwrap();
+    assert_eq!(changeset(repo, made).await.parents, vec![base]);
+    assert_eq!(file(repo, made, "a").await.as_deref(), Some("two\n"));
+    assert_eq!(repo.reference(&main_ref()).await.unwrap(), Some(main_now));
+    // Sent again: nothing new is made, and the land is refused again.
+    let again = repo.commit_files(call).await.unwrap_err();
+    is(&again, &refused);
+    assert_eq!(now(repo, &ws("two")).await, Some(kept));
+
+    // A ref that is not there: refused before anything is made.
+    let mut call = revert(&ws("two"), kept.version, made);
+    call.land = Some(RefName::new("nowhere").unwrap());
+    let missing = repo.revert(call).await.unwrap_err();
+    said.push(format!("{missing:?}"));
+    is(&missing, &Error::RefMoved { now: None });
+    assert_eq!(now(repo, &ws("two")).await, Some(kept));
+    let mut call = graft(&ws("three"), 0, made);
+    call.land = Some(RefName::new("nowhere").unwrap());
+    let missing = repo.graft(call).await.unwrap_err();
+    is(&missing, &Error::RefMoved { now: None });
+    assert_eq!(now(repo, &ws("three")).await, None);
+    said
+}
+
+#[test]
+fn a_refused_land_keeps_the_changeset_made_and_a_missing_ref_makes_nothing() {
+    in_both_modes!(land_refused);
+}
+
+#[test]
+fn a_land_in_the_same_call_is_told_to_the_watch_of_its_ref() {
+    run(async {
+        let env = RealEnv::new();
+        let repo = Repo::new(Frozen(env.clone())).await;
+        let stores = Stores::new(vec![("mono", Arc::clone(&repo.engine), MemObjects::new())]);
+        let server = Server::with_router(&env, urd_rpc::router(stores)).await;
+        let client = server.client(&env, "mono");
+        let base = make(&client, &default(), &[], &[("a", Some(b"a\n"))], "base", 0).await;
+        client
+            .make_ref(&main_ref(), base, RefRules::default())
+            .await
+            .unwrap();
+        // A changeset of another line, to graft.
+        client
+            .make_workspace(&ws("side"), Some(base))
+            .await
+            .unwrap();
+        let other = make(
+            &client,
+            &ws("side"),
+            &[base],
+            &[("c", Some(b"c\n"))],
+            "c",
+            1,
+        )
+        .await;
+        let mut watch = client.watch_refs(&[main_ref()]).await.unwrap();
+        while !watch.next().await.unwrap().unwrap().current {}
+
+        let mut call = commit(&ws("bot"), 0, edits(vec![("b", put("b\n"))]));
+        call.base = Some(Base::Ref(main_ref()));
+        call.land = Some(main_ref());
+        let made = client.commit_files(call).await.unwrap();
+        let mut call = revert(
+            &ws("bot"),
+            made.landed.unwrap().workspace.version,
+            made.head,
+        );
+        call.land = Some(main_ref());
+        let reverted = client.revert(call).await.unwrap();
+        let info = client
+            .make_workspace(&ws("pick"), Some(base))
+            .await
+            .unwrap();
+        let mut call = graft(&ws("pick"), info.version, other);
+        call.land = Some(main_ref());
+        let grafted = client.graft(call).await.unwrap();
+
+        let mut seen = Vec::new();
+        while seen.len() < 3 {
+            let part = watch.next().await.unwrap().unwrap();
+            for (moved, now) in part.refs {
+                assert_eq!(moved, main_ref());
+                seen.push(now.unwrap().head);
+            }
+        }
+        let tips: Vec<ChangesetId> = [&reverted.landed, &grafted.landed]
+            .into_iter()
+            .map(|landed| landed.as_ref().unwrap().after.head)
+            .collect();
+        assert_eq!(seen, [made.head, tips[0], tips[1]]);
+        drop(watch);
+        server.stop().await;
+    });
 }

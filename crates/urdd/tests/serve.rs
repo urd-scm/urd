@@ -853,3 +853,74 @@ fn a_server_without_regions_refuses_every_call_that_names_one() {
         server.stop().await;
     });
 }
+
+#[test]
+fn a_graft_and_its_land_in_the_same_call_are_committed_as_the_server() {
+    run(async {
+        let config = Config {
+            committer: urd_types::changeset::Person {
+                name: "Ops Server".to_owned(),
+                email: "ops@example.com".to_owned(),
+            },
+            ..Config::default()
+        };
+        let (_scratch, dir) = folder_with(&config, &["mono"]).await;
+        let server = Running::start(&dir).await;
+        let repo = server.client("mono");
+        let (base, version) = commit(&repo, None, 1, "f", b"0\n", 0).await;
+        let (fix, _) = commit(&repo, Some(base), version, "g", b"fix\n", 1).await;
+        let main = RefName::new("main").unwrap();
+        repo.make_ref(&main, base, RefRules::default())
+            .await
+            .unwrap();
+        // main moves on with a file of its own, by files committed and landed at once.
+        let other = urd_engine::WorkspaceName::new("other").unwrap();
+        let info = repo.make_workspace(&other, Some(base)).await.unwrap();
+        let edits = BTreeMap::from([(
+            common::path("h"),
+            urd_engine::Edit::Put {
+                contents: urd_engine::Contents::Bytes(b"h\n".to_vec()),
+                kind: urd_types::changeset::FileKind::Regular,
+            },
+        )]);
+        let committed = repo
+            .commit_files(urd_engine::CommitFiles {
+                workspace: other,
+                expected: info.version,
+                base: None,
+                edits,
+                message: "h".to_owned(),
+                author: None,
+                land: Some(main.clone()),
+            })
+            .await
+            .unwrap();
+        let landed = committed.landed.unwrap();
+        assert_eq!(landed.landed, [(committed.head, committed.head)]);
+
+        // The fix grafted on a workspace at the base, and landed onto main, rebased past
+        // `h`: the graft and the changeset landed are both committed by the server.
+        let pick = urd_engine::WorkspaceName::new("pick").unwrap();
+        let info = repo.make_workspace(&pick, Some(base)).await.unwrap();
+        let grafted = repo
+            .graft(urd_engine::Graft {
+                workspace: pick.clone(),
+                expected: info.version,
+                changeset: fix,
+                parent: None,
+                land: Some(main.clone()),
+            })
+            .await
+            .unwrap();
+        let landed = grafted.landed.unwrap();
+        let tip = landed.landed[0].1;
+        assert_ne!(tip, grafted.head);
+        assert_eq!(repo.reference(&main).await.unwrap().unwrap().head, tip);
+        assert_eq!(repo.workspace(&pick).await.unwrap(), Some(landed.workspace));
+        let made = repo.changesets(&[grafted.head, tip]).await.unwrap();
+        for changeset in made {
+            assert_eq!(changeset.unwrap().committer, Some(config.committer.clone()));
+        }
+        server.stop().await;
+    });
+}

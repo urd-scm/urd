@@ -22331,6 +22331,12 @@ pub struct CommitFilesRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
     )]
     pub author: ::buffa::MessageField<Person, ::buffa::Inline<Person>>,
+    /// The ref to land the workspace onto once the changeset is made, in the same call, as
+    /// `Land` lands it, not squashed; absent to land nothing.
+    ///
+    /// Field 7: `land`
+    #[serde(rename = "land", skip_serializing_if = "::core::option::Option::is_none")]
+    pub land: ::core::option::Option<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -22344,6 +22350,7 @@ impl ::core::fmt::Debug for CommitFilesRequest {
             .field("edits", &self.edits)
             .field("message", &self.message)
             .field("author", &self.author)
+            .field("land", &self.land)
             .finish()
     }
 }
@@ -22353,6 +22360,18 @@ impl CommitFilesRequest {
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.CommitFilesRequest";
+}
+impl CommitFilesRequest {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::land`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_land(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.land = Some(value.into());
+        self
+    }
 }
 ::buffa::impl_default_instance!(CommitFilesRequest);
 impl ::buffa::MessageName for CommitFilesRequest {
@@ -22407,6 +22426,9 @@ impl ::buffa::Message for CommitFilesRequest {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if let Some(ref v) = self.land {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -22449,6 +22471,9 @@ impl ::buffa::Message for CommitFilesRequest {
                 buf,
             );
             self.author.write_to(__cache, buf);
+        }
+        if let Some(ref v) = self.land {
+            ::buffa::types::put_string_field(7u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -22518,6 +22543,16 @@ impl ::buffa::Message for CommitFilesRequest {
                     ctx,
                 )?;
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.land.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -22532,6 +22567,7 @@ impl ::buffa::Message for CommitFilesRequest {
         self.edits.clear();
         self.message.clear();
         self.author = ::buffa::MessageField::none();
+        self.land = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -22587,6 +22623,14 @@ pub struct CommitFilesResponse {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
     )]
     pub version: u64,
+    /// What the land the call asked for did; absent if it asked for none.
+    ///
+    /// Field 3: `landed`
+    #[serde(
+        rename = "landed",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub landed: ::buffa::MessageField<LandResponse, ::buffa::Inline<LandResponse>>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -22596,6 +22640,7 @@ impl ::core::fmt::Debug for CommitFilesResponse {
         f.debug_struct("CommitFilesResponse")
             .field("head", &self.head)
             .field("version", &self.version)
+            .field("landed", &self.landed)
             .finish()
     }
 }
@@ -22622,7 +22667,7 @@ impl ::buffa::Message for CommitFilesResponse {
     /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
     /// points reject, never a silently wrapped size.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
@@ -22632,12 +22677,20 @@ impl ::buffa::Message for CommitFilesResponse {
         if self.version != 0u64 {
             size += 1u64 + ::buffa::types::uint64_encoded_len(self.version) as u64;
         }
+        if self.landed.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.landed.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -22647,6 +22700,14 @@ impl ::buffa::Message for CommitFilesResponse {
         }
         if self.version != 0u64 {
             ::buffa::types::put_uint64_field(2u32, self.version, buf);
+        }
+        if self.landed.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                3u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.landed.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -22675,6 +22736,17 @@ impl ::buffa::Message for CommitFilesResponse {
                 )?;
                 self.version = ::buffa::types::decode_uint64(buf)?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.landed.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -22685,6 +22757,7 @@ impl ::buffa::Message for CommitFilesResponse {
     fn clear(&mut self) {
         self.head.clear();
         self.version = 0u64;
+        self.landed = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -22766,6 +22839,12 @@ pub struct RevertRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
     )]
     pub author: ::buffa::MessageField<Person, ::buffa::Inline<Person>>,
+    /// The ref to land the workspace onto once the changeset is made, in the same call, as
+    /// `Land` lands it, not squashed; absent to land nothing.
+    ///
+    /// Field 6: `land`
+    #[serde(rename = "land", skip_serializing_if = "::core::option::Option::is_none")]
+    pub land: ::core::option::Option<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -22778,6 +22857,7 @@ impl ::core::fmt::Debug for RevertRequest {
             .field("changeset", &self.changeset)
             .field("parent", &self.parent)
             .field("author", &self.author)
+            .field("land", &self.land)
             .finish()
     }
 }
@@ -22794,6 +22874,16 @@ impl RevertRequest {
     ///Sets [`Self::parent`] to `Some(value)`, consuming and returning `self`.
     pub fn with_parent(mut self, value: u32) -> Self {
         self.parent = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::land`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_land(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.land = Some(value.into());
         self
     }
 }
@@ -22837,6 +22927,9 @@ impl ::buffa::Message for RevertRequest {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if let Some(ref v) = self.land {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -22866,6 +22959,9 @@ impl ::buffa::Message for RevertRequest {
                 buf,
             );
             self.author.write_to(__cache, buf);
+        }
+        if let Some(ref v) = self.land {
+            ::buffa::types::put_string_field(6u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -22921,6 +23017,16 @@ impl ::buffa::Message for RevertRequest {
                     ctx,
                 )?;
             }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.land.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -22934,6 +23040,7 @@ impl ::buffa::Message for RevertRequest {
         self.changeset.clear();
         self.parent = ::core::option::Option::None;
         self.author = ::buffa::MessageField::none();
+        self.land = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -23008,6 +23115,12 @@ pub struct GraftRequest {
         skip_serializing_if = "::core::option::Option::is_none"
     )]
     pub parent: ::core::option::Option<u32>,
+    /// The ref to land the workspace onto once the changeset is made, in the same call, as
+    /// `Land` lands it, not squashed; absent to land nothing.
+    ///
+    /// Field 5: `land`
+    #[serde(rename = "land", skip_serializing_if = "::core::option::Option::is_none")]
+    pub land: ::core::option::Option<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -23019,6 +23132,7 @@ impl ::core::fmt::Debug for GraftRequest {
             .field("expected", &self.expected)
             .field("changeset", &self.changeset)
             .field("parent", &self.parent)
+            .field("land", &self.land)
             .finish()
     }
 }
@@ -23035,6 +23149,16 @@ impl GraftRequest {
     ///Sets [`Self::parent`] to `Some(value)`, consuming and returning `self`.
     pub fn with_parent(mut self, value: u32) -> Self {
         self.parent = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::land`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_land(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.land = Some(value.into());
         self
     }
 }
@@ -23070,6 +23194,9 @@ impl ::buffa::Message for GraftRequest {
         if let Some(v) = self.parent {
             size += 1u64 + ::buffa::types::uint32_encoded_len(v) as u64;
         }
+        if let Some(ref v) = self.land {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -23091,6 +23218,9 @@ impl ::buffa::Message for GraftRequest {
         }
         if let Some(v) = self.parent {
             ::buffa::types::put_uint32_field(4u32, v, buf);
+        }
+        if let Some(ref v) = self.land {
+            ::buffa::types::put_string_field(5u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -23135,6 +23265,16 @@ impl ::buffa::Message for GraftRequest {
                     ::buffa::types::decode_uint32(buf)?,
                 );
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.land.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -23147,6 +23287,7 @@ impl ::buffa::Message for GraftRequest {
         self.expected = 0u64;
         self.changeset.clear();
         self.parent = ::core::option::Option::None;
+        self.land = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -23534,6 +23675,14 @@ pub struct RevertResponse {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub merged: ::buffa::alloc::vec::Vec<MergedFile>,
+    /// What the land the call asked for did; absent if it asked for none.
+    ///
+    /// Field 4: `landed`
+    #[serde(
+        rename = "landed",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub landed: ::buffa::MessageField<LandResponse, ::buffa::Inline<LandResponse>>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -23544,6 +23693,7 @@ impl ::core::fmt::Debug for RevertResponse {
             .field("head", &self.head)
             .field("version", &self.version)
             .field("merged", &self.merged)
+            .field("landed", &self.landed)
             .finish()
     }
 }
@@ -23588,6 +23738,14 @@ impl ::buffa::Message for RevertResponse {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.landed.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.landed.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -23611,6 +23769,14 @@ impl ::buffa::Message for RevertResponse {
                 buf,
             );
             v.write_to(__cache, buf);
+        }
+        if self.landed.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                4u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.landed.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -23651,6 +23817,17 @@ impl ::buffa::Message for RevertResponse {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.merged.push(elem);
             }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.landed.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -23662,6 +23839,7 @@ impl ::buffa::Message for RevertResponse {
         self.head.clear();
         self.version = 0u64;
         self.merged.clear();
+        self.landed = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -23726,6 +23904,14 @@ pub struct GraftResponse {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub merged: ::buffa::alloc::vec::Vec<MergedFile>,
+    /// What the land the call asked for did; absent if it asked for none.
+    ///
+    /// Field 4: `landed`
+    #[serde(
+        rename = "landed",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub landed: ::buffa::MessageField<LandResponse, ::buffa::Inline<LandResponse>>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -23736,6 +23922,7 @@ impl ::core::fmt::Debug for GraftResponse {
             .field("head", &self.head)
             .field("version", &self.version)
             .field("merged", &self.merged)
+            .field("landed", &self.landed)
             .finish()
     }
 }
@@ -23780,6 +23967,14 @@ impl ::buffa::Message for GraftResponse {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.landed.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.landed.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -23803,6 +23998,14 @@ impl ::buffa::Message for GraftResponse {
                 buf,
             );
             v.write_to(__cache, buf);
+        }
+        if self.landed.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                4u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.landed.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -23843,6 +24046,17 @@ impl ::buffa::Message for GraftResponse {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.merged.push(elem);
             }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.landed.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -23854,6 +24068,7 @@ impl ::buffa::Message for GraftResponse {
         self.head.clear();
         self.version = 0u64;
         self.merged.clear();
+        self.landed = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -64026,6 +64241,11 @@ pub mod __buffa {
             pub author: ::buffa::MessageFieldView<
                 super::super::__buffa::view::PersonView<'a>,
             >,
+            /// The ref to land the workspace onto once the changeset is made, in the same call, as
+            /// `Land` lands it, not squashed; absent to land nothing.
+            ///
+            /// Field 7: `land`
+            pub land: ::core::option::Option<&'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for CommitFilesRequestView<'a> {
@@ -64135,6 +64355,13 @@ pub mod __buffa {
                             }
                         }
                     }
+                    7u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.land = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
                     4u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -64210,6 +64437,7 @@ pub mod __buffa {
                         }
                         None => ::buffa::MessageField::none(),
                     },
+                    land: self.land.map(|s| s.to_string()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -64263,6 +64491,9 @@ pub mod __buffa {
                         += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                             + inner_size as u64;
                 }
+                if let Some(ref v) = self.land {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -64306,6 +64537,9 @@ pub mod __buffa {
                         buf,
                     );
                     self.author.write_to(__cache, buf);
+                }
+                if let Some(ref v) = self.land {
+                    ::buffa::types::put_string_field(7u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -64353,6 +64587,9 @@ pub mod __buffa {
                     if let ::core::option::Option::Some(__v) = self.author.as_option() {
                         __map.serialize_entry("author", __v)?;
                     }
+                }
+                if let ::core::option::Option::Some(__v) = self.land {
+                    __map.serialize_entry("land", __v)?;
                 }
                 __map.end()
             }
@@ -64502,6 +64739,14 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().author
             }
+            /// The ref to land the workspace onto once the changeset is made, in the same call, as
+            /// `Land` lands it, not squashed; absent to land nothing.
+            ///
+            /// Field 7: `land`
+            #[must_use]
+            pub fn land(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().land
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<CommitFilesRequestView<'static>>>
         for CommitFilesRequestOwnedView {
@@ -64544,6 +64789,12 @@ pub mod __buffa {
             ///
             /// Field 2: `version`
             pub version: u64,
+            /// What the land the call asked for did; absent if it asked for none.
+            ///
+            /// Field 3: `landed`
+            pub landed: ::buffa::MessageFieldView<
+                super::super::__buffa::view::LandResponseView<'a>,
+            >,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for CommitFilesResponseView<'a> {
@@ -64596,6 +64847,31 @@ pub mod __buffa {
                         )?;
                         view.version = ::buffa::types::decode_uint64(&mut cur)?;
                     }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.landed.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.landed = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::LandResponseView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -64627,6 +64903,15 @@ pub mod __buffa {
                 ::core::result::Result::Ok(super::super::CommitFilesResponse {
                     head: (self.head).to_vec(),
                     version: self.version,
+                    landed: match self.landed.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::LandResponse,
+                                ::buffa::Inline<super::super::LandResponse>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -64637,7 +64922,7 @@ pub mod __buffa {
         }
         impl<'a> ::buffa::ViewEncode<'a> for CommitFilesResponseView<'a> {
             #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
                 #[allow(unused_imports)]
                 use ::buffa::Enumeration as _;
                 let mut size = 0u64;
@@ -64649,13 +64934,21 @@ pub mod __buffa {
                         += 1u64
                             + ::buffa::types::uint64_encoded_len(self.version) as u64;
                 }
+                if self.landed.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.landed.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
             #[allow(clippy::needless_borrow)]
             fn write_to(
                 &self,
-                _cache: &mut ::buffa::SizeCache,
+                __cache: &mut ::buffa::SizeCache,
                 buf: &mut impl ::buffa::EncodeSink,
             ) {
                 #[allow(unused_imports)]
@@ -64665,6 +64958,14 @@ pub mod __buffa {
                 }
                 if self.version != 0u64 {
                     ::buffa::types::put_uint64_field(2u32, self.version, buf);
+                }
+                if self.landed.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.landed.write_to(__cache, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -64700,6 +65001,11 @@ pub mod __buffa {
                             "version",
                             &::buffa::json_helpers::ProtoJson(&self.version),
                         )?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.landed.as_option() {
+                        __map.serialize_entry("landed", __v)?;
+                    }
                 }
                 __map.end()
             }
@@ -64810,6 +65116,17 @@ pub mod __buffa {
             pub fn version(&self) -> u64 {
                 self.0.reborrow().version
             }
+            /// What the land the call asked for did; absent if it asked for none.
+            ///
+            /// Field 3: `landed`
+            #[must_use]
+            pub fn landed(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::LandResponseView<'_>,
+            > {
+                &self.0.reborrow().landed
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<CommitFilesResponseView<'static>>>
         for CommitFilesResponseOwnedView {
@@ -64868,6 +65185,11 @@ pub mod __buffa {
             pub author: ::buffa::MessageFieldView<
                 super::super::__buffa::view::PersonView<'a>,
             >,
+            /// The ref to land the workspace onto once the changeset is made, in the same call, as
+            /// `Land` lands it, not squashed; absent to land nothing.
+            ///
+            /// Field 6: `land`
+            pub land: ::core::option::Option<&'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for RevertRequestView<'a> {
@@ -64959,6 +65281,13 @@ pub mod __buffa {
                             }
                         }
                     }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.land = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -65001,6 +65330,7 @@ pub mod __buffa {
                         }
                         None => ::buffa::MessageField::none(),
                     },
+                    land: self.land.map(|s| s.to_string()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -65041,6 +65371,9 @@ pub mod __buffa {
                         += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                             + inner_size as u64;
                 }
+                if let Some(ref v) = self.land {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -65071,6 +65404,9 @@ pub mod __buffa {
                         buf,
                     );
                     self.author.write_to(__cache, buf);
+                }
+                if let Some(ref v) = self.land {
+                    ::buffa::types::put_string_field(6u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -65121,6 +65457,9 @@ pub mod __buffa {
                     if let ::core::option::Option::Some(__v) = self.author.as_option() {
                         __map.serialize_entry("author", __v)?;
                     }
+                }
+                if let ::core::option::Option::Some(__v) = self.land {
+                    __map.serialize_entry("land", __v)?;
                 }
                 __map.end()
             }
@@ -65256,6 +65595,14 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().author
             }
+            /// The ref to land the workspace onto once the changeset is made, in the same call, as
+            /// `Land` lands it, not squashed; absent to land nothing.
+            ///
+            /// Field 6: `land`
+            #[must_use]
+            pub fn land(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().land
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<RevertRequestView<'static>>>
         for RevertRequestOwnedView {
@@ -65307,6 +65654,11 @@ pub mod __buffa {
             ///
             /// Field 4: `parent`
             pub parent: ::core::option::Option<u32>,
+            /// The ref to land the workspace onto once the changeset is made, in the same call, as
+            /// `Land` lands it, not squashed; absent to land nothing.
+            ///
+            /// Field 5: `land`
+            pub land: ::core::option::Option<&'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for GraftRequestView<'a> {
@@ -65373,6 +65725,13 @@ pub mod __buffa {
                         )?;
                         view.parent = Some(::buffa::types::decode_uint32(&mut cur)?);
                     }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.land = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -65406,6 +65765,7 @@ pub mod __buffa {
                     expected: self.expected,
                     changeset: (self.changeset).to_vec(),
                     parent: self.parent,
+                    land: self.land.map(|s| s.to_string()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -65438,6 +65798,9 @@ pub mod __buffa {
                 if let Some(v) = self.parent {
                     size += 1u64 + ::buffa::types::uint32_encoded_len(v) as u64;
                 }
+                if let Some(ref v) = self.land {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -65460,6 +65823,9 @@ pub mod __buffa {
                 }
                 if let Some(v) = self.parent {
                     ::buffa::types::put_uint32_field(4u32, v, buf);
+                }
+                if let Some(ref v) = self.land {
+                    ::buffa::types::put_string_field(5u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -65505,6 +65871,9 @@ pub mod __buffa {
                             "parent",
                             &::buffa::json_helpers::ProtoJson(&__v),
                         )?;
+                }
+                if let ::core::option::Option::Some(__v) = self.land {
+                    __map.serialize_entry("land", __v)?;
                 }
                 __map.end()
             }
@@ -65627,6 +65996,14 @@ pub mod __buffa {
             #[must_use]
             pub fn parent(&self) -> ::core::option::Option<u32> {
                 self.0.reborrow().parent
+            }
+            /// The ref to land the workspace onto once the changeset is made, in the same call, as
+            /// `Land` lands it, not squashed; absent to land nothing.
+            ///
+            /// Field 5: `land`
+            #[must_use]
+            pub fn land(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().land
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<GraftRequestView<'static>>>
@@ -66306,6 +66683,12 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::MergedFileView<'a>,
             >,
+            /// What the land the call asked for did; absent if it asked for none.
+            ///
+            /// Field 4: `landed`
+            pub landed: ::buffa::MessageFieldView<
+                super::super::__buffa::view::LandResponseView<'a>,
+            >,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for RevertResponseView<'a> {
@@ -66357,6 +66740,31 @@ pub mod __buffa {
                             ::buffa::encoding::WireType::Varint,
                         )?;
                         view.version = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.landed.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.landed = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::LandResponseView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
                     }
                     3u32 => {
                         ::buffa::encoding::check_wire_type(
@@ -66414,6 +66822,15 @@ pub mod __buffa {
                         .iter()
                         .map(|v| v.to_owned_from_source(__buffa_src))
                         .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+                    landed: match self.landed.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::LandResponse,
+                                ::buffa::Inline<super::super::LandResponse>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -66444,6 +66861,14 @@ pub mod __buffa {
                         += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                             + inner_size as u64;
                 }
+                if self.landed.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.landed.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -66468,6 +66893,14 @@ pub mod __buffa {
                         buf,
                     );
                     v.write_to(__cache, buf);
+                }
+                if self.landed.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        4u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.landed.write_to(__cache, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -66506,6 +66939,11 @@ pub mod __buffa {
                 }
                 if !self.merged.is_empty() {
                     __map.serialize_entry("merged", &*self.merged)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.landed.as_option() {
+                        __map.serialize_entry("landed", __v)?;
+                    }
                 }
                 __map.end()
             }
@@ -66628,6 +67066,17 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().merged
             }
+            /// What the land the call asked for did; absent if it asked for none.
+            ///
+            /// Field 4: `landed`
+            #[must_use]
+            pub fn landed(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::LandResponseView<'_>,
+            > {
+                &self.0.reborrow().landed
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<RevertResponseView<'static>>>
         for RevertResponseOwnedView {
@@ -66676,6 +67125,12 @@ pub mod __buffa {
             pub merged: ::buffa::RepeatedView<
                 'a,
                 super::super::__buffa::view::MergedFileView<'a>,
+            >,
+            /// What the land the call asked for did; absent if it asked for none.
+            ///
+            /// Field 4: `landed`
+            pub landed: ::buffa::MessageFieldView<
+                super::super::__buffa::view::LandResponseView<'a>,
             >,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
@@ -66728,6 +67183,31 @@ pub mod __buffa {
                             ::buffa::encoding::WireType::Varint,
                         )?;
                         view.version = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.landed.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.landed = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::LandResponseView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
                     }
                     3u32 => {
                         ::buffa::encoding::check_wire_type(
@@ -66785,6 +67265,15 @@ pub mod __buffa {
                         .iter()
                         .map(|v| v.to_owned_from_source(__buffa_src))
                         .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+                    landed: match self.landed.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::LandResponse,
+                                ::buffa::Inline<super::super::LandResponse>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -66815,6 +67304,14 @@ pub mod __buffa {
                         += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                             + inner_size as u64;
                 }
+                if self.landed.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.landed.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -66839,6 +67336,14 @@ pub mod __buffa {
                         buf,
                     );
                     v.write_to(__cache, buf);
+                }
+                if self.landed.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        4u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.landed.write_to(__cache, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -66877,6 +67382,11 @@ pub mod __buffa {
                 }
                 if !self.merged.is_empty() {
                     __map.serialize_entry("merged", &*self.merged)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.landed.as_option() {
+                        __map.serialize_entry("landed", __v)?;
+                    }
                 }
                 __map.end()
             }
@@ -66998,6 +67508,17 @@ pub mod __buffa {
                 super::super::__buffa::view::MergedFileView<'_>,
             > {
                 &self.0.reborrow().merged
+            }
+            /// What the land the call asked for did; absent if it asked for none.
+            ///
+            /// Field 4: `landed`
+            #[must_use]
+            pub fn landed(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::LandResponseView<'_>,
+            > {
+                &self.0.reborrow().landed
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<GraftResponseView<'static>>>

@@ -286,6 +286,7 @@ async fn commit<A: RepoApi>(
         edits: edits.by_path,
         message: asked.message,
         author: Some(asked.author),
+        land: None,
     };
     let created = api
         .commit_files(call)

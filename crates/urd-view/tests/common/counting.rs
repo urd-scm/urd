@@ -407,7 +407,10 @@ impl<A: RepoApi> RepoApi for Counting<'_, A> {
         self.inner.land(request).await
     }
 
-    async fn commit_files(&self, call: urd_engine::CommitFiles) -> Result<Created, Error> {
+    async fn commit_files(
+        &self,
+        call: urd_engine::CommitFiles,
+    ) -> Result<urd_engine::Committed, Error> {
         self.inner.commit_files(call).await
     }
 

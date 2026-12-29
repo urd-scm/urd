@@ -255,7 +255,7 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         )
     }
 
-    async fn commit_files(&self, call: CommitFiles) -> Result<Created, Error> {
+    async fn commit_files(&self, call: CommitFiles) -> Result<urd_engine::Committed, Error> {
         self.written(self.upstream.commit_files(call).await)
     }
 

@@ -594,7 +594,7 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 
-    async fn commit_files(&self, mut call: CommitFiles) -> Result<Created, Error> {
+    async fn commit_files(&self, mut call: CommitFiles) -> Result<urd_engine::Committed, Error> {
         match self {
             Self::Local(api, followed) => {
                 call.workspace = Self::local_name(&call.workspace, followed).clone();

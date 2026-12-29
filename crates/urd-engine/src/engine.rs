@@ -1316,7 +1316,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
             .unwrap_or(Err(Error::Refused(Refusal::ChangedDuringCall)))
     }
 
-    async fn commit_files(&self, call: CommitFiles) -> Result<Created, Error> {
+    async fn commit_files(&self, call: CommitFiles) -> Result<crate::Committed, Error> {
         crate::ops::commit_files(self, call).await
     }
 
