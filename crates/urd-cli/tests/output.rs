@@ -36,35 +36,37 @@ Version control for people and for programs
 Usage: urd [OPTIONS] [COMMAND]
 
 Commands:
-  init      Make a repository, its working copy the current directory or DIR
-  status    Show which files differ from the head, and what can't be tracked
-  commit    Record the changes of the working copy, or of some paths, as a changeset, the new head
-  log       Show the history: changesets and their ancestors, each before its parents
-  show      Show a changeset, and what it changed against its first parent
-  diff      Show what differs between two changesets, or between one and the files on disk
-  cat       Print the bytes of a file of a changeset
-  ls        List a directory of a changeset
-  refs      List the refs, each with its changeset
-  tags      List the tags, each with its changeset, and who made an annotated one, when and why
-  import    Import a history from another system, or check an import again
-  export    Write refs and tags, and their history, as a stream that `git fast-import` reads, or to a repository of git as its own objects
-  remote    Name the servers the repository is on: add, remove or list its remotes
-  login     Keep a token for a server, read on standard input, never on the command line
-  logout    Forget the token kept for a server
-  publish   Send the repository to a server, check it there, then work through the server
-  clone     Make a working copy of a repository on a server, in a workspace of its own
-  sync      Move the working copy to the head of the workspace or the ref it follows on the server
-  unmount   End a virtual working copy: unmount it, and forget it with what it holds
-  redirect  Serve paths of a virtual working copy, as a build's output, from folders on the local disk
-  ws        Make, list, show or delete workspaces, and read their logs
-  switch    Follow another workspace, or a ref, with the files of its head
-  undo      Put the workspace back where it was before its last move, the files with it
-  restore   Put the workspace back to a version of its log, the files with it
-  promote   Move a ref forward to a changeset that descends from its head
-  region    Set, list, show or remove regions, folders only their people read and write, and read their log
-  node      Run the daemon of this machine: one cache of objects for all its working copies
-  version   Print the version of urd
-  help      Print the help of urd or of a command; with --json, the commands as data
+  init          Make a repository, its working copy the current directory or DIR
+  status        Show which files differ from the head, and what can't be tracked
+  commit        Record the changes of the working copy, or of some paths, as a changeset, the new head
+  log           Show the history: changesets and their ancestors, each before its parents
+  show          Show a changeset, and what it changed against its first parent
+  diff          Show what differs between two changesets, or between one and the files on disk
+  cat           Print the bytes of a file of a changeset
+  ls            List a directory of a changeset
+  refs          List the refs, each with its changeset
+  tags          List the tags, each with its changeset, and who made an annotated one, when and why
+  attest        Vouch for a changeset's change, or its tree, as an approval or a pass of CI; or revoke such an attestation
+  attestations  List the attestations of a changeset's change and of its tree
+  import        Import a history from another system, or check an import again
+  export        Write refs and tags, and their history, as a stream that `git fast-import` reads, or to a repository of git as its own objects
+  remote        Name the servers the repository is on: add, remove or list its remotes
+  login         Keep a token for a server, read on standard input, never on the command line
+  logout        Forget the token kept for a server
+  publish       Send the repository to a server, check it there, then work through the server
+  clone         Make a working copy of a repository on a server, in a workspace of its own
+  sync          Move the working copy to the head of the workspace or the ref it follows on the server
+  unmount       End a virtual working copy: unmount it, and forget it with what it holds
+  redirect      Serve paths of a virtual working copy, as a build's output, from folders on the local disk
+  ws            Make, list, show or delete workspaces, and read their logs
+  switch        Follow another workspace, or a ref, with the files of its head
+  undo          Put the workspace back where it was before its last move, the files with it
+  restore       Put the workspace back to a version of its log, the files with it
+  promote       Move a ref forward to a changeset that descends from its head
+  region        Set, list, show or remove regions, folders only their people read and write, and read their log
+  node          Run the daemon of this machine: one cache of objects for all its working copies
+  version       Print the version of urd
+  help          Print the help of urd or of a command; with --json, the commands as data
 
 Options:
       --json              Answer with one JSON document, for a program, instead of text
@@ -182,6 +184,22 @@ const TAGS_NODE: &str = concat!(
     r#""arguments":[],"commands":[]}"#,
 );
 
+const ATTEST_NODE: &str = concat!(
+    r#"{"name":"attest","about":"Vouch for a changeset's change, or its tree, as an approval or a pass of CI; or revoke such an attestation","options":["#,
+    r#"{"long":"kind","short":null,"value":"KIND","required":false,"repeats":false,"global":false,"help":"The kind of attestation: a name such as approval, ci/linux or security-review"},"#,
+    r#"{"long":"tree","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Attest the changeset's tree, its exact files, instead of its change"},"#,
+    r#"{"long":"note","short":null,"value":"TEXT","required":false,"repeats":false,"global":false,"help":"What to say of it, at most 4 KiB"},"#,
+    r#"{"long":"expires","short":null,"value":"WHEN","required":false,"repeats":false,"global":false,"help":"When it stops holding: a span from now, as 7d, or a time, as 2027-01-31"},"#,
+    r#"{"long":"revoke","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Revoke the attestation of this kind instead: it stays, marked revoked"},"#,
+    r#"{"long":"by","short":null,"value":"USER","required":false,"repeats":false,"global":false,"help":"With --revoke, the author of the attestation, if not the caller"}],"#,
+    r#""arguments":[{"name":"REVISION","required":true,"repeats":false,"help":"The changeset whose change, or tree, to attest"}],"commands":[]}"#,
+);
+
+const ATTESTATIONS_NODE: &str = concat!(
+    r#"{"name":"attestations","about":"List the attestations of a changeset's change and of its tree","options":[],"#,
+    r#""arguments":[{"name":"REVISION","required":false,"repeats":false,"help":"The changeset: @ if none is given"}],"commands":[]}"#,
+);
+
 const IMPORT_NODE: &str = concat!(
     r#"{"name":"import","about":"Import a history from another system, or check an import again","options":[],"arguments":[],"commands":["#,
     r#"{"name":"git","about":"Import the branches and tags of a repository of git, and their history","options":["#,
@@ -265,7 +283,7 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{ATTEST_NODE},{ATTESTATIONS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));
