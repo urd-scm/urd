@@ -141,7 +141,7 @@ impl Names {
 }
 
 /// The ref of `key`, from its entry.
-fn decode(key: &[u8], entry: &urd_meta::Entry) -> Result<Ref, Error> {
+pub(crate) fn decode(key: &[u8], entry: &urd_meta::Entry) -> Result<Ref, Error> {
     let (head, rules) = decode_ref(key, &entry.value)?;
     Ok(Ref {
         head,

@@ -1,14 +1,23 @@
-//! What a land costs, counted in the calls of the stores: a stack of one changeset, a stack
-//! of five, and a batch of 64 stacks of one, each changeset writing a file of its own, landed
-//! onto a ref 100 changesets past the base of their workspaces, then 10,000. A land makes
-//! the same calls of each kind at both distances: none grows with what the ref made since
-//! the stack's base. A land in a batch makes no more calls of any kind than a land alone.
-//! Each bound is asserted beside what was measured.
+//! What a land costs, counted in the calls of the stores: a stack of five changesets, a
+//! stack of one, and a batch of 64 stacks of one, each changeset writing a file of its own,
+//! landed onto a ref 100 changesets past the base of their workspaces, then 10,000, each
+//! time through an engine opened anew.
+//!
+//! The first land of an engine walks the graph from the head to the stack's base, through
+//! the skips of the graph records: its reads grow with the logarithm of the distance, and
+//! nothing else does. The lands after it make the same calls of each kind at both
+//! distances: what they read of the graph, the lands before them read or made. A land in a
+//! batch makes no more calls than a land alone. Each bound is asserted beside what was
+//! measured.
 
 #![allow(
     clippy::unwrap_used,
     clippy::panic,
     reason = "test helpers may panic on bad fixtures"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "counts of calls, divided for a person to read"
 )]
 
 mod common;
@@ -49,8 +58,10 @@ struct Calls {
     record_reads: usize,
     /// Calls that read several records together.
     records_reads: usize,
-    /// Records written.
+    /// Calls that write one record.
     record_writes: usize,
+    /// Calls that write several records together.
+    records_writes: usize,
     /// Calls that read one key of the metadata.
     meta_gets: usize,
     /// Calls that read several keys of the metadata together.
@@ -71,7 +82,8 @@ impl Calls {
             has: log.has,
             record_reads: log.record_calls,
             records_reads: log.records_calls,
-            record_writes: log.set_records.len(),
+            record_writes: log.set_record_calls,
+            records_writes: log.set_records_calls,
             meta_gets: meta.gets.len() - meta.many_keys,
             meta_get_manys: meta.get_manys,
             scans: meta.scans,
@@ -81,7 +93,7 @@ impl Calls {
     }
 
     /// Each kind, by name, in order; the graph records last, which are not calls.
-    fn kinds(&self) -> [(&'static str, usize); 11] {
+    fn kinds(&self) -> [(&'static str, usize); 12] {
         [
             ("object reads", self.gets),
             ("object writes", self.puts),
@@ -89,6 +101,7 @@ impl Calls {
             ("record reads", self.record_reads),
             ("reads of several records", self.records_reads),
             ("record writes", self.record_writes),
+            ("writes of several records", self.records_writes),
             ("metadata reads", self.meta_gets),
             ("metadata reads of several keys", self.meta_get_manys),
             ("metadata scans", self.scans),
@@ -99,7 +112,7 @@ impl Calls {
 
     /// The calls, all kinds together.
     fn total(&self) -> usize {
-        self.kinds().iter().take(10).map(|(_, count)| count).sum()
+        self.kinds().iter().take(11).map(|(_, count)| count).sum()
     }
 }
 
@@ -167,7 +180,8 @@ impl Setup {
 
     /// What the stores saw since the last call.
     fn take(&self) -> Calls {
-        Calls::of(&self.objects.take(), &self.meta.take())
+        let log = self.objects.take();
+        Calls::of(&log, &self.meta.take())
     }
 
     /// Makes the workspace `name` at the base, with a stack of `len` changesets each writing
@@ -310,11 +324,17 @@ impl Requests {
         }
     }
 
-    /// Lands, at the ref as it is, the stack of one changeset, the longer stack, then the
-    /// batch: what each cost.
+    /// Lands, at the ref as it is, through an engine opened anew (a server just started,
+    /// which kept nothing), the longer stack, the stack of one changeset, then the batch:
+    /// what each cost. The longer stack is the first land of the engine, which walks the
+    /// history from the head; the stack of one lands beside what the longer one landed, as
+    /// each member of the batch lands beside what those before it landed.
     async fn land(self, setup: &mut Setup) -> Costs {
-        let one = setup.alone(self.one, 1).await;
+        setup.engine = Engine::open(Clock::new(), setup.objects.clone(), setup.meta.clone())
+            .await
+            .unwrap();
         let long = setup.alone(self.long, LONG).await;
+        let one = setup.alone(self.one, 1).await;
         let batch = setup.batch(self.batch).await;
         Costs { one, long, batch }
     }
@@ -349,8 +369,19 @@ fn a_land_makes_the_same_calls_however_far_the_ref_moved_since_its_base() {
             }
         }
 
-        // A land in a batch makes no more calls of any kind than a land alone.
+        // A land in a batch makes no more calls of any kind than a land alone, but for the
+        // objects it writes: the trees its file needs, and the folder of 64 lands that the
+        // batch makes splits into shards.
+        assert!(
+            far.batch.total() <= BATCH * far.one.total(),
+            "a land in a batch makes more calls than one alone: {} for {BATCH} against {} alone",
+            far.batch.total(),
+            far.one.total()
+        );
         for (far_batch, alone) in far.batch.kinds().iter().zip(far.one.kinds()) {
+            if alone.0 == "object writes" {
+                continue;
+            }
             assert!(
                 far_batch.1 <= BATCH * alone.1,
                 "a land in a batch makes more {} than one alone: {} for {BATCH} against {} \
@@ -360,9 +391,29 @@ fn a_land_makes_the_same_calls_however_far_the_ref_moved_since_its_base() {
                 alone.1
             );
         }
-        // None grows with the history.
+        // None grows with the history once the engine landed something: what a land
+        // reads of the graph, the one before it read or made.
         assert_eq!(near.one, far.one, "a stack of one changeset");
-        assert_eq!(near.long, far.long, "a stack of five changesets");
         assert_eq!(near.batch, far.batch, "a batch of 64 stacks of one");
+        // The first land of an engine walks from the head to the stack's base, through the
+        // skips of the graph records: at most three reads for each doubling of the
+        // distance, beside its own changesets' two. Nothing else grows.
+        for (distance, long) in [(NEAR, &near.long), (FAR, &far.long)] {
+            let bound = 2 * LONG + 3 * distance.ilog2() as usize + 3;
+            assert!(
+                long.graph_records <= bound,
+                "the first land of an engine, {distance} behind, read {} graph records, more \
+                 than {bound}",
+                long.graph_records
+            );
+        }
+        let walked = far.long.graph_records - near.long.graph_records;
+        let mut near_long = near.long;
+        near_long.graph_records += walked;
+        near_long.record_reads += walked;
+        assert_eq!(
+            near_long, far.long,
+            "the first land of an engine, beside the graph records of its walk"
+        );
     });
 }

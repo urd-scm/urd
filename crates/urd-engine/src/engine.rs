@@ -177,6 +177,31 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         self.writes
     }
 
+    /// The same engine over the store of objects `objects`, in place of its own: what a
+    /// round of lands reads and writes through (see [`crate::land`]). It acts for the same
+    /// user, with the same rights, and commits as this one does; it hands no land to a
+    /// lander.
+    pub(crate) fn over<P: ObjectBackend>(&self, objects: P) -> Engine<E, P, M> {
+        Engine {
+            env: self.env.clone(),
+            objects,
+            meta: self.meta.clone(),
+            git_ids: self.git_ids.clone(),
+            actor: self.actor.clone(),
+            writes: self.writes,
+            checked: self.checked,
+            wake: self.wake.clone(),
+            breaks: self.breaks,
+            landing: Landing {
+                committer: self.landing.committer.clone(),
+                limits: self.landing.limits,
+                merger: self.landing.merger.clone(),
+                lander: None,
+                kept: self.landing.kept.clone(),
+            },
+        }
+    }
+
     /// The same engine, with `cache` as its cache of git's ids, in place of one of
     /// [`GIT_CACHE_BYTES`]: of another bound, or shared with other engines (clones of a
     /// cache share it). The answers are the same whatever the cache holds; what it holds

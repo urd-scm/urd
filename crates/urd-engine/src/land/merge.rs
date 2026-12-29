@@ -22,7 +22,7 @@ use urd_types::path::RepoPath;
 use urd_types::tree::File;
 
 use super::{
-    Checks, ConflictKind, Context, Found, LandMember, LandMergedFile, LandRefusal, LandRequest,
+    Checks, ConflictKind, Context, Found, LandMergedFile, LandRefusal, LandRequest,
     MAX_MERGE_BYTES, MAX_OPS, Mode, Nodes, check, stack_of,
 };
 use crate::merge::{Decision, FileMerge, How, Place, Unsettled, both, decide, read_attributes};
@@ -80,10 +80,10 @@ pub(super) async fn outside<E: Env, O: ObjectBackend, M: MetaBackend>(
         Some(merger) => merger.syntax().await,
         None => None,
     };
-    let member = LandMember::new(engine.clone(), request.clone());
     let context = Context {
         engine,
-        member: &member,
+        caller: engine,
+        request,
         head: &head,
         tip: head.head,
         regions: &regions,
@@ -171,7 +171,7 @@ impl Merging<'_> {
             syntax: self.syntax,
         };
         // The caller's engine reads and stores the contents, as the caller may.
-        let engine = &context.member.engine;
+        let engine = context.caller;
         let ns = context.regions.namespace_of(path);
         Ok(
             match both(engine, &ns, path, how, base, ours, theirs).await? {
