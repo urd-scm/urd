@@ -17,7 +17,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,8 +31,6 @@ use urd_meta::MemMeta;
 use urd_store::MemObjects;
 use urd_syntax::sandbox::protocol::Hello;
 use urd_syntax::sandbox::{Answer, Config, Pool};
-use urd_types::changeset::FileChanges;
-use urd_types::id::ChangesetId;
 use urdd::syntax::{Merger, workers};
 
 #[test]
@@ -89,18 +86,6 @@ fn main_ref() -> RefName {
     RefName::new("main").unwrap()
 }
 
-/// A changeset on `parents` that writes each of `files`, at `millis`.
-fn changeset_of(parents: &[ChangesetId], files: &[(&str, &[u8])], millis: i64) -> Vec<u8> {
-    let mut changeset = common::changeset(parents, files[0].0, files[0].1, millis);
-    changeset.file_changes = FileChanges::Inline(
-        files
-            .iter()
-            .map(|(file, bytes)| (common::path(file), common::write(bytes)))
-            .collect::<BTreeMap<_, _>>(),
-    );
-    common::encoded(&changeset).0
-}
-
 /// Makes the `main` of the repository `engine` hold `files` files of Rust, `a0.rs`...,
 /// each changed by the ref since its first changeset, and a workspace for each at that
 /// changeset whose stack changes it too: the requests that land the workspaces.
@@ -111,10 +96,10 @@ async fn overlapping<A: RepoApi>(engine: &A, files: usize) -> Vec<LandRequest> {
         .unwrap();
     let names: Vec<String> = (0..files).map(|n| format!("a{n}.rs")).collect();
     let base: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), BASE)).collect();
-    let root_bytes = changeset_of(&[], &base, 1);
+    let root_bytes = common::changeset_of(&[], &base, 1);
     let root = engine.put_changesets(vec![root_bytes]).await.unwrap()[0];
     let theirs: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), THEIRS)).collect();
-    let moved_bytes = changeset_of(&[root], &theirs, 2);
+    let moved_bytes = common::changeset_of(&[root], &theirs, 2);
     let moved = engine.put_changesets(vec![moved_bytes]).await.unwrap()[0];
     engine
         .make_ref(&main_ref(), moved, RefRules::default())
@@ -124,7 +109,7 @@ async fn overlapping<A: RepoApi>(engine: &A, files: usize) -> Vec<LandRequest> {
     for (n, name) in names.iter().enumerate() {
         let workspace = WorkspaceName::new(&format!("w{n}")).unwrap();
         let info = engine.make_workspace(&workspace, Some(root)).await.unwrap();
-        let bytes = changeset_of(&[root], &[(name, OURS)], 3 + i64::try_from(n).unwrap());
+        let bytes = common::changeset_of(&[root], &[(name, OURS)], 3 + i64::try_from(n).unwrap());
         let created = engine
             .create_changesets(&workspace, vec![bytes], info.version)
             .await

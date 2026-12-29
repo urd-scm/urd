@@ -278,6 +278,18 @@ pub fn changeset(parents: &[ChangesetId], file: &str, bytes: &[u8], millis: i64)
     changeset
 }
 
+/// The bytes of a changeset on `parents` that writes each of `files`, at `millis`.
+pub fn changeset_of(parents: &[ChangesetId], files: &[(&str, &[u8])], millis: i64) -> Vec<u8> {
+    let mut changeset = changeset(parents, files[0].0, files[0].1, millis);
+    changeset.file_changes = FileChanges::Inline(
+        files
+            .iter()
+            .map(|(file, bytes)| (path(file), write(bytes)))
+            .collect::<BTreeMap<_, _>>(),
+    );
+    encoded(&changeset).0
+}
+
 /// The bytes and the id of `changeset`.
 pub fn encoded(changeset: &Changeset) -> (Vec<u8>, ChangesetId) {
     let bytes = changeset.to_bytes();
