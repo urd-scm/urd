@@ -163,7 +163,7 @@ async fn holds(engine: &MemEngine, at: ChangesetId, file: &str, n: u64) -> bool 
 /// The patch id of changeset `id`, which is inline.
 async fn patch_id(engine: &MemEngine, id: ChangesetId) -> urd_types::id::PatchId {
     let changeset = engine.changesets(&[id]).await.unwrap().remove(0).unwrap();
-    changeset.file_changes.patch_id(|_| None).unwrap()
+    changeset.patch_id(|_| None).unwrap()
 }
 
 #[test]
@@ -842,11 +842,9 @@ fn a_copy_is_re_pointed_at_the_same_path_in_the_new_parent() {
     });
 }
 
-/// Known to fail: the patch id hashes the encoded file changes, and a copy names the
-/// changeset it was copied from, which a rebase changes. A later change of the patch id,
-/// over copies that name their source's path alone, makes it pass.
+/// A copy names the changeset it was copied from, which a rebase changes; the patch id
+/// writes that source by its parent's place, so the landed copy keeps it.
 #[test]
-#[ignore = "the patch id of a copy names its source's changeset: to be redefined over normalized copy sources"]
 fn a_clean_rebase_of_a_changeset_with_a_copy_keeps_its_patch_id() {
     run(async {
         let (repo, root) = repository().await;
