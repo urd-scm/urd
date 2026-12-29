@@ -517,15 +517,15 @@ fn a_land_the_server_merged_names_the_files_and_a_clash_it_left_the_steps_tried(
         login(&env, &root, &ada, &url, &server.write).await;
         // A repository whose first changeset holds a list the rules merge as a union, and
         // lines anyone may change.
-        let p = root.join("p");
-        mkdir(&env, &p).await;
-        ok(&env, &p, &ada, &["init"]).await;
-        write(&env, &p.join(".urdattributes"), b"CHANGES union\n").await;
-        write(&env, &p.join("CHANGES"), b"a\nc\n").await;
-        write(&env, &p.join("notes.txt"), b"1\n2\n3\n4\n5\n").await;
-        ok(&env, &p, &ada, &["commit", "-m", "one"]).await;
-        ok(&env, &p, &ada, &["remote", "add", "origin", &url]).await;
-        ok(&env, &p, &ada, &["publish"]).await;
+        let first = root.join("p");
+        mkdir(&env, &first).await;
+        ok(&env, &first, &ada, &["init"]).await;
+        write(&env, &first.join(".urdattributes"), b"CHANGES union\n").await;
+        write(&env, &first.join("CHANGES"), b"a\nc\n").await;
+        write(&env, &first.join("notes.txt"), b"1\n2\n3\n4\n5\n").await;
+        ok(&env, &first, &ada, &["commit", "-m", "one"]).await;
+        ok(&env, &first, &ada, &["remote", "add", "origin", &url]).await;
+        ok(&env, &first, &ada, &["publish"]).await;
         let (a, b, c, d) = (
             root.join("a"),
             root.join("b"),
