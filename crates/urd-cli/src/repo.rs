@@ -1152,6 +1152,9 @@ fn ref_rules_refusal(why: &RefRulesRefusal) -> &'static str {
         RefRulesRefusal::Approvals { .. } => "approvals",
         RefRulesRefusal::TooManyPaths { .. } => "too-many-paths",
         RefRulesRefusal::LandsOnly { .. } => "lands-only",
+        RefRulesRefusal::NoTesters => "no-testers",
+        RefRulesRefusal::TooManyUsers { .. } => "too-many-users",
+        RefRulesRefusal::BadUser { .. } => "bad-user",
         _ => "other",
     }
 }

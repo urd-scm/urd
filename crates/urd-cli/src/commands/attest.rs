@@ -7,7 +7,9 @@
 //! change to the files; or, with `--tree`, about the changeset's tree, its exact files, as
 //! CI says of what it built. Its author is the user the repository knows the caller as:
 //! the user of the token on a server, the configured name (`user.name`) in a local
-//! repository. Whether an attestation counts is for the rules of a ref to say.
+//! repository. Each says whether its author wrote the repository when they made it: on a
+//! server, whether their token wrote it; in a local repository, always. Whether an
+//! attestation counts is for the rules of a ref to say: only a writer's approval counts.
 //!
 //! - `urd attest REVISION [--kind KIND] [--tree] [--note TEXT] [--expires WHEN]` attests
 //!   the change of `REVISION`, or its tree, as `KIND` (`approval` if absent). The same
@@ -23,7 +25,8 @@
 //!   administers the repository.
 //! - `urd attestations [REVISION]` lists the attestations of the change of `REVISION` (`@`
 //!   if absent) and of its tree, revoked and expired ones included, each list by kind then
-//!   by author. `urd show` lists them too.
+//!   by author, an author who did not write the repository marked `(reader)`. `urd show`
+//!   lists them too.
 //!
 //! The answers are the documents `urd.attest.v1` (an attestation made or revoked) and
 //! `urd.attestations.v1`. Times are milliseconds since the Unix epoch.
@@ -147,6 +150,9 @@ pub struct AttestationEntry {
     pub revoked: Option<RevokedEntry>,
     /// Where it stands at the time of the answer: `holds`, `expired` or `revoked`.
     pub state: &'static str,
+    /// Whether its author wrote the repository when they made it: only a writer's approval
+    /// counts toward a ref's rule of approvals.
+    pub writer: bool,
 }
 
 /// Who revoked an attestation and when, as a document writes it.
@@ -185,6 +191,17 @@ impl AttestationEntry {
                 millis: revoked.millis,
             }),
             state,
+            writer: attestation.writer,
+        }
+    }
+
+    /// Its author, as a line for a person names them: marked if they did not write the
+    /// repository.
+    fn author(&self) -> String {
+        if self.writer {
+            self.by.clone()
+        } else {
+            format!("{} (reader)", self.by)
         }
     }
 
@@ -200,7 +217,7 @@ impl AttestationEntry {
         let mut line = format!(
             "  {:<kinds$}  {:<users$}  {}",
             self.kind,
-            self.by,
+            self.author(),
             when(self.made),
             kinds = widths.0,
             users = widths.1
@@ -225,14 +242,17 @@ impl AttestationEntry {
 
 /// The width of the kinds and of the authors of `entries`, for their columns.
 fn widths(entries: &[&AttestationEntry]) -> (usize, usize) {
-    let width = |column: fn(&AttestationEntry) -> &str| {
+    let width = |column: fn(&AttestationEntry) -> String| {
         entries
             .iter()
             .map(|entry| column(entry).chars().count())
             .max()
             .unwrap_or(0)
     };
-    (width(|entry| &entry.kind), width(|entry| &entry.by))
+    (
+        width(|entry| entry.kind.clone()),
+        width(AttestationEntry::author),
+    )
 }
 
 // ---------------------------------------------------------------------------------------

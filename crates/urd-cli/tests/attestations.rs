@@ -106,7 +106,8 @@ fn an_approval_is_made_listed_shown_and_revoked_by_the_configured_name() {
             "kind": "approval",
             "by": "Ada Lovelace",
             "note": "looks right",
-            "state": "holds"
+            "state": "holds",
+            "writer": true
         });
         assert_eq!(timeless(&made["attestation"]), approval);
 

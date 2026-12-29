@@ -379,6 +379,11 @@ fn ref_rules_refusals() -> Vec<RefRulesRefusal> {
         RefRulesRefusal::Approvals { count: 0, max: 64 },
         RefRulesRefusal::TooManyPaths { count: 65, max: 64 },
         RefRulesRefusal::LandsOnly { name: name("main") },
+        RefRulesRefusal::NoTesters,
+        RefRulesRefusal::TooManyUsers { count: 65, max: 64 },
+        RefRulesRefusal::BadUser {
+            user: "a,b".to_owned(),
+        },
     ]
 }
 
@@ -1103,13 +1108,17 @@ fn the_code_of_refused_rules_of_a_ref_says_what_is_wrong() {
     use connectrpc::ErrorCode;
     let code =
         |why: RefRulesRefusal| urd_rpc::connect_error(&Error::Refused(Refusal::RefRules(why))).code;
-    // Not kept: a server of an earlier version; a bound broken: of what the call holds; a
-    // move of a ref kept for lands: what the repository holds says no.
+    // Not kept: a server of an earlier version; a bound broken, no user or a bad one: of
+    // what the call holds; a move of a ref kept for lands: what the repository holds says
+    // no.
     let expected = [
         ErrorCode::Unimplemented,
         ErrorCode::InvalidArgument,
         ErrorCode::InvalidArgument,
         ErrorCode::FailedPrecondition,
+        ErrorCode::InvalidArgument,
+        ErrorCode::InvalidArgument,
+        ErrorCode::InvalidArgument,
     ];
     let whys = ref_rules_refusals();
     assert_eq!(whys.len(), expected.len());

@@ -547,8 +547,9 @@ fn rule_hint(why: &LandRefusal, onto: &RefName) -> String {
     match why {
         LandRefusal::Untested { tree, kind } => format!(
             "nothing landed: run CI on the tree {tree}, which the repository holds, and attest \
-             it with `urd attest --tree-id {tree} --kind {kind}`; then land again: the same \
-             land makes the same tree, unless {onto} moved meanwhile"
+             it as one of the users `urd ref rules {onto}` names, with `urd attest --tree-id \
+             {tree} --kind {kind}`; then land again: the same land makes the same tree, unless \
+             {onto} moved meanwhile"
         ),
         LandRefusal::Unapproved { kind, changesets } => {
             let asks: Vec<String> = changesets
@@ -562,8 +563,9 @@ fn rule_hint(why: &LandRefusal, onto: &RefName) -> String {
                 })
                 .collect();
             format!(
-                "nothing landed: ask for approvals ({}) by users other than the author, each \
-                 with `urd attest REVISION --kind {kind}`; then land again",
+                "nothing landed: ask for approvals ({}) by users who write the repository, \
+                 other than the author, and among the approvers `urd ref rules {onto}` names if \
+                 it names some, each with `urd attest REVISION --kind {kind}`; then land again",
                 asks.join(", ")
             )
         }

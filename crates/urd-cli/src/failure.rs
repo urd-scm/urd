@@ -605,7 +605,7 @@ pub enum Details {
         /// `too-many-files`, `stack-too-long`, `unsupported`), a rule a ref sets for its
         /// lands (`squash-required`, `unapproved` with the first changeset that lacks
         /// approvals, `untested`), or rules of a ref refused (`approvals`, `too-many-paths`,
-        /// `lands-only`, `rules-not-kept`); `unknown-tree` for a tree named by an id the
+        /// `no-testers`, `too-many-users`, `bad-user`, `lands-only`, `rules-not-kept`); `unknown-tree` for a tree named by an id the
         /// repository does not hold.
         reason: &'static str,
         /// The id of the changeset refused, if the refusal is of one.

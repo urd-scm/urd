@@ -246,8 +246,8 @@ pub enum LandRefusal {
         changesets: Vec<Unapproved>,
     },
     /// The ref needs an attestation of the tree it moves to
-    /// ([`RefRules::tested`](crate::RefRules::tested)), and none of that kind holds of the
-    /// tree this land would move it to. Its changesets stay stored, so the tree is read by
+    /// ([`RefRules::tested`](crate::RefRules::tested)), and none of that kind, by a user its
+    /// rule names, holds of the tree this land would move it to. Its changesets stay stored, so the tree is read by
     /// its id ([`list_tree`](crate::RepoApi::list_tree)); once attested
     /// ([`attest_tree`](crate::RepoApi::attest_tree)), the same land sent again makes the
     /// same tree and lands, if the ref has not moved.
@@ -266,7 +266,8 @@ pub struct Unapproved {
     pub id: ChangesetId,
     /// Its patch id: what its approvals are of.
     pub patch: PatchId,
-    /// The approvals that count, holding, by users other than its author.
+    /// The approvals that count: holding, by writers other than its author, among the
+    /// approvers if the rule names some.
     pub approvals: u32,
     /// How many it needs.
     pub needed: u32,
@@ -335,8 +336,8 @@ impl fmt::Display for LandRefusal {
             }
             Self::Untested { tree, kind } => write!(
                 f,
-                "the ref needs an attestation {kind} of the tree it moves to, and the tree {tree} \
-                 has none"
+                "the ref needs an attestation {kind} of the tree it moves to, by a user its rule \
+                 names, and the tree {tree} has none"
             ),
         }
     }

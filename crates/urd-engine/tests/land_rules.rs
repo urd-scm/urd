@@ -20,8 +20,8 @@ use common::{
 use urd_engine::state::{LANDED_PREFIX, REF_PREFIX, RefLogEntry, RefRulesChange, ref_log_prefix};
 use urd_engine::{
     About, Approvals, AttestationKind, Conflict, ConflictKind, Engine, Error, LandRefusal,
-    LandRequest, Landed, MAX_APPROVAL_PATHS, MAX_APPROVALS, Moves, NoSyntax, Ref, RefName,
-    RefRules, RefRulesRefusal, Refusal, RepoApi, Unapproved,
+    LandRequest, Landed, MAX_APPROVAL_PATHS, MAX_APPROVALS, MAX_RULE_USERS, Moves, NoSyntax, Ref,
+    RefName, RefRules, RefRulesRefusal, Refusal, RepoApi, Tested, Unapproved,
 };
 use urd_meta::{KeyRange, MetaBackend};
 use urd_types::changeset::{Changeset, FileChange, Person};
@@ -240,22 +240,52 @@ async fn attest_tree(repo: &Repo, tree: TreeId, user: &str, which: &str, expires
         .unwrap();
 }
 
+/// The rule of a tested tree, attested as `ci` by `ci-bot`.
 fn tested() -> RefRules {
+    tested_by(&["ci-bot"])
+}
+
+/// The rule of a tested tree, attested as `ci` by one of `users`.
+fn tested_by(users: &[&str]) -> RefRules {
     RefRules {
-        tested: Some(kind("ci")),
+        tested: Some(Box::new(Tested {
+            kind: kind("ci"),
+            by: users.iter().map(|user| (*user).to_owned()).collect(),
+        })),
         ..RefRules::default()
     }
 }
 
 fn approvals(count: u32, paths: &[&str]) -> RefRules {
+    approved_by(count, paths, &[])
+}
+
+/// The rule of `count` approvals of the changesets that change `paths`, by writers among
+/// `approvers` (any writer, if none).
+fn approved_by(count: u32, paths: &[&str], approvers: &[&str]) -> RefRules {
     RefRules {
         approvals: Some(Box::new(Approvals {
             count,
             kind: kind("approval"),
             paths: paths.iter().map(|text| path(text)).collect(),
+            approvers: approvers.iter().map(|user| (*user).to_owned()).collect(),
         })),
         ..RefRules::default()
     }
+}
+
+/// Attests the change of `id` as `user`, of the kind `approval`, through an engine for a
+/// caller who reads the repository and does not write it.
+async fn approve_as_reader(repo: &Repo, id: ChangesetId, user: &str) {
+    let made = repo
+        .engine
+        .clone()
+        .acting_for(user)
+        .writing(false)
+        .attest(id, About::Change, &kind("approval"), None, None)
+        .await
+        .unwrap();
+    assert!(!made.writer);
 }
 
 /// The entries of the log of `main`, oldest first.
@@ -280,12 +310,20 @@ fn rules_of_lands_are_kept_in_the_ref_and_read_with_it() {
         let engine = &repo.engine;
         let all = RefRules {
             moves: Moves::Forward,
-            tested: Some(kind("ci/linux")),
+            // Users and paths kept in their order, each once.
+            tested: Some(Box::new(Tested {
+                kind: kind("ci/linux"),
+                by: vec![
+                    "ci-mac".to_owned(),
+                    "ci-bot".to_owned(),
+                    "ci-mac".to_owned(),
+                ],
+            })),
             approvals: Some(Box::new(Approvals {
                 count: 2,
                 kind: kind("review"),
-                // Kept in their order, each once.
                 paths: vec![path("src"), path("api/v1"), path("src")],
+                approvers: vec!["cleo".to_owned(), "bob".to_owned(), "bob".to_owned()],
             })),
             strict: true,
             squash: true,
@@ -293,10 +331,15 @@ fn rules_of_lands_are_kept_in_the_ref_and_read_with_it() {
         let name = RefName::new("release").unwrap();
         let made = engine.make_ref(&name, root, all.clone()).await.unwrap();
         let kept = RefRules {
+            tested: Some(Box::new(Tested {
+                kind: kind("ci/linux"),
+                by: vec!["ci-bot".to_owned(), "ci-mac".to_owned()],
+            })),
             approvals: Some(Box::new(Approvals {
                 count: 2,
                 kind: kind("review"),
                 paths: vec![path("api/v1"), path("src")],
+                approvers: vec!["bob".to_owned(), "cleo".to_owned()],
             })),
             ..all.clone()
         };
@@ -441,6 +484,60 @@ fn rules_that_break_a_bound_are_refused() {
             None
         );
         assert_eq!(main_log(&repo).await.len(), 1);
+    });
+}
+
+#[test]
+fn rules_that_name_users_name_one_to_64_good_ones() {
+    run(async {
+        let (repo, root) = repository().await;
+        let engine = &repo.engine;
+        let version = main_now(engine).await.version;
+        let refused = |rules: RefRules| async move {
+            let set = refusal(
+                engine
+                    .set_ref_rules(&main_ref(), rules.clone(), version)
+                    .await,
+            );
+            let name = RefName::new("other").unwrap();
+            let made = refusal(engine.make_ref(&name, root, rules).await);
+            assert_eq!(set, made);
+            set
+        };
+        // A tested tree that no one may attest.
+        assert_eq!(
+            refused(tested_by(&[])).await,
+            Refusal::RefRules(RefRulesRefusal::NoTesters)
+        );
+        let many: Vec<String> = (0..=MAX_RULE_USERS).map(|n| format!("u{n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let too_many = Refusal::RefRules(RefRulesRefusal::TooManyUsers {
+            count: MAX_RULE_USERS + 1,
+            max: MAX_RULE_USERS,
+        });
+        assert_eq!(refused(tested_by(&many)).await, too_many);
+        assert_eq!(refused(approved_by(1, &[], &many)).await, too_many);
+        let bad = Refusal::RefRules(RefRulesRefusal::BadUser {
+            user: "a,b".to_owned(),
+        });
+        assert_eq!(refused(tested_by(&["ci-bot", "a,b"])).await, bad);
+        assert_eq!(refused(approved_by(1, &[], &["a,b"])).await, bad);
+        // As many as may be, named twice: kept, each once.
+        let name = RefName::new("many").unwrap();
+        let twice: Vec<&str> = many[..MAX_RULE_USERS]
+            .iter()
+            .chain(&many[..MAX_RULE_USERS])
+            .copied()
+            .collect();
+        let made = engine
+            .make_ref(&name, root, tested_by(&twice))
+            .await
+            .unwrap();
+        assert_eq!(made.rules.tested.unwrap().by.len(), MAX_RULE_USERS);
+        // Nothing else changed.
+        assert_eq!(main_now(engine).await.rules, RefRules::default());
+        assert_eq!(main_log(&repo).await.len(), 1);
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
     });
 }
 
@@ -688,6 +785,68 @@ fn approvals_count_once_per_user_other_than_the_author_and_only_while_they_hold(
 }
 
 #[test]
+fn approvals_count_only_by_users_who_write_the_repository() {
+    run(async {
+        let (repo, root) = repository().await;
+        set_rules(&repo.engine, approvals(1, &[])).await;
+        let dave = repo.engine.clone().acting_for("dave");
+        let (ids, version) = stack(
+            &dave,
+            "w",
+            root,
+            vec![vec![("a", write(&content(10)))]],
+            EPOCH_MILLIS + 10,
+        )
+        .await;
+        let patch = patch_id(&repo.engine, ids[0]).await;
+        // A reader's approval is kept, and does not count.
+        approve_as_reader(&repo, ids[0], "rita").await;
+        assert_eq!(
+            unapproved(dave.land(request("w", version)).await),
+            vec![Unapproved {
+                id: ids[0],
+                patch,
+                approvals: 0,
+                needed: 1,
+            }]
+        );
+        // The same user's, once they write: it counts.
+        approve(&repo, ids[0], "rita").await;
+        let landed = dave.land(request("w", version)).await.unwrap();
+        assert_eq!(landed.landed, vec![(ids[0], ids[0])]);
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
+fn a_list_of_approvers_narrows_whose_approvals_count() {
+    run(async {
+        let (repo, root) = repository().await;
+        set_rules(&repo.engine, approved_by(1, &[], &["bob", "cleo"])).await;
+        let dave = repo.engine.clone().acting_for("dave");
+        let (ids, version) = stack(
+            &dave,
+            "w",
+            root,
+            vec![vec![("a", write(&content(10)))]],
+            EPOCH_MILLIS + 10,
+        )
+        .await;
+        // A writer it does not name; a reader it names: neither counts.
+        approve(&repo, ids[0], "hana").await;
+        approve_as_reader(&repo, ids[0], "cleo").await;
+        assert_eq!(
+            unapproved(dave.land(request("w", version)).await)[0].approvals,
+            0
+        );
+        // A writer it names: it lands.
+        approve(&repo, ids[0], "bob").await;
+        dave.land(request("w", version)).await.unwrap();
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
 fn path_prefixes_choose_the_changesets_that_need_approvals() {
     run(async {
         let (repo, root) = repository().await;
@@ -850,6 +1009,42 @@ fn a_tested_ref_lands_once_the_tree_it_moves_to_is_attested() {
 }
 
 #[test]
+fn a_tree_is_tested_only_by_the_users_the_rule_names() {
+    run(async {
+        let (repo, root) = repository().await;
+        let engine = &repo.engine;
+        set_rules(engine, tested_by(&["ci-bot", "ci-mac"])).await;
+        let dave = engine.clone().acting_for("dave");
+        let (_, version) = stack(
+            &dave,
+            "w",
+            root,
+            vec![vec![("a", write(&content(10)))]],
+            EPOCH_MILLIS + 10,
+        )
+        .await;
+        let tree = untested(dave.land(request("w", version)).await);
+        // A reader's, a writer's it does not name, the lander's own: none counts.
+        let made = engine
+            .clone()
+            .acting_for("rita")
+            .writing(false)
+            .attest_tree(tree, &kind("ci"), None, None)
+            .await
+            .unwrap();
+        assert!(!made.writer);
+        attest_tree(&repo, tree, "erin", "ci", None).await;
+        attest_tree(&repo, tree, "dave", "ci", None).await;
+        assert_eq!(untested(dave.land(request("w", version)).await), tree);
+        // One of the users it names: it lands.
+        attest_tree(&repo, tree, "ci-mac", "ci", None).await;
+        let landed = dave.land(request("w", version)).await.unwrap();
+        assert_eq!(engine.root_tree(landed.after.head).await.unwrap(), tree);
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
 fn the_ref_moving_meanwhile_makes_a_new_tree_which_is_refused_again() {
     run(async {
         let (repo, root) = repository().await;
@@ -885,7 +1080,7 @@ fn a_revoked_or_expired_attestation_of_the_tree_does_not_count() {
     run(async {
         let (repo, root) = repository().await;
         let engine = &repo.engine;
-        set_rules(engine, tested()).await;
+        set_rules(engine, tested_by(&["ci-bot", "ci-new", "ci-old"])).await;
         let (_, version) = stack(
             engine,
             "w",
@@ -1018,7 +1213,7 @@ fn every_rule_together_lets_through_a_land_that_meets_them_all() {
         set_rules(
             &engine,
             RefRules {
-                tested: Some(kind("ci")),
+                tested: tested().tested,
                 strict: true,
                 squash: true,
                 ..approvals(1, &[])

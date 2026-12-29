@@ -9,14 +9,15 @@ use urd_types::id::ChangesetId;
 
 use crate::engine::Engine;
 use crate::query::{is_ancestor, page_limit};
+use crate::regions::is_user_name;
 use crate::state::{
     DIR_VALUE, REF_DIR_PREFIX, REF_PREFIX, RefCause, RefMove, RefRulesChange, TAG_DIR_PREFIX,
     TAG_PREFIX, decode_ref, decode_tag, decode_tag_changeset, encode_ref, encode_tag, ref_key,
     ref_log_prefix, tag_key,
 };
 use crate::{
-    Damage, Error, MAX_APPROVAL_PATHS, MAX_APPROVALS, Moves, Ref, RefName, RefRules,
-    RefRulesRefusal, RefsPage, Refusal, Tag, TagChangesetsPage, TagsPage,
+    Damage, Error, MAX_APPROVAL_PATHS, MAX_APPROVALS, MAX_RULE_USERS, Moves, Ref, RefName,
+    RefRules, RefRulesRefusal, RefsPage, Refusal, Tag, TagChangesetsPage, TagsPage,
 };
 
 /// The keys of one set of names, refs or tags: of a name, and of a directory of names.
@@ -313,11 +314,18 @@ pub(crate) async fn move_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
 }
 
-/// `rules` as a ref keeps them, the paths of its approvals in their order, each once; or
-/// the refusal of a bound they break.
+/// `rules` as a ref keeps them, the paths of its approvals and the users of its rules in
+/// their order, each once; or the refusal of a bound they break.
 fn kept(mut rules: RefRules) -> Result<RefRules, Error> {
     let refused = |why| Err(Error::Refused(Refusal::RefRules(why)));
+    if let Some(tested) = &mut rules.tested {
+        kept_users(&mut tested.by)?;
+        if tested.by.is_empty() {
+            return refused(RefRulesRefusal::NoTesters);
+        }
+    }
     if let Some(approvals) = &mut rules.approvals {
+        kept_users(&mut approvals.approvers)?;
         if approvals.count == 0 || approvals.count > MAX_APPROVALS {
             return refused(RefRulesRefusal::Approvals {
                 count: approvals.count,
@@ -333,9 +341,27 @@ fn kept(mut rules: RefRules) -> Result<RefRules, Error> {
             });
         }
     }
-    // Bounded so, with kinds and paths bounded, the ref's value stays far below the largest
-    // value of the store.
+    // Bounded so, with kinds, paths and users bounded, the ref's value stays far below the
+    // largest value of the store.
     Ok(rules)
+}
+
+/// `users`, the users a rule names, in their order, each once; or the refusal of a name
+/// that breaks the rules of a user, or of more than [`MAX_RULE_USERS`].
+fn kept_users(users: &mut Vec<String>) -> Result<(), Error> {
+    let refused = |why| Err(Error::Refused(Refusal::RefRules(why)));
+    if let Some(bad) = users.iter().find(|user| !is_user_name(user)) {
+        return refused(RefRulesRefusal::BadUser { user: bad.clone() });
+    }
+    users.sort();
+    users.dedup();
+    if users.len() > MAX_RULE_USERS {
+        return refused(RefRulesRefusal::TooManyUsers {
+            count: users.len(),
+            max: MAX_RULE_USERS,
+        });
+    }
+    Ok(())
 }
 
 /// Sets the rules of the ref `name` to `rules` if it is at version `expected`. See

@@ -346,18 +346,25 @@ pub fn encode_ref(head: ChangesetId, rules: &RefRules) -> Vec<u8> {
 /// The rules of a ref, as its value and its log hold them: the map `{0: how it moves, 1:
 /// tested, 2: approvals, 3: strict, 4: squash}`. How it moves is always written, `0` only
 /// forward and `1` anywhere; each rule of lands is left out when it is off, so the rules of a
-/// ref made before rules of lands existed are what they were. `tested` is the kind of
-/// attestation that counts, a text; `approvals` the map `{0: count, 1: kind, 2: paths}`, the
-/// paths an array of texts in their order, each once, left out when there are none;
-/// `strict` and `squash` are `true`.
+/// ref made before rules of lands existed are what they were. `tested` is the map `{0:
+/// kind, 1: users}`, the kind of attestation that counts and the users whose attestations
+/// do; `approvals` the map `{0: count, 1: kind, 2: paths, 3: approvers}`, the paths and the
+/// approvers each left out when there are none; each list an array of texts in their order,
+/// each once; `strict` and `squash` are `true`.
 pub fn rules_value(rules: &RefRules) -> Value {
     let moves = match rules.moves {
         Moves::Forward => 0,
         Moves::Anywhere => 1,
     };
     let mut fields = vec![(0, Value::Unsigned(moves))];
-    if let Some(kind) = &rules.tested {
-        fields.push((1, Value::Text(kind.as_str().to_owned())));
+    if let Some(tested) = &rules.tested {
+        fields.push((
+            1,
+            Value::Map(vec![
+                (0, Value::Text(tested.kind.as_str().to_owned())),
+                (1, texts_value(&tested.by)),
+            ]),
+        ));
     }
     if let Some(approvals) = &rules.approvals {
         let mut entry = vec![
@@ -372,6 +379,9 @@ pub fn rules_value(rules: &RefRules) -> Value {
                 .collect();
             entry.push((2, Value::Array(paths)));
         }
+        if !approvals.approvers.is_empty() {
+            entry.push((3, texts_value(&approvals.approvers)));
+        }
         fields.push((2, Value::Map(entry)));
     }
     if rules.strict {
@@ -381,6 +391,45 @@ pub fn rules_value(rules: &RefRules) -> Value {
         fields.push((4, Value::Bool(true)));
     }
     Value::Map(fields)
+}
+
+/// The array of the texts `texts`.
+fn texts_value(texts: &[String]) -> Value {
+    Value::Array(texts.iter().cloned().map(Value::Text).collect())
+}
+
+/// The users of a rule, from the array `items` [`rules_value`] writes: `None` unless it
+/// names at least one, each a user's name, in their order, each once.
+fn decode_users(items: Vec<Value>) -> Option<Vec<String>> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut users: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Text(user) = item else {
+            return None;
+        };
+        if !is_user_name(&user) || users.last().is_some_and(|last| *last >= user) {
+            return None;
+        }
+        users.push(user);
+    }
+    Some(users)
+}
+
+/// The rule of a tested tree of a ref, from its map: `None` if it is not one
+/// [`rules_value`] writes.
+fn decode_tested(entry: Vec<(u64, Value)>) -> Option<crate::Tested> {
+    let mut entry = entry.into_iter();
+    let kind = match entry.next() {
+        Some((0, Value::Text(kind))) => AttestationKind::new(kind).ok()?,
+        _ => return None,
+    };
+    let by = match entry.next() {
+        Some((1, Value::Array(items))) => decode_users(items)?,
+        _ => return None,
+    };
+    entry.next().is_none().then_some(crate::Tested { kind, by })
 }
 
 /// The head and the rules of a ref, from the bytes of its value at `key`: the reverse of
@@ -426,8 +475,8 @@ fn decode_rules(fields: &Fields<'_>, n: u64, value: Value) -> Result<RefRules, S
         }
         last = key;
         match (key, value) {
-            (1, Value::Text(kind)) => {
-                decoded.tested = Some(AttestationKind::new(kind).map_err(|_| malformed())?);
+            (1, Value::Map(entry)) => {
+                decoded.tested = Some(Box::new(decode_tested(entry).ok_or_else(malformed)?));
             }
             (2, Value::Map(entry)) => {
                 decoded.approvals = Some(Box::new(decode_approvals(entry).ok_or_else(malformed)?));
@@ -455,9 +504,10 @@ fn decode_approvals(entry: Vec<(u64, Value)>) -> Option<Approvals> {
         Some((1, Value::Text(kind))) => AttestationKind::new(kind).ok()?,
         _ => return None,
     };
-    let paths = match entry.next() {
-        None => Vec::new(),
+    let mut next = entry.next();
+    let paths = match next {
         Some((2, Value::Array(items))) if !items.is_empty() => {
+            next = entry.next();
             let mut paths: Vec<RepoPath> = Vec::with_capacity(items.len());
             for item in items {
                 let Value::Text(text) = item else {
@@ -472,12 +522,22 @@ fn decode_approvals(entry: Vec<(u64, Value)>) -> Option<Approvals> {
             }
             paths
         }
-        Some(_) => return None,
+        Some((2, _)) => return None,
+        _ => Vec::new(),
     };
-    entry
-        .next()
-        .is_none()
-        .then_some(Approvals { count, kind, paths })
+    let approvers = match next {
+        Some((3, Value::Array(items))) => {
+            next = entry.next();
+            decode_users(items)?
+        }
+        _ => Vec::new(),
+    };
+    next.is_none().then_some(Approvals {
+        count,
+        kind,
+        paths,
+        approvers,
+    })
 }
 
 /// One move of a ref: an entry of its log.
@@ -1322,11 +1382,12 @@ pub fn attestation_key(subject: &Subject, kind: &AttestationKind, user: &str) ->
 /// The bytes of `attestation`, the value of its key and of an entry of the log.
 ///
 /// They are the map `{0: about, 1: subject, 2: kind, 3: by, 4: made, 5: expires, 6: note,
-/// 7: revoked by, 8: revoked at}`: what the subject is, `0` a change or `1` a tree; its 32
-/// bytes, the patch id or the tree's id; the kind and the author, texts; the times, in
-/// milliseconds since the Unix epoch, the expiry left out when there is none; the note, a
-/// text left out when there is none; who revoked it and when, both left out while it is not
-/// revoked.
+/// 7: revoked by, 8: revoked at, 9: writer}`: what the subject is, `0` a change or `1` a
+/// tree; its 32 bytes, the patch id or the tree's id; the kind and the author, texts; the
+/// times, in milliseconds since the Unix epoch, the expiry left out when there is none; the
+/// note, a text left out when there is none; who revoked it and when, both left out while it
+/// is not revoked; `true` if its author wrote the repository, left out if not, as in the
+/// values written before it was recorded.
 pub fn encode_attestation(attestation: &Attestation) -> Vec<u8> {
     let (about, hash) = match attestation.subject {
         Subject::Change(patch) => (CHANGE, patch.hash()),
@@ -1348,6 +1409,9 @@ pub fn encode_attestation(attestation: &Attestation) -> Vec<u8> {
     if let Some(revoked) = &attestation.revoked {
         fields.push((7, Value::Text(revoked.by.clone())));
         fields.push((8, Value::int(revoked.millis)));
+    }
+    if attestation.writer {
+        fields.push((9, Value::Bool(true)));
     }
     encode(&Value::Map(fields))
 }
@@ -1395,6 +1459,13 @@ pub fn decode_attestation(key: &[u8], bytes: &[u8]) -> Result<Attestation, State
     }
     let revoked_by = fields.text(7)?;
     let revoked_at = fields.optional_millis(8)?;
+    let writer = match fields.take(9) {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        // Not a writer's is written by leaving the field out.
+        Some(Value::Bool(false)) => return Err(fields.error(StateProblem::NotCanonical)),
+        Some(_) => return Err(fields.error(StateProblem::Malformed(9))),
+    };
     fields.finish()?;
     let revoked = match (revoked_by, revoked_at) {
         (None, None) => None,
@@ -1410,6 +1481,7 @@ pub fn decode_attestation(key: &[u8], bytes: &[u8]) -> Result<Attestation, State
         expires,
         note,
         revoked,
+        writer,
     })
 }
 

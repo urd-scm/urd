@@ -90,7 +90,7 @@ message RefRules {
   // How it moves.
   Moves moves = 1;
   // A land needs an attestation of this kind (such as `ci`), holding, of the tree the ref
-  // would move to; absent for no such need.
+  // would move to, by one of `tested_by`; absent for no such need.
   optional string tested = 2;
   // A land needs approvals of the changesets of its stack; absent for no such need.
   ApprovalRule approvals = 3;
@@ -99,11 +99,15 @@ message RefRules {
   bool strict = 4;
   // A land must be squashed.
   bool squash = 5;
+  // The users whose attestations of the kind `tested` count: at least one when `tested` is
+  // set, at most 64, in their order, each once; none when it is absent.
+  repeated string tested_by = 6;
 }
 
 // The rule of approvals of a ref: each changeset of a stack that changes a path under one of
 // `paths` (any path, if none) needs `count` attestations of the kind `kind` of its change,
-// holding, by as many users other than its author.
+// holding, by as many users other than its author who wrote the repository when they made
+// them, and among `approvers` if it names some.
 message ApprovalRule {
   // How many: 1 to 64.
   uint32 count = 1;
@@ -111,6 +115,9 @@ message ApprovalRule {
   string kind = 2;
   // The path prefixes that need them, at most 64: none for every path.
   repeated string paths = 3;
+  // The users whose approvals count, at most 64, in their order, each once: none for any
+  // user who writes the repository.
+  repeated string approvers = 4;
 }
 
 // A ref: its head, its rules, and its version.

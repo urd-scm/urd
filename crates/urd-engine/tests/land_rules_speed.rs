@@ -40,7 +40,7 @@ use tokio::time::Instant;
 use common::{build_changes, changeset, encoded, path};
 use urd_engine::{
     About, Approvals, AttestationKind, Engine, Error, LandRefusal, LandRequest, Moves, RefName,
-    RefRules, Refusal, RepoApi, WorkspaceName,
+    RefRules, Refusal, RepoApi, Tested, WorkspaceName,
 };
 use urd_env::RealEnv;
 use urd_local::{Local, Options};
@@ -259,11 +259,15 @@ fn every_rule_on_costs_a_land_of_ten_changesets_little() {
         let mut head = grow(&engine, Some(base), BEHIND, &mut seed).await;
         let every = RefRules {
             moves: Moves::Forward,
-            tested: Some(kind("ci")),
+            tested: Some(Box::new(Tested {
+                kind: kind("ci"),
+                by: vec!["ci".to_owned()],
+            })),
             approvals: Some(Box::new(Approvals {
                 count: 1,
                 kind: kind("approval"),
                 paths: Vec::new(),
+                approvers: Vec::new(),
             })),
             strict: true,
             squash: true,

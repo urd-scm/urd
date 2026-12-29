@@ -66,6 +66,9 @@ message Attestation {
   optional string revoked_by = 8;
   // When it was revoked; absent while it is not revoked.
   optional int64 revoked_at = 9;
+  // Whether the token that made it could write the repository: only a writer's approval
+  // counts toward a ref's rule of approvals. False for one made before this was recorded.
+  bool writer = 10;
 }
 
 // An attestation to make.

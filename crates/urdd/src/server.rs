@@ -521,14 +521,16 @@ async fn copies<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
 }
 
-/// The engine `engine`, acting for `user`, the caller a token named: the workspaces it
-/// makes are the user's, the moves it makes say the user made them, and it reads and
-/// writes a region's contents only for the region's people.
+/// The engine `engine`, acting for `user`, the caller a token named, who writes the
+/// repository if `writes`: the workspaces it makes are the user's, the moves it makes say
+/// the user made them, it reads and writes a region's contents only for the region's
+/// people, and its attestations say whether the user writes the repository.
 fn acting<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     user: &str,
+    writes: bool,
 ) -> Engine<E, O, M> {
-    engine.clone().checked_for(user)
+    engine.clone().checked_for(user).writing(writes)
 }
 
 /// Resolves once `winding` is closed, at the stop.

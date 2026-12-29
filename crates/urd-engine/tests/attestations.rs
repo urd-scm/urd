@@ -99,6 +99,7 @@ fn an_approval_of_a_change_is_kept_by_its_patch_id_with_its_author_and_time() {
             expires: None,
             note: Some("looks right".to_owned()),
             revoked: None,
+            writer: true,
         };
         assert_eq!(made, expected);
         repo.clock.set(EPOCH_MILLIS + 20);
@@ -571,8 +572,8 @@ fn the_records_lie_by_subject_kind_and_user_and_decode_only_as_written() {
         assert_eq!(logged[0].1.value, *bytes);
 
         // The bytes, frozen: {0: change, 1: patch id, 2: kind, 3: by, 4: made, 5: expires,
-        // 6: note}; then a tree's, revoked.
-        let mut frozen = vec![0xa7, 0x00, 0x00, 0x01, 0x58, 0x20];
+        // 6: note, 9: a writer's}; then a tree's, revoked, by a reader.
+        let mut frozen = vec![0xa8, 0x00, 0x00, 0x01, 0x58, 0x20];
         frozen.extend_from_slice(patch.hash().as_bytes());
         frozen.extend_from_slice(&[0x02, 0x68]);
         frozen.extend_from_slice(b"approval");
@@ -582,6 +583,7 @@ fn the_records_lie_by_subject_kind_and_user_and_decode_only_as_written() {
         frozen.extend_from_slice(&EPOCH_MILLIS.to_be_bytes());
         frozen.extend_from_slice(&[0x05, 0x09, 0x06, 0x62]);
         frozen.extend_from_slice(b"ok");
+        frozen.extend_from_slice(&[0x09, 0xf5]);
         assert_eq!(*bytes, frozen);
         let tree = TreeId::from_hash(Hash::from_bytes([3; 32]));
         let revoked = Attestation {
@@ -595,6 +597,7 @@ fn the_records_lie_by_subject_kind_and_user_and_decode_only_as_written() {
                 by: "c".to_owned(),
                 millis: 2,
             }),
+            writer: false,
         };
         let mut frozen = vec![0xa7, 0x00, 0x01, 0x01, 0x58, 0x20];
         frozen.extend_from_slice(&[3; 32]);
@@ -607,7 +610,11 @@ fn the_records_lie_by_subject_kind_and_user_and_decode_only_as_written() {
         // Refused: a field unknown, out of place, of the wrong type; a revocation half
         // there; a kind or a user that breaks its rules; an empty note.
         let bad = [
-            [&frozen[..], &[0x09, 0x00]].concat(),
+            {
+                let mut b = [&frozen[..], &[0x0a, 0x00]].concat();
+                b[0] = 0xa8;
+                b
+            },
             {
                 let mut b = frozen.clone();
                 b[0] = 0xa6;
@@ -623,6 +630,64 @@ fn the_records_lie_by_subject_kind_and_user_and_decode_only_as_written() {
         for bytes in bad {
             assert!(decode_attestation(&key, &bytes).is_err(), "{bytes:02x?}");
         }
+    });
+}
+
+#[test]
+fn an_attestation_says_whether_its_author_writes_the_repository() {
+    run(async {
+        let repo = Repo::new().await;
+        let (_, other) = history(&repo).await;
+        let (work, patch) = work(&repo, other, 3).await;
+        // An engine writes unless it is told its user only reads: a repository in the
+        // caller's own process is theirs.
+        let ada = as_user(&repo, "ada");
+        assert!(ada.writes());
+        let made = ada
+            .attest(work, About::Change, &kind("approval"), None, None)
+            .await
+            .unwrap();
+        assert!(made.writer);
+        // A reader's is kept, marked so; made again by the same user as a writer, it is
+        // theirs as a writer's.
+        let reader = as_user(&repo, "rita").writing(false);
+        assert!(!reader.writes());
+        let read = reader
+            .attest(work, About::Change, &kind("approval"), None, None)
+            .await
+            .unwrap();
+        assert!(!read.writer);
+        let listed = repo.engine.attestations(work).await.unwrap().of_change;
+        assert_eq!(listed, vec![made.clone(), read.clone()]);
+        let again = as_user(&repo, "rita")
+            .attest(work, About::Change, &kind("approval"), None, None)
+            .await
+            .unwrap();
+        assert!(again.writer);
+        // A revocation keeps the mark of the attestation it revokes.
+        let revoked = as_user(&repo, "root")
+            .writing(false)
+            .revoke(work, About::Change, &kind("approval"), "ada")
+            .await
+            .unwrap();
+        assert!(revoked.writer);
+        // A value written before the mark was kept has no field 9: not a writer's. The
+        // field is `true` or absent: `false` is not how it is written.
+        let key = attestation_key(&Subject::Change(patch), &kind("approval"), "ada");
+        let mut old = vec![0xa5, 0x00, 0x00, 0x01, 0x58, 0x20];
+        old.extend_from_slice(patch.hash().as_bytes());
+        old.extend_from_slice(&[0x02, 0x68]);
+        old.extend_from_slice(b"approval");
+        old.extend_from_slice(&[0x03, 0x63]);
+        old.extend_from_slice(b"ada");
+        old.extend_from_slice(&[0x04, 0x03]);
+        let decoded = decode_attestation(&key, &old).unwrap();
+        assert!(!decoded.writer);
+        assert_eq!(encode_attestation(&decoded), old);
+        let mut written_false = old.clone();
+        written_false[0] = 0xa6;
+        written_false.extend_from_slice(&[0x09, 0xf4]);
+        assert!(decode_attestation(&key, &written_false).is_err());
     });
 }
 

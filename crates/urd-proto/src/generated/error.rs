@@ -2831,6 +2831,25 @@ impl ::buffa::Message for RefRulesRefused {
                 __buffa::oneof::ref_rules_refused::Why::LandsOnly(x) => {
                     size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
                 }
+                __buffa::oneof::ref_rules_refused::Why::NoTesters(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::ref_rules_refused::Why::TooManyUsers(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::ref_rules_refused::Why::BadUser(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -2871,6 +2890,25 @@ impl ::buffa::Message for RefRulesRefused {
                 }
                 __buffa::oneof::ref_rules_refused::Why::LandsOnly(x) => {
                     ::buffa::types::put_string_field(4u32, x, buf);
+                }
+                __buffa::oneof::ref_rules_refused::Why::NoTesters(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        5u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::ref_rules_refused::Why::TooManyUsers(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        6u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::ref_rules_refused::Why::BadUser(x) => {
+                    ::buffa::types::put_string_field(7u32, x, buf);
                 }
             }
         }
@@ -2956,6 +2994,59 @@ impl ::buffa::Message for RefRulesRefused {
                 )?;
                 self.why = ::core::option::Option::Some(
                     __buffa::oneof::ref_rules_refused::Why::LandsOnly(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::ref_rules_refused::Why::NoTesters(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::ref_rules_refused::Why::NoTesters(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::ref_rules_refused::Why::TooManyUsers(
+                        ref mut existing,
+                    ),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::ref_rules_refused::Why::TooManyUsers(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::ref_rules_refused::Why::BadUser(
                         ::buffa::types::decode_string(buf)?,
                     ),
                 );
@@ -19836,18 +19927,13 @@ pub mod __buffa {
                     ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
                 ),
                 LandsOnly(::buffa::alloc::string::String),
+                NoTesters(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                TooManyUsers(
+                    ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
+                ),
+                BadUser(::buffa::alloc::string::String),
             }
             impl ::buffa::Oneof for Why {}
-            impl From<crate::v1::Empty> for Why {
-                fn from(v: crate::v1::Empty) -> Self {
-                    Self::NotKept(::buffa::alloc::boxed::Box::new(v))
-                }
-            }
-            impl From<crate::v1::Empty> for ::core::option::Option<Why> {
-                fn from(v: crate::v1::Empty) -> Self {
-                    Self::Some(Why::from(v))
-                }
-            }
         }
         pub mod attachment_refused {
             #[allow(unused_imports)]

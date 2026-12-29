@@ -108,12 +108,20 @@ fn rules_are_shown_set_marked_and_turned_off() {
                 "rules",
                 "main",
                 "--tested",
+                "--ci-by",
+                "ci-mac",
+                "--ci-by",
+                "ci-bot",
                 "--approvals",
                 "2",
                 "--approval-path",
                 "src",
                 "--approval-path",
                 "docs",
+                "--approver",
+                "cleo",
+                "--approver",
+                "bob",
                 "--strict",
                 "--squash",
                 "--json",
@@ -124,8 +132,13 @@ fn rules_are_shown_set_marked_and_turned_off() {
         assert_eq!(
             set["rules"],
             serde_json::json!({
-                "tested": "ci",
-                "approvals": {"count": 2, "kind": "approval", "paths": ["docs", "src"]},
+                "tested": {"kind": "ci", "by": ["ci-bot", "ci-mac"]},
+                "approvals": {
+                    "count": 2,
+                    "kind": "approval",
+                    "paths": ["docs", "src"],
+                    "approvers": ["bob", "cleo"],
+                },
                 "strict": true,
                 "squash": true,
             }),
@@ -136,11 +149,15 @@ fn rules_are_shown_set_marked_and_turned_off() {
         assert_eq!(again["action"], "unchanged", "{again}");
         let text = ok(&env, &["ref", "rules", "main"]).await;
         assert!(
-            text.contains("tested     the tree it moves to needs an attestation ci"),
+            text.contains(
+                "tested     the tree it moves to needs an attestation ci by ci-bot or ci-mac"
+            ),
             "{text}"
         );
         assert!(
-            text.contains("under docs, src needs 2 approval by others"),
+            text.contains(
+                "under docs, src needs 2 approval by writers other than its author among bob, cleo"
+            ),
             "{text}"
         );
         assert!(text.contains("strict"), "{text}");
@@ -150,7 +167,10 @@ fn rules_are_shown_set_marked_and_turned_off() {
         let refs = ok(&env, &["refs"]).await;
         assert_eq!(
             refs,
-            format!("{}  main  [tested approvals:2 strict squash]\n", &one[..12])
+            format!(
+                "{}  main  [tested:ci-bot,ci-mac approvals:2 approvers:bob,cleo strict squash]\n",
+                &one[..12]
+            )
         );
         let listed = doc(&ok(&env, &["refs", "--json"]).await);
         assert_eq!(listed["refs"][0]["rules"], set["rules"], "{listed}");
@@ -173,7 +193,7 @@ fn a_ref_with_rules_moves_by_a_land_alone_until_they_are_off() {
         assert_eq!(details["reason"], "lands-only", "{details}");
         assert!(err.contains("urd land"), "{err}");
 
-        // Each turned off; the kind of the CI alone turns `tested` on.
+        // Each turned off; then the kind of the CI and its user turn `tested` on.
         let off = doc(&ok(
             &env,
             &[
@@ -192,19 +212,45 @@ fn a_ref_with_rules_moves_by_a_land_alone_until_they_are_off() {
         assert_eq!(ok(&env, &["refs"]).await, format!("{}  main\n", &one[..12]));
         // Off, the ref moves again.
         ok(&env, &["promote", "main", "@"]).await;
+        // A tested tree that no one may attest: a usage error, which names `--ci-by`.
+        for line in [
+            &["ref", "rules", "main", "--tested", "--json"][..],
+            &["ref", "rules", "main", "--ci-kind", "ci/linux", "--json"],
+        ] {
+            let usage = ran(&env, line).await;
+            assert_eq!(usage.exit, Exit::Error, "{usage:?}");
+            let failure = doc(&usage.out);
+            assert_eq!(failure["code"], "usage", "{failure}");
+            assert_eq!(failure["details"]["argument"], "--ci-by", "{failure}");
+        }
         let kind = doc(&ok(
             &env,
-            &["ref", "rules", "main", "--ci-kind", "ci/linux", "--json"],
+            &[
+                "ref",
+                "rules",
+                "main",
+                "--ci-kind",
+                "ci/linux",
+                "--ci-by",
+                "ci-bot",
+                "--json",
+            ],
         )
         .await);
         assert_eq!(
             kind["rules"],
-            serde_json::json!({"tested": "ci/linux"}),
+            serde_json::json!({"tested": {"kind": "ci/linux", "by": ["ci-bot"]}}),
             "{kind}"
         );
-        // A kind of approvals with no rule of them and no count: a usage error.
+        // A kind of approvals, or approvers, with no rule of them and no count: a usage
+        // error.
         let usage = ran(&env, &["ref", "rules", "main", "--approval-kind", "review"]).await;
         assert_eq!(usage.exit, Exit::Error, "{usage:?}");
+        let usage = ran(&env, &["ref", "rules", "main", "--approver", "bob"]).await;
+        assert_eq!(usage.exit, Exit::Error, "{usage:?}");
+        // A user's name that breaks the rules of a user: refused by the parser.
+        let bad = ran(&env, &["ref", "rules", "main", "--ci-by", "a,b"]).await;
+        assert_eq!(bad.exit, Exit::Error, "{bad:?}");
         // Off and on at once: refused by the parser.
         let both = ran(&env, &["ref", "rules", "main", "--squash", "--no-squash"]).await;
         assert_eq!(both.exit, Exit::Error, "{both:?}");
@@ -224,6 +270,8 @@ fn a_refused_land_says_what_to_do_and_lands_once_it_is_done() {
                 "rules",
                 "main",
                 "--tested",
+                "--ci-by",
+                "Bob",
                 "--approvals",
                 "1",
                 "--squash",
@@ -266,6 +314,11 @@ fn a_refused_land_says_what_to_do_and_lands_once_it_is_done() {
             err.contains(&format!("urd attest --tree-id {tree} --kind ci")),
             "{err}"
         );
+        assert!(err.contains("urd ref rules main"), "{err}");
+        // The lander's own attestation of the tree: not one of the users the rule names.
+        ok(&env, &["attest", "--tree-id", &tree, "--kind", "ci"]).await;
+        let (details, _) = rejected(&ran(&env, &["land", "--squash", "--json"]).await);
+        assert_eq!(details["reason"], "untested", "{details}");
         let attested = doc(&urd(
             &env,
             Path::new("/w"),
@@ -290,6 +343,14 @@ fn a_refused_land_says_what_to_do_and_lands_once_it_is_done() {
         assert_eq!(landed["action"], "landed", "{landed}");
         let listed = doc(&ok(&env, &["attestations", "--json"]).await);
         assert_eq!(listed["tree"], tree.as_str(), "{listed}");
-        assert_eq!(listed["of_tree"][0]["by"], "Bob", "{listed}");
+        let by: Vec<&str> = listed["of_tree"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| one["by"].as_str().unwrap())
+            .collect();
+        assert_eq!(by, ["Ada Lovelace", "Bob"], "{listed}");
+        // In a repository of one's own, each attestation is a writer's.
+        assert_eq!(listed["of_tree"][1]["writer"], true, "{listed}");
     });
 }

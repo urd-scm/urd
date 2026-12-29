@@ -165,6 +165,15 @@ message RefRulesRefused {
     // A move of a ref that has rules of lands, which moves only by a land: its name. Its
     // code is `failed_precondition`.
     string lands_only = 4;
+    // A rule of a tested tree that names no user whose attestations count. Its code is
+    // `invalid_argument`.
+    Empty no_testers = 5;
+    // A rule that names more users than the most: how many, and the most. Its code is
+    // `invalid_argument`.
+    TooManyItems too_many_users = 6;
+    // A rule that names a user whose name breaks the rules of a user: the name. Its code is
+    // `invalid_argument`.
+    string bad_user = 7;
   }
 }
 

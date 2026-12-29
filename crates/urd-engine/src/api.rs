@@ -75,6 +75,10 @@ pub const MAX_APPROVALS: u32 = 64;
 /// The most path prefixes a ref's rule of approvals may name.
 pub const MAX_APPROVAL_PATHS: usize = 64;
 
+/// The most users a rule of a ref may name: those whose attestations of a tree count
+/// ([`Tested::by`]), or the approvers ([`Approvals::approvers`]).
+pub const MAX_RULE_USERS: usize = 64;
+
 /// The rules of a ref, set when it is made and changed by an admin
 /// ([`set_ref_rules`](RepoApi::set_ref_rules)). Kept as a map in the ref's value, so that a
 /// later rule is a new key: a rule absent is off, so a ref made before a rule existed keeps
@@ -89,10 +93,9 @@ pub const MAX_APPROVAL_PATHS: usize = 64;
 pub struct RefRules {
     /// How it moves.
     pub moves: Moves,
-    /// A land needs an attestation of this kind (`ci` from the command line), holding
-    /// when it lands, of the tree the ref would move to: the tree of the last changeset it
-    /// lands, after the rebase and any merge. `None`: no such need.
-    pub tested: Option<crate::AttestationKind>,
+    /// A land needs an attestation of the tree the ref would move to, by one of the users
+    /// it names: see [`Tested`]. Boxed, as [`approvals`](Self::approvals) is.
+    pub tested: Option<Box<Tested>>,
     /// A land needs approvals of the changesets of its stack: see [`Approvals`]. Boxed, so
     /// that a ref, which an error may hold, stays small.
     pub approvals: Option<Box<Approvals>>,
@@ -118,12 +121,28 @@ impl RefRules {
     }
 }
 
+/// The rule of a tested tree of a ref: a land needs an attestation of the kind
+/// [`kind`](Self::kind) of the tree the ref would move to (the tree of the last changeset it
+/// lands, after the rebase and any merge), holding when it lands, by one of the users
+/// [`by`](Self::by) names. Anyone who reads a repository may attest; the rule says whose
+/// attestations of a tree count, as a list of CI's users.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Tested {
+    /// The kind of attestation that counts (`ci` from the command line).
+    pub kind: crate::AttestationKind,
+    /// The users whose attestations count: at least one, at most [`MAX_RULE_USERS`], kept
+    /// in their order, each once.
+    pub by: Vec<String>,
+}
+
 /// The rule of approvals of a ref: each changeset of a stack that changes a path under
 /// [`paths`](Self::paths) (any path, if none) needs [`count`](Self::count) attestations of
 /// the kind [`kind`](Self::kind) of its change, by its patch id, holding when it lands, by
-/// as many users other than its author. Its author is any user named as the changeset's
-/// author (by name or email), the owner of the workspace it lands from, and the user who
-/// lands it.
+/// as many users who write the repository, other than its author, and among
+/// [`approvers`](Self::approvers) if it names some. Its author is any user named as the
+/// changeset's author (by name or email), the owner of the workspace it lands from, and the
+/// user who lands it. Whether a user writes the repository is what the attestation recorded
+/// when it was made ([`Attestation::writer`](crate::Attestation::writer)).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Approvals {
     /// How many: at least 1, at most [`MAX_APPROVALS`].
@@ -133,6 +152,9 @@ pub struct Approvals {
     /// The path prefixes that need them, a path or a directory each, at most
     /// [`MAX_APPROVAL_PATHS`]: none for every path.
     pub paths: Vec<RepoPath>,
+    /// The users whose approvals count, at most [`MAX_RULE_USERS`], kept in their order,
+    /// each once: none for any user who writes the repository.
+    pub approvers: Vec<String>,
 }
 
 impl Approvals {
@@ -1109,7 +1131,8 @@ pub trait RepoApi: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Refusal::RefRules`](crate::Refusal::RefRules) for rules that break a bound (see
+    /// [`Refusal::RefRules`](crate::Refusal::RefRules) for rules that break a bound, a
+    /// tested tree that names no user, or a user's name that breaks the rules of a user (see
     /// [`RefRulesRefusal`](crate::RefRulesRefusal)); [`Error::RefMoved`] with the ref as it
     /// is if it is not at version `expected`, or with none if there is no ref `name`;
     /// [`Error::Failed`] if a store fails; [`Error::Damaged`] if its value does not decode.

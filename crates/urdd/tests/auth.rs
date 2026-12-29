@@ -1,6 +1,7 @@
 //! The tokens of a server: its key made with its data folder, tokens minted on the folder,
 //! every call checked, the admin service for admin tokens alone, revoked tokens refused
-//! once the list is read again.
+//! once the list is read again; an attestation records whether its token wrote the
+//! repository.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,10 +15,10 @@ mod common;
 use std::error::Error as _;
 use std::time::Duration;
 
-use common::{Running, folder_with, run, write_file};
+use common::{Running, commit, folder_with, run, write_file};
 use connectrpc::ErrorCode;
 use urd_auth::{Op, Repos, RootKey, TokenError};
-use urd_engine::{Error, RepoApi, Transport, TransportKind};
+use urd_engine::{About, AttestationKind, Error, RepoApi, Transport, TransportKind};
 use urd_env::{Env, Fs as _, RealEnv};
 use urd_types::id::ContentId;
 use urdd::{
@@ -115,6 +116,48 @@ fn a_token_minted_on_the_folder_is_checked_on_every_call() {
             .unwrap();
         let client = server.bare_client("mono").with_token(&writer);
         client.put_contents(vec![b"x".to_vec()]).await.unwrap();
+        server.stop().await;
+    });
+}
+
+#[test]
+fn an_attestation_records_whether_its_token_writes_the_repository() {
+    run(async {
+        let env = RealEnv::new();
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        let server = Running::start(&dir).await;
+        let (head, _) = commit(&server.client("mono"), None, 1, "a.txt", b"one\n", 1).await;
+        let hour = Duration::from_hours(1);
+        let approval = AttestationKind::approval();
+        let mut marks = Vec::new();
+        for (user, op) in [("rita", Op::Read), ("bob", Op::Write), ("root", Op::Admin)] {
+            let token = tokens::mint(&env, &dir, user, &mono(), op, hour)
+                .await
+                .unwrap();
+            let client = server.bare_client("mono").with_token(&token);
+            let made = client
+                .attest(head, About::Change, &approval, None, None)
+                .await
+                .unwrap();
+            marks.push((made.by, made.writer));
+        }
+        let expected = [
+            ("rita".to_owned(), false),
+            ("bob".to_owned(), true),
+            ("root".to_owned(), true),
+        ];
+        assert_eq!(marks, expected);
+        // Kept so.
+        let listed = server.client("mono").attestations(head).await.unwrap();
+        let mut kept: Vec<(String, bool)> = listed
+            .of_change
+            .into_iter()
+            .map(|made| (made.by, made.writer))
+            .collect();
+        kept.sort();
+        let mut sorted = expected.to_vec();
+        sorted.sort();
+        assert_eq!(kept, sorted);
         server.stop().await;
     });
 }

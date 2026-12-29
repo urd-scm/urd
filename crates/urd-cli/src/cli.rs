@@ -357,19 +357,21 @@ pub enum RefCommand {
 const REF_RULES_HELP: &str = "\
 A ref with rules moves only by `urd land`, which checks them inside the round that moves
 it. --tested: the tree the ref would move to needs an attestation of the kind (ci if no
---ci-kind), so CI attests the tree a refused land names, then the same land lands.
---approvals N: each changeset of the stack that changes a path under an --approval-path
-(any path if none) needs N attestations of the kind (approval if no --approval-kind) of
-its change, by users other than its author, and no file is merged on the server. --strict:
-a file both the stack and the ref changed is refused, never merged. --squash: lands must be
-squashed. --no-... turns a rule off; options not given leave their rule as it is.
+--ci-kind) by one of the users --ci-by names, so CI attests the tree a refused land names,
+then the same land lands. --approvals N: each changeset of the stack that changes a path
+under an --approval-path (any path if none) needs N attestations of the kind (approval if
+no --approval-kind) of its change, by users who write the repository other than its
+author, among the --approver users if given, and no file is merged on the server.
+--strict: a file both the stack and the ref changed is refused, never merged. --squash:
+lands must be squashed. --no-... turns a rule off; options not given leave their rule as
+it is.
 
 On a server, the rules are set with a token that administers the repository. Each change
 is logged with who made it, when, and the rules before and after.
 
 Examples:
   urd ref rules main
-  urd ref rules main --tested --approvals 1 --approval-path src
+  urd ref rules main --tested --ci-by ci-bot --approvals 1 --approval-path src
   urd ref rules main --no-approvals --squash";
 
 /// The arguments of `urd ref rules`: the ref, and the rules to change.
@@ -393,10 +395,21 @@ pub struct RefRulesArgs {
         conflicts_with = "no_tested"
     )]
     pub ci_kind: Option<AttestationKind>,
+    /// A user whose attestations of the tree count for --tested; given again, the users add
+    /// up, and replace those set before
+    #[arg(
+        long,
+        value_name = "USER",
+        value_parser = user_name,
+        action = ArgAction::Append,
+        conflicts_with = "no_tested"
+    )]
+    pub ci_by: Vec<String>,
     /// Lands need no attestation of a tree
     #[arg(long)]
     pub no_tested: bool,
-    /// Each changeset that changes a covered path needs N approvals by other users
+    /// Each changeset that changes a covered path needs N approvals by other users who write
+    /// the repository
     #[arg(
         long,
         value_name = "N",
@@ -422,6 +435,16 @@ pub struct RefRulesArgs {
         conflicts_with = "no_approvals"
     )]
     pub approval_path: Vec<RepoPath>,
+    /// Only this user's approvals count; given again, the users add up, and replace those
+    /// set before
+    #[arg(
+        long,
+        value_name = "USER",
+        value_parser = user_name,
+        action = ArgAction::Append,
+        conflicts_with = "no_approvals"
+    )]
+    pub approver: Vec<String>,
     /// Lands need no approvals
     #[arg(long)]
     pub no_approvals: bool,
@@ -444,10 +467,12 @@ impl RefRulesArgs {
     pub fn changes(&self) -> bool {
         self.tested
             || self.ci_kind.is_some()
+            || !self.ci_by.is_empty()
             || self.no_tested
             || self.approvals.is_some()
             || self.approval_kind.is_some()
             || !self.approval_path.is_empty()
+            || !self.approver.is_empty()
             || self.no_approvals
             || self.strict
             || self.no_strict
@@ -1096,6 +1121,15 @@ fn workspace_name(text: &str) -> Result<WorkspaceName, String> {
 /// The name of a ref or a tag.
 fn ref_name(text: &str) -> Result<RefName, String> {
     RefName::new(text).map_err(|error| format!("not a name of a ref or a tag: {error}"))
+}
+
+/// The name of a user, as a rule of a ref names one.
+fn user_name(text: &str) -> Result<String, String> {
+    if urd_engine::is_user_name(text) {
+        Ok(text.to_owned())
+    } else {
+        Err("not a user's name: 1 to 255 bytes, no comma, no control character".to_owned())
+    }
 }
 
 /// The definition of the command line, as the parser reads it.

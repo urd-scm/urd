@@ -104,7 +104,7 @@ mod view;
 mod watch;
 mod wire;
 
-pub use auth::{CLASSES, Guard, OWNED, class};
+pub use auth::{CLASSES, Guard, OWNED, Writes, class};
 pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, RemoteClient};
 pub use errors::{RemoteCause, connect_error};
 pub use objects::{
