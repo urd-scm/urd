@@ -600,9 +600,13 @@ pub enum Details {
     Rejected {
         /// The rule broken, as a word: one of the engine's refusals (`missing-content`,
         /// `wrong-size`, `unknown-parent`, `tree` and others), `changeset-rules` when the
-        /// changes break a rule of changesets before they are sent, or a rule of lands
+        /// changes break a rule of changesets before they are sent, a rule of lands
         /// (`stack-has-merge`, `snapshot`, `already-landed`, `file-too-large`,
-        /// `too-many-files`, `stack-too-long`, `unsupported`).
+        /// `too-many-files`, `stack-too-long`, `unsupported`), a rule a ref sets for its
+        /// lands (`squash-required`, `unapproved` with the first changeset that lacks
+        /// approvals, `untested`), or rules of a ref refused (`approvals`, `too-many-paths`,
+        /// `lands-only`, `rules-not-kept`); `unknown-tree` for a tree named by an id the
+        /// repository does not hold.
         reason: &'static str,
         /// The id of the changeset refused, if the refusal is of one.
         changeset: Option<String>,

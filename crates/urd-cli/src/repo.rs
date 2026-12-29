@@ -43,7 +43,7 @@ use std::time::Duration;
 use urd_derive::Refusal as TreeRefusal;
 use urd_engine::{
     ChangesetRefusal, Engine, Error as EngineError, MAX_LISTING, OpenError as EngineOpenError,
-    Refusal, RegionAccess, RepoApi, Transport, TransportKind, Workspace, WorkspaceName,
+    RefRulesRefusal, Refusal, RegionAccess, RepoApi, Transport, TransportKind, Workspace, WorkspaceName,
 };
 use urd_env::{Env, Fs, LockKind};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
@@ -1070,9 +1070,28 @@ pub(crate) fn rejected(refusal: &Refusal) -> Failure {
                 path.map(|path| path.as_str().to_owned()),
             )
         }
+        Refusal::RefRules(why) => (ref_rules_refusal(why), None, None),
         // A refusal of a later engine.
         _ => ("other", None, None),
     };
+    if let Refusal::RefRules(why) = refusal {
+        let hint = match why {
+            RefRulesRefusal::LandsOnly { name } => format!(
+                "`urd land` moves it, checking its rules; or an admin turns them off with `urd \
+                 ref rules {name} --no-...` (`urd ref rules {name}` shows them)"
+            ),
+            _ => "give rules within the bounds `urd ref rules --help` names".to_owned(),
+        };
+        return Failure::new(
+            format!("the repository refused: {why}"),
+            Some(hint),
+            Details::Rejected {
+                reason,
+                changeset,
+                path,
+            },
+        );
+    }
     if let Refusal::Land(why) = refusal {
         return Failure::new(
             format!("the land was refused: {why}"),
@@ -1115,7 +1134,24 @@ fn land_refusal(
         L::TooManyFiles { .. } => ("too-many-files", None, None),
         L::StackTooLong { .. } => ("stack-too-long", None, None),
         L::Unsupported => ("unsupported", None, None),
+        L::SquashRequired => ("squash-required", None, None),
+        // The first changeset that lacks approvals.
+        L::Unapproved { changesets, .. } => {
+            ("unapproved", changesets.first().map(|one| one.id), None)
+        }
+        L::Untested { .. } => ("untested", None, None),
         _ => ("other", None, None),
+    }
+}
+
+/// The word of a refusal of the rules of a ref.
+fn ref_rules_refusal(why: &RefRulesRefusal) -> &'static str {
+    match why {
+        RefRulesRefusal::NotKept => "rules-not-kept",
+        RefRulesRefusal::Approvals { .. } => "approvals",
+        RefRulesRefusal::TooManyPaths { .. } => "too-many-paths",
+        RefRulesRefusal::LandsOnly { .. } => "lands-only",
+        _ => "other",
     }
 }
 

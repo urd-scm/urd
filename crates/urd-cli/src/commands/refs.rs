@@ -5,12 +5,14 @@
 //!
 //! **For a program**, a page of at most `--limit` refs (100 if absent, 1,000 at most), after
 //! `--after` if given; `more` says whether refs follow, and the next page is asked with the
-//! last ref's `name` as `--after`. Each ref has its name, its changeset, and how it moves:
-//! `forward` (only to a descendant of where it is) or `anywhere`.
+//! last ref's `name` as `--after`. Each ref has its name, its changeset, how it moves:
+//! `forward` (only to a descendant of where it is) or `anywhere`, and the rules a land onto
+//! it keeps, if it has any, as `urd ref rules` writes them.
 //!
 //! **For a person**, every ref, or `--limit` refs when given: a line each, the first digits
-//! of its changeset's id, then its name. When `--limit` stops it before the end, a warning
-//! says how to go on.
+//! of its changeset's id, then its name, then a short marker of each rule of lands it has
+//! (`tested`, `approvals:N`, `strict`, `squash`). When `--limit` stops it before the end, a
+//! warning says how to go on.
 
 use std::fmt::Write as _;
 use std::io;
@@ -21,6 +23,7 @@ use urd_env::Env;
 
 use crate::cli::RefsArgs;
 use crate::commands::commit::short;
+use crate::commands::ref_rules::RulesEntry;
 use crate::commands::{document_limit, person_page};
 use crate::context::Context;
 use crate::failure::Failure;
@@ -46,6 +49,9 @@ pub struct RefEntry {
     pub changeset: String,
     /// How it moves: `forward` or `anywhere`.
     pub moves: &'static str,
+    /// The rules a land onto it keeps; absent if it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<RulesEntry>,
 }
 
 impl Document for Refs {
@@ -108,6 +114,7 @@ pub async fn page<A: RepoApi>(
                 name: name.to_string(),
                 changeset: found.head.to_string(),
                 moves: moves_word(found.rules.moves),
+                rules: Some(RulesEntry::of(&found.rules)).filter(|rules| !rules.is_empty()),
             })
             .collect(),
         more: page.more,
@@ -154,7 +161,17 @@ pub async fn write<A: RepoApi>(
 fn write_lines(refs: &[(RefName, Ref)], out: &mut dyn io::Write) -> io::Result<()> {
     let mut text = String::new();
     for (name, found) in refs {
-        let _ = writeln!(text, "{}  {name}", short(&found.head));
+        let markers = RulesEntry::of(&found.rules).markers();
+        if markers.is_empty() {
+            let _ = writeln!(text, "{}  {name}", short(&found.head));
+        } else {
+            let _ = writeln!(
+                text,
+                "{}  {name}  [{}]",
+                short(&found.head),
+                markers.join(" ")
+            );
+        }
     }
     out.write_all(text.as_bytes())
 }

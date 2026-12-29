@@ -14,6 +14,9 @@
 //!   author attesting the same kind of the same subject again replaces the attestation.
 //!   `WHEN` is a span from now (`30m`, `12h`, `7d`, `2w`) or a time (`2027-01-31`, the
 //!   start of that day in UTC, or `2027-01-31T12:00:00+01:00`).
+//! - `urd attest --tree-id TREE [--kind KIND] [--note TEXT] [--expires WHEN]` attests the
+//!   tree of that id, which no changeset need have: the tree a land refused onto a ref
+//!   that needs a tested tree names, which CI fetches, builds and attests.
 //! - `urd attest --revoke REVISION [--kind KIND] [--tree] [--by USER]` revokes the
 //!   attestation of that kind by `USER` (the caller if absent): it stays, with who revoked
 //!   it and when. On a server, an attestation is revoked by its author or with a token that
@@ -36,7 +39,7 @@ use urd_engine::{
 };
 use urd_env::Env;
 use urd_types::changeset::Timestamp;
-use urd_types::id::ChangesetId;
+use urd_types::id::{ChangesetId, TreeId};
 
 use crate::changeset::time_text;
 use crate::cli::{AttestArgs, AttestationsArgs};
@@ -238,8 +241,9 @@ fn widths(entries: &[&AttestationEntry]) -> (usize, usize) {
 /// The answer of `urd attest`: an attestation as the repository keeps it, made or revoked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Attested {
-    /// The changeset named.
-    pub changeset: String,
+    /// The changeset named; none for a tree named by its id (`--tree-id`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changeset: Option<String>,
     /// The attestation.
     pub attestation: AttestationEntry,
     /// The offset from UTC of the times for a person, in minutes.
@@ -254,25 +258,28 @@ impl Document for Attested {
 impl Answer for Attested {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let attestation = &self.attestation;
-        let changeset = self
-            .changeset
-            .get(..SHORT_ID_DIGITS)
-            .unwrap_or(&self.changeset);
         let subject = attestation
             .subject
             .get(..SHORT_ID_DIGITS)
             .unwrap_or(&attestation.subject);
-        let what = format!(
-            "{} by {} of the {} of {changeset} ({} {subject})",
-            attestation.kind,
-            attestation.by,
-            attestation.about,
-            if attestation.about == "change" {
-                "patch"
-            } else {
-                "tree"
-            }
-        );
+        let what = match &self.changeset {
+            Some(changeset) => format!(
+                "{} by {} of the {} of {} ({} {subject})",
+                attestation.kind,
+                attestation.by,
+                attestation.about,
+                changeset.get(..SHORT_ID_DIGITS).unwrap_or(changeset),
+                if attestation.about == "change" {
+                    "patch"
+                } else {
+                    "tree"
+                }
+            ),
+            None => format!(
+                "{} by {} of the tree {}",
+                attestation.kind, attestation.by, attestation.subject
+            ),
+        };
         let when = |millis| {
             time_text(Timestamp {
                 millis,
@@ -311,9 +318,20 @@ pub async fn run<E: Env>(args: &AttestArgs, context: &mut Context<E>) -> Result<
     let opened = repo::open_api(context, &location, Access::Writing).await?;
     let local = opened.remote().is_none();
     let done = async {
-        let id = Resolver::new(&opened.engine, &location)
-            .parse(&args.revision)
-            .await?;
+        let id = match (&args.revision, args.tree_id) {
+            (_, Some(tree)) => {
+                return tree_attestation(&opened.engine, args, tree, now)
+                    .await
+                    .map(|kept| (None, kept))
+                    .map_err(|error| tree_failure(&error, tree, &location));
+            }
+            (Some(revision), None) => {
+                Resolver::new(&opened.engine, &location)
+                    .parse(revision)
+                    .await?
+            }
+            (None, None) => return Err(no_subject()),
+        };
         let about = if args.tree {
             About::Tree
         } else {
@@ -341,7 +359,7 @@ pub async fn run<E: Env>(args: &AttestArgs, context: &mut Context<E>) -> Result<
                 .attest(id, about, &args.kind, args.note.as_deref(), expires)
                 .await
         };
-        kept.map(|kept| (id, kept))
+        kept.map(|kept| (Some(id), kept))
             .map_err(|error| attest_failure(&error, id, &location))
     }
     .await;
@@ -359,10 +377,89 @@ pub async fn run<E: Env>(args: &AttestArgs, context: &mut Context<E>) -> Result<
         .as_ref()
         .map_or(kept.made, |revoked| revoked.millis);
     Ok(Attested {
-        changeset: id.to_string(),
+        changeset: id.map(|id| id.to_string()),
         attestation: AttestationEntry::of(&kept, at),
         offset,
     })
+}
+
+/// Makes or revokes, as `args` say, the attestation of the tree `tree`, named by its id,
+/// through `api`, for a command that runs at `now`.
+async fn tree_attestation<A: RepoApi>(
+    api: &A,
+    args: &AttestArgs,
+    tree: TreeId,
+    now: i64,
+) -> Result<Attestation, Error> {
+    if !args.revoke {
+        let expires = args.expires.map(|expiry| expiry.at(now));
+        return api
+            .attest_tree(tree, &args.kind, args.note.as_deref(), expires)
+            .await;
+    }
+    let by = match &args.by {
+        Some(by) => Some(by.clone()),
+        None => api.caller().await?,
+    };
+    match by {
+        Some(by) => api.revoke_tree(tree, &args.kind, &by).await,
+        None => Err(Error::Refused(Refusal::Attestation(
+            AttestationRefusal::NoUser,
+        ))),
+    }
+}
+
+/// The failure of a call on an attestation of the tree `tree`, named by its id: `rejected`
+/// for a tree the repository does not hold, else as [`attest_failure`] says.
+fn tree_failure(error: &Error, tree: TreeId, location: &Location) -> Failure {
+    match error {
+        Error::Refused(Refusal::UnknownTree { .. }) => Failure::new(
+            format!("the repository holds no tree {tree}"),
+            Some(
+                "a land refused for want of an attestation names the tree it would move the \
+                 ref to: give that id"
+                    .to_owned(),
+            ),
+            Details::Rejected {
+                reason: "unknown-tree",
+                changeset: None,
+                path: None,
+            },
+        ),
+        _ => {
+            // No changeset to name: the failure of the tree's id, without one.
+            let mut failure = attest_failure(error, ChangesetId::from_hash(tree.hash()), location);
+            if let Details::Rejected { changeset, .. } = &mut *failure.details {
+                *changeset = None;
+            }
+            if matches!(
+                error,
+                Error::Refused(Refusal::Attestation(AttestationRefusal::Missing { .. }))
+            ) {
+                failure.hint = Some(
+                    "`urd attestations REVISION` lists the attestations of a changeset and of \
+                     its tree"
+                        .to_owned(),
+                );
+            }
+            failure
+        }
+    }
+}
+
+/// The failure of a line that names neither a changeset nor a tree, which the parser
+/// refuses first.
+fn no_subject() -> Failure {
+    Failure::new(
+        "name a changeset, or a tree with --tree-id",
+        None,
+        Details::Usage {
+            problem: "missing-argument",
+            argument: Some("REVISION".to_owned()),
+            value: None,
+            suggestions: Vec::new(),
+        },
+    )
 }
 
 /// Whether `failure` is that of a call with no one to name as its author.

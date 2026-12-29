@@ -739,6 +739,12 @@ async fn dispatch<E: Env>(
         Some(Command::Refs(args)) => {
             written(commands::refs::text(&args, context, &mut Parts::new(out)).await)
         }
+        // Boxed, as the commands of attestations below.
+        Some(Command::Ref(args)) => match args.command {
+            cli::RefCommand::Rules(args) => {
+                reply(Box::pin(commands::ref_rules::run(&args, context)).await)
+            }
+        },
         Some(Command::Tags(args)) if json => {
             document(commands::tags::document(&args, context).await)
         }

@@ -58,7 +58,7 @@ use urd_types::id::ChangesetId;
 use crate::checkout::Follows;
 use crate::cli::LandArgs;
 use crate::commands::attach::{self, AttachmentEntry};
-use crate::commands::commit::{message_of, moved};
+use crate::commands::commit::{message_of, moved, short};
 use crate::commands::switch::{Destination, go, no_such_reference};
 use crate::commands::sync::{clean, write_conflicts, write_settled};
 use crate::commands::ws::{named, not_a_workspace};
@@ -529,9 +529,45 @@ fn failure(
         Error::RefMoved { now: None } => no_such_reference(onto),
         Error::Refused(Refusal::Land(why)) => match why.as_ref() {
             LandRefusal::Conflicts(conflicts) => conflict(name, onto, conflicts),
+            LandRefusal::SquashRequired
+            | LandRefusal::Unapproved { .. }
+            | LandRefusal::Untested { .. } => {
+                let mut failure = engine_failure(error, location);
+                failure.hint = Some(rule_hint(why, onto));
+                failure
+            }
             _ => engine_failure(error, location),
         },
         _ => engine_failure(error, location),
+    }
+}
+
+/// What to do about a land onto `onto` that its rules refused for `why`.
+fn rule_hint(why: &LandRefusal, onto: &RefName) -> String {
+    match why {
+        LandRefusal::Untested { tree, kind } => format!(
+            "nothing landed: run CI on the tree {tree}, which the repository holds, and attest \
+             it with `urd attest --tree-id {tree} --kind {kind}`; then land again: the same \
+             land makes the same tree, unless {onto} moved meanwhile"
+        ),
+        LandRefusal::Unapproved { kind, changesets } => {
+            let asks: Vec<String> = changesets
+                .iter()
+                .map(|one| {
+                    format!(
+                        "{} more of {}",
+                        one.needed.saturating_sub(one.approvals),
+                        short(&one.id)
+                    )
+                })
+                .collect();
+            format!(
+                "nothing landed: ask for approvals ({}) by users other than the author, each \
+                 with `urd attest REVISION --kind {kind}`; then land again",
+                asks.join(", ")
+            )
+        }
+        _ => format!("nothing landed: {onto} takes only squashed lands; land with `--squash`"),
     }
 }
 
