@@ -11,6 +11,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use urd_engine::{AttachmentKind, AttachmentName, AttestationKind, RefName, WorkspaceName};
 use urd_store::RegionId;
+use urd_types::id::TreeId;
 use urd_types::path::RepoPath;
 
 use crate::failure::{Details, Failure};
@@ -88,8 +89,10 @@ pub enum Command {
     Cat(CatArgs),
     /// List a directory of a changeset
     Ls(LsArgs),
-    /// List the refs, each with its changeset
+    /// List the refs, each with its changeset and the rules a land onto it keeps
     Refs(RefsArgs),
+    /// Show or set the rules of a ref: what a land onto it needs
+    Ref(RefArgs),
     /// List the tags, each with its changeset, and who made an annotated one, when and why
     Tags(TagsArgs),
     /// Vouch for a changeset's change, or its tree, as an approval or a pass of CI; or revoke
@@ -332,6 +335,122 @@ pub struct RefsArgs {
     /// List at most N refs
     #[arg(long, value_name = "N", value_parser = limit)]
     pub limit: Option<usize>,
+}
+
+/// The arguments of `urd ref`.
+#[derive(Debug, Args)]
+pub struct RefArgs {
+    /// What to do with the ref
+    #[command(subcommand)]
+    pub command: RefCommand,
+}
+
+/// The commands of `urd ref`.
+#[derive(Debug, Subcommand)]
+pub enum RefCommand {
+    /// Show the rules a land onto a ref keeps, or set them: with no option, show them
+    #[command(after_help = REF_RULES_HELP)]
+    Rules(RefRulesArgs),
+}
+
+/// What the help of `urd ref rules` says after its options.
+const REF_RULES_HELP: &str = "\
+A ref with rules moves only by `urd land`, which checks them inside the round that moves
+it. --tested: the tree the ref would move to needs an attestation of the kind (ci if no
+--ci-kind), so CI attests the tree a refused land names, then the same land lands.
+--approvals N: each changeset of the stack that changes a path under an --approval-path
+(any path if none) needs N attestations of the kind (approval if no --approval-kind) of
+its change, by users other than its author, and no file is merged on the server. --strict:
+a file both the stack and the ref changed is refused, never merged. --squash: lands must be
+squashed. --no-... turns a rule off; options not given leave their rule as it is.
+
+On a server, the rules are set with a token that administers the repository. Each change
+is logged with who made it, when, and the rules before and after.
+
+Examples:
+  urd ref rules main
+  urd ref rules main --tested --approvals 1 --approval-path src
+  urd ref rules main --no-approvals --squash";
+
+/// The arguments of `urd ref rules`: the ref, and the rules to change.
+#[derive(Clone, Debug, PartialEq, Eq, Args)]
+#[allow(clippy::struct_excessive_bools, reason = "one flag a rule, and one to turn it off")]
+pub struct RefRulesArgs {
+    /// The ref
+    #[arg(value_name = "REF", value_parser = ref_name)]
+    pub reference: RefName,
+    /// Lands need an attestation of the tree the ref moves to
+    #[arg(long, conflicts_with = "no_tested")]
+    pub tested: bool,
+    /// The kind of attestation of the tree that --tested needs: ci if absent
+    #[arg(
+        long,
+        value_name = "KIND",
+        value_parser = attestation_kind,
+        conflicts_with = "no_tested"
+    )]
+    pub ci_kind: Option<AttestationKind>,
+    /// Lands need no attestation of a tree
+    #[arg(long)]
+    pub no_tested: bool,
+    /// Each changeset that changes a covered path needs N approvals by other users
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(urd_engine::MAX_APPROVALS)),
+        conflicts_with = "no_approvals"
+    )]
+    pub approvals: Option<u32>,
+    /// The kind of attestation that counts as an approval: approval if absent
+    #[arg(
+        long,
+        value_name = "KIND",
+        value_parser = attestation_kind,
+        conflicts_with = "no_approvals"
+    )]
+    pub approval_kind: Option<AttestationKind>,
+    /// Only changesets that change a path under this one need approvals; given again, the
+    /// paths add up, and replace those set before
+    #[arg(
+        long,
+        value_name = "PATH",
+        value_parser = repo_path,
+        action = ArgAction::Append,
+        conflicts_with = "no_approvals"
+    )]
+    pub approval_path: Vec<RepoPath>,
+    /// Lands need no approvals
+    #[arg(long)]
+    pub no_approvals: bool,
+    /// A file both the stack and the ref changed is refused, never merged
+    #[arg(long, conflicts_with = "no_strict")]
+    pub strict: bool,
+    /// Files both sides changed may be merged on the server again
+    #[arg(long)]
+    pub no_strict: bool,
+    /// Lands must be squashed
+    #[arg(long, conflicts_with = "no_squash")]
+    pub squash: bool,
+    /// Lands need not be squashed
+    #[arg(long)]
+    pub no_squash: bool,
+}
+
+impl RefRulesArgs {
+    /// Whether the line changes any rule: if not, the command shows them.
+    pub fn changes(&self) -> bool {
+        self.tested
+            || self.ci_kind.is_some()
+            || self.no_tested
+            || self.approvals.is_some()
+            || self.approval_kind.is_some()
+            || !self.approval_path.is_empty()
+            || self.no_approvals
+            || self.strict
+            || self.no_strict
+            || self.squash
+            || self.no_squash
+    }
 }
 
 /// The arguments of `urd tags`.
@@ -1136,7 +1255,8 @@ pub(crate) fn usage_failure(error: &clap::Error, path: &[String]) -> Failure {
 const ATTEST_HELP: &str = "\
 An attestation says that its author vouches for a changeset: for its change, which a clean
 rebase keeps, so that an approval holds after one and breaks with any change to the files;
-or, with --tree, for its exact files, as CI says of what it built and ran. Its author is the
+or, with --tree, for its exact files, as CI says of what it built and ran; --tree-id names a
+tree by its id, as a land refused for want of one names it. Its author is the
 user of the token on a server, the configured name in a local repository. The same author
 attesting the same kind of the same change or tree again replaces the attestation.
 
@@ -1152,8 +1272,16 @@ attestation stays, with who revoked it and when.";
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
 pub struct AttestArgs {
     /// The changeset whose change, or tree, to attest
-    #[arg(value_name = "REVISION")]
-    pub revision: String,
+    #[arg(value_name = "REVISION", required_unless_present = "tree_id")]
+    pub revision: Option<String>,
+    /// Attest the tree of this id instead, as a refused land onto a tested ref names it
+    #[arg(
+        long,
+        value_name = "TREE",
+        value_parser = tree_id,
+        conflicts_with_all = ["revision", "tree"]
+    )]
+    pub tree_id: Option<TreeId>,
     /// The kind of attestation: a name such as approval, ci/linux or security-review
     #[arg(
         long,
@@ -1190,6 +1318,12 @@ pub struct AttestationsArgs {
     /// The changeset: @ if none is given
     #[arg(value_name = "REVISION")]
     pub revision: Option<String>,
+}
+
+/// The id of a tree, in hexadecimal.
+fn tree_id(text: &str) -> Result<TreeId, String> {
+    text.parse::<TreeId>()
+        .map_err(|error| format!("not the id of a tree: {error}"))
 }
 
 /// The kind of an attestation.
