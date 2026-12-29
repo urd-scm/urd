@@ -194,7 +194,10 @@ impl Mount {
         &self.path
     }
 
-    /// Unmounts at once.
+    /// Unmounts at once. A mount found busy is tried again for a moment
+    /// ([`BUSY_TRIES`] times, [`BUSY_PAUSE`] apart): the kernel may hold it for the instant
+    /// it waits for the answer to the release of the last file a program closed, which it
+    /// sends after the close returned.
     ///
     /// # Errors
     ///
@@ -202,7 +205,23 @@ impl Mount {
     /// mount then stays, and dropping this unmounts it lazily).
     pub fn unmount(&mut self) -> io::Result<()> {
         if self.mounted {
-            fusermount_unmount(&self.path, false)?;
+            let mut tries = 1;
+            loop {
+                match fusermount_unmount(&self.path, false) {
+                    Err(error)
+                        if error.kind() == io::ErrorKind::ResourceBusy && tries < BUSY_TRIES =>
+                    {
+                        tries += 1;
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "an unmount is a blocking call outside any simulation, \
+                                      made on a thread that may block"
+                        )]
+                        std::thread::sleep(BUSY_PAUSE);
+                    }
+                    answer => break answer?,
+                }
+            }
             self.mounted = false;
         }
         Ok(())
@@ -237,6 +256,14 @@ impl Drop for Mount {
 pub fn unmount(path: &Path, lazy: bool) -> io::Result<()> {
     fusermount_unmount(path, lazy)
 }
+
+/// How many times [`Mount::unmount`] tries a mount that is busy.
+pub const BUSY_TRIES: u32 = 25;
+
+/// How long [`Mount::unmount`] waits between two tries of a busy mount: 25 tries span half
+/// a second, far more than a release takes, and a mount a program really uses is still
+/// reported soon.
+pub const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Runs `fusermount3 -u`, lazily (`-z`) if asked.
 fn fusermount_unmount(path: &Path, lazy: bool) -> io::Result<()> {
