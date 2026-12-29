@@ -19,15 +19,29 @@
 //!   removed, the entries of the log keep who did what but no longer name its contents, and
 //!   its contents are deleted unless another attachment or a file of a changeset holds
 //!   them, which the answer says.
+//! - `urd attach --history NAME [--kind KIND] [SUBJECT]` lists its versions, newest first:
+//!   each set, removal and redaction, with who made it, when, and the contents set or
+//!   removed, until a redaction, which keeps who redacted them, when and why instead. A
+//!   removed attachment keeps its history; a deleted workspace takes the history of its
+//!   attachments with it.
+//! - `urd attach --show NAME --at VERSION [--kind KIND] [SUBJECT]` writes back the bytes
+//!   the set of that version made.
 //! - `urd attachments [SUBJECT] [--kind KIND]` lists the attachments of the subject, by
 //!   kind then by name. `urd show` lists those of its change.
+//! - `urd attachments --log [SUBJECT] [--kind KIND] [--after SEQ] [--limit N]` lists the
+//!   log of attachments, oldest first: of every subject, unless one is named. For a
+//!   program, a page of at most `--limit` entries (100 if absent, 1,000 at most), after
+//!   `--after` if given; `more` says whether the log holds more, and the next page is asked
+//!   with the last entry's `sequence` as `--after`. For a person, every entry, or `--limit`
+//!   when given, with a warning that says how to go on.
 //!
 //! With `--show`, `--remove` and `--redact`, `--kind` may be left out when one kind alone
-//! holds the name among the subject's.
+//! holds the name among the subject's; with `--history` and `--at` too, and it is
+//! `plan` when no attachment of the subject holds the name now.
 //!
 //! The answers are the documents `urd.attach.v1` (an attachment set, removed or redacted),
-//! `urd.attachment.v1` and `urd.attachments.v1`. Times are milliseconds since the Unix
-//! epoch.
+//! `urd.attachment.v1`, `urd.attachment-history.v1`, `urd.attachments.v1` and
+//! `urd.attachment-log.v1`. Times are milliseconds since the Unix epoch.
 
 use std::fmt::Write as _;
 use std::io;
@@ -35,9 +49,9 @@ use std::path::Path;
 
 use serde::Serialize;
 use urd_engine::{
-    AttachSubject, Attachment, AttachmentKind, AttachmentName, AttachmentRefusal, Error,
-    KeepAttachments, KeptBy, MAX_ATTACHMENT_BYTES, Redacted, Refusal, RepoApi, TransportKind,
-    WorkspaceName,
+    AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentLogEntry,
+    AttachmentName, AttachmentRefusal, AttachmentVersion, Error, KeepAttachments, KeptBy,
+    MAX_ATTACHMENT_BYTES, Redacted, Redaction, Refusal, RepoApi, TransportKind, WorkspaceName,
 };
 use urd_env::{Env, File as _, Fs as _, OpenOptions};
 use urd_types::changeset::Timestamp;
@@ -48,6 +62,7 @@ use crate::checkout::Follows;
 use crate::cli::{AttachArgs, AttachmentsArgs, SubjectArgs};
 use crate::commands::commit::short;
 use crate::commands::ws::not_a_workspace;
+use crate::commands::{PERSON_PAGE, document_limit};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::output::{Answer, Document};
@@ -411,16 +426,163 @@ impl Answer for Shown {
     }
 }
 
-/// What `urd attach` answers: an attachment set, removed or redacted, or one written back.
+/// A redaction, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RedactedBy {
+    /// Who redacted it.
+    pub by: String,
+    /// When.
+    pub millis: i64,
+    /// Why.
+    pub reason: String,
+}
+
+impl RedactedBy {
+    /// The entry of `redaction`.
+    fn of(redaction: &Redaction) -> Self {
+        Self {
+            by: redaction.by.clone(),
+            millis: redaction.millis,
+            reason: redaction.reason.clone(),
+        }
+    }
+
+    /// For a person.
+    fn text(&self) -> String {
+        format!("redacted by {}: {}", self.by, self.reason)
+    }
+}
+
+/// The word of an action on attachments, in a document.
+fn action_word(action: AttachmentAction) -> &'static str {
+    match action {
+        AttachmentAction::Set => "set",
+        AttachmentAction::Removed => "removed",
+        AttachmentAction::WentWithWorkspace => "went-with-workspace",
+        AttachmentAction::Redacted => "redacted",
+    }
+}
+
+/// The first digits of a content's id, for a person.
+fn short_content(content: &str) -> &str {
+    content.get(..12).unwrap_or(content)
+}
+
+/// A version of an attachment, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VersionEntry {
+    /// Its number: the attachment's version a set made.
+    pub version: u64,
+    /// `set`, `removed` or `redacted`.
+    pub action: &'static str,
+    /// Who made it.
+    pub by: String,
+    /// When.
+    pub millis: i64,
+    /// The id of the contents set or removed, until a redaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Their length, in bytes, until a redaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Who redacted the contents, when and why: in place of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redaction: Option<RedactedBy>,
+}
+
+impl VersionEntry {
+    /// The entry of `version`.
+    fn of(version: &AttachmentVersion) -> Self {
+        Self {
+            version: version.version,
+            action: action_word(version.action),
+            by: version.by.clone(),
+            millis: version.millis,
+            content: version.content.map(|content| content.to_string()),
+            size: version.size,
+            redaction: version.redaction.as_ref().map(RedactedBy::of),
+        }
+    }
+}
+
+/// The answer of `urd attach --history`: the versions of an attachment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct History {
+    /// What the attachment is of.
+    pub subject: SubjectEntry,
+    /// Its kind.
+    pub kind: String,
+    /// Its name.
+    pub name: String,
+    /// Its versions, newest first.
+    pub versions: Vec<VersionEntry>,
+    /// What the subject is, for a person.
+    #[serde(skip)]
+    pub said: String,
+    /// The offset from UTC of the times for a person, in minutes.
+    #[serde(skip)]
+    pub offset: i16,
+}
+
+impl Document for History {
+    const SCHEMA: &'static str = "urd.attachment-history.v1";
+}
+
+impl Answer for History {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        let (kind, name, of) = (&self.kind, &self.name, &self.said);
+        if self.versions.is_empty() {
+            return writeln!(out, "no history of {kind} {name} of {of}");
+        }
+        let numbers: Vec<String> = self
+            .versions
+            .iter()
+            .map(|v| format!("version {}", v.version))
+            .collect();
+        let width = |column: &dyn Fn(&VersionEntry) -> usize| {
+            self.versions.iter().map(column).max().unwrap_or(0)
+        };
+        let numbers_w = numbers.iter().map(String::len).max().unwrap_or(0);
+        let actions = width(&|v| v.action.len());
+        let users = width(&|v| v.by.chars().count());
+        let sizes = width(&|v| v.size.map_or(0, |size| size_text(size).len()));
+        let mut text = format!("history of {kind} {name} of {of}:\n");
+        for (version, number) in self.versions.iter().zip(&numbers) {
+            let when = time_text(Timestamp {
+                millis: version.millis,
+                offset_minutes: self.offset,
+            });
+            let what = match (&version.redaction, version.size, &version.content) {
+                (Some(redaction), _, _) => redaction.text(),
+                (None, Some(size), Some(content)) => {
+                    format!("{:>sizes$}  {}", size_text(size), short_content(content))
+                }
+                _ => String::new(),
+            };
+            let line = format!(
+                "  {number:<numbers_w$}  {:<actions$}  {:<users$}  {when}  {what}",
+                version.action, version.by,
+            );
+            let _ = writeln!(text, "{}", line.trim_end());
+        }
+        out.write_all(text.as_bytes())
+    }
+}
+
+/// What `urd attach` answers: an attachment set, removed or redacted, one written back, or
+/// its history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachAnswer {
     /// Set, removed or redacted.
     Attached(Box<Attached>),
     /// Written back.
     Shown(Box<Shown>),
+    /// Its history.
+    History(Box<History>),
 }
 
-/// Runs `urd attach`: attaches a file, or writes back, removes or redacts an attachment.
+/// Runs `urd attach`: attaches a file, or writes back, removes or redacts an attachment, or
+/// lists its history.
 ///
 /// # Errors
 ///
@@ -430,18 +592,21 @@ pub enum AttachAnswer {
 /// `no-such-workspace` for a workspace that is not there; `rejected` for a file of more
 /// than 4 MiB (`too-large`), a subject that holds as many as it may (`too-many`), a name no
 /// attachment has (`no-such-attachment`) or several kinds hold without `--kind`
-/// (`ambiguous-attachment`), a changeset without a change id (`no-change-id`); `denied`
-/// for a write the token does not allow; the failures of the repository and of the server.
+/// (`ambiguous-attachment`), a changeset without a change id (`no-change-id`), a version
+/// no set of the attachment made (`no-such-version`) or one redacted (`redacted`), a
+/// history asked of a server of an earlier version (`not-kept`); `denied` for a write the
+/// token does not allow; the failures of the repository and of the server.
 pub async fn run<E: Env>(
     args: &AttachArgs,
     context: &mut Context<E>,
 ) -> Result<AttachAnswer, Failure> {
     let location = context.repository().await?;
+    let offset = context.utc_offset().unwrap_or(0);
     let bytes = match &args.file {
         Some(file) => Some(read(context.env(), &context.cwd().join(file), file).await?),
         None => None,
     };
-    let access = if args.show.is_some() {
+    let access = if args.show.is_some() || args.history.is_some() {
         Access::Reading
     } else {
         Access::Writing
@@ -463,8 +628,22 @@ pub async fn run<E: Env>(
                 .await
                 .map(|attached| AttachAnswer::Attached(Box::new(attached)));
         }
+        if let Some(name) = &args.history {
+            let kind = kind_of(api, &named, args.kind.as_ref(), name, &location).await?;
+            return history(api, &named, &kind, name, offset, &location)
+                .await
+                .map(|history| AttachAnswer::History(Box::new(history)));
+        }
         if let Some(name) = &args.show {
-            let found = found(api, &named, args.kind.as_ref(), name, &location).await?;
+            let found = match args.at {
+                Some(version) => {
+                    let kind = kind_of(api, &named, args.kind.as_ref(), name, &location).await?;
+                    api.attachment_version(&named.subject, &kind, name, version)
+                        .await
+                        .map_err(|error| history_failure(&error, &location))?
+                }
+                None => found(api, &named, args.kind.as_ref(), name, &location).await?,
+            };
             return show(api, &found, &location)
                 .await
                 .map(|shown| AttachAnswer::Shown(Box::new(shown)));
@@ -478,10 +657,10 @@ pub async fn run<E: Env>(
             let answer = attached("removed", &named, Some(&removed));
             return Ok(AttachAnswer::Attached(Box::new(answer)));
         }
-        // The line holds a file, `--show`, `--remove` or `--redact`.
+        // The line holds a file, `--show`, `--history`, `--remove` or `--redact`.
         let Some(name) = &args.redact else {
             return Err(Failure::new(
-                "attach what? give a file, --show, --remove or --redact",
+                "attach what? give a file, --show, --history, --remove or --redact",
                 None,
                 Details::Usage {
                     problem: "missing-argument",
@@ -588,23 +767,84 @@ async fn found<A: RepoApi>(
                 path: None,
             },
         )),
-        _ => {
-            let kinds: Vec<String> = holding.iter().map(|a| a.kind.to_string()).collect();
-            Err(Failure::new(
-                format!(
-                    "several kinds of attachment of {} are named {name}: {}",
-                    named.subject,
-                    kinds.join(", ")
-                ),
-                Some("give the one with --kind".to_owned()),
-                Details::Rejected {
-                    reason: "ambiguous-attachment",
-                    changeset: named.changeset.map(|id| id.to_string()),
-                    path: None,
-                },
-            ))
+        _ => Err(ambiguous(named, name, &holding)),
+    }
+}
+
+/// The kind of the attachment `name` of `named` whose history is read: `kind` if given,
+/// else that of the one attachment of the subject that holds the name now, else `plan`, as
+/// no attachment of the subject holds the name now, and a removed one is found by its kind.
+async fn kind_of<A: RepoApi>(
+    api: &A,
+    named: &Named,
+    kind: Option<&AttachmentKind>,
+    name: &AttachmentName,
+    location: &Location,
+) -> Result<AttachmentKind, Failure> {
+    if let Some(kind) = kind {
+        return Ok(kind.clone());
+    }
+    let listed = api
+        .attachments(&named.subject, None)
+        .await
+        .map_err(|error| attach_failure(&error, location))?;
+    let mut holding: Vec<Attachment> = listed.into_iter().filter(|a| a.name == *name).collect();
+    match holding.len() {
+        0 => Ok(AttachmentKind::plan()),
+        1 => Ok(holding.remove(0).kind),
+        _ => Err(ambiguous(named, name, &holding)),
+    }
+}
+
+/// The failure of a name `holding`, several attachments of `named` of different kinds,
+/// hold, without `--kind`.
+fn ambiguous(named: &Named, name: &AttachmentName, holding: &[Attachment]) -> Failure {
+    let kinds: Vec<String> = holding.iter().map(|a| a.kind.to_string()).collect();
+    Failure::new(
+        format!(
+            "several kinds of attachment of {} are named {name}: {}",
+            named.subject,
+            kinds.join(", ")
+        ),
+        Some("give the one with --kind".to_owned()),
+        Details::Rejected {
+            reason: "ambiguous-attachment",
+            changeset: named.changeset.map(|id| id.to_string()),
+            path: None,
+        },
+    )
+}
+
+/// The history of the attachment `kind` `name` of `named`, every version, newest first.
+async fn history<A: RepoApi>(
+    api: &A,
+    named: &Named,
+    kind: &AttachmentKind,
+    name: &AttachmentName,
+    offset: i16,
+    location: &Location,
+) -> Result<History, Failure> {
+    let mut versions = Vec::new();
+    let mut before = None;
+    loop {
+        let page = api
+            .attachment_history(&named.subject, kind, name, before, PERSON_PAGE)
+            .await
+            .map_err(|error| history_failure(&error, location))?;
+        versions.extend(page.versions.iter().map(VersionEntry::of));
+        match page.versions.last() {
+            Some(last) if page.more => before = Some(last.version),
+            _ => break,
         }
     }
+    Ok(History {
+        subject: named.entry(),
+        kind: kind.to_string(),
+        name: name.to_string(),
+        versions,
+        said: named.subject.to_string(),
+        offset,
+    })
 }
 
 /// The command that lists the attachments of `named`.
@@ -787,6 +1027,16 @@ fn attach_failure(error: &Error, location: &Location) -> Failure {
             "reason-too-long",
             format!("give a reason of at most {max} bytes"),
         ),
+        AttachmentRefusal::NoSuchVersion { .. } => (
+            "no-such-version",
+            "`urd attach --history NAME` lists its versions: a set makes one with contents"
+                .to_owned(),
+        ),
+        AttachmentRefusal::Redacted(_) => (
+            "redacted",
+            "its contents are deleted: the history keeps who redacted them, when and why"
+                .to_owned(),
+        ),
         // A rule of a later server.
         _ => ("other", FAULT_HINT.to_owned()),
     };
@@ -799,6 +1049,21 @@ fn attach_failure(error: &Error, location: &Location) -> Failure {
             path: None,
         },
     )
+}
+
+/// What a failure of a read of the history of an attachment, or of an old version, is: as
+/// [`attach_failure`], but a server of an earlier version keeps no history.
+fn history_failure(error: &Error, location: &Location) -> Failure {
+    let mut failure = attach_failure(error, location);
+    if matches!(
+        error,
+        Error::Refused(Refusal::Attachment(AttachmentRefusal::NotKept))
+    ) {
+        failure.hint = Some(
+            "the server is of an earlier version, which keeps no history of attachments".to_owned(),
+        );
+    }
+    failure
 }
 
 // ---------------------------------------------------------------------------------------
@@ -865,6 +1130,210 @@ pub async fn list<E: Env>(
     .await;
     opened.close(context).await;
     listed
+}
+
+/// An attachment an entry of the log names, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LoggedEntry {
+    /// Its kind.
+    pub kind: String,
+    /// Its name.
+    pub name: String,
+    /// The version of it the entry made: the entry's sequence.
+    pub version: u64,
+    /// The id of the contents set or removed, until a redaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Who redacted the contents, when and why: in place of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redaction: Option<RedactedBy>,
+}
+
+/// An entry of the log of attachments, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LogEntry {
+    /// Its sequence: later entries have greater ones.
+    pub sequence: u64,
+    /// `set`, `removed`, `went-with-workspace` or `redacted`.
+    pub action: &'static str,
+    /// What the attachments are of.
+    pub subject: SubjectEntry,
+    /// Who did it: none for a workspace deleted by no one the repository knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// When.
+    pub millis: i64,
+    /// The attachments it names.
+    pub attachments: Vec<LoggedEntry>,
+    /// What the subject is, for a person.
+    #[serde(skip)]
+    pub said: String,
+}
+
+impl LogEntry {
+    /// The entry of `entry`.
+    fn of(entry: &AttachmentLogEntry) -> Self {
+        Self {
+            sequence: entry.sequence,
+            action: action_word(entry.action),
+            subject: SubjectEntry::of(&entry.subject),
+            by: entry.by.clone(),
+            millis: entry.millis,
+            attachments: entry
+                .attachments
+                .iter()
+                .map(|item| LoggedEntry {
+                    kind: item.kind.to_string(),
+                    name: item.name.to_string(),
+                    version: item.version,
+                    content: item.content.map(|content| content.to_string()),
+                    redaction: item.redaction.as_ref().map(RedactedBy::of),
+                })
+                .collect(),
+            said: entry.subject.to_string(),
+        }
+    }
+}
+
+/// The answer of `urd attachments --log`: entries of the log of attachments.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Logged {
+    /// The entries, oldest first.
+    pub entries: Vec<LogEntry>,
+    /// Whether the log may hold more after the last: `--after` its sequence reads on.
+    pub more: bool,
+    /// The offset from UTC of the times for a person, in minutes.
+    #[serde(skip)]
+    pub offset: i16,
+}
+
+impl Document for Logged {
+    const SCHEMA: &'static str = "urd.attachment-log.v1";
+}
+
+impl Answer for Logged {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        if self.entries.is_empty() {
+            return writeln!(out, "no entries in the log of attachments");
+        }
+        let width = |column: &dyn Fn(&LogEntry) -> usize| {
+            self.entries.iter().map(column).max().unwrap_or(0)
+        };
+        let sequences = width(&|e| e.sequence.to_string().len());
+        let users = width(&|e| e.by.as_deref().map_or(1, |by| by.chars().count()));
+        let actions = width(&|e| e.action.len());
+        let mut text = String::new();
+        for entry in &self.entries {
+            let when = time_text(Timestamp {
+                millis: entry.millis,
+                offset_minutes: self.offset,
+            });
+            for item in &entry.attachments {
+                let what = match (&item.redaction, &item.content) {
+                    (Some(redaction), _) => redaction.text(),
+                    (None, Some(content)) => short_content(content).to_owned(),
+                    (None, None) => String::new(),
+                };
+                let line = format!(
+                    "{:>sequences$}  {when}  {:<users$}  {:<actions$}  {} {} of {}  {what}",
+                    entry.sequence,
+                    entry.by.as_deref().unwrap_or("-"),
+                    entry.action,
+                    item.kind,
+                    item.name,
+                    entry.said,
+                );
+                let _ = writeln!(text, "{}", line.trim_end());
+            }
+        }
+        out.write_all(text.as_bytes())
+    }
+}
+
+/// Runs `urd attachments --log`: for a program (`for_program`), a page; for a person, every
+/// entry, or `--limit`, with a warning when more follow.
+///
+/// # Errors
+///
+/// The failures of the revision of `--change`; `rejected` (`not-kept`) on a server of an
+/// earlier version; the failures of the repository and of the server.
+pub async fn log<E: Env>(
+    args: &AttachmentsArgs,
+    for_program: bool,
+    context: &mut Context<E>,
+) -> Result<Logged, Failure> {
+    let location = context.repository().await?;
+    let offset = context.utc_offset().unwrap_or(0);
+    let opened = repo::open_api(context, &location, Access::Reading).await?;
+    let follows = opened.follows();
+    let named = &args.subject;
+    let logged = async {
+        // The log is of every subject unless one is named.
+        let subject = if named.repo || named.workspace.is_some() || named.change.is_some() {
+            Some(
+                subject(&opened.engine, &location, named, follows)
+                    .await?
+                    .subject,
+            )
+        } else {
+            None
+        };
+        let limit = if for_program {
+            Some(document_limit(args.limit))
+        } else {
+            args.limit
+        };
+        let wanted = |entry: &AttachmentLogEntry| {
+            subject
+                .as_ref()
+                .is_none_or(|subject| entry.subject == *subject)
+                && args
+                    .kind
+                    .as_ref()
+                    .is_none_or(|kind| entry.attachments.iter().any(|item| item.kind == *kind))
+        };
+        let mut entries = Vec::new();
+        let mut after = args.after;
+        let more = loop {
+            let page = opened
+                .engine
+                .attachment_log(after, PERSON_PAGE)
+                .await
+                .map_err(|error| attach_failure(&error, &location))?;
+            let mut read = page.entries.iter();
+            for entry in read.by_ref() {
+                after = Some(entry.sequence);
+                if wanted(entry) {
+                    entries.push(LogEntry::of(entry));
+                    if limit.is_some_and(|limit| entries.len() >= limit) {
+                        break;
+                    }
+                }
+            }
+            let left = read.next().is_some() || page.more;
+            if limit.is_some_and(|limit| entries.len() >= limit) || !left {
+                break left;
+            }
+        };
+        Ok((entries, more))
+    }
+    .await;
+    opened.close(context).await;
+    let (entries, more) = logged?;
+    if more
+        && !for_program
+        && let Some(last) = entries.last()
+    {
+        context.warn(format!(
+            "more entries may follow: `--after {}` goes on",
+            last.sequence
+        ));
+    }
+    Ok(Logged {
+        entries,
+        more,
+        offset,
+    })
 }
 
 /// Copies the attachments of the workspace `workspace` that `which` names to the change of

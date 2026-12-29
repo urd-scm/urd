@@ -117,7 +117,7 @@
 //! | `nothing-to-commit` | 1 | no file differs from the head |
 //! | `changed-during-read` | 4 | a file changed while a command read it: run the command again |
 //! | `workspace-moved` | 2 | another command moved the workspace while a commit ran |
-//! | `rejected` | 3 | the repository refused what a command sent it: a changeset that breaks its rules, a region over a folder with files in history, an attestation with a note too long or the revocation of one that is not there, a land that breaks a rule of lands (a merge or a snapshot in the stack, a changeset landed already, a file or a stack too large), an attachment of more than 4 MiB, of a subject that holds 64, or of a name no attachment has or several kinds hold without `--kind` |
+//! | `rejected` | 3 | the repository refused what a command sent it: a changeset that breaks its rules, a region over a folder with files in history, an attestation with a note too long or the revocation of one that is not there, a land that breaks a rule of lands (a merge or a snapshot in the stack, a changeset landed already, a file or a stack too large), an attachment of more than 4 MiB, of a subject that holds 64, or of a name no attachment has or several kinds hold without `--kind`, a version of an attachment no set made or one redacted |
 //! | `not-a-git-repository` | 1 | the path given as a repository of git is none, or not its top |
 //! | `git-failed` | 1 | git could not be run, is too old, refuses the repository or can't read it whole, or failed while reading it |
 //! | `other-configuration` | 3 | the source of an import was imported with another configuration: nothing was written |
@@ -755,8 +755,12 @@ async fn dispatch<E: Env>(
             match Box::pin(commands::attach::run(&args, context)).await {
                 Ok(commands::attach::AttachAnswer::Attached(attached)) => reply(Ok(*attached)),
                 Ok(commands::attach::AttachAnswer::Shown(shown)) => reply(Ok(*shown)),
+                Ok(commands::attach::AttachAnswer::History(history)) => reply(Ok(*history)),
                 Err(failure) => reply::<commands::attach::Attached>(Err(failure)),
             }
+        }
+        Some(Command::Attachments(args)) if args.log => {
+            reply(Box::pin(commands::attach::log(&args, json, context)).await)
         }
         Some(Command::Attachments(args)) => {
             reply(Box::pin(commands::attach::list(&args, context)).await)
