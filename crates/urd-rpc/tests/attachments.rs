@@ -693,6 +693,30 @@ async fn history_is_the_engines<A: RepoApi>(
     all.len()
 }
 
+/// Sets the plan `plan` of `subject` three times, and its notes `notes` once, through
+/// `remote`.
+async fn set_thrice_and_once(
+    remote: &RemoteClient,
+    subject: &AttachSubject,
+    plan: &AttachmentName,
+    notes: &AttachmentName,
+) {
+    let mut version = None;
+    for n in 0..3_u8 {
+        let content = put(remote, &[b'a' + n; 10]).await;
+        let set = remote
+            .set_attachment(subject, &kind("plan"), plan, content, version)
+            .await
+            .unwrap();
+        version = Some(set.version);
+    }
+    let content = put(remote, b"notes\n").await;
+    remote
+        .set_attachment(subject, &kind("notes"), notes, content, None)
+        .await
+        .unwrap();
+}
+
 #[test]
 fn the_history_and_the_old_versions_over_the_wire_are_the_engines() {
     run(async {
@@ -711,20 +735,7 @@ fn the_history_and_the_old_versions_over_the_wire_are_the_engines() {
             change(9),
         ];
         for subject in &subjects {
-            let mut version = None;
-            for n in 0..3_u8 {
-                let content = put(&remote, &[b'a' + n; 10]).await;
-                let set = remote
-                    .set_attachment(subject, &kind("plan"), &plan, content, version)
-                    .await
-                    .unwrap();
-                version = Some(set.version);
-            }
-            let content = put(&remote, b"notes\n").await;
-            remote
-                .set_attachment(subject, &kind("notes"), &notes, content, None)
-                .await
-                .unwrap();
+            set_thrice_and_once(&remote, subject, &plan, &notes).await;
         }
         // Removed, set again; redacted; and gone with its workspace.
         remote
