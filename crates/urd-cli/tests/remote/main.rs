@@ -11,6 +11,7 @@
 mod support;
 
 mod apply;
+mod attachments;
 mod attestations;
 mod cache;
 mod common;

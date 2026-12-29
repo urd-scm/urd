@@ -48,6 +48,8 @@ Commands:
   tags          List the tags, each with its changeset, and who made an annotated one, when and why
   attest        Vouch for a changeset's change, or its tree, as an approval or a pass of CI; or revoke such an attestation
   attestations  List the attestations of a changeset's change and of its tree
+  attach        Attach a file, such as a plan, to the working copy's workspace, a change or the repository; or write one back, remove it or redact it
+  attachments   List the attachments of the working copy's workspace, a change or the repository
   import        Import a history from another system, or check an import again
   export        Write refs and tags, and their history, as a stream that `git fast-import` reads, or to a repository of git as its own objects
   remote        Name the servers the repository is on: add, remove or list its remotes
@@ -204,6 +206,10 @@ const ATTESTATIONS_NODE: &str = concat!(
     r#""arguments":[{"name":"REVISION","required":false,"repeats":false,"help":"The changeset: @ if none is given"}],"commands":[]}"#,
 );
 
+const ATTACH_NODE: &str = r#"{"name":"attach","about":"Attach a file, such as a plan, to the working copy's workspace, a change or the repository; or write one back, remove it or redact it","options":[{"long":"kind","short":null,"value":"KIND","required":false,"repeats":false,"global":false,"help":"The kind: a name such as plan, notes or context; plan for a file attached, and the one that holds the name otherwise"},{"long":"name","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Its name, a path such as plans/next.md: the file's name if absent"},{"long":"change","short":null,"value":"REVISION","required":false,"repeats":false,"global":false,"help":"Of the change of this changeset, by its change id, which amends and rebases keep"},{"long":"workspace","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Of this workspace, not the working copy's"},{"long":"repo","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Of the repository"},{"long":"show","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Write the bytes of the attachment of this name instead"},{"long":"remove","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Remove the attachment of this name instead"},{"long":"redact","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Redact the attachment of this name instead: remove it and delete its bytes"},{"long":"reason","short":null,"value":"TEXT","required":false,"repeats":false,"global":false,"help":"With --redact, why, kept in the log: at most 4 KiB"}],"arguments":[{"name":"FILE","required":false,"repeats":false,"help":"The file to attach"}],"commands":[]}"#;
+
+const ATTACHMENTS_NODE: &str = r#"{"name":"attachments","about":"List the attachments of the working copy's workspace, a change or the repository","options":[{"long":"change","short":null,"value":"REVISION","required":false,"repeats":false,"global":false,"help":"Of the change of this changeset, by its change id, which amends and rebases keep"},{"long":"workspace","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Of this workspace, not the working copy's"},{"long":"repo","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Of the repository"},{"long":"kind","short":null,"value":"KIND","required":false,"repeats":false,"global":false,"help":"Of this kind alone"}],"arguments":[],"commands":[]}"#;
+
 const IMPORT_NODE: &str = concat!(
     r#"{"name":"import","about":"Import a history from another system, or check an import again","options":[],"arguments":[],"commands":["#,
     r#"{"name":"git","about":"Import the branches and tags of a repository of git, and their history","options":["#,
@@ -301,7 +307,7 @@ const LAND_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{ATTEST_NODE},{ATTESTATIONS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REVERT_NODE},{GRAFT_NODE},{COMMIT_FILES_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE},{LAND_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{ATTEST_NODE},{ATTESTATIONS_NODE},{ATTACH_NODE},{ATTACHMENTS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REVERT_NODE},{GRAFT_NODE},{COMMIT_FILES_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE},{LAND_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));
