@@ -310,7 +310,7 @@ use urd_meta::{Cond, KeyRange, LocalMeta, MetaBackend, Outcome, Txn, Write};
 use urd_segstore::SegStore;
 use urd_store::{
     Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored, check_key, check_keys,
-    check_namespace, check_record,
+    check_namespace, check_record, check_records,
 };
 use urd_types::Hash;
 use urd_types::frame::MAX_PAYLOAD_LEN;
@@ -908,6 +908,21 @@ fn record_key(key: &[u8]) -> Vec<u8> {
     [RECORD_PREFIX, key].concat()
 }
 
+/// The most records one transaction of [`Local::set_records`] sets: each is a condition and
+/// a write, and a transaction holds 1,024.
+const RECORDS_AT_ONCE: usize = 512;
+
+/// The most bytes of records one transaction of [`Local::set_records`] carries, as
+/// [`record_bytes`] counts them: below the 4 MiB a transaction holds. A record larger alone
+/// goes alone.
+const RECORD_BYTES_AT_ONCE: usize = 3 << 20;
+
+/// The bytes the record `key`, `value` takes in a transaction that sets it: its key in the
+/// metadata store twice, in the condition and in the write, and its value.
+fn record_bytes(key: &[u8], value: &[u8]) -> usize {
+    2 * (RECORD_PREFIX.len() + key.len()) + value.len()
+}
+
 /// The most keys a transaction of a drop of a region deletes.
 const DELETES: usize = 1000;
 
@@ -1242,6 +1257,62 @@ impl<E: Env> ObjectBackend for Local<E> {
                 None => Err(StoreError::failed(CallError::RecordRemoved { key })),
             },
         }
+    }
+
+    /// One transaction for many, "if every key is absent, put every value", of at most
+    /// [`RECORDS_AT_ONCE`] records and [`RECORD_BYTES_AT_ONCE`] bytes, each key once, in
+    /// their order; a transaction that finds a key taken sets its records one at a time, as
+    /// `set_record` does, until one fails.
+    async fn set_records(
+        &self,
+        records: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<SetOnce>, StoreError> {
+        check_records(&records)?;
+        self.check_writable()?;
+        let meta = &self.inner.stores.meta;
+        let mut answers = Vec::with_capacity(records.len());
+        let mut records = records.into_iter().peekable();
+        while records.peek().is_some() {
+            let mut turn = Vec::new();
+            let mut keys = std::collections::BTreeSet::new();
+            let mut bytes = 0;
+            // A key given twice goes to the next transaction, whose condition sees it set.
+            while let Some((key, value)) = records.next_if(|(key, value)| {
+                turn.is_empty()
+                    || (turn.len() < RECORDS_AT_ONCE
+                        && bytes + record_bytes(key, value) <= RECORD_BYTES_AT_ONCE
+                        && !keys.contains(key))
+            }) {
+                bytes += record_bytes(&key, &value);
+                keys.insert(key.clone());
+                turn.push((key, value));
+            }
+            let (conditions, writes) = turn
+                .iter()
+                .map(|(key, value)| {
+                    let stored = record_key(key);
+                    (
+                        Cond::Absent(stored.clone()),
+                        Write::Put(stored, value.clone()),
+                    )
+                })
+                .unzip();
+            match meta
+                .txn(Txn::new(conditions, writes))
+                .await
+                .map_err(meta_failed)?
+            {
+                Outcome::Committed { .. } => {
+                    answers.extend(turn.iter().map(|_| SetOnce::Stored));
+                }
+                Outcome::Conflict { .. } => {
+                    for (key, value) in turn {
+                        answers.push(self.set_record(key, value).await?);
+                    }
+                }
+            }
+        }
+        Ok(answers)
     }
 
     async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
