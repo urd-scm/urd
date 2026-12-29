@@ -401,8 +401,9 @@ fn every_method_of_every_service_has_a_class() {
             ("Log", Op::Admin)
         ]
     );
-    // The attachments are read by any reader, set and removed by a writer, whose right to
-    // the subject the handler checks, and redacted by an admin.
+    // The attachments, their log and their history are read by any reader, set and
+    // removed by a writer, whose right to the subject the handler checks, and redacted by
+    // an admin.
     let attachments: Vec<(&str, Op)> = CLASSES
         .iter()
         .filter(|(service, _, _)| *service == urd_proto::ATTACH_SERVICE)
@@ -416,7 +417,8 @@ fn every_method_of_every_service_has_a_class() {
             ("List", Op::Read),
             ("Remove", Op::Write),
             ("Redact", Op::Admin),
-            ("Log", Op::Read)
+            ("Log", Op::Read),
+            ("History", Op::Read)
         ]
     );
     for (service, method, op) in CLASSES {
