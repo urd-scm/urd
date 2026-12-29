@@ -501,3 +501,278 @@ fn a_land_keeps_the_workspaces_plans_on_its_first_change_and_every_kind_when_ask
         assert_eq!(listed["attachments"].as_array().unwrap().len(), 1);
     });
 }
+
+/// The numbers of the versions of `history`, a document `urd.attachment-history.v1`.
+fn numbers(history: &Value) -> Vec<u64> {
+    history["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["version"].as_u64().unwrap())
+        .collect()
+}
+
+/// The failure of `args`, which must fail with `code`.
+async fn failure(env: &SimEnv, args: &[&str], code: &str) -> Value {
+    let ran = urd(env, &top(), &identity(), args).await;
+    failed(&ran, code)
+}
+
+#[test]
+fn every_version_of_an_attachment_is_listed_and_read_back_until_a_redaction() {
+    in_sim(|env: SimEnv| async move {
+        committed(&env).await;
+        let first = b"# plan\n\n1. tests\n".to_vec();
+        let second = b"# plan\n\n1. tests\n2. code\n".to_vec();
+        let v1 = ok(&env, &["attach", "/notes/plan.md", "--json"]).await;
+        let v1 = v1["attachment"]["version"].as_u64().unwrap();
+        write(&env, &notes().join("plan.md"), &second).await;
+        let v2 = ok(&env, &["attach", "/notes/plan.md", "--json"]).await;
+        let v2 = v2["attachment"]["version"].as_u64().unwrap();
+
+        // Newest first, each with who, when, its contents and their size.
+        let history = ok(&env, &["attach", "--history", "plan.md", "--json"]).await;
+        assert_eq!(history["schema"], "urd.attachment-history.v1");
+        assert_eq!(history["subject"], json!({ "workspace": "default" }));
+        assert_eq!(
+            (&history["kind"], &history["name"]),
+            (&json!("plan"), &json!("plan.md"))
+        );
+        assert_eq!(numbers(&history), [v2, v1]);
+        assert_eq!(
+            timeless(&history["versions"][1]),
+            json!({
+                "action": "set",
+                "by": "Ada Lovelace",
+                "content": ContentId::of(&first).to_string(),
+                "size": first.len(),
+            })
+        );
+        let said = text(&env, &["attach", "--history", "plan.md"]).await;
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(
+            lines[0],
+            "history of plan plan.md of the workspace default:"
+        );
+        assert!(
+            lines[1].starts_with(&format!("  version {v2}  set  Ada Lovelace  ")),
+            "{said}"
+        );
+        let short = ContentId::of(&second).to_string()[..12].to_owned();
+        assert!(lines[1].ends_with(&format!("25 bytes  {short}")), "{said}");
+        assert!(lines[2].contains(&format!("version {v1}")), "{said}");
+
+        // An old version, byte for byte; and in a document.
+        let old = v1.to_string();
+        let (exit, out, _) = urd_raw(
+            &env,
+            &top(),
+            &identity(),
+            &["attach", "--show", "plan.md", "--at", &old],
+        )
+        .await;
+        assert_eq!((exit, out), (Exit::Ok, first.clone()));
+        let shown = ok(
+            &env,
+            &["attach", "--show", "plan.md", "--at", &old, "--json"],
+        )
+        .await;
+        assert_eq!(shown["schema"], "urd.attachment.v1");
+        assert_eq!(shown["attachment"]["version"], v1);
+        assert_eq!(shown["text"], "# plan\n\n1. tests\n");
+
+        // Removed, its history stays, and its kind is found without the attachment.
+        ok(&env, &["attach", "--remove", "plan.md", "--json"]).await;
+        let history = ok(&env, &["attach", "--history", "plan.md", "--json"]).await;
+        assert_eq!(history["versions"].as_array().unwrap().len(), 3);
+        assert_eq!(history["versions"][0]["action"], "removed");
+        assert_eq!(
+            history["versions"][0]["content"],
+            ContentId::of(&second).to_string()
+        );
+        let said = text(&env, &["attach", "--history", "plan.md"]).await;
+        assert!(
+            said.lines().nth(1).unwrap().contains("  removed  "),
+            "{said}"
+        );
+        let (exit, out, _) = urd_raw(
+            &env,
+            &top(),
+            &identity(),
+            &["attach", "--show", "plan.md", "--at", &old],
+        )
+        .await;
+        assert_eq!((exit, out), (Exit::Ok, first.clone()));
+
+        // Redacted: listed still, without contents, and read back no more.
+        let redact = [
+            "attach", "--redact", "plan.md", "--kind", "plan", "--reason", "a secret", "--json",
+        ];
+        ok(&env, &redact).await;
+        let history = ok(&env, &["attach", "--history", "plan.md", "--json"]).await;
+        let versions = history["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 4);
+        assert_eq!(versions[0]["action"], "redacted");
+        for version in versions {
+            assert!(version.get("content").is_none() && version.get("size").is_none());
+            assert_eq!(version["redaction"]["by"], "Ada Lovelace", "{version}");
+            assert_eq!(version["redaction"]["reason"], "a secret", "{version}");
+        }
+        let said = text(&env, &["attach", "--history", "plan.md"]).await;
+        assert_eq!(said.lines().count(), 5, "{said}");
+        for line in said.lines().skip(1) {
+            assert!(
+                line.ends_with("redacted by Ada Lovelace: a secret"),
+                "{said}"
+            );
+        }
+        let failed = failure(
+            &env,
+            &["attach", "--show", "plan.md", "--at", &old, "--json"],
+            "rejected",
+        )
+        .await;
+        assert_eq!(failed["details"]["reason"], "redacted", "{failed}");
+        let failed = failure(
+            &env,
+            &["attach", "--show", "plan.md", "--at", "999999", "--json"],
+            "rejected",
+        )
+        .await;
+        assert_eq!(failed["details"]["reason"], "no-such-version", "{failed}");
+        // Never set: no history.
+        let none = ok(&env, &["attach", "--history", "none.md", "--json"]).await;
+        assert_eq!(none["versions"], json!([]));
+        let said = text(&env, &["attach", "--history", "none.md"]).await;
+        assert_eq!(
+            said,
+            "no history of plan none.md of the workspace default\n"
+        );
+        // What the line does not take.
+        for line in [
+            &["attach", "--at", "1", "--json"][..],
+            &["attach", "/notes/plan.md", "--history", "plan.md", "--json"],
+            &[
+                "attach",
+                "--history",
+                "plan.md",
+                "--remove",
+                "plan.md",
+                "--json",
+            ],
+        ] {
+            failure(&env, line, "usage").await;
+        }
+    });
+}
+
+#[test]
+fn the_log_of_attachments_lists_every_write_oldest_first_by_subject_a_page_at_a_time() {
+    in_sim(|env: SimEnv| async move {
+        committed(&env).await;
+        ok(&env, &["attach", "/notes/plan.md", "--json"]).await;
+        ok(
+            &env,
+            &[
+                "attach",
+                "/notes/rules.md",
+                "--kind",
+                "rules",
+                "--repo",
+                "--json",
+            ],
+        )
+        .await;
+        ok(&env, &["attach", "--remove", "plan.md", "--json"]).await;
+        let redact = [
+            "attach", "--redact", "plan.md", "--kind", "plan", "--reason", "a secret", "--json",
+        ];
+        ok(&env, &redact).await;
+
+        let log = ok(&env, &["attachments", "--log", "--json"]).await;
+        assert_eq!(log["schema"], "urd.attachment-log.v1");
+        assert_eq!(log["more"], false);
+        let entries = log["entries"].as_array().unwrap();
+        let actions: Vec<&str> = entries
+            .iter()
+            .map(|e| e["action"].as_str().unwrap())
+            .collect();
+        assert_eq!(actions, ["set", "set", "removed", "redacted"]);
+        for entry in entries {
+            assert_eq!(
+                entry["attachments"][0]["version"], entry["sequence"],
+                "{entry}"
+            );
+            assert_eq!(entry["by"], "Ada Lovelace");
+        }
+        assert_eq!(entries[1]["subject"], json!({ "repo": true }));
+        // The first set, redacted since: who did what, but not its contents.
+        assert_eq!(
+            entries[0]["attachments"][0]["redaction"]["reason"],
+            "a secret"
+        );
+        assert!(entries[0]["attachments"][0].get("content").is_none());
+        assert_eq!(
+            entries[1]["attachments"][0]["content"],
+            ContentId::of(b"be kind\n").to_string()
+        );
+
+        // A subject's alone.
+        let repo = ok(&env, &["attachments", "--log", "--repo", "--json"]).await;
+        assert_eq!(repo["entries"], json!([entries[1].clone()]));
+        let workspace = ["attachments", "--log", "--workspace", "default", "--json"];
+        let workspace = ok(&env, &workspace).await;
+        assert_eq!(workspace["entries"].as_array().unwrap().len(), 3);
+        let rules = ok(&env, &["attachments", "--log", "--kind", "rules", "--json"]).await;
+        assert_eq!(rules["entries"], json!([entries[1].clone()]));
+
+        // A page at a time.
+        let page = ok(&env, &["attachments", "--log", "--limit", "2", "--json"]).await;
+        assert_eq!(page["entries"], json!(entries[..2]));
+        assert_eq!(page["more"], true);
+        let last = entries[1]["sequence"].as_u64().unwrap().to_string();
+        let rest = ok(&env, &["attachments", "--log", "--after", &last, "--json"]).await;
+        assert_eq!(rest["entries"], json!(entries[2..]));
+        assert_eq!(rest["more"], false);
+
+        // For a person, oldest first, a line each.
+        let said = text(&env, &["attachments", "--log"]).await;
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines.len(), 4, "{said}");
+        assert!(lines[0].contains("  set "), "{said}");
+        assert!(
+            lines[0].contains("plan plan.md of the workspace default"),
+            "{said}"
+        );
+        assert!(
+            lines[0].ends_with("redacted by Ada Lovelace: a secret"),
+            "{said}"
+        );
+        let short = &ContentId::of(b"be kind\n").to_string()[..12];
+        assert!(
+            lines[1].contains("rules rules.md of the repository"),
+            "{said}"
+        );
+        assert!(lines[1].ends_with(short), "{said}");
+        assert!(lines[3].contains("  redacted  "), "{said}");
+        let cut = urd(
+            &env,
+            &top(),
+            &identity(),
+            &["attachments", "--log", "--limit", "1"],
+        )
+        .await;
+        assert_eq!(cut.exit, Exit::Ok, "{cut:?}");
+        assert_eq!(cut.out.lines().count(), 1, "{cut:?}");
+        let first = entries[0]["sequence"].as_u64().unwrap();
+        assert!(
+            cut.err.contains(&format!(
+                "more entries may follow: `--after {first}` goes on"
+            )),
+            "{cut:?}"
+        );
+        // `--limit` and `--after` go with `--log`.
+        failure(&env, &["attachments", "--limit", "1", "--json"], "usage").await;
+        failure(&env, &["attachments", "--after", "1", "--json"], "usage").await;
+    });
+}

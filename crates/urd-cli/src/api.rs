@@ -704,6 +704,40 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
             Self::Remote(api) => Box::pin(api.attachment_log(after, limit)).await,
         }
     }
+
+    async fn attachment_history(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::AttachmentHistoryPage, Error> {
+        match self {
+            Self::Local(api, _) => {
+                api.attachment_history(subject, kind, name, before, limit)
+                    .await
+            }
+            Self::Remote(api) => {
+                Box::pin(api.attachment_history(subject, kind, name, before, limit)).await
+            }
+        }
+    }
+
+    async fn attachment_version(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        version: u64,
+    ) -> Result<urd_engine::Attachment, Error> {
+        match self {
+            Self::Local(api, _) => api.attachment_version(subject, kind, name, version).await,
+            Self::Remote(api) => {
+                Box::pin(api.attachment_version(subject, kind, name, version)).await
+            }
+        }
+    }
 }
 
 #[cfg(test)]

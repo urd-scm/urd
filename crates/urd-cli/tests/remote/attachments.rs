@@ -153,3 +153,66 @@ fn attachments_on_a_server_are_the_token_users_written_per_subject_and_redacted_
         server.stop().await;
     });
 }
+
+#[test]
+fn the_history_of_an_attachment_on_a_server_is_read_by_any_reader_and_its_log_too() {
+    on_loopback(|env, root, server| async move {
+        let url = server.url();
+        mkdir(&env, &root).await;
+        let ada = logged_in(&env, &root, &server.dir, &url, "ada", Op::Write).await;
+        let reader = logged_in(&env, &root, &server.dir, &url, "eve", Op::Read).await;
+        let grace = logged_in(&env, &root, &server.dir, &url, "grace", Op::Admin).await;
+        let p = root.join("p");
+        mkdir(&env, &p).await;
+        ok(&env, &p, &ada, &["init"]).await;
+        write(&env, &p.join("src").join("lib.rs"), b"pub fn one() {}\n").await;
+        ok(&env, &p, &ada, &["commit", "-m", "one"]).await;
+        ok(&env, &p, &ada, &["remote", "add", "origin", &url]).await;
+        ok(&env, &p, &ada, &["publish"]).await;
+        let plan = root.join("files").join("plan.md");
+        write(&env, &plan, b"# plan\n").await;
+        let path = plan.to_str().unwrap();
+        let attach = ["attach", path, "--change", "@", "--json"];
+        let first = doc(&ok(&env, &p, &ada, &attach).await);
+        write(&env, &plan, b"# plan\n\n1. more\n").await;
+        let second = doc(&ok(&env, &p, &ada, &attach).await);
+        let v1 = first["attachment"]["version"].as_u64().unwrap();
+        let v2 = second["attachment"]["version"].as_u64().unwrap();
+
+        // Any reader lists its versions and reads an old one back.
+        let history = ["attach", "--history", "plan.md", "--change", "@", "--json"];
+        let history = doc(&ok(&env, &p, &reader, &history).await);
+        let numbers: Vec<u64> = history["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["version"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, [v2, v1], "{history}");
+        assert_eq!(history["versions"][1]["by"], "ada", "{history}");
+        let old = v1.to_string();
+        let back = ["attach", "--show", "plan.md", "--at", &old, "--change", "@"];
+        assert_eq!(ok(&env, &p, &reader, &back).await, "# plan\n");
+
+        // Redacted by an admin: listed still, read back no more.
+        let redact = [
+            "attach", "--redact", "plan.md", "--change", "@", "--reason", "wrong", "--json",
+        ];
+        ok(&env, &p, &grace, &redact).await;
+        let mut back = back.to_vec();
+        back.push("--json");
+        let failure = refused(&env, &p, &reader, &back).await;
+        assert_eq!(failure["details"]["reason"], "redacted", "{failure}");
+        let history = ["attach", "--history", "plan.md", "--change", "@"];
+        let said = ok(&env, &p, &reader, &history).await;
+        assert!(said.contains("redacted by grace: wrong"), "{said}");
+
+        // The log, for any reader, names the version of each write.
+        let log = doc(&ok(&env, &p, &reader, &["attachments", "--log", "--json"]).await);
+        let entries = log["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3, "{log}");
+        assert_eq!(entries[0]["attachments"][0]["version"], v1, "{log}");
+        assert_eq!(entries[2]["action"], "redacted", "{log}");
+        server.stop().await;
+    });
+}

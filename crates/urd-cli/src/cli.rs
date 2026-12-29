@@ -99,10 +99,11 @@ pub enum Command {
     /// List the attestations of a changeset's change and of its tree
     Attestations(AttestationsArgs),
     /// Attach a file, such as a plan, to the working copy's workspace, a change or the
-    /// repository; or write one back, remove it or redact it
+    /// repository; or write one back, list its versions, remove it or redact it
     #[command(after_help = ATTACH_HELP)]
     Attach(AttachArgs),
-    /// List the attachments of the working copy's workspace, a change or the repository
+    /// List the attachments of the working copy's workspace, a change or the repository; or
+    /// the log of attachments
     Attachments(AttachmentsArgs),
     /// Import a history from another system, or check an import again
     #[command(after_help = IMPORT_EXAMPLE)]
@@ -1210,6 +1211,12 @@ attachments of a workspace go when it is deleted.
 bytes, and the log keeps who redacted it and why, but no longer names its contents. With
 --show, --remove and --redact, --kind may be left out when one kind alone holds the name.
 
+Each set, removal and redaction is a version of the attachment. --history lists them, newest
+first, with who made each and when, and --show with --at writes back the bytes a set made,
+until the attachment is redacted. A removed attachment keeps its history; a workspace
+deleted takes the history of its attachments with it. `urd attachments --log` lists the
+log of every subject's attachments.
+
 Anyone who reads the repository reads its attachments: don't put secrets in attachments.
 On a server, an attachment of a change is written with a token that writes the repository,
 one of a workspace by its owner, one of the repository with a token that administers it,
@@ -1221,8 +1228,8 @@ pub struct AttachArgs {
     /// The file to attach
     #[arg(
         value_name = "FILE",
-        required_unless_present_any = ["remove", "show", "redact"],
-        conflicts_with_all = ["remove", "show", "redact"]
+        required_unless_present_any = ["remove", "show", "redact", "history"],
+        conflicts_with_all = ["remove", "show", "redact", "history"]
     )]
     pub file: Option<PathBuf>,
     /// The kind: a name such as plan, notes or context; plan for a file attached, and the one
@@ -1240,9 +1247,21 @@ pub struct AttachArgs {
         long,
         value_name = "NAME",
         value_parser = attachment_name,
-        conflicts_with_all = ["remove", "redact"]
+        conflicts_with_all = ["remove", "redact", "history"]
     )]
     pub show: Option<AttachmentName>,
+    /// With --show, the bytes as of this version, as --history lists them, not the current
+    /// ones
+    #[arg(long, value_name = "VERSION", requires = "show")]
+    pub at: Option<u64>,
+    /// List the versions of the attachment of this name instead, newest first
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_parser = attachment_name,
+        conflicts_with_all = ["remove", "redact"]
+    )]
+    pub history: Option<AttachmentName>,
     /// Remove the attachment of this name instead
     #[arg(
         long,
@@ -1288,6 +1307,16 @@ pub struct AttachmentsArgs {
     /// Of this kind alone
     #[arg(long, value_name = "KIND", value_parser = attachment_kind)]
     pub kind: Option<AttachmentKind>,
+    /// List the log of attachments instead, oldest first: each set, removal, redaction and
+    /// deletion of a workspace with its attachments, of every subject unless one is named
+    #[arg(long)]
+    pub log: bool,
+    /// With --log, list at most N entries
+    #[arg(long, value_name = "N", requires = "log", value_parser = limit)]
+    pub limit: Option<usize>,
+    /// With --log, list the entries after this sequence only
+    #[arg(long, value_name = "SEQUENCE", requires = "log")]
+    pub after: Option<u64>,
 }
 
 /// The kind of an attachment.
