@@ -23,13 +23,13 @@
 // new set continues; a redaction strips every version of its contents, as it strips the
 // log; a workspace deleted takes the history of its attachments with it.
 //
-// Any token that reads the repository reads its attachments, their history and their log. Setting or
-// removing an attachment of a workspace needs to write that workspace (its owner, or a
-// token that administers the repository, or any writer for a workspace with no owner); of a
-// change, to write the repository; of the repository, to administer it. Redacting one needs
-// to administer the repository: the attachment is removed, its entries of the log keep who
-// did what but no longer name its contents, and each of its contents is deleted unless
-// another attachment or a file of a changeset holds it.
+// Any token that reads the repository reads its attachments, their history and their log.
+// Setting or removing an attachment of a workspace needs to write that workspace (its
+// owner, or a token that administers the repository, or any writer for a workspace with no
+// owner); of a change, to write the repository; of the repository, to administer it.
+// Redacting one needs to administer the repository: the attachment is removed, its entries
+// of the log and its versions keep who did what but no longer name its contents, and each
+// of its contents is deleted unless another attachment or a file of a changeset holds it.
 //
 // A failed call carries a `urd.repo.v1.RepoError` as the detail of its error, as the calls
 // of `urd.repo.v1.Repo` do.
