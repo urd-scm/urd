@@ -2,7 +2,7 @@
 //! shared with other work gives times that vary. Run them in a release build:
 //!
 //! ```sh
-//! cargo test --release -p urd-git --test speed -- --ignored --nocapture
+//! cargo test --release -p urd-git --test it -- --ignored --nocapture speed:: --skip stream_speed
 //! ```
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
