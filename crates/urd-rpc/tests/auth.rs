@@ -334,8 +334,24 @@ fn declared_methods() -> BTreeSet<(String, String)> {
     methods
 }
 
+/// Setting the rules of a ref is an admin's: the one call of an admin of the services but
+/// those of regions and attachments, whose verbs the table of classes below does not judge.
 #[test]
 fn the_rules_of_a_ref_are_an_admins_to_set() {
+    let admins: Vec<(&str, &str)> = CLASSES
+        .iter()
+        .filter(|(service, _, op)| {
+            *op == Op::Admin
+                && ![urd_proto::REGIONS_SERVICE, urd_proto::ATTACH_SERVICE].contains(service)
+        })
+        .map(|(service, method, _)| (*service, *method))
+        .collect();
+    assert_eq!(admins, [(urd_proto::SERVICE, "SetRefRules")]);
+    let repo = CLASSES
+        .iter()
+        .filter(|(service, _, _)| *service == urd_proto::SERVICE)
+        .count();
+    assert_eq!(repo, 47);
     let rules = CLASSES
         .iter()
         .find(|(service, name, _)| *service == urd_proto::SERVICE && *name == "SetRefRules")
@@ -358,11 +374,6 @@ fn every_method_of_every_service_has_a_class() {
     let unknown: Vec<_> = classed.difference(&declared).collect();
     assert!(unknown.is_empty(), "classes of no method: {unknown:?}");
     assert_eq!(classed.len(), CLASSES.len(), "a method classed twice");
-    let repo = CLASSES
-        .iter()
-        .filter(|(service, _, _)| *service == urd_proto::SERVICE)
-        .count();
-    assert_eq!(repo, 47);
     // A method that writes a workspace, whose owner it checks, is a write of the service.
     for method in OWNED {
         let class = CLASSES
@@ -432,7 +443,9 @@ fn every_method_of_every_service_has_a_class() {
     );
     for (service, method, op) in CLASSES {
         assert_eq!(urd_rpc::class(service, method), Some(*op));
-        if [urd_proto::REGIONS_SERVICE, urd_proto::ATTACH_SERVICE].contains(service) {
+        if [urd_proto::REGIONS_SERVICE, urd_proto::ATTACH_SERVICE].contains(service)
+            || *method == "SetRefRules"
+        {
             continue;
         }
         // The writes are the methods whose names begin with a verb that writes: a table
