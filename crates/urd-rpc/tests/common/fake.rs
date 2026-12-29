@@ -306,7 +306,10 @@ impl RepoApi for Fails {
         self.fail().await
     }
 
-    async fn commit_files(&self, _: urd_engine::CommitFiles) -> Result<Created, Error> {
+    async fn commit_files(
+        &self,
+        _: urd_engine::CommitFiles,
+    ) -> Result<urd_engine::Committed, Error> {
         self.fail().await
     }
 

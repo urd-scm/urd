@@ -1573,12 +1573,21 @@ pub trait RepoApi: Send + Sync {
     /// that are not there, a deletion of a file that is not there, are refused as they
     /// would be there.
     ///
+    /// **Landed in the same call**, if `land` names a ref: once the changeset is made, the
+    /// workspace's stack lands onto the ref as [`land`](Self::land) lands it, through the
+    /// same queue and checks, not squashed; the answer's `landed` says what landed, and
+    /// where the workspace is now. A land refused leaves the workspace at the changeset
+    /// made, and the call answers with the land's refusal.
+    ///
     /// **Sent twice**: when the workspace is no longer at `expected`, but its head is the
     /// changeset this call made from the head at `expected`, the answer is the workspace as
-    /// it is.
+    /// it is. A call that lands is answered so too when the move after its changeset was
+    /// its land: the land, asked again, answers as it did.
     ///
     /// # Errors
     ///
+    /// [`Error::RefMoved`] with none, before anything is made, if `land` names a ref the
+    /// repository does not have;
     /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_ITEMS`] edits;
     /// [`Refusal::TooManyBytes`](crate::Refusal::TooManyBytes) past [`MAX_INLINE_BYTES`]
     /// of contents given inline; [`Refusal::UnknownChangeset`](crate::Refusal::UnknownChangeset)
@@ -1586,11 +1595,12 @@ pub trait RepoApi: Send + Sync {
     /// repository does not have; [`Refusal::CopyFromMissing`](crate::Refusal::CopyFromMissing)
     /// for a copy of a path that is not a file of the parent; then the refusals of
     /// [`create_changesets`](Self::create_changesets), [`Error::Moved`] for a lost race,
-    /// [`Error::Failed`] and [`Error::Damaged`].
+    /// [`Error::Failed`] and [`Error::Damaged`]; then those of [`land`](Self::land), the
+    /// changeset made.
     fn commit_files(
         &self,
         call: CommitFiles,
-    ) -> impl Future<Output = Result<Created, Error>> + Send;
+    ) -> impl Future<Output = Result<Committed, Error>> + Send;
 
     /// Makes one changeset on the workspace of `call`, if it is at the version it expects,
     /// that undoes the changeset `call` names, against its first parent or the parent it
@@ -1599,7 +1609,8 @@ pub trait RepoApi: Send + Sync {
     ///
     /// Its message is `Revert "<subject>"`, a blank line, and `This reverts changeset
     /// <id>.`; its author is the call's, else the caller; its time is the repository's; its
-    /// change id is new. Sent twice, it answers as [`commit_files`](Self::commit_files).
+    /// change id is new. It lands in the same call, and answers when sent twice, as
+    /// [`commit_files`](Self::commit_files).
     ///
     /// # Errors
     ///
@@ -1621,7 +1632,8 @@ pub trait RepoApi: Send + Sync {
     /// is the repository's ([`Engine::with_committer`](crate::Engine::with_committer)), at
     /// the repository's time; its change id is new; its `extra` holds
     /// [`GRAFT_FROM`], the id of the changeset grafted. Its files are merged as a revert's
-    /// are. Sent twice, it answers as [`commit_files`](Self::commit_files).
+    /// are. It lands in the same call, and answers when sent twice, as
+    /// [`commit_files`](Self::commit_files).
     ///
     /// # Errors
     ///
@@ -1717,6 +1729,9 @@ pub struct CommitFiles {
     pub message: String,
     /// The author; the caller if none, as [`RepoApi::caller`] names it, with no email.
     pub author: Option<Person>,
+    /// The ref to land the workspace onto once the changeset is made, in the same call, as
+    /// [`RepoApi::land`] lands its stack, not squashed: none to land nothing.
+    pub land: Option<RefName>,
 }
 
 /// What [`RepoApi::revert`] is given: the changeset to undo, and where.
@@ -1733,6 +1748,9 @@ pub struct Revert {
     pub parent: Option<u32>,
     /// The author; the caller if none, with no email.
     pub author: Option<Person>,
+    /// The ref to land the workspace onto once the changeset is made, in the same call, as
+    /// [`RepoApi::land`] lands its stack, not squashed: none to land nothing.
+    pub land: Option<RefName>,
 }
 
 /// What [`RepoApi::graft`] is given: the changeset whose changes to apply, and where.
@@ -1748,6 +1766,9 @@ pub struct Graft {
     /// The parent its changes are taken against, counted from 1: the first if none, which
     /// a merge must name.
     pub parent: Option<u32>,
+    /// The ref to land the workspace onto once the changeset is made, in the same call, as
+    /// [`RepoApi::land`] lands its stack, not squashed: none to land nothing.
+    pub land: Option<RefName>,
 }
 
 /// What a revert or a graft gives: the workspace after it, and the files it merged.
@@ -1759,6 +1780,19 @@ pub struct Applied {
     pub version: u64,
     /// The files changed on both sides that the merge settled, in the order of paths.
     pub merged: Vec<MergedFile>,
+    /// What the land the call asked for did; none if it asked for none.
+    pub landed: Option<crate::Landed>,
+}
+
+/// What [`RepoApi::commit_files`] did.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Committed {
+    /// The head: the changeset made.
+    pub head: ChangesetId,
+    /// The version of the workspace with this head, before a land moves it.
+    pub version: u64,
+    /// What the land the call asked for did; none if it asked for none.
+    pub landed: Option<crate::Landed>,
 }
 
 /// A file a revert or a graft merged: changed since on the workspace's side too.

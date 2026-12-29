@@ -195,6 +195,7 @@ async fn timed<A: RepoApi>(engine: &A, history: &History, run: usize) -> [Durati
             changeset: history.reverted,
             parent: None,
             author: None,
+            land: None,
         })
         .await
         .unwrap();
@@ -207,6 +208,7 @@ async fn timed<A: RepoApi>(engine: &A, history: &History, run: usize) -> [Durati
             expected: versions[1],
             changeset: history.grafted,
             parent: None,
+            land: None,
         })
         .await
         .unwrap();
@@ -230,6 +232,7 @@ async fn timed<A: RepoApi>(engine: &A, history: &History, run: usize) -> [Durati
             edits,
             message: "ten small files".to_owned(),
             author: None,
+            land: None,
         })
         .await
         .unwrap();

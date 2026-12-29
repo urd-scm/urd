@@ -1124,6 +1124,9 @@ message CommitFilesRequest {
   string message = 5;
   // The author; absent for the caller.
   Person author = 6;
+  // The ref to land the workspace onto once the changeset is made, in the same call, as
+  // `Land` lands it, not squashed; absent to land nothing.
+  optional string land = 7;
 }
 
 // What `CommitFiles` answers.
@@ -1132,6 +1135,8 @@ message CommitFilesResponse {
   bytes head = 1;
   // The version of the workspace with this head.
   uint64 version = 2;
+  // What the land the call asked for did; absent if it asked for none.
+  LandResponse landed = 3;
 }
 
 // What `Revert` is given.
@@ -1146,6 +1151,9 @@ message RevertRequest {
   optional uint32 parent = 4;
   // The author; absent for the caller.
   Person author = 5;
+  // The ref to land the workspace onto once the changeset is made, in the same call, as
+  // `Land` lands it, not squashed; absent to land nothing.
+  optional string land = 6;
 }
 
 // What `Graft` is given.
@@ -1159,6 +1167,9 @@ message GraftRequest {
   // The parent its changes are taken against, counted from 1; absent for the first, which
   // a merge must name.
   optional uint32 parent = 4;
+  // The ref to land the workspace onto once the changeset is made, in the same call, as
+  // `Land` lands it, not squashed; absent to land nothing.
+  optional string land = 5;
 }
 
 // What a step of the resolver settled in a file.
@@ -1187,6 +1198,8 @@ message RevertResponse {
   uint64 version = 2;
   // The files merged, in the order of paths.
   repeated MergedFile merged = 3;
+  // What the land the call asked for did; absent if it asked for none.
+  LandResponse landed = 4;
 }
 
 // What `Graft` answers.
@@ -1197,4 +1210,6 @@ message GraftResponse {
   uint64 version = 2;
   // The files merged, in the order of paths.
   repeated MergedFile merged = 3;
+  // What the land the call asked for did; absent if it asked for none.
+  LandResponse landed = 4;
 }

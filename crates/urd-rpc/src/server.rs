@@ -408,6 +408,23 @@ impl<R: Resolve> Handlers<R> {
         }
     }
 
+    /// Tells the feed of the repository's refs of the land onto `land` that a call which
+    /// made a changeset asked for, if it landed, as [`landed`](Self::landed) tells it of a
+    /// land.
+    #[allow(
+        clippy::ref_option,
+        reason = "the field of the request, as the handlers keep it"
+    )]
+    fn made_landed(&self, ctx: &RequestContext, land: &Option<String>, answer: &impl MayLand) {
+        if let (Some(onto), Some(answer)) = (land, answer.landed()) {
+            let request = pb::LandRequest {
+                onto: onto.clone(),
+                ..Default::default()
+            };
+            self.landed(ctx, &request, answer);
+        }
+    }
+
     /// The repository a call that makes or moves a workspace is for, acting for the caller
     /// the guard left, and who that caller is.
     fn repo_for(&self, ctx: &RequestContext) -> Result<(Arc<R::Repo>, Who), ConnectError> {
@@ -462,12 +479,15 @@ pub(crate) struct Who {
 /// `[moved]` makes or moves the ref its request names, and its answer holds the ref as it is
 /// now: the feed of the repository's refs is told before the call is answered, so that a
 /// watcher hears of the move about when its caller does. An acting call marked with a method
-/// of [`Handlers`] hands it the request and the answer, to tell the feed so.
+/// of [`Handlers`] hands it the request and the answer, to tell the feed so; marked with a
+/// method and a field of the request, `[method: field]`, it hands the field alone, so that
+/// a request of many bytes is not copied for it.
 macro_rules! handlers {
     (
         $($method:ident: $request:ident => $response:ident $([$moved:ident])?,)*
         ;
-        $($acting:ident: $acting_request:ident => $acting_response:ident $([$notify:ident])?,)*
+        $($acting:ident: $acting_request:ident => $acting_response:ident
+            $([$notify:ident $(: $kept:ident)?])?,)*
     ) => {
         #[allow(refining_impl_trait, reason = "each answer is of the call's own message")]
         impl<R: Resolve> pb::Repo for Handlers<R> {
@@ -496,7 +516,7 @@ macro_rules! handlers {
                     let request = request.to_owned_message();
                     async move {
                         let (repo, who) = self.repo_for(&ctx)?;
-                        $( let $notify = request.clone(); )?
+                        $( let $notify = request$(.$kept)?.clone(); )?
                         let answer = calls::$acting(&*repo, &who, request).await?;
                         $( self.$notify(&ctx, &$notify, &answer); )?
                         Response::ok(answer)
@@ -552,9 +572,33 @@ handlers! {
     restore_workspace: RestoreWorkspaceRequest => RestoreWorkspaceResponse,
     delete_workspace: DeleteWorkspaceRequest => DeleteWorkspaceResponse,
     land: LandRequest => LandResponse [landed],
-    commit_files: CommitFilesRequest => CommitFilesResponse,
-    revert: RevertRequest => RevertResponse,
-    graft: GraftRequest => GraftResponse,
+    commit_files: CommitFilesRequest => CommitFilesResponse [made_landed: land],
+    revert: RevertRequest => RevertResponse [made_landed: land],
+    graft: GraftRequest => GraftResponse [made_landed: land],
+}
+
+/// The answer of a call that makes a changeset and may land it.
+trait MayLand {
+    /// What its land did, if it landed.
+    fn landed(&self) -> Option<&pb::LandResponse>;
+}
+
+impl MayLand for pb::CommitFilesResponse {
+    fn landed(&self) -> Option<&pb::LandResponse> {
+        self.landed.as_option()
+    }
+}
+
+impl MayLand for pb::RevertResponse {
+    fn landed(&self) -> Option<&pb::LandResponse> {
+        self.landed.as_option()
+    }
+}
+
+impl MayLand for pb::GraftResponse {
+    fn landed(&self) -> Option<&pb::LandResponse> {
+        self.landed.as_option()
+    }
 }
 
 impl From<Bad> for ConnectError {
@@ -859,6 +903,7 @@ mod calls {
         Ok(pb::CommitFilesResponse {
             head: id_bytes(created.head),
             version: created.version,
+            landed: wire::maybe_landed_message(created.landed.as_ref()),
             ..Default::default()
         })
     }
@@ -875,6 +920,7 @@ mod calls {
             head: id_bytes(applied.head),
             version: applied.version,
             merged: wire::merged_message(&applied.merged),
+            landed: wire::maybe_landed_message(applied.landed.as_ref()),
             ..Default::default()
         })
     }
@@ -891,6 +937,7 @@ mod calls {
             head: id_bytes(applied.head),
             version: applied.version,
             merged: wire::merged_message(&applied.merged),
+            landed: wire::maybe_landed_message(applied.landed.as_ref()),
             ..Default::default()
         })
     }

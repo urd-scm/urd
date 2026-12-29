@@ -388,6 +388,7 @@ async fn apply<E: Env, M: MetaBackend>(
                 changeset: source,
                 parent: asked.parent,
                 author: asked.author,
+                land: None,
             };
             opened.engine.revert(call).await
         }
@@ -397,6 +398,7 @@ async fn apply<E: Env, M: MetaBackend>(
                 expected,
                 changeset: source,
                 parent: asked.parent,
+                land: None,
             };
             opened.engine.graft(call).await
         }

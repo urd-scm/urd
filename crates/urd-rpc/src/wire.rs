@@ -1231,6 +1231,7 @@ pub(crate) fn commit_files_message(call: CommitFiles) -> pb::CommitFilesRequest 
         edits,
         message: call.message,
         author: maybe_person_message(call.author.as_ref()),
+        land: call.land.map(|name| name.as_str().to_owned()),
         ..Default::default()
     }
 }
@@ -1251,6 +1252,7 @@ pub(crate) fn commit_files(message: pb::CommitFilesRequest) -> Read<CommitFiles>
     };
     let author = maybe_person(&message.author);
     let workspace = workspace_name(&message.workspace)?;
+    let land = maybe_land(message.land.as_deref())?;
     let mut edits = BTreeMap::new();
     let mut last: Option<RepoPath> = None;
     for item in message.edits {
@@ -1284,7 +1286,13 @@ pub(crate) fn commit_files(message: pb::CommitFilesRequest) -> Read<CommitFiles>
         edits,
         message: message.message,
         author,
+        land,
     })
+}
+
+/// The ref a call lands onto, from the wire, if it names one.
+fn maybe_land(name: Option<&str>) -> Read<Option<RefName>> {
+    name.map(|name| ref_name(name, "land")).transpose()
 }
 
 /// The request of `call`, for the wire.
@@ -1295,6 +1303,7 @@ pub(crate) fn revert_message(call: &Revert) -> pb::RevertRequest {
         changeset: id_bytes(call.changeset),
         parent: call.parent,
         author: maybe_person_message(call.author.as_ref()),
+        land: call.land.as_ref().map(|name| name.as_str().to_owned()),
         ..Default::default()
     }
 }
@@ -1307,6 +1316,7 @@ pub(crate) fn revert(message: &pb::RevertRequest) -> Read<Revert> {
         changeset: id(&message.changeset, "changeset")?,
         parent: message.parent,
         author: maybe_person(&message.author),
+        land: maybe_land(message.land.as_deref())?,
     })
 }
 
@@ -1317,6 +1327,7 @@ pub(crate) fn graft_message(call: &Graft) -> pb::GraftRequest {
         expected: call.expected,
         changeset: id_bytes(call.changeset),
         parent: call.parent,
+        land: call.land.as_ref().map(|name| name.as_str().to_owned()),
         ..Default::default()
     }
 }
@@ -1328,6 +1339,7 @@ pub(crate) fn graft(message: &pb::GraftRequest) -> Read<Graft> {
         expected: message.expected,
         changeset: id(&message.changeset, "changeset")?,
         parent: message.parent,
+        land: maybe_land(message.land.as_deref())?,
     })
 }
 
@@ -1371,4 +1383,20 @@ pub(crate) fn merged(list: &[pb::MergedFile]) -> Read<Vec<MergedFile>> {
             })
         })
         .collect()
+}
+
+/// What the land a call asked for did, for the wire; none if it asked for none.
+pub(crate) fn maybe_landed_message<P: buffa::ProtoBox<pb::LandResponse>>(
+    landed: Option<&urd_engine::Landed>,
+) -> buffa::MessageField<pb::LandResponse, P> {
+    landed.map_or_else(buffa::MessageField::none, |landed| {
+        buffa::MessageField::some(crate::landing::landed_message(landed))
+    })
+}
+
+/// What the land a call asked for did, from the wire; none if it asked for none.
+pub(crate) fn maybe_landed<P: buffa::ProtoBox<pb::LandResponse>>(
+    field: &buffa::MessageField<pb::LandResponse, P>,
+) -> Read<Option<urd_engine::Landed>> {
+    field.as_option().map(crate::landing::landed).transpose()
 }

@@ -457,6 +457,11 @@
 //! answer was lost, sent again, finds the workspace at the changeset it made and answers as
 //! the first did.
 //!
+//! A call that names a ref lands the workspace onto it once the changeset is made, in the
+//! same call, as [`RepoApi::land`] lands it: through the same queue and checks, committed
+//! by the same identity ([`Engine::with_committer`]). A land refused answers with its
+//! refusal, and leaves the changeset made on the workspace.
+//!
 //! A revert or a graft merges each file the changeset changed with the head's version.
 //! A file the head did not change since takes the changeset's side whole. One the head
 //! changed too is merged three ways (the changeset's side against the head, from the base
@@ -512,8 +517,8 @@ pub use api::{
     TagChangesetsPage, Tagger, TagsPage, Workspace, WorkspaceInfo, WorkspacesPage,
 };
 pub use api::{
-    Applied, Base, CommitFiles, Contents, Edit, GRAFT_FROM, Graft, MAX_CONFLICTS, MAX_INLINE_BYTES,
-    MAX_MERGE_LINES, MergedFile, Revert,
+    Applied, Base, CommitFiles, Committed, Contents, Edit, GRAFT_FROM, Graft, MAX_CONFLICTS,
+    MAX_INLINE_BYTES, MAX_MERGE_LINES, MergedFile, Revert,
 };
 pub use attest::{
     About, Attestation, AttestationKind, AttestationLogEntry, AttestationLogPage,

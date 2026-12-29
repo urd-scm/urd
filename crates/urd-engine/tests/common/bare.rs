@@ -265,7 +265,10 @@ impl<A: RepoApi> RepoApi for Bare<'_, A> {
         self.0.changed_files(from, to, after, limit).await
     }
 
-    async fn commit_files(&self, call: urd_engine::CommitFiles) -> Result<Created, Error> {
+    async fn commit_files(
+        &self,
+        call: urd_engine::CommitFiles,
+    ) -> Result<urd_engine::Committed, Error> {
         self.0.commit_files(call).await
     }
 

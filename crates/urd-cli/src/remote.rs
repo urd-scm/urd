@@ -1118,7 +1118,7 @@ impl<E: Env> RepoApi for Remote<E> {
         self.inner.client.land(request).await
     }
 
-    async fn commit_files(&self, mut call: CommitFiles) -> Result<Created, Error> {
+    async fn commit_files(&self, mut call: CommitFiles) -> Result<urd_engine::Committed, Error> {
         call.workspace = self.followed(call.workspace);
         self.inner.client.commit_files(call).await
     }

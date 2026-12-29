@@ -16,6 +16,13 @@
 //! that move, with the time and the change id of the changeset there; if it makes that very
 //! changeset, the answer is the workspace as it is, as the first answer was.
 //!
+//! **A call that lands** names a ref: once its changeset is made, the workspace's stack
+//! lands onto the ref through [`RepoApi::land`], so through the queue of the ref on a
+//! server, with the land's checks and its group commit. The ref is read first, so that a
+//! name that is not a ref makes nothing. A land refused leaves the changeset made where it
+//! is, on the workspace. Sent again after its land, the call finds the land after its
+//! creation in the log of the workspace, and asks the land again, which answers as it did.
+//!
 //! **A revert or a graft merges** each file the changeset changed with the head's version
 //! of it. A file the head did not change since takes the changeset's side whole; a file
 //! the head changed too is merged in three ways, as the client merges a file in a sync,
@@ -47,9 +54,10 @@ use crate::engine::{Engine, tree_error};
 use crate::state::{Cause, WorkspaceRecord};
 use crate::workspace::entry_of;
 use crate::{
-    Applied, Base, ChangesetRefusal, CommitFiles, Contents, Created, Damage, Edit, Error,
-    GRAFT_FROM, Graft, MAX_CONFLICTS, MAX_INLINE_BYTES, MAX_ITEMS, MAX_MERGE_LINES, MergeConflict,
-    MergeConflictKind, MergedFile, Refusal, RegionMap, RepoApi, Revert, Workspace, WorkspaceName,
+    Applied, Base, ChangesetRefusal, CommitFiles, Committed, Contents, Damage, Edit, Error,
+    GRAFT_FROM, Graft, LandRequest, MAX_CONFLICTS, MAX_INLINE_BYTES, MAX_ITEMS, MAX_MERGE_LINES,
+    MergeConflict, MergeConflictKind, MergedFile, RefName, Refusal, RegionMap, RepoApi, Revert,
+    Workspace, WorkspaceName,
 };
 
 /// Makes the changeset of `call` on its workspace. See
@@ -57,7 +65,7 @@ use crate::{
 pub(crate) async fn commit_files<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     call: CommitFiles,
-) -> Result<Created, Error> {
+) -> Result<Committed, Error> {
     if call.edits.len() > MAX_ITEMS {
         return Err(Error::Refused(Refusal::TooManyItems {
             count: call.edits.len(),
@@ -82,9 +90,10 @@ pub(crate) async fn commit_files<E: Env, O: ObjectBackend, M: MetaBackend>(
         }));
     }
     let applied = apply(engine, Op::Commit(&call)).await?;
-    Ok(Created {
+    Ok(Committed {
         head: applied.head,
         version: applied.version,
+        landed: applied.landed,
     })
 }
 
@@ -126,6 +135,15 @@ impl<'a> Op<'a> {
             Self::Graft(call) => (&call.workspace, call.expected),
         }
     }
+
+    /// The ref the call lands onto, if it lands.
+    fn land(self) -> Option<&'a RefName> {
+        match self {
+            Self::Commit(call) => call.land.as_ref(),
+            Self::Revert(call) => call.land.as_ref(),
+            Self::Graft(call) => call.land.as_ref(),
+        }
+    }
 }
 
 /// What a call's changeset is stamped with, when it is built again: the time and the
@@ -151,8 +169,33 @@ struct Built {
 }
 
 /// Runs `op`: builds its changeset on the workspace's head and creates it, or, for a call
-/// sent again, answers as the first did.
+/// sent again, answers as the first did; then lands the workspace, if the call asks.
 async fn apply<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    op: Op<'_>,
+) -> Result<Applied, Error> {
+    let Some(onto) = op.land() else {
+        return make(engine, op).await;
+    };
+    if engine.reference(onto).await?.is_none() {
+        return Err(Error::RefMoved { now: None });
+    }
+    let mut applied = make(engine, op).await?;
+    let (workspace, _) = op.target();
+    let request = LandRequest {
+        workspace: workspace.clone(),
+        expected: applied.version,
+        onto: onto.clone(),
+        squash: false,
+        message: None,
+    };
+    applied.landed = Some(Box::pin(engine.land(request)).await?);
+    Ok(applied)
+}
+
+/// Builds the changeset of `op` on the workspace's head and creates it, or, for a call sent
+/// again, answers as the first did.
+async fn make<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     op: Op<'_>,
 ) -> Result<Applied, Error> {
@@ -212,12 +255,14 @@ async fn fresh<E: Env, O: ObjectBackend, M: MetaBackend>(
         head: created.head,
         version: created.version,
         merged: built.merged,
+        landed: None,
     })
 }
 
 /// The answer to `op`, whose workspace is not at the version it expects but `found`: the
-/// workspace as it is, if its head is the changeset this call made from that version; else
-/// the lost race.
+/// workspace as it is, if its head is the changeset this call made from that version, or,
+/// for a call that lands, as it was after that changeset if the move since was a land;
+/// else the lost race.
 async fn again<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     op: Op<'_>,
@@ -238,11 +283,28 @@ async fn again<E: Env, O: ObjectBackend, M: MetaBackend>(
     else {
         return lost();
     };
-    let Some(moved) = entry_of(engine, workspace, version).await? else {
+    let Some(mut moved) = entry_of(engine, workspace, version).await? else {
+        return lost();
+    };
+    if moved.after != Some(head) {
+        return lost();
+    }
+    let mut version = version;
+    if moved.cause == Cause::Landed && op.land().is_some() {
+        // The land the call asked for, after its changeset: the move before it.
+        let Some(before) = moved.previous else {
+            return lost();
+        };
+        let Some(made) = entry_of(engine, workspace, before).await? else {
+            return lost();
+        };
+        (moved, version) = (made, before);
+    }
+    let Some(head) = moved.after else {
         return lost();
     };
     let previous = (expected != 0).then_some(expected);
-    if moved.cause != Cause::Created || moved.previous != previous || moved.after != Some(head) {
+    if moved.cause != Cause::Created || moved.previous != previous {
         return lost();
     }
     let Some(made) = engine.changeset(head).await? else {
@@ -290,6 +352,7 @@ async fn again<E: Env, O: ObjectBackend, M: MetaBackend>(
         head,
         version,
         merged: built.merged,
+        landed: None,
     })
 }
 

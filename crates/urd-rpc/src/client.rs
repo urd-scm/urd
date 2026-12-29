@@ -1490,7 +1490,7 @@ impl RepoApi for RemoteClient {
         self::answer(crate::landing::landed(&answer))
     }
 
-    async fn commit_files(&self, call: CommitFiles) -> Result<Created, Error> {
+    async fn commit_files(&self, call: CommitFiles) -> Result<urd_engine::Committed, Error> {
         if call.edits.len() > MAX_ITEMS {
             return Err(too_many(call.edits.len(), MAX_ITEMS));
         }
@@ -1519,9 +1519,10 @@ impl RepoApi for RemoteClient {
             )
             .await?
             .into_owned();
-        Ok(Created {
+        Ok(urd_engine::Committed {
             head: self::answer(id(&answer.head, "head"))?,
             version: answer.version,
+            landed: self::answer(wire::maybe_landed(&answer.landed))?,
         })
     }
 
@@ -1535,6 +1536,7 @@ impl RepoApi for RemoteClient {
             head: self::answer(id(&answer.head, "head"))?,
             version: answer.version,
             merged: self::answer(wire::merged(&answer.merged))?,
+            landed: self::answer(wire::maybe_landed(&answer.landed))?,
         })
     }
 
@@ -1548,6 +1550,7 @@ impl RepoApi for RemoteClient {
             head: self::answer(id(&answer.head, "head"))?,
             version: answer.version,
             merged: self::answer(wire::merged(&answer.merged))?,
+            landed: self::answer(wire::maybe_landed(&answer.landed))?,
         })
     }
 }
