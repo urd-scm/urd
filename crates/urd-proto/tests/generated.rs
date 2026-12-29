@@ -47,6 +47,10 @@ const NODE: &[&str] = &["urd/node/v1/workspaces.proto"];
 /// message with the others.
 const ATTEST: &[&str] = &["urd/attest/v1/attest.proto"];
 
+/// The definitions of the service of attachments: a package of its own, which shares no
+/// message with the others.
+const ATTACH: &[&str] = &["urd/attach/v1/attach.proto"];
+
 /// The definitions of the errors. They are never a call's message, so they are generated
 /// without the borrowed views and the JSON encoding the service needs: a Connect error
 /// carries its detail as protobuf bytes, whatever the encoding of the call. Their code goes
@@ -74,6 +78,9 @@ const NODE_FILE: &str = "urd.node.v1.rs";
 /// The file the generation of the attestations' package writes.
 const ATTEST_FILE: &str = "urd.attest.v1.rs";
 
+/// The file the generation of the attachments' package writes.
+const ATTACH_FILE: &str = "urd.attach.v1.rs";
+
 /// The generated files kept in the source tree, and the definitions each is generated from.
 const KEPT: &[(&str, &[&str])] = &[
     ("repo.rs", SERVICE),
@@ -84,6 +91,7 @@ const KEPT: &[(&str, &[&str])] = &[
     ("regions.rs", REGIONS),
     ("node.rs", NODE),
     ("attest.rs", ATTEST),
+    ("attach.rs", ATTACH),
 ];
 
 /// The descriptors of every definition, written into `out`.
@@ -98,6 +106,7 @@ fn descriptors(out: &Path) -> PathBuf {
         .chain(REGIONS)
         .chain(NODE)
         .chain(ATTEST)
+        .chain(ATTACH)
         .copied()
         .collect();
     let descriptors = protox::Compiler::new([root.join("proto")])
@@ -175,6 +184,7 @@ fn the_generated_code_is_that_of_the_definitions() {
         generate_service(&set, REGIONS, &out.join("regions"), REGIONS_FILE),
         generate_service(&set, NODE, &out.join("node"), NODE_FILE),
         generate_service(&set, ATTEST, &out.join("attest"), ATTEST_FILE),
+        generate_service(&set, ATTACH, &out.join("attach"), ATTACH_FILE),
     ];
     let generated = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
