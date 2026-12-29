@@ -10,8 +10,11 @@
 //! 30 MiB; a hundred small reads at once across four repositories on the loopback, each under
 //! 5 ms at the 99th percentile. The reads are also timed on a server of `urd-rpc` alone, to
 //! show what the server's layers add. And lands of a hundred clients at once onto one ref,
-//! at least 300 a second, with the sizes of the batches the server made of them. It measures, and fails only if a call fails: timings on
-//! a shared machine vary too much for a verdict.
+//! at least 300 a second, with the sizes of the batches the server made of them. And lands
+//! that merge a file of a thousand lines by syntax trees: at most 30 ms more than a land
+//! with nothing to merge, and the disjoint lands of a hundred clients at least 90% as fast
+//! beside ten of them as alone. It measures, and fails only if a call fails: timings on a
+//! shared machine vary too much for a verdict.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -435,4 +438,288 @@ fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
             .sum::<usize>(),
         lands
     );
+}
+
+/// A file of Rust of a thousand lines: a hundred functions of ten lines.
+fn thousand_lines() -> Vec<u8> {
+    let mut text = String::new();
+    for n in 0..100 {
+        text.push_str(&format!("fn f{n}() -> u32 {{\n    let a = {n};\n"));
+        for (from, to) in ["a", "b", "c", "d", "e", "f"]
+            .iter()
+            .zip(["b", "c", "d", "e", "f", "g"])
+        {
+            text.push_str(&format!("    let {to} = {from} + 1;\n"));
+        }
+        text.push_str("    g\n}\n");
+    }
+    text.into_bytes()
+}
+
+/// `text` with the function `name` added at its end: two such of one text clash line by
+/// line, and the merge by syntax trees takes both.
+fn with_function(text: &[u8], name: &str) -> Vec<u8> {
+    let mut text = text.to_vec();
+    text.extend_from_slice(format!("\nfn {name}() -> u32 {{\n    7\n}}\n").as_bytes());
+    text
+}
+
+/// Makes the workspace `name` in `repo` at `base`, with one changeset writing `files`: the
+/// request that lands it onto `main`.
+async fn stack(
+    repo: &RemoteClient,
+    name: &str,
+    base: urd_types::id::ChangesetId,
+    files: &[(&str, &[u8])],
+) -> urd_engine::LandRequest {
+    let workspace = urd_engine::WorkspaceName::new(name).unwrap();
+    let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
+    repo.put_contents(files.iter().map(|(_, bytes)| bytes.to_vec()).collect())
+        .await
+        .unwrap();
+    let created = repo
+        .create_changesets(
+            &workspace,
+            vec![common::changeset_of(&[base], files, 1)],
+            info.version,
+        )
+        .await
+        .unwrap();
+    urd_engine::LandRequest {
+        workspace,
+        expected: created.version,
+        onto: RefName::new("main").unwrap(),
+        squash: false,
+        message: None,
+    }
+}
+
+/// The head of `main` in `repo`.
+async fn main_head(repo: &RemoteClient) -> urd_types::id::ChangesetId {
+    repo.reference(&RefName::new("main").unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .head
+}
+
+/// The lands of the measure of lands one at a time, every other one merging.
+const ONE_AT_A_TIME: usize = 40;
+
+/// The lands that merge beside disjoint lands in a round of the measure of lands at once.
+const MERGING: usize = 10;
+
+/// The lands of a round of it, each from a client of its own.
+const DISJOINT: usize = 100;
+
+/// The rounds of the measure of lands at once: a third with lands that merge beside the
+/// disjoint ones, a third with as many lands that merge nothing, a third with none.
+const ROUNDS: usize = 9;
+
+/// What lands beside the disjoint lands of a round.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// Nothing.
+    Nothing,
+    /// `MERGING` lands of a file of their own each, which merge nothing.
+    Plain,
+    /// `MERGING` lands that merge a file by syntax trees each.
+    Merging,
+}
+
+/// The files of the round `round` that the ref changes, and its merging lands too.
+fn round_files(round: usize) -> Vec<String> {
+    (0..MERGING).map(|n| format!("big{round}-{n}.rs")).collect()
+}
+
+/// One round: the ref changes each of the files of the round, `text` until then, then
+/// `DISJOINT` clients land a file of their own each while others land `beside`, those that
+/// merge a change to one of those files each. How long the disjoint lands took, from the
+/// first sent to the last answered.
+async fn round(server: &Running, round: usize, text: &[u8], beside: Beside) -> Duration {
+    let repo = server.client("mono");
+    let base = main_head(&repo).await;
+    let names = round_files(round);
+    let theirs = vec![with_function(text, &format!("ref{round}")); MERGING];
+    let ours = vec![with_function(text, &format!("ws{round}")); MERGING];
+    let mut merges = Vec::new();
+    let mut plain = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let workspace = format!("m{round}-{n}");
+        match beside {
+            Beside::Nothing => {}
+            Beside::Plain => {
+                let file = format!("e{round}/{n}");
+                plain.push(stack(&repo, &workspace, base, &[(&file, b"x\n")]).await);
+            }
+            Beside::Merging => {
+                merges.push(stack(&repo, &workspace, base, &[(name, &ours[n])]).await);
+            }
+        }
+    }
+    let moved: Vec<(&str, &[u8])> = names
+        .iter()
+        .zip(&theirs)
+        .map(|(name, text)| (name.as_str(), text.as_slice()))
+        .collect();
+    let mover = stack(&repo, &format!("r{round}"), base, &moved).await;
+    repo.land(mover).await.unwrap();
+    let others = merges.len() + plain.len();
+    let barrier = Arc::new(tokio::sync::Barrier::new(DISJOINT + others + 1));
+    let mut disjoint = tokio::task::JoinSet::new();
+    for client in 0..DISJOINT {
+        let repo = server.client("mono");
+        let request = stack(
+            &repo,
+            &format!("d{round}-{client}"),
+            base,
+            &[(&format!("d{round}/{client}"), b"x\n")],
+        )
+        .await;
+        let barrier = Arc::clone(&barrier);
+        disjoint.spawn(async move {
+            barrier.wait().await;
+            repo.land(request).await.unwrap();
+        });
+    }
+    let mut merged = tokio::task::JoinSet::new();
+    for request in merges {
+        let repo = server.client("mono");
+        let barrier = Arc::clone(&barrier);
+        merged.spawn(async move {
+            barrier.wait().await;
+            let landed = repo.land(request).await.unwrap();
+            assert_eq!(landed.merged.len(), 1);
+            assert_eq!(landed.merged[0].step, Some(urd_engine::Step::Syntax));
+        });
+    }
+    for request in plain {
+        let repo = server.client("mono");
+        let barrier = Arc::clone(&barrier);
+        merged.spawn(async move {
+            barrier.wait().await;
+            assert!(repo.land(request).await.unwrap().merged.is_empty());
+        });
+    }
+    barrier.wait().await;
+    let begun = Instant::now();
+    while let Some(done) = disjoint.join_next().await {
+        done.unwrap();
+    }
+    let took = begun.elapsed();
+    while let Some(done) = merged.join_next().await {
+        done.unwrap();
+    }
+    took
+}
+
+/// Lands that merge a file of Rust of a thousand lines by syntax trees, in the workers of
+/// the server, against lands that change a file the ref did not: what the merge adds to a
+/// land of one changeset, one land at a time (budget 30 ms); and how many disjoint lands of
+/// a hundred clients at once land a second while ten lands merge, against none (budget
+/// 90%). The server runs the program built beside the test as its workers, two spares
+/// started ahead. Run it with `TMPDIR` on a disk, as the measure of lands above.
+#[test]
+#[ignore = "a measure, run by hand in release"]
+fn lands_that_merge_by_syntax_trees_beside_lands_that_do_not() {
+    let servers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (scratch, dir) = servers.block_on(folder_with(&Config::default(), &["mono"]));
+    let program = std::path::PathBuf::from(env!("CARGO_BIN_EXE_urdd"));
+    let server = servers.block_on(Running::start_with_syntax(&dir, program));
+    let main = RefName::new("main").unwrap();
+    run(async {
+        let repo = server.client("mono");
+        let text = thousand_lines();
+        // The files of the rounds at once, and `one0.rs`... of the lands one at a time: a
+        // file for each merge, so that each is the same text when it merges.
+        let names: Vec<String> = (0..ROUNDS)
+            .flat_map(round_files)
+            .chain((0..ONE_AT_A_TIME).map(|n| format!("one{n}.rs")))
+            .collect();
+        let first: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|name| (name.as_str(), text.as_slice()))
+            .collect();
+        repo.put_contents(vec![text.clone()]).await.unwrap();
+        let root = repo
+            .put_changesets(vec![common::changeset_of(&[], &first, 0)])
+            .await
+            .unwrap()[0];
+        repo.make_ref(&main, root, RefRules::default())
+            .await
+            .unwrap();
+
+        // One land at a time: the ref moved by a change to a file of a thousand lines, then
+        // a stack that changes it too, or a file of its own.
+        let (mut merging, mut plain) = (Vec::new(), Vec::new());
+        for n in 0..ONE_AT_A_TIME {
+            let base = main_head(&repo).await;
+            let file = format!("one{n}.rs");
+            let theirs = with_function(&text, &format!("ref{n}"));
+            let request = if n % 2 == 0 {
+                let ours = with_function(&text, &format!("ws{n}"));
+                stack(&repo, &format!("s{n}"), base, &[(&file, &ours)]).await
+            } else {
+                stack(&repo, &format!("p{n}"), base, &[(&format!("p{n}"), b"x\n")]).await
+            };
+            let mover = stack(&repo, &format!("o{n}"), base, &[(&file, &theirs)]).await;
+            repo.land(mover).await.unwrap();
+            let begun = Instant::now();
+            let landed = repo.land(request).await.unwrap();
+            let took = begun.elapsed();
+            if n % 2 == 0 {
+                assert_eq!(landed.merged.len(), 1, "{landed:?}");
+                assert_eq!(landed.merged[0].step, Some(urd_engine::Step::Syntax));
+                merging.push(took);
+            } else {
+                assert!(landed.merged.is_empty());
+                plain.push(took);
+            }
+        }
+        merging.sort();
+        plain.sort();
+        let (with, without) = (at(&merging, 0.5), at(&plain, 0.5));
+        let added = with.saturating_sub(without);
+        println!(
+            "a land of one changeset over a file of a thousand lines merged by syntax trees: \
+             p50 {:.1} ms, against {:.1} ms with no file to merge: {:.1} ms more (budget 30 ms: {})",
+            millis(with),
+            millis(without),
+            millis(added),
+            verdict(added <= Duration::from_millis(30)),
+        );
+
+        // A hundred disjoint lands at once, beside ten merging lands at once, ten that
+        // merge nothing, or none, three rounds of each.
+        let mut rounds: BTreeMap<u8, Vec<Duration>> = BTreeMap::new();
+        for n in 0..ROUNDS {
+            let (key, beside) = match n % 3 {
+                0 => (0, Beside::Nothing),
+                1 => (1, Beside::Plain),
+                _ => (2, Beside::Merging),
+            };
+            let took = round(&server, n, &text, beside).await;
+            rounds.entry(key).or_default().push(took);
+        }
+        let rate = |key: u8| {
+            let mut took = rounds[&key].clone();
+            took.sort();
+            DISJOINT as f64 / at(&took, 0.5).as_secs_f64()
+        };
+        let (alone, plain, merging) = (rate(0), rate(1), rate(2));
+        println!(
+            "{DISJOINT} disjoint lands from as many clients at once: {alone:.0} lands/s alone, \
+             {plain:.0} beside {MERGING} lands that merge nothing ({:.0}%), {merging:.0} beside \
+             {MERGING} that merge by syntax trees ({:.0}%; budget 90%: {})",
+            plain / alone * 100.0,
+            merging / alone * 100.0,
+            verdict(merging >= alone * 0.9),
+        );
+    });
+    servers.block_on(server.stop());
+    drop(scratch);
 }
