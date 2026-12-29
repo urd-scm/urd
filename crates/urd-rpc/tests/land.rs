@@ -301,7 +301,7 @@ fn a_land_the_server_merged_names_the_files_and_steps_and_a_refusal_the_steps_tr
         .await;
         let third = work_on(&client, "w3", root, &[("f", b"1\n2\n3\n4\nFIVE\n")], 4).await;
         let landed = client.land(onto_main("w1", first)).await.unwrap();
-        assert!(landed.merged.is_empty());
+        assert_eq!(landed.merged, []);
         let merged = client.land(onto_main("w2", second)).await.unwrap();
         assert_eq!(
             merged.merged,

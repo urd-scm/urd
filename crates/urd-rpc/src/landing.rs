@@ -52,7 +52,7 @@ pub(crate) fn landed_message(landed: &Landed) -> pb::LandResponse {
             .iter()
             .map(|file| pb::LandMergedFile {
                 path: file.path.as_str().to_owned(),
-                step: file.step.map(Step::word).unwrap_or_default().to_owned(),
+                step: file.step.map_or("", Step::word).to_owned(),
                 ..Default::default()
             })
             .collect(),
