@@ -12,7 +12,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod common;
+use crate::common;
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};

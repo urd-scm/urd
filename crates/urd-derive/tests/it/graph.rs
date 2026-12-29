@@ -8,7 +8,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod common;
+use crate::common;
 
 use common::{Counting, History, graph_record, hex, make_graph, run};
 use urd_derive::{GraphRecord, StoredRecords, derive, derived, mapping_key};

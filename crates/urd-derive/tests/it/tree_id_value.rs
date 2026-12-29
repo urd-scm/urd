@@ -8,7 +8,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod common;
+use crate::common;
 
 use common::{EMPTY_TREE, hex, kept_extra, oid};
 use proptest::prelude::*;
