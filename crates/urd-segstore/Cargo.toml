@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# The integration tests are one program, `it`: a test file is a module of tests/it/main.rs,
+# as a file directly under tests/ would not be built.
+autotests = false
 
 [features]
 # Deliberate bugs, for the tests that check that the trial catches them. Only the tests
@@ -15,6 +18,15 @@ bugs = []
 # Counts of what a store holds in memory, for the tests that check it stays bounded. Only
 # the tests turn it on: never in a real build.
 counts = []
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+# Apart: the trial runs alone by name, with many more seeds, before a release.
+[[test]]
+name = "trial"
+path = "tests/trial.rs"
 
 [dependencies]
 # `rt` for the writer task, `sync` for the channels to it.

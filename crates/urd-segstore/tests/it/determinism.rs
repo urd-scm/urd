@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
-mod support;
+use crate::support;
 
 use support::trial::trial;
 use urd_env::sim::Trace;

@@ -12,7 +12,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 
@@ -25,11 +25,11 @@ use urd_types::object::ObjectType;
 
 /// The segments of the fixture: for each, its number and its length (`u64`, little-endian),
 /// then its bytes.
-const SEGMENTS: &[u8] = include_bytes!("fixtures/whole.segments");
+const SEGMENTS: &[u8] = include_bytes!("../fixtures/whole.segments");
 
 /// The keys of the fixture's index: for each, the length of the key (`u32`, little-endian),
 /// the key, the length of the value, the value.
-const INDEX: &[u8] = include_bytes!("fixtures/whole.index");
+const INDEX: &[u8] = include_bytes!("../fixtures/whole.index");
 
 /// The prefix of the index's keys.
 const PREFIX: &[u8] = b"objects/";
