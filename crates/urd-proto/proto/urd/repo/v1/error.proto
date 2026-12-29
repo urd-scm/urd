@@ -141,7 +141,71 @@ message Refusal {
     // Files a revert or a graft merges, and that the merge does not settle: nothing was
     // made. Its code is `failed_precondition`.
     MergeConflicts conflicts = 53;
+    // A call on attachments that breaks a rule of attachments. A number apart from the
+    // others, so that the refusals added beside it keep theirs.
+    AttachmentRefused attachment = 60;
   }
+}
+
+// A call on attachments that breaks a rule of attachments.
+message AttachmentRefused {
+  // Which rule.
+  oneof why {
+    // The repository keeps no attachments. Its code is `unimplemented`.
+    Empty not_kept = 1;
+    // The call has no author: the server checks no token. Its code is `failed_precondition`.
+    Empty no_user = 2;
+    // The author's name breaks the rules of a user: the name.
+    string bad_user = 3;
+    // The repository does not hold the contents, or holds them redacted: the 32 bytes of
+    // their id. Its code is `failed_precondition`.
+    bytes missing_content = 4;
+    // Contents longer than an attachment's may be: their length in bytes, and the most.
+    // Its code is `invalid_argument`.
+    TooManyItems too_large = 5;
+    // A new attachment of a subject that holds as many as a subject may: that many. Its code
+    // is `failed_precondition`.
+    uint64 too_many = 6;
+    // An attachment of a workspace that is not there: its name. Its code is `not_found`.
+    string no_workspace = 7;
+    // No such attachment: nothing to remove or to redact. Its code is `not_found`.
+    MissingAttachment missing = 8;
+    // A write that expected another version of the attachment. Its code is `aborted`.
+    AttachmentConflict conflict = 9;
+    // A redaction without a reason. Its code is `invalid_argument`.
+    Empty no_reason = 10;
+    // A reason longer than a reason may be: its length in bytes, and the most. Its code is
+    // `invalid_argument`.
+    TooManyItems reason_too_long = 11;
+    // A write of an attachment of the repository, or a redaction, by a token that does not
+    // administer the repository. Its code is `permission_denied`.
+    Empty not_admin = 12;
+  }
+}
+
+// An attachment that is not there.
+message MissingAttachment {
+  // What it is tied to.
+  oneof subject {
+    // The repository.
+    Empty repo = 1;
+    // A workspace, by its name.
+    string workspace = 2;
+    // A change, by the 16 bytes of its change id.
+    bytes change = 3;
+  }
+  // Its kind.
+  string kind = 4;
+  // Its name.
+  string name = 5;
+}
+
+// The version a write of an attachment expected, and the one it found.
+message AttachmentConflict {
+  // The version expected; absent for none there.
+  optional uint64 expected = 1;
+  // The version found; absent for none there.
+  optional uint64 found = 2;
 }
 
 // A call on attestations that breaks a rule of attestations.

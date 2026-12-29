@@ -1,0 +1,266 @@
+// The attachments of a repository: named contents tied to the repository, to a workspace or
+// to a change, outside every tree and every hash, such as a plan, notes or the context of a
+// session; and the log of every one set, removed and redacted.
+//
+// A repository is named by the path of the URL before the service, as for
+// `urd.repo.v1.Repo`: the attachments of a change of the repository `mono` of `https://host`
+// are listed with `POST https://host/mono/urd.attach.v1.Attachments/List`.
+//
+// An attachment is kept by its subject, its kind and its name. A change is named by its
+// change id, which every version of it keeps: the plan of a change follows it through
+// amends, rebases and landing. The attachments of a workspace go when it is deleted. Its
+// contents are put first, as a file's are (`urd.objects.v1.Objects/Put`, or
+// `urd.repo.v1.Repo/PutContents`), and named by their id; at most 4 MiB, and at most 64
+// attachments a subject.
+//
+// Each attachment has a version: a write names the version it expects, or that there is
+// none, and is refused with `aborted` if it finds another. Who set it last is the user of
+// the caller's token (its `user` fact), which the server stamps: no request names it.
+//
+// Any token that reads the repository reads its attachments and their log. Setting or
+// removing an attachment of a workspace needs to write that workspace (its owner, or a
+// token that administers the repository, or any writer for a workspace with no owner); of a
+// change, to write the repository; of the repository, to administer it. Redacting one needs
+// to administer the repository: the attachment is removed, its entries of the log keep who
+// did what but no longer name its contents, and each of its contents is deleted unless
+// another attachment or a file of a changeset holds it.
+//
+// A failed call carries a `urd.repo.v1.RepoError` as the detail of its error, as the calls
+// of `urd.repo.v1.Repo` do.
+
+syntax = "proto3";
+
+package urd.attach.v1;
+
+// The attachments of a repository.
+service Attachments {
+  // Sets an attachment, for the caller, if it is at the version the request expects. Needs
+  // `write`, and to write its subject.
+  rpc Set(SetRequest) returns (SetResponse);
+  // An attachment, if it is there. Needs `read`.
+  rpc Get(GetRequest) returns (GetResponse);
+  // The attachments of a subject, by kind then by name. Needs `read`.
+  rpc List(ListRequest) returns (ListResponse);
+  // Removes an attachment, for the caller. Needs `write`, and to write its subject.
+  rpc Remove(RemoveRequest) returns (RemoveResponse);
+  // Redacts an attachment, for the caller. Needs `admin`.
+  rpc Redact(RedactRequest) returns (RedactResponse);
+  // A page of the log of attachments, the oldest first. Needs `read`.
+  rpc Log(LogRequest) returns (LogResponse);
+}
+
+// The repository, as a subject.
+message Repository {}
+
+// What an attachment is tied to.
+message Subject {
+  // Which.
+  oneof subject {
+    // The repository.
+    Repository repo = 1;
+    // A workspace, by its name.
+    string workspace = 2;
+    // A change, by the 16 bytes of its change id.
+    bytes change = 3;
+  }
+}
+
+// An attachment as the repository keeps it. Times are milliseconds since the Unix epoch, by
+// the server's clock.
+message Attachment {
+  // What it is tied to.
+  Subject subject = 1;
+  // Its kind: 1 to 64 bytes of lowercase ASCII letters, digits, `.`, `_` and `-`, starting
+  // with a letter or a digit, such as `plan`.
+  string kind = 2;
+  // Its name: a path of at most 255 bytes, such as `plan.md`.
+  string name = 3;
+  // The 32 bytes of the id of its contents.
+  bytes content = 4;
+  // The length of its contents, in bytes.
+  uint64 size = 5;
+  // Its version: what a write that replaces or removes it expects.
+  uint64 version = 6;
+  // Who set it last: the user of the token that did.
+  string by = 7;
+  // When.
+  int64 millis = 8;
+}
+
+// An attachment to set.
+message SetRequest {
+  // What it is tied to.
+  Subject subject = 1;
+  // Its kind.
+  string kind = 2;
+  // Its name.
+  string name = 3;
+  // The 32 bytes of the id of contents the repository holds.
+  bytes content = 4;
+  // The version it is at; absent for none there yet.
+  optional uint64 expected = 5;
+}
+
+// The attachment as the repository keeps it.
+message SetResponse {
+  // The attachment, with its new version.
+  Attachment attachment = 1;
+}
+
+// An attachment to read.
+message GetRequest {
+  // What it is tied to.
+  Subject subject = 1;
+  // Its kind.
+  string kind = 2;
+  // Its name.
+  string name = 3;
+}
+
+// The attachment, if it is there.
+message GetResponse {
+  // The attachment; absent if there is none.
+  Attachment attachment = 1;
+}
+
+// The attachments of a subject.
+message ListRequest {
+  // The subject.
+  Subject subject = 1;
+  // Of this kind alone; absent for every kind.
+  optional string kind = 2;
+}
+
+// The attachments of a subject, by kind then by name: at most 64.
+message ListResponse {
+  // The attachments.
+  repeated Attachment attachments = 1;
+}
+
+// An attachment to remove.
+message RemoveRequest {
+  // What it is tied to.
+  Subject subject = 1;
+  // Its kind.
+  string kind = 2;
+  // Its name.
+  string name = 3;
+  // The version it is at; absent for whatever version it is at.
+  optional uint64 expected = 4;
+}
+
+// The attachment as it was.
+message RemoveResponse {
+  // The attachment.
+  Attachment attachment = 1;
+}
+
+// An attachment to redact.
+message RedactRequest {
+  // What it is tied to.
+  Subject subject = 1;
+  // Its kind.
+  string kind = 2;
+  // Its name.
+  string name = 3;
+  // Why: 1 to 4,096 bytes, kept in the log.
+  string reason = 4;
+}
+
+// What became of contents of a redacted attachment.
+enum Fate {
+  // Deleted: no read by their id finds them, until their bytes are put again.
+  FATE_DELETED = 0;
+  // Kept: other attachments hold them.
+  FATE_KEPT_BY_ATTACHMENTS = 1;
+  // Kept: a file at a public path of a changeset holds them.
+  FATE_KEPT_BY_FILES = 2;
+}
+
+// Contents of a redacted attachment.
+message RedactedContent {
+  // The 32 bytes of their id.
+  bytes content = 1;
+  // Deleted, or kept and why.
+  Fate fate = 2;
+  // With `FATE_KEPT_BY_ATTACHMENTS`, how many other attachments hold them.
+  uint64 attachments = 3;
+}
+
+// What a redaction did.
+message RedactResponse {
+  // The attachment as it was; absent if it was removed before.
+  Attachment attachment = 1;
+  // How many entries of the log no longer name its contents.
+  uint64 entries = 2;
+  // Each of the contents it and its entries named, by id.
+  repeated RedactedContent contents = 3;
+}
+
+// A page of the log.
+message LogRequest {
+  // The sequence of the entry after which the page starts; absent to start at the first.
+  optional uint64 after = 1;
+  // The most entries the page holds: at least 1, cut to the largest page.
+  uint64 limit = 2;
+}
+
+// What a call did to attachments.
+enum Action {
+  // Set, or set again.
+  ACTION_SET = 0;
+  // Removed.
+  ACTION_REMOVED = 1;
+  // Removed with its workspace, as it was deleted.
+  ACTION_WENT_WITH_WORKSPACE = 2;
+  // Redacted.
+  ACTION_REDACTED = 3;
+}
+
+// Who redacted an attachment, when and why.
+message Redaction {
+  // The user of the token that did.
+  string by = 1;
+  // When.
+  int64 millis = 2;
+  // Why.
+  string reason = 3;
+}
+
+// An attachment as an entry of the log names it.
+message LoggedAttachment {
+  // Its kind.
+  string kind = 1;
+  // Its name.
+  string name = 2;
+  // The 32 bytes of the id of the contents set or removed; absent once redacted.
+  optional bytes content = 3;
+  // Who redacted it, when and why; absent until it is.
+  Redaction redaction = 4;
+}
+
+// One entry of the log: what one call did.
+message LogEntry {
+  // Its place in the log: the entries of the log grow with it. The entry of a set is at the
+  // version the set gave.
+  uint64 sequence = 1;
+  // What was done.
+  Action action = 2;
+  // The subject of the attachments.
+  Subject subject = 3;
+  // Who did it; absent for no one, as a workspace deleted by a server that checks no token.
+  optional string by = 4;
+  // When.
+  int64 millis = 5;
+  // The attachments, by kind then by name: one, but for a workspace deleted, which names
+  // every attachment that went with it.
+  repeated LoggedAttachment attachments = 6;
+}
+
+// A page of the log.
+message LogResponse {
+  // The entries, the oldest first.
+  repeated LogEntry entries = 1;
+  // Whether more follow: ask again after the sequence of the last.
+  bool more = 2;
+}

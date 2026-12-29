@@ -1735,6 +1735,14 @@ impl ::buffa::Message for Refusal {
                         += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::refusal::Refusal::Attachment(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -1978,6 +1986,14 @@ impl ::buffa::Message for Refusal {
                 __buffa::oneof::refusal::Refusal::Conflicts(x) => {
                     ::buffa::types::put_len_delimited_header(
                         53u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::refusal::Refusal::Attachment(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        60u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -2604,6 +2620,26 @@ impl ::buffa::Message for Refusal {
                     );
                 }
             }
+            60u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::Attachment(ref mut existing),
+                ) = self.refusal
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.refusal = ::core::option::Option::Some(
+                        __buffa::oneof::refusal::Refusal::Attachment(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2630,6 +2666,808 @@ pub mod refusal {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::refusal::Refusal;
+}
+/// A call on attachments that breaks a rule of attachments.
+#[derive(Clone, PartialEq, Default)]
+pub struct AttachmentRefused {
+    pub why: ::core::option::Option<__buffa::oneof::attachment_refused::Why>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AttachmentRefused {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AttachmentRefused").field("why", &self.why).finish()
+    }
+}
+impl AttachmentRefused {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.AttachmentRefused";
+}
+::buffa::impl_default_instance!(AttachmentRefused);
+impl ::buffa::MessageName for AttachmentRefused {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "AttachmentRefused";
+    const FULL_NAME: &'static str = "urd.repo.v1.AttachmentRefused";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.AttachmentRefused";
+}
+impl ::buffa::Message for AttachmentRefused {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.why {
+            match v {
+                __buffa::oneof::attachment_refused::Why::NotKept(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::NoUser(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::BadUser(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::MissingContent(x) => {
+                    size += 1u64 + ::buffa::types::bytes_encoded_len(x) as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::TooLarge(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::TooMany(v) => {
+                    size += 1u64 + ::buffa::types::uint64_encoded_len(*v) as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::NoWorkspace(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::Missing(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::Conflict(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::NoReason(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::ReasonTooLong(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::attachment_refused::Why::NotAdmin(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.why {
+            match v {
+                __buffa::oneof::attachment_refused::Why::NotKept(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::NoUser(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::BadUser(x) => {
+                    ::buffa::types::put_string_field(3u32, x, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::MissingContent(x) => {
+                    ::buffa::types::put_shared_bytes_field(4u32, x, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::TooLarge(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        5u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::TooMany(x) => {
+                    ::buffa::types::put_uint64_field(6u32, *x, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::NoWorkspace(x) => {
+                    ::buffa::types::put_string_field(7u32, x, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::Missing(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        8u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::Conflict(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        9u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::NoReason(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        10u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::ReasonTooLong(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        11u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::attachment_refused::Why::NotAdmin(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        12u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::NotKept(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attachment_refused::Why::NotKept(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::NoUser(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attachment_refused::Why::NoUser(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::BadUser(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::MissingContent(
+                        ::buffa::types::decode_bytes(buf)?,
+                    ),
+                );
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::TooLarge(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attachment_refused::Why::TooLarge(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::TooMany(
+                        ::buffa::types::decode_uint64(buf)?,
+                    ),
+                );
+            }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::NoWorkspace(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::Missing(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attachment_refused::Why::Missing(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            9u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::Conflict(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attachment_refused::Why::Conflict(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            10u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::NoReason(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attachment_refused::Why::NoReason(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            11u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::ReasonTooLong(
+                        ref mut existing,
+                    ),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attachment_refused::Why::ReasonTooLong(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            12u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::attachment_refused::Why::NotAdmin(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::attachment_refused::Why::NotAdmin(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.why = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AttachmentRefused {
+    const PROTO_FQN: &'static str = "urd.repo.v1.AttachmentRefused";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod attachment_refused {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::attachment_refused::Why;
+}
+/// An attachment that is not there.
+#[derive(Clone, PartialEq, Default)]
+pub struct MissingAttachment {
+    /// Its kind.
+    ///
+    /// Field 4: `kind`
+    pub kind: ::buffa::alloc::string::String,
+    /// Its name.
+    ///
+    /// Field 5: `name`
+    pub name: ::buffa::alloc::string::String,
+    pub subject: ::core::option::Option<__buffa::oneof::missing_attachment::Subject>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for MissingAttachment {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("MissingAttachment")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("subject", &self.subject)
+            .finish()
+    }
+}
+impl MissingAttachment {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.MissingAttachment";
+}
+::buffa::impl_default_instance!(MissingAttachment);
+impl ::buffa::MessageName for MissingAttachment {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "MissingAttachment";
+    const FULL_NAME: &'static str = "urd.repo.v1.MissingAttachment";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.MissingAttachment";
+}
+impl ::buffa::Message for MissingAttachment {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.subject {
+            match v {
+                __buffa::oneof::missing_attachment::Subject::Repo(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::missing_attachment::Subject::Workspace(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
+                __buffa::oneof::missing_attachment::Subject::Change(x) => {
+                    size += 1u64 + ::buffa::types::bytes_encoded_len(x) as u64;
+                }
+            }
+        }
+        if !self.kind.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.kind) as u64;
+        }
+        if !self.name.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.subject {
+            match v {
+                __buffa::oneof::missing_attachment::Subject::Repo(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::missing_attachment::Subject::Workspace(x) => {
+                    ::buffa::types::put_string_field(2u32, x, buf);
+                }
+                __buffa::oneof::missing_attachment::Subject::Change(x) => {
+                    ::buffa::types::put_shared_bytes_field(3u32, x, buf);
+                }
+            }
+        }
+        if !self.kind.is_empty() {
+            ::buffa::types::put_string_field(4u32, &self.kind, buf);
+        }
+        if !self.name.is_empty() {
+            ::buffa::types::put_string_field(5u32, &self.name, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::missing_attachment::Subject::Repo(ref mut existing),
+                ) = self.subject
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.subject = ::core::option::Option::Some(
+                        __buffa::oneof::missing_attachment::Subject::Repo(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.subject = ::core::option::Option::Some(
+                    __buffa::oneof::missing_attachment::Subject::Workspace(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.subject = ::core::option::Option::Some(
+                    __buffa::oneof::missing_attachment::Subject::Change(
+                        ::buffa::types::decode_bytes(buf)?,
+                    ),
+                );
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.kind, buf)?;
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.name, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.subject = ::core::option::Option::None;
+        self.kind.clear();
+        self.name.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for MissingAttachment {
+    const PROTO_FQN: &'static str = "urd.repo.v1.MissingAttachment";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod missing_attachment {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::missing_attachment::Subject;
+}
+/// The version a write of an attachment expected, and the one it found.
+#[derive(Clone, PartialEq, Default)]
+pub struct AttachmentConflict {
+    /// The version expected; absent for none there.
+    ///
+    /// Field 1: `expected`
+    pub expected: ::core::option::Option<u64>,
+    /// The version found; absent for none there.
+    ///
+    /// Field 2: `found`
+    pub found: ::core::option::Option<u64>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AttachmentConflict {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AttachmentConflict")
+            .field("expected", &self.expected)
+            .field("found", &self.found)
+            .finish()
+    }
+}
+impl AttachmentConflict {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.AttachmentConflict";
+}
+impl AttachmentConflict {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::expected`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_expected(mut self, value: u64) -> Self {
+        self.expected = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::found`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_found(mut self, value: u64) -> Self {
+        self.found = Some(value);
+        self
+    }
+}
+::buffa::impl_default_instance!(AttachmentConflict);
+impl ::buffa::MessageName for AttachmentConflict {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "AttachmentConflict";
+    const FULL_NAME: &'static str = "urd.repo.v1.AttachmentConflict";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.AttachmentConflict";
+}
+impl ::buffa::Message for AttachmentConflict {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let Some(v) = self.expected {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(v) as u64;
+        }
+        if let Some(v) = self.found {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let Some(v) = self.expected {
+            ::buffa::types::put_uint64_field(1u32, v, buf);
+        }
+        if let Some(v) = self.found {
+            ::buffa::types::put_uint64_field(2u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.expected = ::core::option::Option::Some(
+                    ::buffa::types::decode_uint64(buf)?,
+                );
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.found = ::core::option::Option::Some(
+                    ::buffa::types::decode_uint64(buf)?,
+                );
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.expected = ::core::option::Option::None;
+        self.found = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AttachmentConflict {
+    const PROTO_FQN: &'static str = "urd.repo.v1.AttachmentConflict";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
 }
 /// A call on attestations that breaks a rule of attestations.
 #[derive(Clone, PartialEq, Default)]
@@ -17642,6 +18480,9 @@ pub mod __buffa {
                 Conflicts(
                     ::buffa::alloc::boxed::Box<super::super::super::MergeConflicts>,
                 ),
+                Attachment(
+                    ::buffa::alloc::boxed::Box<super::super::super::AttachmentRefused>,
+                ),
             }
             impl ::buffa::Oneof for Refusal {}
             impl From<super::super::super::TooManyBytes> for Refusal {
@@ -17861,6 +18702,88 @@ pub mod __buffa {
             for ::core::option::Option<Refusal> {
                 fn from(v: super::super::super::MergeConflicts) -> Self {
                     Self::Some(Refusal::from(v))
+                }
+            }
+            impl From<super::super::super::AttachmentRefused> for Refusal {
+                fn from(v: super::super::super::AttachmentRefused) -> Self {
+                    Self::Attachment(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::AttachmentRefused>
+            for ::core::option::Option<Refusal> {
+                fn from(v: super::super::super::AttachmentRefused) -> Self {
+                    Self::Some(Refusal::from(v))
+                }
+            }
+        }
+        pub mod attachment_refused {
+            #[allow(unused_imports)]
+            use super::*;
+            /// Which rule.
+            #[derive(Clone, PartialEq, Debug)]
+            pub enum Why {
+                NotKept(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                NoUser(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                BadUser(::buffa::alloc::string::String),
+                MissingContent(::buffa::alloc::vec::Vec<u8>),
+                TooLarge(::buffa::alloc::boxed::Box<super::super::super::TooManyItems>),
+                TooMany(u64),
+                NoWorkspace(::buffa::alloc::string::String),
+                Missing(
+                    ::buffa::alloc::boxed::Box<super::super::super::MissingAttachment>,
+                ),
+                Conflict(
+                    ::buffa::alloc::boxed::Box<super::super::super::AttachmentConflict>,
+                ),
+                NoReason(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                ReasonTooLong(
+                    ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
+                ),
+                NotAdmin(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+            }
+            impl ::buffa::Oneof for Why {}
+            impl From<super::super::super::MissingAttachment> for Why {
+                fn from(v: super::super::super::MissingAttachment) -> Self {
+                    Self::Missing(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::MissingAttachment>
+            for ::core::option::Option<Why> {
+                fn from(v: super::super::super::MissingAttachment) -> Self {
+                    Self::Some(Why::from(v))
+                }
+            }
+            impl From<super::super::super::AttachmentConflict> for Why {
+                fn from(v: super::super::super::AttachmentConflict) -> Self {
+                    Self::Conflict(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::AttachmentConflict>
+            for ::core::option::Option<Why> {
+                fn from(v: super::super::super::AttachmentConflict) -> Self {
+                    Self::Some(Why::from(v))
+                }
+            }
+        }
+        pub mod missing_attachment {
+            #[allow(unused_imports)]
+            use super::*;
+            /// What it is tied to.
+            #[derive(Clone, PartialEq, Debug)]
+            pub enum Subject {
+                Repo(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                Workspace(::buffa::alloc::string::String),
+                Change(::buffa::alloc::vec::Vec<u8>),
+            }
+            impl ::buffa::Oneof for Subject {}
+            impl From<crate::v1::Empty> for Subject {
+                fn from(v: crate::v1::Empty) -> Self {
+                    Self::Repo(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<crate::v1::Empty> for ::core::option::Option<Subject> {
+                fn from(v: crate::v1::Empty) -> Self {
+                    Self::Some(Subject::from(v))
                 }
             }
         }

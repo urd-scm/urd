@@ -25,6 +25,9 @@
 //! - `urd.attest.v1.Attestations`, the attestations of a repository: statements of a user
 //!   about the change of a changeset, by its patch id, or about its tree, made, listed and
 //!   revoked, with the log of every one.
+//! - `urd.attach.v1.Attachments`, the attachments of a repository: named contents tied to
+//!   the repository, a workspace or a change by its change id, set, read, listed, removed
+//!   and redacted, with the log of every one.
 //!
 //! They say what goes over the wire and nothing of how a repository answers: the crate that
 //! serves a repository converts between these messages and the repository's own values,
@@ -56,11 +59,13 @@
 //!   package `urd.node.v1`.
 //! - `attest.rs`: the service of attestations and its messages, in the package
 //!   `urd.attest.v1`.
+//! - `attach.rs`: the service of attachments and its messages, in the package
+//!   `urd.attach.v1`.
 //!
 //! The first two are of the package `urd.repo.v1`: the first is [`v1`], the second
 //! [`v1::error`]. The third is [`view::v1`], the fourth [`objects::v1`], the fifth
 //! [`watch::v1`], the sixth [`regions::v1`], the seventh [`node::v1`], the eighth
-//! [`attest::v1`].
+//! [`attest::v1`], the ninth [`attach::v1`].
 
 /// The package `urd.repo.v1`: the service and its messages.
 #[allow(
@@ -185,6 +190,23 @@ pub mod attest {
     }
 }
 
+/// The package `urd.attach.v1`: the attachments of a repository.
+pub mod attach {
+    /// The package `urd.attach.v1`: the service of attachments and its messages.
+    #[allow(
+        missing_docs,
+        unreachable_pub,
+        unused_qualifications,
+        non_camel_case_types,
+        clippy::all,
+        clippy::pedantic,
+        reason = "generated code"
+    )]
+    pub mod v1 {
+        include!("generated/attach.rs");
+    }
+}
+
 /// The name of the service, as it appears in the path of a call.
 pub const SERVICE: &str = "urd.repo.v1.Repo";
 
@@ -206,6 +228,9 @@ pub const WORKSPACES_SERVICE: &str = "urd.node.v1.Workspaces";
 
 /// The name of the service of attestations, as it appears in the path of a call.
 pub const ATTEST_SERVICE: &str = "urd.attest.v1.Attestations";
+
+/// The name of the service of attachments, as it appears in the path of a call.
+pub const ATTACH_SERVICE: &str = "urd.attach.v1.Attachments";
 
 /// The full name of the message every failed call carries as the detail of its error.
 pub const ERROR_DETAIL: &str = "urd.repo.v1.RepoError";
