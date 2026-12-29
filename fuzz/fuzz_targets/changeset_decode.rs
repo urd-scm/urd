@@ -38,7 +38,8 @@ fuzz_target!(|bytes: &[u8]| {
     assert_eq!(signing_bytes, unsigned.to_bytes());
     assert_eq!(Changeset::from_bytes(&signing_bytes), Ok(unsigned));
 
-    // The patch id covers the file changes and nothing else.
+    // The patch id covers the file changes and nothing else, but the parents: a copy's
+    // source is written by its parent's place among them.
     let mut only_changes = Changeset::new(
         Person {
             name: String::new(),
@@ -49,6 +50,7 @@ fuzz_target!(|bytes: &[u8]| {
             offset_minutes: 0,
         },
     );
+    only_changes.parents = changeset.parents.clone();
     only_changes.file_changes = changeset.file_changes.clone();
     // With nothing to read, an inline list has its patch id, a sharded one has none.
     let patch_id = changeset.patch_id(|_| None);
