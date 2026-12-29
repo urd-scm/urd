@@ -35,8 +35,9 @@ use std::path::Path;
 
 use serde::Serialize;
 use urd_engine::{
-    AttachSubject, Attachment, AttachmentKind, AttachmentName, AttachmentRefusal, Error, KeptBy,
-    MAX_ATTACHMENT_BYTES, Redacted, Refusal, RepoApi, TransportKind,
+    AttachSubject, Attachment, AttachmentKind, AttachmentName, AttachmentRefusal, Error,
+    KeepAttachments, KeptBy, MAX_ATTACHMENT_BYTES, Redacted, Refusal, RepoApi, TransportKind,
+    WorkspaceName,
 };
 use urd_env::{Env, File as _, Fs as _, OpenOptions};
 use urd_types::changeset::Timestamp;
@@ -866,6 +867,49 @@ pub async fn list<E: Env>(
     listed
 }
 
+/// Copies the attachments of the workspace `workspace` that `which` names to the change of
+/// the changeset `first`, for `urd land`, and gives them as the change holds them: none
+/// when the changeset has no change id, and none from a repository that keeps none, as a
+/// server of an earlier version.
+///
+/// # Errors
+///
+/// The other errors of the repository and of the server.
+pub(crate) async fn keep<A: RepoApi>(
+    api: &A,
+    workspace: &WorkspaceName,
+    first: ChangesetId,
+    which: KeepAttachments,
+) -> Result<Vec<AttachmentEntry>, Error> {
+    let found = api.changesets(&[first]).await?;
+    let Some(change) = found
+        .into_iter()
+        .next()
+        .flatten()
+        .and_then(|changeset| changeset.change_id)
+    else {
+        return Ok(Vec::new());
+    };
+    match urd_engine::keep_attachments(api, workspace, change, which).await {
+        Ok(kept) => Ok(kept.iter().map(AttachmentEntry::of).collect()),
+        Err(error) if kept_none(&error) => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `error` says the repository keeps no attachments: a door of a test, or a server
+/// of an earlier version, which does not know the service.
+fn kept_none(error: &Error) -> bool {
+    match error {
+        Error::Refused(Refusal::Attachment(AttachmentRefusal::NotKept)) => true,
+        Error::Transport(transport) => matches!(
+            transport.kind,
+            TransportKind::Rejected | TransportKind::NoRepository
+        ),
+        _ => false,
+    }
+}
+
 /// The attachments of the change `change` for `urd show`: none from a repository that keeps
 /// none, as a server of an earlier version, or a door of a test.
 ///
@@ -882,16 +926,7 @@ pub(crate) async fn of_change<A: RepoApi>(
     };
     match api.attachments(&AttachSubject::Change(change), None).await {
         Ok(listed) => Ok(listed.iter().map(AttachmentEntry::of).collect()),
-        Err(Error::Refused(Refusal::Attachment(AttachmentRefusal::NotKept))) => Ok(Vec::new()),
-        // A server of an earlier version, which does not know the service.
-        Err(Error::Transport(transport))
-            if matches!(
-                transport.kind,
-                TransportKind::Rejected | TransportKind::NoRepository
-            ) =>
-        {
-            Ok(Vec::new())
-        }
+        Err(error) if kept_none(&error) => Ok(Vec::new()),
         Err(error) => Err(attach_failure(&error, location)),
     }
 }

@@ -677,6 +677,10 @@ pub struct LandArgs {
         action = ArgAction::Append
     )]
     pub messages: Vec<String>,
+    /// Keep every attachment of the workspace on the change of the stack's first changeset:
+    /// its plans alone if not given
+    #[arg(long)]
+    pub keep_attachments: bool,
 }
 
 /// The arguments of `urd import`.
