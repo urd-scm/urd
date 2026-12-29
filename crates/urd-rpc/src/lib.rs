@@ -57,6 +57,14 @@
 //! author of each is the user the repository acts for, from the caller's token; a caller
 //! revokes its own, and a token that administers the repository any.
 //!
+//! # Attachments
+//!
+//! And `urd.attach.v1.Attachments` (`/mono/urd.attach.v1.Attachments/List`): named contents
+//! tied to the repository, to a workspace or to a change by its change id, set, read,
+//! listed, removed, redacted and logged. Any reader reads them; a writer writes those of a
+//! change, and of a workspace it writes; a token that administers the repository writes
+//! those of the repository and redacts any.
+//!
 //! # Connections
 //!
 //! Both sides reach the network through the environment ([`urd_env::Env::net`]): a server
@@ -82,6 +90,7 @@
 //! There are no retries here: a server adds its own layers to the [`router`], and a client
 //! adds its headers with [`RemoteClient::with_headers`].
 
+mod attach;
 mod attest;
 mod auth;
 mod client;
