@@ -12,7 +12,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::sync::Arc;

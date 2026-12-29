@@ -3,8 +3,8 @@
 //! times that vary. Run by hand in release, one at a time:
 //!
 //! ```text
-//! cargo test --release -p urd-segstore --test speed -- --ignored --nocapture \
-//!   --test-threads 1 <name>
+//! cargo test --release -p urd-segstore --test it -- --ignored --nocapture \
+//!   --test-threads 1 speed::<name>
 //! ```
 //!
 //! What they make goes under the build's folder for tests (`CARGO_TARGET_TMPDIR`,
