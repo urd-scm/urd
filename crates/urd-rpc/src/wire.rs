@@ -14,7 +14,8 @@ use urd_derive::{KeptDamage, KeptKey, KeptProblem};
 use urd_engine::state::{Cause, Move, decode_tag, encode_tag};
 use urd_engine::{Base, CommitFiles, Contents, Edit, Graft, MergedFile, Revert, Settled, Step};
 use urd_engine::{
-    ChangesPage, ContentInfo, FilesPage, Found, FoundMapped, HistoryPage, HistoryRange, Listing,
+    Approvals, AttestationKind, ChangesPage, ContentInfo, FilesPage, Found, FoundMapped,
+    HistoryPage, HistoryRange, Listing,
     LogEntry, LogPage, Moves, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, SourceId,
     SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo,
     WorkspaceName, WorkspacesPage,
@@ -411,18 +412,32 @@ pub(crate) fn log(message: &pb::WorkspaceLogResponse) -> Read<LogPage> {
 }
 
 /// The rules of a ref, for the wire.
-pub(crate) fn rules_message(rules: RefRules) -> pb::RefRules {
+pub(crate) fn rules_message(rules: &RefRules) -> pb::RefRules {
+    let approvals = rules.approvals.as_ref().map(|approvals| pb::ApprovalRule {
+        count: approvals.count,
+        kind: approvals.kind.as_str().to_owned(),
+        paths: approvals
+            .paths
+            .iter()
+            .map(|path| path.as_str().to_owned())
+            .collect(),
+        ..Default::default()
+    });
     pb::RefRules {
         moves: buffa::EnumValue::Known(match rules.moves {
             Moves::Forward => pb::Moves::MOVES_FORWARD,
             Moves::Anywhere => pb::Moves::MOVES_ANYWHERE,
         }),
+        tested: rules.tested.as_ref().map(|kind| kind.as_str().to_owned()),
+        approvals: approvals.map_or_else(buffa::MessageField::none, buffa::MessageField::some),
+        strict: rules.strict,
+        squash: rules.squash,
         ..Default::default()
     }
 }
 
 /// The rules of a ref, from the wire: absent, they are the default rules, as in the
-/// encoding of protobuf.
+/// encoding of protobuf; a rule of lands absent is off.
 pub(crate) fn rules(message: Option<&pb::RefRules>) -> Read<RefRules> {
     let Some(message) = message else {
         return Ok(RefRules::default());
@@ -434,14 +449,40 @@ pub(crate) fn rules(message: Option<&pb::RefRules>) -> Read<RefRules> {
             return Err(Bad::new("moves", format!("unknown value {value}")));
         }
     };
-    Ok(RefRules { moves })
+    let kind = |text: &str, what| {
+        AttestationKind::new(text).map_err(|error| Bad::new(what, error.to_string()))
+    };
+    let tested = message
+        .tested
+        .as_deref()
+        .map(|text| kind(text, "tested"))
+        .transpose()?;
+    let approvals = match message.approvals.as_option() {
+        None => None,
+        Some(approvals) => Some(Approvals {
+            count: approvals.count,
+            kind: kind(&approvals.kind, "approvals.kind")?,
+            paths: approvals
+                .paths
+                .iter()
+                .map(|text| path(text, "approvals.paths"))
+                .collect::<Read<_>>()?,
+        }),
+    };
+    Ok(RefRules {
+        moves,
+        tested,
+        approvals,
+        strict: message.strict,
+        squash: message.squash,
+    })
 }
 
 /// A ref, for the wire.
 pub(crate) fn ref_message(reference: &Ref) -> pb::Ref {
     pb::Ref {
         head: id_bytes(reference.head),
-        rules: buffa::MessageField::some(rules_message(reference.rules)),
+        rules: buffa::MessageField::some(rules_message(&reference.rules)),
         version: reference.version,
         ..Default::default()
     }

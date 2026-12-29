@@ -516,7 +516,7 @@ pub const __ATTESTATION_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct AttestRequest {
-    /// The 32 bytes of the id of a changeset the repository knows.
+    /// The 32 bytes of the id of a changeset the repository knows; empty when `tree` is given.
     ///
     /// Field 1: `changeset`
     #[serde(
@@ -557,6 +557,17 @@ pub struct AttestRequest {
         skip_serializing_if = "::core::option::Option::is_none"
     )]
     pub expires: ::core::option::Option<i64>,
+    /// Instead of a changeset, the 32 bytes of the id of a tree the repository holds, which
+    /// no known changeset need have: as the tree a land onto a `tested` ref names. `about` is
+    /// then ignored.
+    ///
+    /// Field 6: `tree`
+    #[serde(
+        rename = "tree",
+        with = "::buffa::json_helpers::opt_bytes",
+        skip_serializing_if = "::core::option::Option::is_none"
+    )]
+    pub tree: ::core::option::Option<::buffa::alloc::vec::Vec<u8>>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -569,6 +580,7 @@ impl ::core::fmt::Debug for AttestRequest {
             .field("kind", &self.kind)
             .field("note", &self.note)
             .field("expires", &self.expires)
+            .field("tree", &self.tree)
             .finish()
     }
 }
@@ -595,6 +607,13 @@ impl AttestRequest {
     ///Sets [`Self::expires`] to `Some(value)`, consuming and returning `self`.
     pub fn with_expires(mut self, value: i64) -> Self {
         self.expires = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::tree`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_tree(mut self, value: impl Into<::buffa::alloc::vec::Vec<u8>>) -> Self {
+        self.tree = Some(value.into());
         self
     }
 }
@@ -636,6 +655,9 @@ impl ::buffa::Message for AttestRequest {
         if let Some(v) = self.expires {
             size += 1u64 + ::buffa::types::int64_encoded_len(v) as u64;
         }
+        if let Some(ref v) = self.tree {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -663,6 +685,9 @@ impl ::buffa::Message for AttestRequest {
         }
         if let Some(v) = self.expires {
             ::buffa::types::put_int64_field(5u32, v, buf);
+        }
+        if let Some(ref v) = self.tree {
+            ::buffa::types::put_shared_bytes_field(6u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -719,6 +744,16 @@ impl ::buffa::Message for AttestRequest {
                     ::buffa::types::decode_int64(buf)?,
                 );
             }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(
+                    self.tree.get_or_insert_with(::buffa::alloc::vec::Vec::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -732,6 +767,7 @@ impl ::buffa::Message for AttestRequest {
         self.kind.clear();
         self.note = ::core::option::Option::None;
         self.expires = ::core::option::Option::None;
+        self.tree = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -1294,7 +1330,7 @@ pub const __LIST_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buf
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct RevokeRequest {
-    /// The 32 bytes of the id of a changeset the repository knows.
+    /// The 32 bytes of the id of a changeset the repository knows; empty when `tree` is given.
     ///
     /// Field 1: `changeset`
     #[serde(
@@ -1330,6 +1366,15 @@ pub struct RevokeRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub by: ::buffa::alloc::string::String,
+    /// Instead of a changeset, the 32 bytes of the id of a tree. `about` is then ignored.
+    ///
+    /// Field 5: `tree`
+    #[serde(
+        rename = "tree",
+        with = "::buffa::json_helpers::opt_bytes",
+        skip_serializing_if = "::core::option::Option::is_none"
+    )]
+    pub tree: ::core::option::Option<::buffa::alloc::vec::Vec<u8>>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -1341,6 +1386,7 @@ impl ::core::fmt::Debug for RevokeRequest {
             .field("about", &self.about)
             .field("kind", &self.kind)
             .field("by", &self.by)
+            .field("tree", &self.tree)
             .finish()
     }
 }
@@ -1350,6 +1396,15 @@ impl RevokeRequest {
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/urd.attest.v1.RevokeRequest";
+}
+impl RevokeRequest {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::tree`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_tree(mut self, value: impl Into<::buffa::alloc::vec::Vec<u8>>) -> Self {
+        self.tree = Some(value.into());
+        self
+    }
 }
 ::buffa::impl_default_instance!(RevokeRequest);
 impl ::buffa::MessageName for RevokeRequest {
@@ -1386,6 +1441,9 @@ impl ::buffa::Message for RevokeRequest {
         if !self.by.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.by) as u64;
         }
+        if let Some(ref v) = self.tree {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -1410,6 +1468,9 @@ impl ::buffa::Message for RevokeRequest {
         }
         if !self.by.is_empty() {
             ::buffa::types::put_string_field(4u32, &self.by, buf);
+        }
+        if let Some(ref v) = self.tree {
+            ::buffa::types::put_shared_bytes_field(5u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1454,6 +1515,16 @@ impl ::buffa::Message for RevokeRequest {
                 )?;
                 ::buffa::types::merge_string(&mut self.by, buf)?;
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(
+                    self.tree.get_or_insert_with(::buffa::alloc::vec::Vec::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1466,6 +1537,7 @@ impl ::buffa::Message for RevokeRequest {
         self.about = ::buffa::EnumValue::from(0);
         self.kind.clear();
         self.by.clear();
+        self.tree = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -2674,7 +2746,7 @@ pub mod __buffa {
         /// An attestation to make.
         #[derive(Clone, Debug, Default)]
         pub struct AttestRequestView<'a> {
-            /// The 32 bytes of the id of a changeset the repository knows.
+            /// The 32 bytes of the id of a changeset the repository knows; empty when `tree` is given.
             ///
             /// Field 1: `changeset`
             pub changeset: &'a [u8],
@@ -2694,6 +2766,12 @@ pub mod __buffa {
             ///
             /// Field 5: `expires`
             pub expires: ::core::option::Option<i64>,
+            /// Instead of a changeset, the 32 bytes of the id of a tree the repository holds, which
+            /// no known changeset need have: as the tree a land onto a `tested` ref names. `about` is
+            /// then ignored.
+            ///
+            /// Field 6: `tree`
+            pub tree: ::core::option::Option<&'a [u8]>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for AttestRequestView<'a> {
@@ -2769,6 +2847,13 @@ pub mod __buffa {
                         )?;
                         view.expires = Some(::buffa::types::decode_int64(&mut cur)?);
                     }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.tree = Some(::buffa::types::borrow_bytes(&mut cur)?);
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -2803,6 +2888,7 @@ pub mod __buffa {
                     kind: self.kind.to_string(),
                     note: self.note.map(|s| s.to_string()),
                     expires: self.expires,
+                    tree: self.tree.map(|b| (b).to_vec()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -2837,6 +2923,9 @@ pub mod __buffa {
                 if let Some(v) = self.expires {
                     size += 1u64 + ::buffa::types::int64_encoded_len(v) as u64;
                 }
+                if let Some(ref v) = self.tree {
+                    size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -2865,6 +2954,9 @@ pub mod __buffa {
                 }
                 if let Some(v) = self.expires {
                     ::buffa::types::put_int64_field(5u32, v, buf);
+                }
+                if let Some(ref v) = self.tree {
+                    ::buffa::types::put_shared_bytes_field(6u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -2908,6 +3000,13 @@ pub mod __buffa {
                         .serialize_entry(
                             "expires",
                             &::buffa::json_helpers::ProtoJson(&__v),
+                        )?;
+                }
+                if let ::core::option::Option::Some(__v) = self.tree {
+                    __map
+                        .serialize_entry(
+                            "tree",
+                            &::buffa::json_helpers::BytesJson(__v),
                         )?;
                 }
                 __map.end()
@@ -3005,7 +3104,7 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
-            /// The 32 bytes of the id of a changeset the repository knows.
+            /// The 32 bytes of the id of a changeset the repository knows; empty when `tree` is given.
             ///
             /// Field 1: `changeset`
             #[must_use]
@@ -3039,6 +3138,15 @@ pub mod __buffa {
             #[must_use]
             pub fn expires(&self) -> ::core::option::Option<i64> {
                 self.0.reborrow().expires
+            }
+            /// Instead of a changeset, the 32 bytes of the id of a tree the repository holds, which
+            /// no known changeset need have: as the tree a land onto a `tested` ref names. `about` is
+            /// then ignored.
+            ///
+            /// Field 6: `tree`
+            #[must_use]
+            pub fn tree(&self) -> ::core::option::Option<&'_ [u8]> {
+                self.0.reborrow().tree
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<AttestRequestView<'static>>>
@@ -4128,7 +4236,7 @@ pub mod __buffa {
         /// An attestation to revoke.
         #[derive(Clone, Debug, Default)]
         pub struct RevokeRequestView<'a> {
-            /// The 32 bytes of the id of a changeset the repository knows.
+            /// The 32 bytes of the id of a changeset the repository knows; empty when `tree` is given.
             ///
             /// Field 1: `changeset`
             pub changeset: &'a [u8],
@@ -4144,6 +4252,10 @@ pub mod __buffa {
             ///
             /// Field 4: `by`
             pub by: &'a str,
+            /// Instead of a changeset, the 32 bytes of the id of a tree. `about` is then ignored.
+            ///
+            /// Field 5: `tree`
+            pub tree: ::core::option::Option<&'a [u8]>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for RevokeRequestView<'a> {
@@ -4212,6 +4324,13 @@ pub mod __buffa {
                         )?;
                         view.by = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.tree = Some(::buffa::types::borrow_bytes(&mut cur)?);
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -4245,6 +4364,7 @@ pub mod __buffa {
                     about: self.about,
                     kind: self.kind.to_string(),
                     by: self.by.to_string(),
+                    tree: self.tree.map(|b| (b).to_vec()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -4276,6 +4396,9 @@ pub mod __buffa {
                 if !self.by.is_empty() {
                     size += 1u64 + ::buffa::types::string_encoded_len(&self.by) as u64;
                 }
+                if let Some(ref v) = self.tree {
+                    size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -4301,6 +4424,9 @@ pub mod __buffa {
                 }
                 if !self.by.is_empty() {
                     ::buffa::types::put_string_field(4u32, &self.by, buf);
+                }
+                if let Some(ref v) = self.tree {
+                    ::buffa::types::put_shared_bytes_field(5u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -4338,6 +4464,13 @@ pub mod __buffa {
                 }
                 if !::buffa::json_helpers::skip_if::is_empty_str(self.by) {
                     __map.serialize_entry("by", self.by)?;
+                }
+                if let ::core::option::Option::Some(__v) = self.tree {
+                    __map
+                        .serialize_entry(
+                            "tree",
+                            &::buffa::json_helpers::BytesJson(__v),
+                        )?;
                 }
                 __map.end()
             }
@@ -4434,7 +4567,7 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
-            /// The 32 bytes of the id of a changeset the repository knows.
+            /// The 32 bytes of the id of a changeset the repository knows; empty when `tree` is given.
             ///
             /// Field 1: `changeset`
             #[must_use]
@@ -4461,6 +4594,13 @@ pub mod __buffa {
             #[must_use]
             pub fn by(&self) -> &'_ str {
                 self.0.reborrow().by
+            }
+            /// Instead of a changeset, the 32 bytes of the id of a tree. `about` is then ignored.
+            ///
+            /// Field 5: `tree`
+            #[must_use]
+            pub fn tree(&self) -> ::core::option::Option<&'_ [u8]> {
+                self.0.reborrow().tree
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<RevokeRequestView<'static>>>

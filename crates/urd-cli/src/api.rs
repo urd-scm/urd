@@ -341,6 +341,18 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 
+    async fn set_ref_rules(
+        &self,
+        name: &RefName,
+        rules: RefRules,
+        expected: u64,
+    ) -> Result<Ref, Error> {
+        match self {
+            Self::Local(api, _) => api.set_ref_rules(name, rules, expected).await,
+            Self::Remote(api) => Box::pin(api.set_ref_rules(name, rules, expected)).await,
+        }
+    }
+
     async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
         match self {
             Self::Local(api, _) => api.tag(name).await,
@@ -560,6 +572,31 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         match self {
             Self::Local(api, _) => api.attestations(of).await,
             Self::Remote(api) => Box::pin(api.attestations(of)).await,
+        }
+    }
+
+    async fn attest_tree(
+        &self,
+        tree: TreeId,
+        kind: &urd_engine::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<urd_engine::Attestation, Error> {
+        match self {
+            Self::Local(api, _) => api.attest_tree(tree, kind, note, expires).await,
+            Self::Remote(api) => Box::pin(api.attest_tree(tree, kind, note, expires)).await,
+        }
+    }
+
+    async fn revoke_tree(
+        &self,
+        tree: TreeId,
+        kind: &urd_engine::AttestationKind,
+        by: &str,
+    ) -> Result<urd_engine::Attestation, Error> {
+        match self {
+            Self::Local(api, _) => api.revoke_tree(tree, kind, by).await,
+            Self::Remote(api) => Box::pin(api.revoke_tree(tree, kind, by)).await,
         }
     }
 

@@ -72,12 +72,13 @@ fn a_move_on_the_server_reaches_the_daemon_within_100_ms() {
         let first = known(&direct, None, 1).await;
         let rules = RefRules {
             moves: Moves::Forward,
+            ..RefRules::default()
         };
-        let made = direct.make_ref(&main_ref(), first, rules).await.unwrap();
+        let made = direct.make_ref(&main_ref(), first, rules.clone()).await.unwrap();
         let daemon = Daemon::start(&guarded.env, &scratch.dir.join("node"), options()).await;
         let origin = format!("http://127.0.0.1:{}", guarded.server.port);
         let through = daemon.client(&guarded.url("mono")).with_token(&token);
-        assert_eq!(through.reference(&main_ref()).await.unwrap(), Some(made));
+        assert_eq!(through.reference(&main_ref()).await.unwrap(), Some(made.clone()));
         // The first read starts the watch.
         assert!(
             until(Duration::from_secs(10), || async {
@@ -100,10 +101,10 @@ fn a_move_on_the_server_reaches_the_daemon_within_100_ms() {
             assert!(reached, "the move to {next} never reached the daemon");
             slowest = slowest.max(start.elapsed());
             // Read through the daemon, it is the head now.
-            assert_eq!(through.reference(&main_ref()).await.unwrap(), Some(moved));
+            assert_eq!(through.reference(&main_ref()).await.unwrap(), Some(moved.clone()));
             let page = through.refs(None, 10).await.unwrap();
-            assert_eq!(page.refs, [(main_ref(), moved)]);
             (head, version) = (next, moved.version);
+            assert_eq!(page.refs, [(main_ref(), moved)]);
         }
         assert!(
             slowest < Duration::from_millis(100),
@@ -117,7 +118,7 @@ fn a_move_on_the_server_reaches_the_daemon_within_100_ms() {
                 daemon
                     .view
                     .refs(&origin, "mono")
-                    .is_some_and(|refs| refs.contains(&(other.clone(), made)))
+                    .is_some_and(|refs| refs.contains(&(other.clone(), made.clone())))
             })
             .await
         );
@@ -176,6 +177,7 @@ async fn writer(env: SimEnv, shared: Shared) -> io::Result<()> {
     let third = known(&client, Some(second), 3).await;
     let rules = RefRules {
         moves: Moves::Forward,
+        ..RefRules::default()
     };
     client.make_ref(&main_ref(), first, rules).await.unwrap();
     *shared.made.lock().unwrap() = (vec![first, second, third], 0);

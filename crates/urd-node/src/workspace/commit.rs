@@ -472,6 +472,7 @@ pub(super) async fn follow_ref(
                     to,
                     RefRules {
                         moves: Moves::Forward,
+                        ..RefRules::default()
                     },
                 )
                 .await
@@ -744,9 +745,10 @@ mod tests {
         // Behind what the commit was made on: moved to it too.
         let rules = RefRules {
             moves: Moves::Forward,
+            ..RefRules::default()
         };
         let behind = RefName::new("behind").unwrap();
-        up.engine.make_ref(&behind, c1, rules).await.unwrap();
+        up.engine.make_ref(&behind, c1, rules.clone()).await.unwrap();
         assert_eq!(
             follow_ref(&up.client, &behind, c2, c3).await,
             Vec::<String>::new()

@@ -144,6 +144,27 @@ message Refusal {
     // A call on attachments that breaks a rule of attachments. A number apart from the
     // others, so that the refusals added beside it keep theirs.
     AttachmentRefused attachment = 60;
+    // Rules of a ref that break a bound, or a move of a ref its rules keep for lands. A
+    // number apart from the others, so that the refusals added beside it keep theirs.
+    RefRulesRefused ref_rules = 80;
+  }
+}
+
+// Rules of a ref that break a bound, or a move of a ref its rules keep for lands.
+message RefRulesRefused {
+  // Which rule.
+  oneof why {
+    // The repository keeps no rules of lands. Its code is `unimplemented`.
+    Empty not_kept = 1;
+    // A rule of approvals that asks for none, or for more than the most: how many, and the
+    // most. Its code is `invalid_argument`.
+    TooManyItems approvals = 2;
+    // A rule of approvals with more paths than the most: how many, and the most. Its code
+    // is `invalid_argument`.
+    TooManyItems too_many_paths = 3;
+    // A move of a ref that has rules of lands, which moves only by a land: its name. Its
+    // code is `failed_precondition`.
+    string lands_only = 4;
   }
 }
 
@@ -1302,7 +1323,43 @@ message LandRefused {
     // `aborted`. A number apart from the others, so that the refusals added beside it keep
     // theirs.
     Empty busy = 70;
+    // The ref takes only squashed lands, and this one is not. A number apart from the
+    // others, as are the refusals of the ref's rules after it.
+    Empty squash_required = 80;
+    // Changesets of the stack lack the approvals the ref's rules ask for.
+    Unapproved unapproved = 81;
+    // The ref needs an attestation of the tree it moves to, and the tree this land would
+    // move it to has none: its changesets stay stored, so the tree is read by its id.
+    Untested untested = 82;
   }
+}
+
+// Changesets of a stack that lack approvals.
+message Unapproved {
+  // The kind of attestation that counts.
+  string kind = 1;
+  // Each changeset that lacks some, in the order of the stack.
+  repeated UnapprovedChangeset changesets = 2;
+}
+
+// A changeset of a stack that lacks approvals.
+message UnapprovedChangeset {
+  // The 32 bytes of its id, as the stack holds it.
+  bytes id = 1;
+  // The 32 bytes of its patch id: what its approvals are of.
+  bytes patch = 2;
+  // The approvals that count, holding, by users other than its author.
+  uint32 approvals = 3;
+  // How many it needs.
+  uint32 needed = 4;
+}
+
+// A land onto a ref that needs an attestation of the tree it moves to.
+message Untested {
+  // The 32 bytes of the id of the tree it would move the ref to.
+  bytes tree = 1;
+  // The kind of attestation that counts.
+  string kind = 2;
 }
 
 // The paths of a stack that clash with the ref.

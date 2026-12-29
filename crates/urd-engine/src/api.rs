@@ -57,23 +57,92 @@ pub const MAX_RANGE: usize = 16_384;
 pub const MAX_ENTRIES: usize = 1000;
 
 /// A ref: its head, its rules, and its version.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Ref {
     /// The changeset it is at: a known one, never none.
     pub head: ChangesetId,
-    /// How it may move.
+    /// How it may move, and what may land on it.
     pub rules: RefRules,
     /// The version of its key in the metadata store: the revision of the transaction that
-    /// last made or moved it. A move names the version it expects; no ref has version 0.
+    /// last made, moved it or changed its rules. A move names the version it expects; no
+    /// ref has version 0.
     pub version: u64,
 }
 
-/// The rules of a ref, set when it is made. Kept as a map in the ref's value, so that a
-/// later rule is a new key.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// The most approvals a ref's rules may ask of a changeset.
+pub const MAX_APPROVALS: u32 = 64;
+
+/// The most path prefixes a ref's rule of approvals may name.
+pub const MAX_APPROVAL_PATHS: usize = 64;
+
+/// The rules of a ref, set when it is made and changed by an admin
+/// ([`set_ref_rules`](RepoApi::set_ref_rules)). Kept as a map in the ref's value, so that a
+/// later rule is a new key: a rule absent is off, so a ref made before a rule existed keeps
+/// its behaviour.
+///
+/// The rules besides [`moves`](Self::moves) are rules of lands ([`has_land_rules`]): a ref
+/// that has one moves only by a land ([`land`](RepoApi::land)), which checks them inside
+/// the round that moves the ref, against the rules read with its head.
+///
+/// [`has_land_rules`]: Self::has_land_rules
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RefRules {
     /// How it moves.
     pub moves: Moves,
+    /// A land needs an attestation of this kind (`ci` from the command line), holding
+    /// when it lands, of the tree the ref would move to: the tree of the last changeset it
+    /// lands, after the rebase and any merge. `None`: no such need.
+    pub tested: Option<crate::AttestationKind>,
+    /// A land needs approvals of the changesets of its stack: see [`Approvals`].
+    pub approvals: Option<Approvals>,
+    /// A land is refused for any file that both its stack and what landed on the ref since
+    /// its base changed, even one a merge would settle.
+    pub strict: bool,
+    /// A land must be squashed ([`LandRequest::squash`](crate::LandRequest::squash)).
+    pub squash: bool,
+}
+
+impl RefRules {
+    /// Whether it has a rule of lands: one besides [`moves`](Self::moves). Such a ref moves
+    /// only by a land.
+    pub fn has_land_rules(&self) -> bool {
+        self.tested.is_some() || self.approvals.is_some() || self.strict || self.squash
+    }
+
+    /// Whether a land on the ref may merge a file that both its stack and the ref changed:
+    /// not on a `strict` ref, nor on one that needs approvals, as the merge would land
+    /// lines nobody approved.
+    pub fn merges(&self) -> bool {
+        !self.strict && self.approvals.is_none()
+    }
+}
+
+/// The rule of approvals of a ref: each changeset of a stack that changes a path under
+/// [`paths`](Self::paths) (any path, if none) needs [`count`](Self::count) attestations of
+/// the kind [`kind`](Self::kind) of its change, by its patch id, holding when it lands, by
+/// as many users other than its author. Its author is any user named as the changeset's
+/// author (by name or email), the owner of the workspace it lands from, and the user who
+/// lands it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Approvals {
+    /// How many: at least 1, at most [`MAX_APPROVALS`].
+    pub count: u32,
+    /// The kind of attestation that counts (`approval` from the command line).
+    pub kind: crate::AttestationKind,
+    /// The path prefixes that need them, a path or a directory each, at most
+    /// [`MAX_APPROVAL_PATHS`]: none for every path.
+    pub paths: Vec<RepoPath>,
+}
+
+impl Approvals {
+    /// Whether a change to `path` needs approvals.
+    pub fn covers(&self, path: &RepoPath) -> bool {
+        self.paths.is_empty()
+            || self
+                .paths
+                .iter()
+                .any(|prefix| prefix == path || prefix.is_ancestor_of(path))
+    }
 }
 
 /// How a ref moves.
@@ -982,9 +1051,11 @@ pub trait RepoApi: Send + Sync {
     ///
     /// [`Refusal::UnknownChangeset`](crate::Refusal::UnknownChangeset) if `head` is not
     /// known; [`Refusal::RefClash`](crate::Refusal::RefClash), naming the other ref, if one
-    /// is named as a directory of `name` or below it; [`Error::RefMoved`] with the ref if
-    /// it is there at another changeset or with other rules; [`Error::Failed`] if the store
-    /// fails; [`Error::Damaged`] if something stored is wrong.
+    /// is named as a directory of `name` or below it;
+    /// [`Refusal::RefRules`](crate::Refusal::RefRules) for rules that break a bound;
+    /// [`Error::RefMoved`] with the ref if it is there at another changeset or with other
+    /// rules; [`Error::Failed`] if the store fails; [`Error::Damaged`] if something stored is
+    /// wrong.
     fn make_ref(
         &self,
         name: &RefName,
@@ -998,7 +1069,8 @@ pub trait RepoApi: Send + Sync {
     /// A ref that moves only forward ([`Moves::Forward`]) moves only to a changeset that
     /// descends from its head, as [`is_ancestor`](Self::is_ancestor) says, reading graph
     /// records only. Then one transaction, on the condition of the version: it puts the
-    /// ref and appends the entry of its log. A ref at `to` already moves nothing.
+    /// ref and appends the entry of its log. A ref at `to` already moves nothing. A ref
+    /// with rules of lands ([`RefRules::has_land_rules`]) moves only by a land.
     ///
     /// **Sent twice**: when the version is no longer `expected` but the ref is at `to`, the
     /// answer is the ref as it is, as a creation of changesets answers.
@@ -1009,14 +1081,50 @@ pub trait RepoApi: Send + Sync {
     /// known; [`Error::RefMoved`] with the ref as it is if it is not at version `expected`
     /// (no ref is at version 0), or with none if there is no ref `name`;
     /// [`Refusal::NotForward`](crate::Refusal::NotForward) if it moves only forward and `to`
-    /// does not descend from its head; [`Error::Failed`] if a store fails;
-    /// [`Error::Damaged`] if something stored is wrong.
+    /// does not descend from its head;
+    /// [`RefRulesRefusal::LandsOnly`](crate::RefRulesRefusal::LandsOnly) if it has rules of
+    /// lands; [`Error::Failed`] if a store fails; [`Error::Damaged`] if something stored is
+    /// wrong.
     fn move_ref(
         &self,
         name: &RefName,
         to: ChangesetId,
         expected: u64,
     ) -> impl Future<Output = Result<Ref, Error>> + Send;
+
+    /// Sets the rules of the ref `name` to `rules`, if it is at version `expected`, and
+    /// gives it: its head as it was, its new rules and version.
+    ///
+    /// One transaction, on the condition of the version: it puts the ref with its new rules
+    /// and appends to its log who changed them, when, and the rules before and after
+    /// ([`RefRulesChange`](crate::state::RefRulesChange)). A land reads the rules with the
+    /// ref, and moves it on the condition of the version it read: a land and a change of
+    /// the rules never cross, and no land is judged by rules that were not the ref's. Rules
+    /// as they are already change nothing. A server lets only a token that administers the
+    /// repository set them.
+    ///
+    /// **Sent twice**: when the version is no longer `expected` but the ref has `rules`, the
+    /// answer is the ref as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::RefRules`](crate::Refusal::RefRules) for rules that break a bound (see
+    /// [`RefRulesRefusal`](crate::RefRulesRefusal)); [`Error::RefMoved`] with the ref as it
+    /// is if it is not at version `expected`, or with none if there is no ref `name`;
+    /// [`Error::Failed`] if a store fails; [`Error::Damaged`] if its value does not decode.
+    /// The default keeps no rules of lands
+    /// ([`RefRulesRefusal::NotKept`](crate::RefRulesRefusal::NotKept)).
+    fn set_ref_rules(
+        &self,
+        name: &RefName,
+        rules: RefRules,
+        expected: u64,
+    ) -> impl Future<Output = Result<Ref, Error>> + Send {
+        let _ = (name, rules, expected);
+        std::future::ready(Err(Error::Refused(Refusal::RefRules(
+            crate::RefRulesRefusal::NotKept,
+        ))))
+    }
 
     /// The tag `name`, or `None` if there is none. One read of the metadata store.
     ///
@@ -1497,6 +1605,43 @@ pub trait RepoApi: Send + Sync {
         by: &str,
     ) -> impl Future<Output = Result<crate::Attestation, Error>> + Send {
         let _ = (of, about, kind, by);
+        std::future::ready(Err(not_kept()))
+    }
+
+    /// Attests the stored tree `tree`, as [`attest`](Self::attest) attests the tree of a
+    /// changeset: for a tree that no known changeset has yet, as the one a land refused on
+    /// a `tested` ref names ([`LandRefusal::Untested`](crate::LandRefusal::Untested)), which
+    /// CI reads by its id ([`list_tree`](Self::list_tree)) and attests.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::UnknownTree`](crate::Refusal::UnknownTree) if the repository holds no
+    /// tree of that id; the refusals of [`attest`](Self::attest). The default keeps no
+    /// attestations.
+    fn attest_tree(
+        &self,
+        tree: TreeId,
+        kind: &crate::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> impl Future<Output = Result<crate::Attestation, Error>> + Send {
+        let _ = (tree, kind, note, expires);
+        std::future::ready(Err(not_kept()))
+    }
+
+    /// Revokes the attestation of the kind `kind` by the user `by` of the tree `tree`, as
+    /// [`revoke`](Self::revoke) revokes one of the tree of a changeset.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`revoke`](Self::revoke). The default keeps no attestations.
+    fn revoke_tree(
+        &self,
+        tree: TreeId,
+        kind: &crate::AttestationKind,
+        by: &str,
+    ) -> impl Future<Output = Result<crate::Attestation, Error>> + Send {
+        let _ = (tree, kind, by);
         std::future::ready(Err(not_kept()))
     }
 

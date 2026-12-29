@@ -1113,6 +1113,15 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         crate::refs::move_ref(self, name, to, expected).await
     }
 
+    async fn set_ref_rules(
+        &self,
+        name: &RefName,
+        rules: RefRules,
+        expected: u64,
+    ) -> Result<Ref, Error> {
+        crate::refs::set_ref_rules(self, name, rules, expected).await
+    }
+
     async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
         crate::refs::tag(self, name).await
     }
@@ -1300,6 +1309,25 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         by: &str,
     ) -> Result<crate::Attestation, Error> {
         Box::pin(crate::attest::revoke(self, of, about, kind, by)).await
+    }
+
+    async fn attest_tree(
+        &self,
+        tree: TreeId,
+        kind: &crate::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<crate::Attestation, Error> {
+        Box::pin(crate::attest::attest_tree(self, tree, kind, note, expires)).await
+    }
+
+    async fn revoke_tree(
+        &self,
+        tree: TreeId,
+        kind: &crate::AttestationKind,
+        by: &str,
+    ) -> Result<crate::Attestation, Error> {
+        Box::pin(crate::attest::revoke_tree(self, tree, kind, by)).await
     }
 
     async fn attestation_log(

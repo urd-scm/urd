@@ -470,7 +470,7 @@ pub struct RefState {
     )]
     pub moves: ::buffa::EnumValue<Moves>,
     /// The version of its key in the repository: the revision of the transaction that last
-    /// made or moved it. A later move has a higher version.
+    /// made or moved it, or changed its rules. A later move has a higher version.
     ///
     /// Field 4: `version`
     #[serde(
@@ -479,6 +479,38 @@ pub struct RefState {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
     )]
     pub version: u64,
+    /// The rules of its lands, as `urd.repo.v1.RefRules` holds them, each absent off: a land
+    /// needs an attestation of this kind, holding, of the tree the ref would move to.
+    ///
+    /// Field 5: `tested`
+    #[serde(rename = "tested", skip_serializing_if = "::core::option::Option::is_none")]
+    pub tested: ::core::option::Option<::buffa::alloc::string::String>,
+    /// A land needs approvals of the changesets of its stack.
+    ///
+    /// Field 6: `approvals`
+    #[serde(
+        rename = "approvals",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub approvals: ::buffa::MessageField<ApprovalRule, ::buffa::Inline<ApprovalRule>>,
+    /// A land is refused for any file both its stack and what landed since its base changed.
+    ///
+    /// Field 7: `strict`
+    #[serde(
+        rename = "strict",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub strict: bool,
+    /// A land must be squashed.
+    ///
+    /// Field 8: `squash`
+    #[serde(
+        rename = "squash",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub squash: bool,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -490,6 +522,10 @@ impl ::core::fmt::Debug for RefState {
             .field("head", &self.head)
             .field("moves", &self.moves)
             .field("version", &self.version)
+            .field("tested", &self.tested)
+            .field("approvals", &self.approvals)
+            .field("strict", &self.strict)
+            .field("squash", &self.squash)
             .finish()
     }
 }
@@ -506,6 +542,16 @@ impl RefState {
     ///Sets [`Self::head`] to `Some(value)`, consuming and returning `self`.
     pub fn with_head(mut self, value: impl Into<::buffa::alloc::vec::Vec<u8>>) -> Self {
         self.head = Some(value.into());
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::tested`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_tested(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.tested = Some(value.into());
         self
     }
 }
@@ -525,7 +571,7 @@ impl ::buffa::Message for RefState {
     /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
     /// points reject, never a silently wrapped size.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
@@ -544,12 +590,29 @@ impl ::buffa::Message for RefState {
         if self.version != 0u64 {
             size += 1u64 + ::buffa::types::uint64_encoded_len(self.version) as u64;
         }
+        if let Some(ref v) = self.tested {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        if self.approvals.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.approvals.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.strict {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if self.squash {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -568,6 +631,23 @@ impl ::buffa::Message for RefState {
         }
         if self.version != 0u64 {
             ::buffa::types::put_uint64_field(4u32, self.version, buf);
+        }
+        if let Some(ref v) = self.tested {
+            ::buffa::types::put_string_field(5u32, v, buf);
+        }
+        if self.approvals.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                6u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.approvals.write_to(__cache, buf);
+        }
+        if self.strict {
+            ::buffa::types::put_bool_field(7u32, self.strict, buf);
+        }
+        if self.squash {
+            ::buffa::types::put_bool_field(8u32, self.squash, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -615,6 +695,41 @@ impl ::buffa::Message for RefState {
                 )?;
                 self.version = ::buffa::types::decode_uint64(buf)?;
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.tested.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.approvals.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.strict = ::buffa::types::decode_bool(buf)?;
+            }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.squash = ::buffa::types::decode_bool(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -627,6 +742,10 @@ impl ::buffa::Message for RefState {
         self.head = ::core::option::Option::None;
         self.moves = ::buffa::EnumValue::from(0);
         self.version = 0u64;
+        self.tested = ::core::option::Option::None;
+        self.approvals = ::buffa::MessageField::none();
+        self.strict = false;
+        self.squash = false;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -657,6 +776,189 @@ pub const __REF_STATE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::
     type_url: "type.googleapis.com/urd.watch.v1.RefState",
     to_json: ::buffa::type_registry::any_to_json::<RefState>,
     from_json: ::buffa::type_registry::any_from_json::<RefState>,
+    is_wkt: false,
+};
+/// The rule of approvals of a ref, as `urd.repo.v1.ApprovalRule` holds it: each changeset of
+/// a stack that changes a path under one of `paths` (any path, if none) needs `count`
+/// attestations of the kind `kind` of its change, by as many users other than its author.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct ApprovalRule {
+    /// How many: 1 to 64.
+    ///
+    /// Field 1: `count`
+    #[serde(
+        rename = "count",
+        with = "::buffa::json_helpers::uint32",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u32"
+    )]
+    pub count: u32,
+    /// The kind of attestation that counts.
+    ///
+    /// Field 2: `kind`
+    #[serde(
+        rename = "kind",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub kind: ::buffa::alloc::string::String,
+    /// The path prefixes that need them, at most 64: none for every path.
+    ///
+    /// Field 3: `paths`
+    #[serde(
+        rename = "paths",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub paths: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for ApprovalRule {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("ApprovalRule")
+            .field("count", &self.count)
+            .field("kind", &self.kind)
+            .field("paths", &self.paths)
+            .finish()
+    }
+}
+impl ApprovalRule {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.watch.v1.ApprovalRule";
+}
+::buffa::impl_default_instance!(ApprovalRule);
+impl ::buffa::MessageName for ApprovalRule {
+    const PACKAGE: &'static str = "urd.watch.v1";
+    const NAME: &'static str = "ApprovalRule";
+    const FULL_NAME: &'static str = "urd.watch.v1.ApprovalRule";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.watch.v1.ApprovalRule";
+}
+impl ::buffa::Message for ApprovalRule {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.count != 0u32 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(self.count) as u64;
+        }
+        if !self.kind.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.kind) as u64;
+        }
+        for v in &self.paths {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.count != 0u32 {
+            ::buffa::types::put_uint32_field(1u32, self.count, buf);
+        }
+        if !self.kind.is_empty() {
+            ::buffa::types::put_string_field(2u32, &self.kind, buf);
+        }
+        for v in &self.paths {
+            ::buffa::types::put_string_field(3u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.count = ::buffa::types::decode_uint32(buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.kind, buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.paths.push(__elem);
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.count = 0u32;
+        self.kind.clear();
+        self.paths.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for ApprovalRule {
+    const PROTO_FQN: &'static str = "urd.watch.v1.ApprovalRule";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for ApprovalRule {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __APPROVAL_RULE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.watch.v1.ApprovalRule",
+    to_json: ::buffa::type_registry::any_to_json::<ApprovalRule>,
+    from_json: ::buffa::type_registry::any_from_json::<ApprovalRule>,
     is_wkt: false,
 };
 #[allow(
@@ -1293,10 +1595,29 @@ pub mod __buffa {
             /// Field 3: `moves`
             pub moves: ::buffa::EnumValue<super::super::Moves>,
             /// The version of its key in the repository: the revision of the transaction that last
-            /// made or moved it. A later move has a higher version.
+            /// made or moved it, or changed its rules. A later move has a higher version.
             ///
             /// Field 4: `version`
             pub version: u64,
+            /// The rules of its lands, as `urd.repo.v1.RefRules` holds them, each absent off: a land
+            /// needs an attestation of this kind, holding, of the tree the ref would move to.
+            ///
+            /// Field 5: `tested`
+            pub tested: ::core::option::Option<&'a str>,
+            /// A land needs approvals of the changesets of its stack.
+            ///
+            /// Field 6: `approvals`
+            pub approvals: ::buffa::MessageFieldView<
+                super::super::__buffa::view::ApprovalRuleView<'a>,
+            >,
+            /// A land is refused for any file both its stack and what landed since its base changed.
+            ///
+            /// Field 7: `strict`
+            pub strict: bool,
+            /// A land must be squashed.
+            ///
+            /// Field 8: `squash`
+            pub squash: bool,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for RefStateView<'a> {
@@ -1365,6 +1686,52 @@ pub mod __buffa {
                         )?;
                         view.version = ::buffa::types::decode_uint64(&mut cur)?;
                     }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.tested = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.approvals.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.approvals = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::ApprovalRuleView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    7u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.strict = ::buffa::types::decode_bool(&mut cur)?;
+                    }
+                    8u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.squash = ::buffa::types::decode_bool(&mut cur)?;
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -1392,6 +1759,18 @@ pub mod __buffa {
                     head: self.head.map(|b| (b).to_vec()),
                     moves: self.moves,
                     version: self.version,
+                    tested: self.tested.map(|s| s.to_string()),
+                    approvals: match self.approvals.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::ApprovalRule,
+                                ::buffa::Inline<super::super::ApprovalRule>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    strict: self.strict,
+                    squash: self.squash,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -1402,7 +1781,7 @@ pub mod __buffa {
         }
         impl<'a> ::buffa::ViewEncode<'a> for RefStateView<'a> {
             #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
                 #[allow(unused_imports)]
                 use ::buffa::Enumeration as _;
                 let mut size = 0u64;
@@ -1423,13 +1802,30 @@ pub mod __buffa {
                         += 1u64
                             + ::buffa::types::uint64_encoded_len(self.version) as u64;
                 }
+                if let Some(ref v) = self.tested {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                if self.approvals.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.approvals.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.strict {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
+                if self.squash {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
             #[allow(clippy::needless_borrow)]
             fn write_to(
                 &self,
-                _cache: &mut ::buffa::SizeCache,
+                __cache: &mut ::buffa::SizeCache,
                 buf: &mut impl ::buffa::EncodeSink,
             ) {
                 #[allow(unused_imports)]
@@ -1448,6 +1844,23 @@ pub mod __buffa {
                 }
                 if self.version != 0u64 {
                     ::buffa::types::put_uint64_field(4u32, self.version, buf);
+                }
+                if let Some(ref v) = self.tested {
+                    ::buffa::types::put_string_field(5u32, v, buf);
+                }
+                if self.approvals.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        6u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.approvals.write_to(__cache, buf);
+                }
+                if self.strict {
+                    ::buffa::types::put_bool_field(7u32, self.strict, buf);
+                }
+                if self.squash {
+                    ::buffa::types::put_bool_field(8u32, self.squash, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -1489,6 +1902,21 @@ pub mod __buffa {
                             "version",
                             &::buffa::json_helpers::ProtoJson(&self.version),
                         )?;
+                }
+                if let ::core::option::Option::Some(__v) = self.tested {
+                    __map.serialize_entry("tested", __v)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.approvals.as_option()
+                    {
+                        __map.serialize_entry("approvals", __v)?;
+                    }
+                }
+                if self.strict {
+                    __map.serialize_entry("strict", &self.strict)?;
+                }
+                if self.squash {
+                    __map.serialize_entry("squash", &self.squash)?;
                 }
                 __map.end()
             }
@@ -1605,12 +2033,45 @@ pub mod __buffa {
                 self.0.reborrow().moves
             }
             /// The version of its key in the repository: the revision of the transaction that last
-            /// made or moved it. A later move has a higher version.
+            /// made or moved it, or changed its rules. A later move has a higher version.
             ///
             /// Field 4: `version`
             #[must_use]
             pub fn version(&self) -> u64 {
                 self.0.reborrow().version
+            }
+            /// The rules of its lands, as `urd.repo.v1.RefRules` holds them, each absent off: a land
+            /// needs an attestation of this kind, holding, of the tree the ref would move to.
+            ///
+            /// Field 5: `tested`
+            #[must_use]
+            pub fn tested(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().tested
+            }
+            /// A land needs approvals of the changesets of its stack.
+            ///
+            /// Field 6: `approvals`
+            #[must_use]
+            pub fn approvals(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::ApprovalRuleView<'_>,
+            > {
+                &self.0.reborrow().approvals
+            }
+            /// A land is refused for any file both its stack and what landed since its base changed.
+            ///
+            /// Field 7: `strict`
+            #[must_use]
+            pub fn strict(&self) -> bool {
+                self.0.reborrow().strict
+            }
+            /// A land must be squashed.
+            ///
+            /// Field 8: `squash`
+            #[must_use]
+            pub fn squash(&self) -> bool {
+                self.0.reborrow().squash
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<RefStateView<'static>>>
@@ -1643,6 +2104,340 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
+        /// The rule of approvals of a ref, as `urd.repo.v1.ApprovalRule` holds it: each changeset of
+        /// a stack that changes a path under one of `paths` (any path, if none) needs `count`
+        /// attestations of the kind `kind` of its change, by as many users other than its author.
+        #[derive(Clone, Debug, Default)]
+        pub struct ApprovalRuleView<'a> {
+            /// How many: 1 to 64.
+            ///
+            /// Field 1: `count`
+            pub count: u32,
+            /// The kind of attestation that counts.
+            ///
+            /// Field 2: `kind`
+            pub kind: &'a str,
+            /// The path prefixes that need them, at most 64: none for every path.
+            ///
+            /// Field 3: `paths`
+            pub paths: ::buffa::RepeatedView<'a, &'a str>,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for ApprovalRuleView<'a> {
+            type Owned = super::super::ApprovalRule;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.count = ::buffa::types::decode_uint32(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.kind = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::buffa::__private::element_footprint(&__elem),
+                        )?;
+                        view.paths.push(__elem);
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::ApprovalRule,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::ApprovalRule,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::ApprovalRule {
+                    count: self.count,
+                    kind: self.kind.to_string(),
+                    paths: self.paths.iter().map(|s| s.to_string()).collect(),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for ApprovalRuleView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if self.count != 0u32 {
+                    size += 1u64 + ::buffa::types::uint32_encoded_len(self.count) as u64;
+                }
+                if !self.kind.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.kind) as u64;
+                }
+                for v in &self.paths {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if self.count != 0u32 {
+                    ::buffa::types::put_uint32_field(1u32, self.count, buf);
+                }
+                if !self.kind.is_empty() {
+                    ::buffa::types::put_string_field(2u32, &self.kind, buf);
+                }
+                for v in &self.paths {
+                    ::buffa::types::put_string_field(3u32, v, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for ApprovalRuleView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_zero_u32(&self.count) {
+                    __map
+                        .serialize_entry(
+                            "count",
+                            &::buffa::json_helpers::ProtoJson(&self.count),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.kind) {
+                    __map.serialize_entry("kind", self.kind)?;
+                }
+                if !self.paths.is_empty() {
+                    __map.serialize_entry("paths", &*self.paths)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for ApprovalRuleView<'a> {
+            const PACKAGE: &'static str = "urd.watch.v1";
+            const NAME: &'static str = "ApprovalRule";
+            const FULL_NAME: &'static str = "urd.watch.v1.ApprovalRule";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.watch.v1.ApprovalRule";
+        }
+        ::buffa::impl_default_view_instance!(ApprovalRuleView);
+        ::buffa::impl_view_reborrow!(ApprovalRuleView);
+        /** Self-contained, `'static` owned view of a `ApprovalRule` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`ApprovalRuleView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`ApprovalRuleView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct ApprovalRuleOwnedView(::buffa::OwnedView<ApprovalRuleView<'static>>);
+        impl ApprovalRuleOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    ApprovalRuleOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    ApprovalRuleOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::ApprovalRule,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    ApprovalRuleOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`ApprovalRuleView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &ApprovalRuleView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::ApprovalRule {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// How many: 1 to 64.
+            ///
+            /// Field 1: `count`
+            #[must_use]
+            pub fn count(&self) -> u32 {
+                self.0.reborrow().count
+            }
+            /// The kind of attestation that counts.
+            ///
+            /// Field 2: `kind`
+            #[must_use]
+            pub fn kind(&self) -> &'_ str {
+                self.0.reborrow().kind
+            }
+            /// The path prefixes that need them, at most 64: none for every path.
+            ///
+            /// Field 3: `paths`
+            #[must_use]
+            pub fn paths(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+                &self.0.reborrow().paths
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<ApprovalRuleView<'static>>>
+        for ApprovalRuleOwnedView {
+            fn from(inner: ::buffa::OwnedView<ApprovalRuleView<'static>>) -> Self {
+                ApprovalRuleOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<ApprovalRuleOwnedView>
+        for ::buffa::OwnedView<ApprovalRuleView<'static>> {
+            fn from(wrapper: ApprovalRuleOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<ApprovalRuleView<'static>>>
+        for ApprovalRuleOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<ApprovalRuleView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::ApprovalRule {
+            type View<'a> = ApprovalRuleView<'a>;
+            type ViewHandle = ApprovalRuleOwnedView;
+        }
+        impl ::serde::Serialize for ApprovalRuleOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
     }
 }
 #[doc(inline)]
@@ -1657,6 +2452,10 @@ pub use self::__buffa::view::RefEventsOwnedView;
 pub use self::__buffa::view::RefStateView;
 #[doc(inline)]
 pub use self::__buffa::view::RefStateOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::ApprovalRuleView;
+#[doc(inline)]
+pub use self::__buffa::view::ApprovalRuleOwnedView;
 
 ///Shorthand for `OwnedView<WatchRefsRequestView<'static>>`.
 pub type OwnedWatchRefsRequestView = ::buffa::view::OwnedView<

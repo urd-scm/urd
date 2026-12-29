@@ -47,10 +47,18 @@ fn config(byte: u8) -> Hash {
 
 const FORWARD: RefRules = RefRules {
     moves: Moves::Forward,
+    tested: None,
+    approvals: None,
+    strict: false,
+    squash: false,
 };
 
 const ANYWHERE: RefRules = RefRules {
     moves: Moves::Anywhere,
+    tested: None,
+    approvals: None,
+    strict: false,
+    squash: false,
 };
 
 /// Puts a line of `count` changesets on `parent`, numbered from `from`: their ids.
@@ -114,20 +122,20 @@ fn a_ref_is_made_at_a_known_changeset_with_its_rules_and_its_log() {
         let main = name("main");
         assert_eq!(engine.reference(&main).await.unwrap(), None);
         let made = engine.make_ref(&main, c[0], FORWARD).await.unwrap();
-        assert_eq!((made.head, made.rules), (c[0], FORWARD));
+        assert_eq!((made.head, made.rules.clone()), (c[0], FORWARD));
         assert!(made.version > 1);
-        assert_eq!(engine.reference(&main).await.unwrap(), Some(made));
+        assert_eq!(engine.reference(&main).await.unwrap(), Some(made.clone()));
         assert_eq!(log(&repo, &main).await, [(made.version, moved(None, c[0]))]);
         // Sent twice: the ref as it is.
         assert_eq!(engine.make_ref(&main, c[0], FORWARD).await.unwrap(), made);
         // Made at another head, or with other rules, by someone else first.
         assert_eq!(
             ref_moved(engine.make_ref(&main, c[1], FORWARD).await),
-            Some(made)
+            Some(made.clone())
         );
         assert_eq!(
             ref_moved(engine.make_ref(&main, c[0], ANYWHERE).await),
-            Some(made)
+            Some(made.clone())
         );
         assert_eq!(log(&repo, &main).await.len(), 1);
         let anywhere = engine
@@ -150,9 +158,9 @@ fn a_ref_moves_forward_under_its_version_and_logs_each_move() {
         let made = engine.make_ref(&main, c[0], FORWARD).await.unwrap();
         repo.clock.set(EPOCH_MILLIS + 5);
         let to_2 = engine.move_ref(&main, c[2], made.version).await.unwrap();
-        assert_eq!((to_2.head, to_2.rules), (c[2], FORWARD));
+        assert_eq!((to_2.head, to_2.rules.clone()), (c[2], FORWARD));
         assert!(to_2.version > made.version);
-        assert_eq!(engine.reference(&main).await.unwrap(), Some(to_2));
+        assert_eq!(engine.reference(&main).await.unwrap(), Some(to_2.clone()));
         let mut second = moved(Some(c[0]), c[2]);
         second.millis = EPOCH_MILLIS + 5;
         assert_eq!(
@@ -182,9 +190,9 @@ fn a_ref_moves_forward_under_its_version_and_logs_each_move() {
         // Elsewhere from an older version, or version 0: the lost race.
         assert_eq!(
             ref_moved(engine.move_ref(&main, c[1], made.version).await),
-            Some(to_2)
+            Some(to_2.clone())
         );
-        assert_eq!(ref_moved(engine.move_ref(&main, c[1], 0).await), Some(to_2));
+        assert_eq!(ref_moved(engine.move_ref(&main, c[1], 0).await), Some(to_2.clone()));
         // No such ref.
         assert_eq!(
             ref_moved(engine.move_ref(&name("nope"), c[1], 1).await),
@@ -384,7 +392,7 @@ fn refs_and_tags_are_listed_in_pages_by_name() {
         // A ref of the page is the ref read alone.
         let page = engine.refs(Some(&name("a-b")), 1).await.unwrap();
         assert_eq!(
-            Some(page.refs[0].1),
+            Some(page.refs[0].1.clone()),
             engine.reference(&name("b/c")).await.unwrap()
         );
         let tags = engine.tags(Some(&name("a")), 3).await.unwrap();

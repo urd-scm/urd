@@ -1,8 +1,12 @@
 //! A land on the wire: its request, its answer and its refusals, each way. Every value read
 //! is checked as the engine's own: ids of 32 bytes, names and paths by their rules.
 
-use urd_engine::{Conflict, ConflictKind, LandMergedFile, LandRefusal, LandRequest, Landed, Step};
+use urd_engine::{
+    AttestationKind, Conflict, ConflictKind, LandMergedFile, LandRefusal, LandRequest, Landed,
+    Step, Unapproved,
+};
 use urd_proto::v1 as pb;
+use urd_types::id::PatchId;
 use urd_proto::v1::error as pe;
 
 use crate::wire::{self, Bad, Read, count, id, id_bytes, size};
@@ -237,6 +241,28 @@ pub(crate) fn refused_message(why: &LandRefusal) -> Option<pe::LandRefused> {
         })),
         LandRefusal::Unsupported => W::Unsupported(Box::default()),
         LandRefusal::Busy => W::Busy(Box::default()),
+        LandRefusal::SquashRequired => W::SquashRequired(Box::default()),
+        LandRefusal::Unapproved { kind, changesets } => {
+            W::Unapproved(Box::new(pe::Unapproved {
+                kind: kind.as_str().to_owned(),
+                changesets: changesets
+                    .iter()
+                    .map(|one| pe::UnapprovedChangeset {
+                        id: id_bytes(one.id),
+                        patch: one.patch.hash().as_bytes().to_vec(),
+                        approvals: one.approvals,
+                        needed: one.needed,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }))
+        }
+        LandRefusal::Untested { tree, kind } => W::Untested(Box::new(pe::Untested {
+            tree: id_bytes(*tree),
+            kind: kind.as_str().to_owned(),
+            ..Default::default()
+        })),
         _ => return None,
     };
     Some(pe::LandRefused {
@@ -301,6 +327,31 @@ pub(crate) fn refused(message: &pe::LandRefused) -> Read<LandRefusal> {
             },
             W::Unsupported(_) => LandRefusal::Unsupported,
             W::Busy(_) => LandRefusal::Busy,
+            W::SquashRequired(_) => LandRefusal::SquashRequired,
+            W::Unapproved(unapproved) => LandRefusal::Unapproved {
+                kind: attestation_kind(&unapproved.kind, "kind")?,
+                changesets: unapproved
+                    .changesets
+                    .iter()
+                    .map(|one| {
+                        Ok(Unapproved {
+                            id: id(&one.id, "id")?,
+                            patch: PatchId::from_hash(wire::hash(&one.patch, "patch")?),
+                            approvals: one.approvals,
+                            needed: one.needed,
+                        })
+                    })
+                    .collect::<Read<_>>()?,
+            },
+            W::Untested(untested) => LandRefusal::Untested {
+                tree: id(&untested.tree, "tree")?,
+                kind: attestation_kind(&untested.kind, "kind")?,
+            },
         },
     )
+}
+
+/// A kind of attestation, from the wire.
+fn attestation_kind(text: &str, what: &'static str) -> Read<AttestationKind> {
+    AttestationKind::new(text).map_err(|error| Bad::new(what, error))
 }

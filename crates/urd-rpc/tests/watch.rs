@@ -29,6 +29,10 @@ fn name(text: &str) -> RefName {
 
 const FORWARD: RefRules = RefRules {
     moves: Moves::Forward,
+    tested: None,
+    approvals: None,
+    strict: false,
+    squash: false,
 };
 
 /// A repository `mono` served with the feed of its refs.
@@ -114,11 +118,11 @@ fn a_watch_gives_the_heads_then_every_move_in_order() {
         let mut one = watched.client.watch_refs(&[name("main")]).await.unwrap();
         assert_eq!(
             heads(&mut all).await,
-            BTreeMap::from([(name("main"), main), (name("other"), other)])
+            BTreeMap::from([(name("main"), main.clone()), (name("other"), other)])
         );
         assert_eq!(
             heads(&mut one).await,
-            BTreeMap::from([(name("main"), main)])
+            BTreeMap::from([(name("main"), main.clone())])
         );
         let mut head = first;
         let mut version = main.version;
@@ -130,8 +134,8 @@ fn a_watch_gives_the_heads_then_every_move_in_order() {
                 .move_ref(&name("main"), next, version)
                 .await
                 .unwrap();
-            expected.push(moved);
             (head, version) = (next, moved.version);
+            expected.push(moved);
         }
         let made = watched
             .client
@@ -153,8 +157,9 @@ fn a_watch_gives_the_heads_then_every_move_in_order() {
         while last.get(&name("late")) != Some(&made) || last.get(&name("main")) != expected.last() {
             for (moved, now) in next_move(&mut all).await.refs {
                 let now = now.unwrap();
+                let version = now.version;
                 if let Some(before) = last.insert(moved, now) {
-                    assert!(before.version < now.version);
+                    assert!(before.version < version);
                 }
             }
         }
@@ -203,10 +208,10 @@ fn a_watcher_too_slow_to_keep_up_is_ended_with_resource_exhausted() {
         heads(&mut watch).await;
         // Moves the watcher does not read, past what is kept for it, told to the feed as
         // the server would, with no pause between them: the watch must end, not lose them.
-        let mut now = made;
+        let mut now = made.clone();
         for _ in 0..(MOVES_BEHIND * 8) {
             now.version += 1;
-            watched.feed.moved(&name("main"), now);
+            watched.feed.moved(&name("main"), now.clone());
         }
         let ended = loop {
             match watch.next().await {
@@ -304,6 +309,45 @@ fn a_bad_watch_is_refused() {
             matches!(error, Error::Refused(_) | Error::Transport(_)),
             "{error:?}"
         );
+        watched.server.stop().await;
+    });
+}
+
+#[test]
+fn a_change_of_the_rules_of_a_ref_comes_to_its_watch_with_every_rule() {
+    run(async {
+        let watched = Watched::start().await;
+        let first = watched.known(None, 1).await;
+        let made = watched
+            .client
+            .make_ref(&name("main"), first, FORWARD)
+            .await
+            .unwrap();
+        let mut watch = watched.client.watch_refs(&[name("main")]).await.unwrap();
+        assert_eq!(heads(&mut watch).await[&name("main")], made);
+        let rules = RefRules {
+            moves: Moves::Forward,
+            tested: Some(urd_engine::AttestationKind::new("ci").unwrap()),
+            approvals: Some(urd_engine::Approvals {
+                count: 2,
+                kind: urd_engine::AttestationKind::approval(),
+                paths: vec![path("src")],
+            }),
+            strict: true,
+            squash: true,
+        };
+        let set = watched
+            .client
+            .set_ref_rules(&name("main"), rules.clone(), made.version)
+            .await
+            .unwrap();
+        assert_eq!(set.rules, rules);
+        let part = next_move(&mut watch).await;
+        assert_eq!(part.refs, [(name("main"), Some(set.clone()))]);
+        // A watch started now gives them with the head.
+        let mut again = watched.client.watch_refs(&[]).await.unwrap();
+        assert_eq!(heads(&mut again).await[&name("main")], set);
+        drop((watch, again));
         watched.server.stop().await;
     });
 }

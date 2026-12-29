@@ -70,7 +70,7 @@ message Attestation {
 
 // An attestation to make.
 message AttestRequest {
-  // The 32 bytes of the id of a changeset the repository knows.
+  // The 32 bytes of the id of a changeset the repository knows; empty when `tree` is given.
   bytes changeset = 1;
   // Its change or its tree.
   About about = 2;
@@ -80,6 +80,10 @@ message AttestRequest {
   optional string note = 4;
   // When it stops holding, in milliseconds since the Unix epoch; absent if it never does.
   optional int64 expires = 5;
+  // Instead of a changeset, the 32 bytes of the id of a tree the repository holds, which
+  // no known changeset need have: as the tree a land onto a `tested` ref names. `about` is
+  // then ignored.
+  optional bytes tree = 6;
 }
 
 // The attestation as the repository keeps it.
@@ -111,7 +115,7 @@ message ListResponse {
 
 // An attestation to revoke.
 message RevokeRequest {
-  // The 32 bytes of the id of a changeset the repository knows.
+  // The 32 bytes of the id of a changeset the repository knows; empty when `tree` is given.
   bytes changeset = 1;
   // Its change or its tree.
   About about = 2;
@@ -119,6 +123,8 @@ message RevokeRequest {
   string kind = 3;
   // Its author.
   string by = 4;
+  // Instead of a changeset, the 32 bytes of the id of a tree. `about` is then ignored.
+  optional bytes tree = 5;
 }
 
 // The attestation as the repository keeps it, revoked.

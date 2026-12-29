@@ -31,7 +31,8 @@ use urd_derive::{
 };
 use urd_engine::state::{StateError, StateProblem};
 use urd_engine::{
-    ChangesetRefusal, Damage, Error, Failure, Refusal, RegionRefusal, Transport, TransportKind,
+    ChangesetRefusal, Damage, Error, Failure, RefName, RefRulesRefusal, Refusal, RegionRefusal,
+    Transport, TransportKind,
 };
 use urd_engine::{MergeConflict, MergeConflictKind};
 use urd_meta::{InvalidTxn, MetaError, Part};
@@ -106,6 +107,7 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             R::ChangedDuringCall(_) => ErrorCode::Aborted,
             R::Attestation(refused) => attestation_code(refused)?,
             R::Attachment(refused) => attachment_code(refused)?,
+            R::RefRules(refused) => ref_rules_code(refused)?,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
@@ -141,6 +143,69 @@ fn attestation_code(refused: &pe::AttestationRefused) -> Option<ErrorCode> {
         W::Missing(_) => ErrorCode::NotFound,
         W::NotAuthor(_) => ErrorCode::PermissionDenied,
     })
+}
+
+/// The Connect code of refused rules of a ref: rules the repository does not keep, rules
+/// that break a bound, a move of a ref that moves only by a land.
+fn ref_rules_code(refused: &pe::RefRulesRefused) -> Option<ErrorCode> {
+    use pe::ref_rules_refused::Why as W;
+    Some(match refused.why.as_ref()? {
+        W::NotKept(_) => ErrorCode::Unimplemented,
+        W::Approvals(_) | W::TooManyPaths(_) => ErrorCode::InvalidArgument,
+        W::LandsOnly(_) => ErrorCode::FailedPrecondition,
+    })
+}
+
+/// The rules of a ref refused, for the wire; `None` for a refusal of a later version.
+fn ref_rules_refused_message(why: &RefRulesRefusal) -> Option<pe::RefRulesRefused> {
+    use pe::ref_rules_refused::Why as W;
+    let items = |count: u64, max: u64| {
+        Box::new(pe::TooManyItems {
+            count,
+            max,
+            ..Default::default()
+        })
+    };
+    let why = match why {
+        RefRulesRefusal::NotKept => W::NotKept(empty()),
+        RefRulesRefusal::Approvals { count, max } => {
+            W::Approvals(items(u64::from(*count), u64::from(*max)))
+        }
+        RefRulesRefusal::TooManyPaths { count, max } => {
+            W::TooManyPaths(items(self::count(*count), self::count(*max)))
+        }
+        RefRulesRefusal::LandsOnly { name } => W::LandsOnly(name.as_str().to_owned()),
+        _ => return None,
+    };
+    Some(pe::RefRulesRefused {
+        why: Some(why),
+        ..Default::default()
+    })
+}
+
+/// The rules of a ref refused, from the wire.
+fn ref_rules_refused(message: &pe::RefRulesRefused) -> Read<RefRulesRefusal> {
+    use pe::ref_rules_refused::Why as W;
+    let narrow = |value: u64, what| {
+        u32::try_from(value).map_err(|_| Bad::new(what, format!("{value} is too large")))
+    };
+    Ok(
+        match message.why.as_ref().ok_or_else(|| Bad::missing("why"))? {
+            W::NotKept(_) => RefRulesRefusal::NotKept,
+            W::Approvals(too) => RefRulesRefusal::Approvals {
+                count: narrow(too.count, "count")?,
+                max: narrow(too.max, "max")?,
+            },
+            W::TooManyPaths(too) => RefRulesRefusal::TooManyPaths {
+                count: size(too.count),
+                max: size(too.max),
+            },
+            W::LandsOnly(name) => RefRulesRefusal::LandsOnly {
+                name: RefName::new(name.as_str())
+                    .map_err(|error| Bad::new("lands_only", error.to_string()))?,
+            },
+        },
+    )
 }
 
 /// The Connect code of a refused call on attachments: one the repository does not serve,
@@ -471,7 +536,7 @@ fn repo_error_from(message: &pe::RepoError) -> Read<Error> {
     clippy::unnecessary_box_returns,
     reason = "the generated variants that carry it hold it boxed"
 )]
-fn name_clash(name: &urd_engine::RefName, other: &urd_engine::RefName) -> Box<pe::NameClash> {
+fn name_clash(name: &RefName, other: &RefName) -> Box<pe::NameClash> {
     Box::new(pe::NameClash {
         name: name.as_str().to_owned(),
         other: other.as_str().to_owned(),
@@ -480,7 +545,7 @@ fn name_clash(name: &urd_engine::RefName, other: &urd_engine::RefName) -> Box<pe
 }
 
 /// A pair of names, from the wire.
-fn name_pair(clash: &pe::NameClash) -> Read<(urd_engine::RefName, urd_engine::RefName)> {
+fn name_pair(clash: &pe::NameClash) -> Read<(RefName, RefName)> {
     Ok((
         wire::ref_name(&clash.name, "name")?,
         wire::ref_name(&clash.other, "other")?,
@@ -593,6 +658,7 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         | Refusal::CopyFromMissing { .. }
         | Refusal::Conflicts { .. } => made_refusal_message(refusal)?,
         Refusal::Attachment(why) => R::Attachment(Box::new(attachment_refused_message(why)?)),
+        Refusal::RefRules(why) => R::RefRules(Box::new(ref_rules_refused_message(why)?)),
         _ => return None,
     };
     Some(pe::Refusal {
@@ -1078,6 +1144,7 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
         R::Attestation(refused) => Refusal::Attestation(attestation_refused(refused)?),
         R::Land(refused) => Refusal::Land(Box::new(crate::landing::refused(refused)?)),
         R::Attachment(refused) => Refusal::Attachment(attachment_refused(refused)?),
+        R::RefRules(refused) => Refusal::RefRules(ref_rules_refused(refused)?),
         refusal @ (R::NoSuchParent(_)
         | R::MergeNeedsParent(_)
         | R::CopyFromMissing(_)

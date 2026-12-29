@@ -27,7 +27,8 @@ use connectrpc::{
 use futures_util::stream::{self, Stream};
 use tokio::sync::mpsc;
 use urd_engine::{
-    Error, MAX_ITEMS, MAX_PAGE, Moves, Ref, RefName, RefRules, RepoApi, TransportKind,
+    Approvals, AttestationKind, Error, MAX_ITEMS, MAX_PAGE, Moves, Ref, RefName, RefRules,
+    RepoApi, TransportKind,
 };
 use urd_proto::watch::v1 as pw;
 
@@ -100,7 +101,7 @@ impl RefFeed {
     pub fn moved(&self, name: &RefName, now: Ref) {
         let mut feed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         feed.watchers.retain(
-            |watcher| match watcher.moves.try_send((name.clone(), now)) {
+            |watcher| match watcher.moves.try_send((name.clone(), now.clone())) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     watcher.behind.store(true, Ordering::SeqCst);
@@ -333,7 +334,7 @@ impl<A: RepoApi + 'static> Watch<A> {
 
     /// The ref `name` as `now` says, noted as given.
     fn give(&mut self, name: &RefName, now: Option<Ref>) -> pw::RefState {
-        if let Some(now) = now {
+        if let Some(now) = &now {
             self.given.insert(name.clone(), now.version);
         }
         state_message(name, now)
@@ -342,14 +343,33 @@ impl<A: RepoApi + 'static> Watch<A> {
 
 /// The ref `name`, as `now` says, for the wire.
 fn state_message(name: &RefName, now: Option<Ref>) -> pw::RefState {
+    let rules = now.as_ref().map(|now| &now.rules);
+    let approvals = rules
+        .and_then(|rules| rules.approvals.as_ref())
+        .map(|approvals| pw::ApprovalRule {
+            count: approvals.count,
+            kind: approvals.kind.as_str().to_owned(),
+            paths: approvals
+                .paths
+                .iter()
+                .map(|path| path.as_str().to_owned())
+                .collect(),
+            ..Default::default()
+        });
     pw::RefState {
         name: name.as_str().to_owned(),
-        head: now.map(|now| wire::id_bytes(now.head)),
-        moves: buffa::EnumValue::Known(match now.map(|now| now.rules.moves) {
+        head: now.as_ref().map(|now| wire::id_bytes(now.head)),
+        moves: buffa::EnumValue::Known(match rules.map(|rules| rules.moves) {
             Some(Moves::Anywhere) => pw::Moves::MOVES_ANYWHERE,
             Some(Moves::Forward) | None => pw::Moves::MOVES_FORWARD,
         }),
-        version: now.map_or(0, |now| now.version),
+        version: now.as_ref().map_or(0, |now| now.version),
+        tested: rules
+            .and_then(|rules| rules.tested.as_ref())
+            .map(|kind| kind.as_str().to_owned()),
+        approvals: approvals.map_or_else(buffa::MessageField::none, buffa::MessageField::some),
+        strict: rules.is_some_and(|rules| rules.strict),
+        squash: rules.is_some_and(|rules| rules.squash),
         ..Default::default()
     }
 }
@@ -370,9 +390,33 @@ fn state(message: &pw::__buffa::view::RefStateView<'_>) -> Read<(RefName, Option
     if message.version == 0 {
         return Err(Bad::new("version", "0, which no ref has"));
     }
+    let kind = |text: &str, what| {
+        AttestationKind::new(text).map_err(|error| Bad::new(what, error.to_string()))
+    };
+    let approvals = match message.approvals.as_option() {
+        None => None,
+        Some(approvals) => Some(Approvals {
+            count: approvals.count,
+            kind: kind(approvals.kind, "approvals.kind")?,
+            paths: approvals
+                .paths
+                .iter()
+                .map(|text| wire::path(text, "approvals.paths"))
+                .collect::<Read<_>>()?,
+        }),
+    };
     let now = Ref {
         head: wire::id(head, "head")?,
-        rules: RefRules { moves },
+        rules: RefRules {
+            moves,
+            tested: message
+                .tested
+                .map(|text| kind(text, "tested"))
+                .transpose()?,
+            approvals,
+            strict: message.strict,
+            squash: message.squash,
+        },
         version: message.version,
     };
     Ok((name, Some(now)))

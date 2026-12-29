@@ -658,7 +658,7 @@ fn moves_of_a_ref_stay_compare_and_swap() {
             }
         }
         assert_eq!(won.len(), 1, "{won:?}");
-        assert_eq!(repo.reference(&main).await.unwrap(), Some(won[0]));
+        assert_eq!(repo.reference(&main).await.unwrap(), Some(won[0].clone()));
         server.stop().await;
     });
 }

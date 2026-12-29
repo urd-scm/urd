@@ -66,8 +66,12 @@ service Repo {
   rpc Refs(RefsRequest) returns (RefsResponse);
   // Makes a ref.
   rpc MakeRef(MakeRefRequest) returns (MakeRefResponse);
-  // Moves a ref, if it is at the version expected.
+  // Moves a ref, if it is at the version expected. A ref with rules of lands moves only by
+  // a land.
   rpc MoveRef(MoveRefRequest) returns (MoveRefResponse);
+  // Sets the rules of a ref, if it is at the version expected, and logs the change. Needs
+  // a token that administers the repository.
+  rpc SetRefRules(SetRefRulesRequest) returns (SetRefRulesResponse);
   // A tag, if there is one of that name.
   rpc Tag(TagRequest) returns (TagResponse);
   // A page of the tags, by name.
@@ -674,6 +678,22 @@ message MoveRefRequest {
 // What `MoveRef` answers.
 message MoveRefResponse {
   // The ref.
+  Ref ref = 1;
+}
+
+// What `SetRefRules` is given.
+message SetRefRulesRequest {
+  // The name of the ref.
+  string name = 1;
+  // Its rules, all of them: a rule left out is off.
+  RefRules rules = 2;
+  // The version it must be at.
+  uint64 expected = 3;
+}
+
+// What `SetRefRules` answers.
+message SetRefRulesResponse {
+  // The ref, with its rules.
   Ref ref = 1;
 }
 

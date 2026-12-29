@@ -61,6 +61,27 @@ message RefState {
   // How it may move.
   Moves moves = 3;
   // The version of its key in the repository: the revision of the transaction that last
-  // made or moved it. A later move has a higher version.
+  // made or moved it, or changed its rules. A later move has a higher version.
   uint64 version = 4;
+  // The rules of its lands, as `urd.repo.v1.RefRules` holds them, each absent off: a land
+  // needs an attestation of this kind, holding, of the tree the ref would move to.
+  optional string tested = 5;
+  // A land needs approvals of the changesets of its stack.
+  ApprovalRule approvals = 6;
+  // A land is refused for any file both its stack and what landed since its base changed.
+  bool strict = 7;
+  // A land must be squashed.
+  bool squash = 8;
+}
+
+// The rule of approvals of a ref, as `urd.repo.v1.ApprovalRule` holds it: each changeset of
+// a stack that changes a path under one of `paths` (any path, if none) needs `count`
+// attestations of the kind `kind` of its change, by as many users other than its author.
+message ApprovalRule {
+  // How many: 1 to 64.
+  uint32 count = 1;
+  // The kind of attestation that counts.
+  string kind = 2;
+  // The path prefixes that need them, at most 64: none for every path.
+  repeated string paths = 3;
 }

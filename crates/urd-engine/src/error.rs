@@ -306,7 +306,66 @@ pub enum Refusal {
     },
     /// A call on attachments that breaks a rule of attachments.
     Attachment(AttachmentRefusal),
+    /// Rules of a ref that break a bound, or a move of a ref its rules keep for lands.
+    RefRules(RefRulesRefusal),
 }
+
+/// Why rules of a ref, or a move of a ref, are refused
+/// ([`RepoApi::set_ref_rules`](crate::RepoApi::set_ref_rules),
+/// [`RepoApi::make_ref`](crate::RepoApi::make_ref),
+/// [`RepoApi::move_ref`](crate::RepoApi::move_ref)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefRulesRefusal {
+    /// The implementation keeps no rules of lands: the default of
+    /// [`set_ref_rules`](crate::RepoApi::set_ref_rules).
+    NotKept,
+    /// A rule of approvals that asks for none, or for more than
+    /// [`MAX_APPROVALS`](crate::MAX_APPROVALS).
+    Approvals {
+        /// How many it asks for.
+        count: u32,
+        /// The most it may.
+        max: u32,
+    },
+    /// A rule of approvals with more path prefixes than
+    /// [`MAX_APPROVAL_PATHS`](crate::MAX_APPROVAL_PATHS).
+    TooManyPaths {
+        /// How many it names.
+        count: usize,
+        /// The most it may.
+        max: usize,
+    },
+    /// A move of a ref that has rules of lands
+    /// ([`RefRules::has_land_rules`](crate::RefRules::has_land_rules)): it moves only by a
+    /// land, which checks them.
+    LandsOnly {
+        /// The ref.
+        name: RefName,
+    },
+}
+
+impl fmt::Display for RefRulesRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotKept => f.write_str("the repository keeps no rules of lands"),
+            Self::Approvals { count, max } => write!(
+                f,
+                "a rule of approvals asks for {count}, and asks for 1 to {max}"
+            ),
+            Self::TooManyPaths { count, max } => write!(
+                f,
+                "a rule of approvals names {count} paths, more than {max}"
+            ),
+            Self::LandsOnly { name } => write!(
+                f,
+                "the ref {name} has rules of lands, and moves only by a land, which checks them"
+            ),
+        }
+    }
+}
+
+impl StdError for RefRulesRefusal {}
 
 /// A file that a revert or a graft does not settle.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -852,6 +911,7 @@ impl fmt::Display for Refusal {
             | Self::CopyFromMissing { .. }
             | Self::Conflicts { .. } => made_text(self, f),
             Self::Attachment(why) => write!(f, "attachment: {why}"),
+            Self::RefRules(why) => write!(f, "{why}"),
         }
     }
 }

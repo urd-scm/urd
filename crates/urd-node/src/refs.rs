@@ -58,7 +58,7 @@ impl Refs {
             watched
                 .refs
                 .iter()
-                .map(|(name, now)| (name.clone(), *now))
+                .map(|(name, now)| (name.clone(), now.clone()))
                 .collect(),
         )
     }
@@ -70,7 +70,7 @@ impl Refs {
             .get(repo)
             .filter(|watched| watched.current)
             .ok_or(NotCurrent)?;
-        Ok(watched.refs.get(name).copied())
+        Ok(watched.refs.get(name).cloned())
     }
 
     /// The page of at most `limit` refs of `repo` after `after`, if its watch is current.
@@ -90,7 +90,7 @@ impl Refs {
             .refs
             .range::<RefName, _>((start, std::ops::Bound::Unbounded))
             .take(limit.saturating_add(1))
-            .map(|(name, now)| (name.clone(), *now))
+            .map(|(name, now)| (name.clone(), now.clone()))
             .collect();
         let more = refs.len() > limit;
         refs.truncate(limit);
@@ -297,6 +297,7 @@ mod tests {
             head: ChangesetId::from_hash(ObjectType::Changeset.hash(&[n])),
             rules: RefRules {
                 moves: Moves::Forward,
+                ..RefRules::default()
             },
             version,
         }

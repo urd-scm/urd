@@ -94,6 +94,12 @@ impl AttestationKind {
         Self("approval".to_owned())
     }
 
+    /// `ci`, the kind of attestation of a tree that a ref that needs a tested tree asks for
+    /// unless its rules name another.
+    pub fn ci() -> Self {
+        Self("ci".to_owned())
+    }
+
     /// The kind as text.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -341,17 +347,64 @@ pub(crate) async fn attest<E: Env, O: ObjectBackend, M: MetaBackend>(
     note: Option<&str>,
     expires: Option<i64>,
 ) -> Result<Attestation, Error> {
-    let by = author(engine)?;
-    let note = note.filter(|note| !note.is_empty());
-    if let Some(note) = note
-        && note.len() > MAX_NOTE
-    {
-        return Err(refused(AttestationRefusal::NoteTooLong {
+    author(engine)?;
+    checked_note(note)?;
+    let subject = subject(engine, of, about).await?;
+    attest_subject(engine, subject, kind, note, expires).await
+}
+
+/// See [`RepoApi::attest_tree`](crate::RepoApi::attest_tree).
+pub(crate) async fn attest_tree<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    tree: TreeId,
+    kind: &AttestationKind,
+    note: Option<&str>,
+    expires: Option<i64>,
+) -> Result<Attestation, Error> {
+    author(engine)?;
+    checked_note(note)?;
+    stored_tree(engine, tree).await?;
+    attest_subject(engine, Subject::Tree(tree), kind, note, expires).await
+}
+
+/// Refuses a note longer than [`MAX_NOTE`].
+fn checked_note(note: Option<&str>) -> Result<(), Error> {
+    match note {
+        Some(note) if note.len() > MAX_NOTE => Err(refused(AttestationRefusal::NoteTooLong {
             len: note.len(),
             max: MAX_NOTE,
-        }));
+        })),
+        _ => Ok(()),
     }
-    let subject = subject(engine, of, about).await?;
+}
+
+/// Refuses a tree the repository holds no object of.
+async fn stored_tree<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    tree: TreeId,
+) -> Result<(), Error> {
+    let held = engine
+        .objects
+        .has(tree.hash())
+        .await
+        .map_err(Error::objects)?;
+    if held {
+        Ok(())
+    } else {
+        Err(Error::Refused(Refusal::UnknownTree { tree }))
+    }
+}
+
+/// Attests `subject` for the user `engine` acts for, as `kind`: one transaction.
+async fn attest_subject<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    subject: Subject,
+    kind: &AttestationKind,
+    note: Option<&str>,
+    expires: Option<i64>,
+) -> Result<Attestation, Error> {
+    let by = author(engine)?;
+    let note = note.filter(|note| !note.is_empty());
     let attestation = Attestation {
         subject,
         kind: kind.clone(),
@@ -406,7 +459,26 @@ async fn of_subject<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     subject: &Subject,
 ) -> Result<Vec<Attestation>, Error> {
-    let prefix = attestation_prefix(subject);
+    scan(engine, attestation_prefix(subject)).await
+}
+
+/// Every attestation of `subject` of the kind `kind`, by user, revoked and expired ones
+/// included: one scan of the keys of that kind, page by page. What a land reads to check
+/// the rules of a ref.
+pub(crate) async fn of_kind<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    subject: &Subject,
+    kind: &AttestationKind,
+) -> Result<Vec<Attestation>, Error> {
+    // The key of the user "" is the prefix of the keys of every user.
+    scan(engine, attestation_key(subject, kind, "")).await
+}
+
+/// Every attestation whose key starts with `prefix`: one scan, page by page.
+async fn scan<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    prefix: Vec<u8>,
+) -> Result<Vec<Attestation>, Error> {
     let end = KeyRange::prefix(&prefix).end;
     let mut start = Bound::Included(prefix);
     let mut found = Vec::new();
@@ -446,8 +518,30 @@ pub(crate) async fn revoke<E: Env, O: ObjectBackend, M: MetaBackend>(
     kind: &AttestationKind,
     by: &str,
 ) -> Result<Attestation, Error> {
-    let caller = author(engine)?;
+    author(engine)?;
     let subject = subject(engine, of, about).await?;
+    revoke_subject(engine, subject, kind, by).await
+}
+
+/// See [`RepoApi::revoke_tree`](crate::RepoApi::revoke_tree).
+pub(crate) async fn revoke_tree<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    tree: TreeId,
+    kind: &AttestationKind,
+    by: &str,
+) -> Result<Attestation, Error> {
+    revoke_subject(engine, Subject::Tree(tree), kind, by).await
+}
+
+/// Revokes the attestation of `subject` of the kind `kind` by `by`, for the user `engine`
+/// acts for.
+async fn revoke_subject<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    subject: Subject,
+    kind: &AttestationKind,
+    by: &str,
+) -> Result<Attestation, Error> {
+    let caller = author(engine)?;
     let key = attestation_key(&subject, kind, by);
     for _ in 0..REVOKE_ATTEMPTS {
         let read = engine.meta.get(&key).await.map_err(Error::meta)?;

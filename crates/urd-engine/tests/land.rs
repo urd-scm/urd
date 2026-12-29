@@ -693,7 +693,7 @@ fn an_empty_stack_is_up_to_date_and_moves_nothing() {
         let landed = engine.land(request("w", info.version)).await.unwrap();
         let now = engine.reference(&main_ref()).await.unwrap().unwrap();
         assert!(landed.up_to_date());
-        assert_eq!((landed.before, landed.after), (now, now));
+        assert_eq!((landed.before, landed.after), (now.clone(), now));
         assert_eq!(landed.workspace, info.workspace());
         // Behind the ref: up to date too.
         advance(engine, vec![("b", write(&content(20)))], 20).await;
@@ -771,6 +771,7 @@ fn a_changeset_that_landed_already_does_not_land_again() {
                 root,
                 RefRules {
                     moves: Moves::Anywhere,
+                    ..RefRules::default()
                 },
             )
             .await

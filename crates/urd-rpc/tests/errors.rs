@@ -29,8 +29,9 @@ use urd_derive::{
 use urd_engine::state::{StateError, StateProblem};
 use urd_engine::{
     AttestationKind, AttestationRefusal, ChangesetRefusal, Conflict, ConflictKind, Damage, Error,
-    Failure, LandRefusal, Moves, Oid, Ref, RefName, RefRules, Refusal, RegionRefusal, RepoApi,
-    SourceId, SourceName, Subject, Tag, Transport, TransportKind, Workspace, WorkspaceName,
+    Failure, LandRefusal, Moves, Oid, Ref, RefName, RefRules, RefRulesRefusal, Refusal,
+    RegionRefusal, RepoApi, SourceId, SourceName, Subject, Tag, Transport, TransportKind,
+    Unapproved, Workspace, WorkspaceName,
 };
 use urd_engine::{MergeConflict, MergeConflictKind, Step};
 use urd_env::RealEnv;
@@ -339,6 +340,37 @@ fn land_refusals() -> Vec<LandRefusal> {
         },
         LandRefusal::StackTooLong { len: 401, max: 400 },
         LandRefusal::Unsupported,
+        LandRefusal::SquashRequired,
+        LandRefusal::Unapproved {
+            kind: AttestationKind::approval(),
+            changesets: vec![
+                Unapproved {
+                    id: changeset(40),
+                    patch: PatchId::from_hash(hash(41)),
+                    approvals: 0,
+                    needed: 2,
+                },
+                Unapproved {
+                    id: changeset(42),
+                    patch: PatchId::from_hash(hash(43)),
+                    approvals: 1,
+                    needed: 2,
+                },
+            ],
+        },
+        LandRefusal::Untested {
+            tree: TreeId::from_hash(hash(44)),
+            kind: AttestationKind::new("ci/linux").unwrap(),
+        },
+    ]
+}
+
+fn ref_rules_refusals() -> Vec<RefRulesRefusal> {
+    vec![
+        RefRulesRefusal::NotKept,
+        RefRulesRefusal::Approvals { count: 0, max: 64 },
+        RefRulesRefusal::TooManyPaths { count: 65, max: 64 },
+        RefRulesRefusal::LandsOnly { name: name("main") },
     ]
 }
 
@@ -526,6 +558,7 @@ fn refusals() -> Vec<Refusal> {
         why,
     }));
     refusals.extend(attestation_refusals().into_iter().map(Refusal::Attestation));
+    refusals.extend(ref_rules_refusals().into_iter().map(Refusal::RefRules));
     refusals.extend(
         objects()
             .into_iter()
@@ -854,6 +887,7 @@ fn catalogue() -> Vec<Error> {
                 head: changeset(43),
                 rules: RefRules {
                     moves: Moves::Anywhere,
+                    ..RefRules::default()
                 },
                 version: 3,
             }),
@@ -1050,6 +1084,26 @@ fn the_code_of_a_refused_attestation_says_what_is_wrong() {
         ErrorCode::PermissionDenied,
     ];
     let whys = attestation_refusals();
+    assert_eq!(whys.len(), expected.len());
+    for (why, expected) in whys.into_iter().zip(expected) {
+        assert_eq!(code(why.clone()), expected, "{why:?}");
+    }
+}
+
+#[test]
+fn the_code_of_refused_rules_of_a_ref_says_what_is_wrong() {
+    use connectrpc::ErrorCode;
+    let code =
+        |why: RefRulesRefusal| urd_rpc::connect_error(&Error::Refused(Refusal::RefRules(why))).code;
+    // Not kept: a server of an earlier version; a bound broken: of what the call holds; a
+    // move of a ref kept for lands: what the repository holds says no.
+    let expected = [
+        ErrorCode::Unimplemented,
+        ErrorCode::InvalidArgument,
+        ErrorCode::InvalidArgument,
+        ErrorCode::FailedPrecondition,
+    ];
+    let whys = ref_rules_refusals();
     assert_eq!(whys.len(), expected.len());
     for (why, expected) in whys.into_iter().zip(expected) {
         assert_eq!(code(why.clone()), expected, "{why:?}");

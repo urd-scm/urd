@@ -108,7 +108,7 @@ fn a_land_through_a_server_is_told_to_the_watch_of_its_ref_and_answers_what_land
         // The server's answer is the engine's own.
         assert_eq!(
             client.reference(&name("main")).await.unwrap(),
-            Some(rebased.after)
+            Some(rebased.after.clone())
         );
         assert_eq!(
             client.workspace(&ws("w2")).await.unwrap(),
@@ -124,7 +124,7 @@ fn a_land_through_a_server_is_told_to_the_watch_of_its_ref_and_answers_what_land
                 seen.push(now.unwrap());
             }
         }
-        assert_eq!(seen, [landed.after, rebased.after]);
+        assert_eq!(seen, [landed.after.clone(), rebased.after.clone()]);
 
         // A land sent again answers the same, and tells the watch nothing new.
         let again = client

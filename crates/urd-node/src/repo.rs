@@ -386,6 +386,15 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         self.written(self.upstream.move_ref(name, to, expected).await)
     }
 
+    async fn set_ref_rules(
+        &self,
+        name: &RefName,
+        rules: RefRules,
+        expected: u64,
+    ) -> Result<Ref, Error> {
+        self.written(self.upstream.set_ref_rules(name, rules, expected).await)
+    }
+
     async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
         self.noted(self.upstream.tag(name).await)
     }
@@ -593,6 +602,25 @@ impl<E: Env> RepoApi for NodeRepo<E> {
 
     async fn attestations(&self, of: ChangesetId) -> Result<urd_engine::Attestations, Error> {
         self.noted(self.upstream.attestations(of).await)
+    }
+
+    async fn attest_tree(
+        &self,
+        tree: TreeId,
+        kind: &urd_engine::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<urd_engine::Attestation, Error> {
+        self.written(self.upstream.attest_tree(tree, kind, note, expires).await)
+    }
+
+    async fn revoke_tree(
+        &self,
+        tree: TreeId,
+        kind: &urd_engine::AttestationKind,
+        by: &str,
+    ) -> Result<urd_engine::Attestation, Error> {
+        self.written(self.upstream.revoke_tree(tree, kind, by).await)
     }
 
     async fn revoke(

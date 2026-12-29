@@ -115,13 +115,13 @@ pub(super) async fn move_ref<M: MetaBackend>(
         Ok(now) => now,
         Err(error) => return failed(record, "a read of a ref", &error),
     };
-    lock(record).check_ref(text, floor, now, "a read of a ref");
-    let Some(to) = lock(record).target(draw, now.map(|r| r.head)) else {
+    lock(record).check_ref(text, floor, now.clone(), "a read of a ref");
+    let Some(to) = lock(record).target(draw, now.as_ref().map(|r| r.head)) else {
         return true;
     };
-    let rules = RefRules { moves };
+    let rules = RefRules { moves, ..RefRules::default() };
     let Some(now) = now else {
-        let answer = engine.make_ref(&name, to, rules).await;
+        let answer = engine.make_ref(&name, to, rules.clone()).await;
         let mut record = lock(record);
         return match answer {
             Ok(made) if made.head == to && made.rules == rules => {
@@ -163,7 +163,7 @@ pub(super) async fn move_ref<M: MetaBackend>(
     );
     // Both moving it breaks its log: the check after the next opening finds it.
     let mut record = lock(record);
-    check_move(&mut record, &name, rules, to, expected, floor, first)
+    check_move(&mut record, &name, rules.clone(), to, expected, floor, first)
         && check_move(&mut record, &name, rules, other, expected, floor, second)
 }
 
@@ -189,7 +189,7 @@ fn check_move(
         Err(Error::RefMoved { now: found }) => {
             record.stats.ref_races += 1;
             // A ref is never removed, and was read.
-            if found.is_none_or(|r| r.version == expected && r.head != to) {
+            if found.as_ref().is_none_or(|r| r.version == expected && r.head != to) {
                 record.violation(format!(
                     "a lost race on the ref {text} at {expected} found it there: {found:?}"
                 ));

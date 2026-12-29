@@ -84,10 +84,33 @@ enum Moves {
   MOVES_ANYWHERE = 1;
 }
 
-// The rules of a ref, set when it is made.
+// The rules of a ref, set when it is made and changed by an admin (`SetRefRules`). Each
+// rule of lands absent is off: a ref with one moves only by a land, which checks them.
 message RefRules {
   // How it moves.
   Moves moves = 1;
+  // A land needs an attestation of this kind (such as `ci`), holding, of the tree the ref
+  // would move to; absent for no such need.
+  optional string tested = 2;
+  // A land needs approvals of the changesets of its stack; absent for no such need.
+  ApprovalRule approvals = 3;
+  // A land is refused for any file both its stack and what landed since its base changed,
+  // even one a merge would settle.
+  bool strict = 4;
+  // A land must be squashed.
+  bool squash = 5;
+}
+
+// The rule of approvals of a ref: each changeset of a stack that changes a path under one of
+// `paths` (any path, if none) needs `count` attestations of the kind `kind` of its change,
+// holding, by as many users other than its author.
+message ApprovalRule {
+  // How many: 1 to 64.
+  uint32 count = 1;
+  // The kind of attestation that counts, such as `approval`.
+  string kind = 2;
+  // The path prefixes that need them, at most 64: none for every path.
+  repeated string paths = 3;
 }
 
 // A ref: its head, its rules, and its version.

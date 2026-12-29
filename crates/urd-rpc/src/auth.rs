@@ -100,6 +100,7 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (REPO, "Refs", Op::Read),
     (REPO, "MakeRef", Op::Write),
     (REPO, "MoveRef", Op::Write),
+    (REPO, "SetRefRules", Op::Admin),
     (REPO, "Tag", Op::Read),
     (REPO, "Tags", Op::Read),
     (REPO, "TagChangesets", Op::Read),

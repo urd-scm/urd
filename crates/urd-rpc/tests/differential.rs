@@ -541,6 +541,7 @@ async fn apply<A: RepoApi>(repo: &A, op: &Op, known: &Known) -> (String, Vec<Cha
                 } else {
                     Moves::Forward
                 },
+                ..RefRules::default()
             };
             format!(
                 "{:?}",

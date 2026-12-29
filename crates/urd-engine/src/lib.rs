@@ -516,6 +516,7 @@ pub use api::{
     Annotation, ChangesPage, Created, FilesPage, Found, FoundMapped, HistoryPage, HistoryRange,
     Listing, LogEntry, LogPage, MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING,
     MAX_MATCHES, MAX_PAGE, MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag,
+    Approvals, MAX_APPROVALS, MAX_APPROVAL_PATHS,
     TagChangesetsPage, Tagger, TagsPage, Workspace, WorkspaceInfo, WorkspacesPage,
 };
 pub use api::{
@@ -537,14 +538,14 @@ pub use attest::{
 pub use bug::Bug;
 pub use engine::{Engine, GIT_CACHE_BYTES, Initialised};
 pub use error::{
-    ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal, RegionRefusal, Transport,
-    TransportKind,
+    ChangesetRefusal, Damage, Error, Failure, OpenError, RefRulesRefusal, Refusal, RegionRefusal,
+    Transport, TransportKind,
 };
 pub use error::{MergeConflict, MergeConflictKind};
 pub use land::{
     Conflict, ConflictKind, DEFAULT_MERGE_TIME, LAND_ATTEMPTS, LandAnswer, LandLimits, LandMember,
     LandMergedFile, LandMerger, LandOutcome, LandRefusal, LandRequest, Landed, Lander,
-    MAX_MERGE_BYTES, MAX_STACK, MERGE_ATTEMPTS, NoSyntax, SyntaxFuture,
+    MAX_MERGE_BYTES, MAX_STACK, MERGE_ATTEMPTS, NoSyntax, SyntaxFuture, Unapproved,
 };
 pub use name::{
     InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName,

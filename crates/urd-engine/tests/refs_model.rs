@@ -286,11 +286,12 @@ async fn make_ref(
         } else {
             Moves::Forward
         },
+        ..RefRules::default()
     };
-    let found = engine.make_ref(&ref_name, at, rules).await;
+    let found = engine.make_ref(&ref_name, at, rules.clone()).await;
     let expected = if !model.is_known(at) {
         Err(Error::Refused(Refusal::UnknownChangeset(at)))
-    } else if let Some(&now) = model.refs.get(&key) {
+    } else if let Some(now) = model.refs.get(&key).cloned() {
         if now.head == at && now.rules == rules {
             Ok(now)
         } else {
@@ -303,7 +304,7 @@ async fn make_ref(
         }))
     } else {
         let made = found.unwrap();
-        assert_eq!((made.head, made.rules), (at, rules));
+        assert_eq!((made.head, made.rules.clone()), (at, rules));
         note(seen, "make: made");
         model.refs.insert(key.clone(), made);
         model.logs.insert(key, vec![(None, at)]);
@@ -333,8 +334,8 @@ async fn move_ref(
     expected: &Expected,
 ) {
     let (key, ref_name) = (NAMES[n].to_owned(), name(n));
-    let now = model.refs.get(&key).copied();
-    let version = match (expected, now) {
+    let now = model.refs.get(&key).cloned();
+    let version = match (expected, &now) {
         (Expected::Zero, _) | (_, None) => 0,
         (Expected::Current, Some(now)) => now.version,
         (Expected::Stale, Some(_)) => model.before.get(&key).copied().unwrap_or(1),
@@ -356,7 +357,7 @@ async fn move_ref(
         }
         Some(now) => {
             let moved = found.unwrap();
-            assert_eq!((moved.head, moved.rules), (to, now.rules));
+            assert_eq!((moved.head, moved.rules.clone()), (to, now.rules.clone()));
             assert!(moved.version > now.version);
             note(
                 seen,
@@ -572,7 +573,7 @@ async fn check(ops: Vec<Op>, seen: &Seen) {
             }
             Op::ReadRef(n) => {
                 let found = engine.reference(&name(n)).await.unwrap();
-                assert_eq!(found, model.refs.get(NAMES[n]).copied());
+                assert_eq!(found, model.refs.get(NAMES[n]).cloned());
             }
             Op::Refs { after, limit } => {
                 let found = engine.refs(after.map(name).as_ref(), limit).await;
