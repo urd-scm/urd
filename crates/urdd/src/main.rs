@@ -240,9 +240,14 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
 
 /// `urdd serve`: serves the data folder `dir` until SIGTERM or Ctrl-C.
 async fn serve(dir: &Path, insecure_plain: bool) -> Result<(), String> {
+    // The program serves as its own worker of the syntax-tree merge of lands.
     let server = Server::open(RealEnv::new(), dir, Options { insecure_plain })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .with_syntax(None);
+    // The workers kept ahead for lands, started before the server serves: a few
+    // milliseconds; where none can start, the log says why, once.
+    server.prepare_syntax();
     let (listen, admin) = (server.config().listen, server.config().admin);
     let listener = RealEnv::new()
         .with_listen_ip(listen.ip())

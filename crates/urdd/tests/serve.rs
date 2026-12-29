@@ -457,6 +457,8 @@ fn the_committer_and_the_bounds_of_lands_are_read_whole_or_refused() {
             max_file_bytes: 1 << 20,
             max_files: 5,
             batch: 8,
+            merge_time: Duration::from_millis(2_500),
+            spares: 0,
         },
         ..Config::default()
     };
@@ -472,6 +474,18 @@ fn the_committer_and_the_bounds_of_lands_are_read_whole_or_refused() {
     assert_eq!(default.land.batch, 64);
     assert_eq!(default.land.max_file_bytes, 2 << 30);
     assert_eq!(default.land.max_files, 1_000_000);
+    assert_eq!(default.land.merge_time, Duration::from_secs(10));
+    assert_eq!(default.land.spares, 2);
+    // A section of lands with no key gives the defaults.
+    assert_eq!(Config::parse("[land]\n").unwrap().land, default.land);
+    assert_eq!(Config::parse("[land]\nspares = 0").unwrap().land.spares, 0);
+    assert_eq!(
+        Config::parse("[land]\nmerge_ms = 30000")
+            .unwrap()
+            .land
+            .merge_time,
+        Duration::from_secs(30)
+    );
     assert_eq!(
         Config::parse("[server]\ncommitter = \"  Ada   <ada@example.com>\"")
             .unwrap()
@@ -498,6 +512,9 @@ fn the_committer_and_the_bounds_of_lands_are_read_whole_or_refused() {
         ("[land]\nmax_files = 0", "land.max_files"),
         ("[land]\nmax_file_bytes = -1", "land.max_file_bytes"),
         ("[land]\nsize = 1", "land.size"),
+        ("[land]\nmerge_ms = 0", "land.merge_ms"),
+        ("[land]\nspares = -1", "land.spares"),
+        ("[land]\nspares = 17", "land.spares"),
     ] {
         let error = Config::parse(text).unwrap_err();
         assert_eq!(error.key.as_deref(), Some(key), "{text}: {error}");
