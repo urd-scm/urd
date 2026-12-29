@@ -335,6 +335,15 @@ fn declared_methods() -> BTreeSet<(String, String)> {
 }
 
 #[test]
+fn the_rules_of_a_ref_are_an_admins_to_set() {
+    let rules = CLASSES
+        .iter()
+        .find(|(service, name, _)| *service == urd_proto::SERVICE && *name == "SetRefRules")
+        .map(|(_, _, op)| *op);
+    assert_eq!(rules, Some(Op::Admin));
+}
+
+#[test]
 fn every_method_of_every_service_has_a_class() {
     let declared = declared_methods();
     let classed: BTreeSet<(String, String)> = CLASSES
@@ -353,7 +362,7 @@ fn every_method_of_every_service_has_a_class() {
         .iter()
         .filter(|(service, _, _)| *service == urd_proto::SERVICE)
         .count();
-    assert_eq!(repo, 46);
+    assert_eq!(repo, 47);
     // A method that writes a workspace, whose owner it checks, is a write of the service.
     for method in OWNED {
         let class = CLASSES
