@@ -518,17 +518,28 @@ async fn failure(env: &SimEnv, args: &[&str], code: &str) -> Value {
     failed(&ran, code)
 }
 
+/// The bytes of the first and of the second version of `plan.md`.
+const FIRST: &[u8] = b"# plan\n\n1. tests\n";
+const SECOND: &[u8] = b"# plan\n\n1. tests\n2. code\n";
+
+/// A repository at `/w` whose workspace has `plan.md` set twice, to [`FIRST`] then to
+/// [`SECOND`]: the two versions.
+async fn set_twice(env: &SimEnv) -> (u64, u64) {
+    committed(env).await;
+    let v1 = ok(env, &["attach", "/notes/plan.md", "--json"]).await;
+    write(env, &notes().join("plan.md"), SECOND).await;
+    let v2 = ok(env, &["attach", "/notes/plan.md", "--json"]).await;
+    (
+        v1["attachment"]["version"].as_u64().unwrap(),
+        v2["attachment"]["version"].as_u64().unwrap(),
+    )
+}
+
 #[test]
-fn every_version_of_an_attachment_is_listed_and_read_back_until_a_redaction() {
+fn every_version_of_an_attachment_is_listed_newest_first_and_read_back() {
     in_sim(|env: SimEnv| async move {
-        committed(&env).await;
-        let first = b"# plan\n\n1. tests\n".to_vec();
-        let second = b"# plan\n\n1. tests\n2. code\n".to_vec();
-        let v1 = ok(&env, &["attach", "/notes/plan.md", "--json"]).await;
-        let v1 = v1["attachment"]["version"].as_u64().unwrap();
-        write(&env, &notes().join("plan.md"), &second).await;
-        let v2 = ok(&env, &["attach", "/notes/plan.md", "--json"]).await;
-        let v2 = v2["attachment"]["version"].as_u64().unwrap();
+        let (v1, v2) = set_twice(&env).await;
+        let (first, second) = (FIRST.to_vec(), SECOND.to_vec());
 
         // Newest first, each with who, when, its contents and their size.
         let history = ok(&env, &["attach", "--history", "plan.md", "--json"]).await;
@@ -580,7 +591,38 @@ fn every_version_of_an_attachment_is_listed_and_read_back_until_a_redaction() {
         assert_eq!(shown["schema"], "urd.attachment.v1");
         assert_eq!(shown["attachment"]["version"], v1);
         assert_eq!(shown["text"], "# plan\n\n1. tests\n");
+        // Never set: no history.
+        let none = ok(&env, &["attach", "--history", "none.md", "--json"]).await;
+        assert_eq!(none["versions"], json!([]));
+        let said = text(&env, &["attach", "--history", "none.md"]).await;
+        assert_eq!(
+            said,
+            "no history of plan none.md of the workspace default\n"
+        );
+        // What the line does not take.
+        for line in [
+            &["attach", "--at", "1", "--json"][..],
+            &["attach", "/notes/plan.md", "--history", "plan.md", "--json"],
+            &[
+                "attach",
+                "--history",
+                "plan.md",
+                "--remove",
+                "plan.md",
+                "--json",
+            ],
+        ] {
+            failure(&env, line, "usage").await;
+        }
+    });
+}
 
+#[test]
+fn a_removed_attachment_keeps_its_history_and_a_redaction_its_versions_without_contents() {
+    in_sim(|env: SimEnv| async move {
+        let (v1, _) = set_twice(&env).await;
+        let first = FIRST.to_vec();
+        let old = v1.to_string();
         // Removed, its history stays, and its kind is found without the attachment.
         ok(&env, &["attach", "--remove", "plan.md", "--json"]).await;
         let history = ok(&env, &["attach", "--history", "plan.md", "--json"]).await;
@@ -588,7 +630,7 @@ fn every_version_of_an_attachment_is_listed_and_read_back_until_a_redaction() {
         assert_eq!(history["versions"][0]["action"], "removed");
         assert_eq!(
             history["versions"][0]["content"],
-            ContentId::of(&second).to_string()
+            ContentId::of(SECOND).to_string()
         );
         let said = text(&env, &["attach", "--history", "plan.md"]).await;
         assert!(
@@ -640,30 +682,47 @@ fn every_version_of_an_attachment_is_listed_and_read_back_until_a_redaction() {
         )
         .await;
         assert_eq!(failed["details"]["reason"], "no-such-version", "{failed}");
-        // Never set: no history.
-        let none = ok(&env, &["attach", "--history", "none.md", "--json"]).await;
-        assert_eq!(none["versions"], json!([]));
-        let said = text(&env, &["attach", "--history", "none.md"]).await;
-        assert_eq!(
-            said,
-            "no history of plan none.md of the workspace default\n"
-        );
-        // What the line does not take.
-        for line in [
-            &["attach", "--at", "1", "--json"][..],
-            &["attach", "/notes/plan.md", "--history", "plan.md", "--json"],
-            &[
-                "attach",
-                "--history",
-                "plan.md",
-                "--remove",
-                "plan.md",
-                "--json",
-            ],
-        ] {
-            failure(&env, line, "usage").await;
-        }
     });
+}
+
+/// Checks the log of attachments that the test of the log leaves at `/w`, as a person reads
+/// it: its first entry is `first`.
+async fn log_for_a_person(env: &SimEnv, first: u64) {
+    // For a person, oldest first, a line each.
+    let said = text(env, &["attachments", "--log"]).await;
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 4, "{said}");
+    assert!(lines[0].contains("  set "), "{said}");
+    assert!(
+        lines[0].contains("plan plan.md of the workspace default"),
+        "{said}"
+    );
+    assert!(
+        lines[0].ends_with("redacted by Ada Lovelace: a secret"),
+        "{said}"
+    );
+    let short = &ContentId::of(b"be kind\n").to_string()[..12];
+    assert!(
+        lines[1].contains("rules rules.md of the repository"),
+        "{said}"
+    );
+    assert!(lines[1].ends_with(short), "{said}");
+    assert!(lines[3].contains("  redacted  "), "{said}");
+    let cut = urd(
+        env,
+        &top(),
+        &identity(),
+        &["attachments", "--log", "--limit", "1"],
+    )
+    .await;
+    assert_eq!(cut.exit, Exit::Ok, "{cut:?}");
+    assert_eq!(cut.out.lines().count(), 1, "{cut:?}");
+    assert!(
+        cut.err.contains(&format!(
+            "more entries may follow: `--after {first}` goes on"
+        )),
+        "{cut:?}"
+    );
 }
 
 #[test]
@@ -735,42 +794,7 @@ fn the_log_of_attachments_lists_every_write_oldest_first_by_subject_a_page_at_a_
         assert_eq!(rest["entries"], json!(entries[2..]));
         assert_eq!(rest["more"], false);
 
-        // For a person, oldest first, a line each.
-        let said = text(&env, &["attachments", "--log"]).await;
-        let lines: Vec<&str> = said.lines().collect();
-        assert_eq!(lines.len(), 4, "{said}");
-        assert!(lines[0].contains("  set "), "{said}");
-        assert!(
-            lines[0].contains("plan plan.md of the workspace default"),
-            "{said}"
-        );
-        assert!(
-            lines[0].ends_with("redacted by Ada Lovelace: a secret"),
-            "{said}"
-        );
-        let short = &ContentId::of(b"be kind\n").to_string()[..12];
-        assert!(
-            lines[1].contains("rules rules.md of the repository"),
-            "{said}"
-        );
-        assert!(lines[1].ends_with(short), "{said}");
-        assert!(lines[3].contains("  redacted  "), "{said}");
-        let cut = urd(
-            &env,
-            &top(),
-            &identity(),
-            &["attachments", "--log", "--limit", "1"],
-        )
-        .await;
-        assert_eq!(cut.exit, Exit::Ok, "{cut:?}");
-        assert_eq!(cut.out.lines().count(), 1, "{cut:?}");
-        let first = entries[0]["sequence"].as_u64().unwrap();
-        assert!(
-            cut.err.contains(&format!(
-                "more entries may follow: `--after {first}` goes on"
-            )),
-            "{cut:?}"
-        );
+        log_for_a_person(&env, entries[0]["sequence"].as_u64().unwrap()).await;
         // `--limit` and `--after` go with `--log`.
         failure(&env, &["attachments", "--limit", "1", "--json"], "usage").await;
         failure(&env, &["attachments", "--after", "1", "--json"], "usage").await;

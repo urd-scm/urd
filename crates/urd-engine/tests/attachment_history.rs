@@ -350,6 +350,25 @@ fn a_version_of_another_attachment_or_of_none_is_no_version_of_this_one() {
 // ---------------------------------------------------------------------------------------
 // Redaction.
 
+/// Checks that `contents`, redacted, read by their ids no more, and that no value of a key of
+/// attachments names them.
+async fn gone(repo: &Repo, contents: &[ContentId]) {
+    for content in contents {
+        assert_eq!(repo.engine.read_content(*content).await.unwrap(), None);
+    }
+    for (key, value, _) in repo.dump().await {
+        if key.starts_with(b"attach") {
+            for content in contents {
+                let bytes = content.hash();
+                assert!(
+                    !value.windows(32).any(|w| w == bytes.as_bytes()),
+                    "{key:?} names a redacted content"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn after_a_redaction_no_version_reads_and_the_history_lists_each_without_contents() {
     run(async {
@@ -416,22 +435,7 @@ fn after_a_redaction_no_version_reads_and_the_history_lists_each_without_content
             ),
             AttachmentRefusal::NoSuchVersion { version: redaction }
         );
-        // Nor do its bytes, by their id.
-        for content in [first, second] {
-            assert_eq!(repo.engine.read_content(content).await.unwrap(), None);
-        }
-        // No key of attachments names a redacted content.
-        for (key, value, _) in repo.dump().await {
-            if key.starts_with(b"attach") {
-                for content in [first, second] {
-                    let bytes = content.hash();
-                    assert!(
-                        !value.windows(32).any(|w| w == bytes.as_bytes()),
-                        "{key:?} names a redacted content"
-                    );
-                }
-            }
-        }
+        gone(&repo, &[first, second]).await;
         // Set again with new bytes, the new version reads, the old ones still don't.
         let third = put(&repo, b"no secret here\n").await;
         let three = ada
