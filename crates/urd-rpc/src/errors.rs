@@ -69,6 +69,10 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
     Some(match error.error.as_ref()? {
         E::Refused(refusal) => match refusal.refusal.as_ref()? {
             R::Changeset(refused) if is_not_writer(refused) => ErrorCode::PermissionDenied,
+            // Sent again, it may land: the ref moved under the files it merged.
+            R::Land(refused) if matches!(refused.why, Some(pe::land_refused::Why::Busy(_))) => {
+                ErrorCode::Aborted
+            }
             R::Region(refused) if is_wrong_argument(refused) => ErrorCode::InvalidArgument,
             R::TooManyItems(_)
             | R::TooManyBytes(_)

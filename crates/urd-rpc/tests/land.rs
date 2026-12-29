@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use common::{Frozen, Repo, Server, Stores, changeset, content, encoded, path, run, write};
 use urd_engine::{
-    Conflict, ConflictKind, Error, LandRefusal, LandRequest, RefName, RefRules, Refusal, RepoApi,
-    WorkspaceName,
+    Conflict, ConflictKind, Error, LandMergedFile, LandRefusal, LandRequest, NoSyntax, RefName,
+    RefRules, Refusal, RepoApi, Step, WorkspaceName,
 };
 use urd_env::RealEnv;
 use urd_rpc::RemoteClient;
@@ -216,6 +216,119 @@ fn a_land_the_repository_refuses_comes_back_as_the_same_refusal() {
             .await
             .unwrap_err();
         assert!(matches!(stale, Error::Moved { now: Some(_) }), "{stale:?}");
+        server.stop().await;
+    });
+}
+
+/// Makes the workspace `name` at `base` on `client` with one changeset that writes each of
+/// `files`: its version.
+async fn work_on(
+    client: &RemoteClient,
+    name: &str,
+    base: ChangesetId,
+    files: &[(&str, &[u8])],
+    millis: i64,
+) -> u64 {
+    let info = client.make_workspace(&ws(name), Some(base)).await.unwrap();
+    client
+        .put_contents(files.iter().map(|(_, bytes)| bytes.to_vec()).collect())
+        .await
+        .unwrap();
+    let changes = files
+        .iter()
+        .map(|(file, bytes)| (path(file), write(bytes)))
+        .collect();
+    let bytes = encoded(&changeset(&[base], changes, millis)).0;
+    client
+        .create_changesets(&ws(name), vec![bytes], info.version)
+        .await
+        .unwrap()
+        .version
+}
+
+fn onto_main(name: &str, expected: u64) -> LandRequest {
+    LandRequest {
+        workspace: ws(name),
+        expected,
+        onto: RefName::new("main").unwrap(),
+        squash: false,
+        message: None,
+    }
+}
+
+#[test]
+fn a_land_the_server_merged_names_the_files_and_steps_and_a_refusal_the_steps_tried() {
+    run(async {
+        let env = RealEnv::new();
+        let repo = Repo::new(Frozen(env.clone())).await;
+        let engine = Arc::new((*repo.engine).clone().with_merger(Arc::new(NoSyntax)));
+        let server = Server::start(&env, vec![("mono", engine)]).await;
+        let client = server.client(&env, "mono");
+        let rules: &[u8] = b"CHANGES union\n";
+        let (lines, log): (&[u8], &[u8]) = (b"1\n2\n3\n4\n5\n", b"a\nc\n");
+        client
+            .put_contents(vec![rules.to_vec(), lines.to_vec(), log.to_vec()])
+            .await
+            .unwrap();
+        let changes = [
+            (path(".urdattributes"), write(rules)),
+            (path("f"), write(lines)),
+            (path("CHANGES"), write(log)),
+        ]
+        .into_iter()
+        .collect();
+        let root_bytes = encoded(&changeset(&[], changes, 1)).0;
+        let root = client.put_changesets(vec![root_bytes]).await.unwrap()[0];
+        client
+            .make_ref(&name("main"), root, RefRules::default())
+            .await
+            .unwrap();
+        let first = work_on(
+            &client,
+            "w1",
+            root,
+            &[("f", b"1\n2\n3\n4\nfive\n"), ("CHANGES", b"a\nb1\nc\n")],
+            2,
+        )
+        .await;
+        let second = work_on(
+            &client,
+            "w2",
+            root,
+            &[("f", b"one\n2\n3\n4\n5\n"), ("CHANGES", b"a\nb2\nc\n")],
+            3,
+        )
+        .await;
+        let third = work_on(&client, "w3", root, &[("f", b"1\n2\n3\n4\nFIVE\n")], 4).await;
+        let landed = client.land(onto_main("w1", first)).await.unwrap();
+        assert!(landed.merged.is_empty());
+        let merged = client.land(onto_main("w2", second)).await.unwrap();
+        assert_eq!(
+            merged.merged,
+            vec![
+                LandMergedFile {
+                    path: path("CHANGES"),
+                    step: Some(Step::Union),
+                },
+                LandMergedFile {
+                    path: path("f"),
+                    step: None,
+                },
+            ]
+        );
+        let refused = client.land(onto_main("w3", third)).await.unwrap_err();
+        let Error::Refused(Refusal::Land(why)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(
+            *why,
+            LandRefusal::Conflicts(vec![Conflict {
+                path: path("f"),
+                kind: ConflictKind::BothChanged,
+                landed: vec![merged.after.head, landed.after.head],
+                tried: vec![Step::Realign],
+            }])
+        );
         server.stop().await;
     });
 }

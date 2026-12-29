@@ -1,7 +1,7 @@
 //! A land on the wire: its request, its answer and its refusals, each way. Every value read
 //! is checked as the engine's own: ids of 32 bytes, names and paths by their rules.
 
-use urd_engine::{Conflict, ConflictKind, LandRefusal, LandRequest, Landed};
+use urd_engine::{Conflict, ConflictKind, LandMergedFile, LandRefusal, LandRequest, Landed, Step};
 use urd_proto::v1 as pb;
 use urd_proto::v1::error as pe;
 
@@ -47,8 +47,22 @@ pub(crate) fn landed_message(landed: &Landed) -> pb::LandResponse {
         squashed: landed.squashed,
         workspace: buffa::MessageField::some(wire::workspace_message(&landed.workspace)),
         up_to_date: landed.up_to_date(),
+        merged: landed
+            .merged
+            .iter()
+            .map(|file| pb::LandMergedFile {
+                path: file.path.as_str().to_owned(),
+                step: file.step.map(Step::word).unwrap_or_default().to_owned(),
+                ..Default::default()
+            })
+            .collect(),
         ..Default::default()
     }
+}
+
+/// A step of the merge, by its word, from the wire.
+fn step(word: &str, what: &'static str) -> Read<Step> {
+    Step::from_word(word).ok_or_else(|| Bad::new(what, "not a step of the resolver"))
 }
 
 /// What a land did, from the wire.
@@ -77,7 +91,20 @@ pub(crate) fn landed(message: &pb::LandResponse) -> Read<Landed> {
                 .as_option()
                 .ok_or_else(|| Bad::missing("workspace"))?,
         )?,
-        merged: Vec::new(),
+        merged: message
+            .merged
+            .iter()
+            .map(|file| {
+                Ok(LandMergedFile {
+                    path: urd_types::path::RepoPath::new(&*file.path)
+                        .map_err(|error| Bad::new("path", error))?,
+                    step: match file.step.as_str() {
+                        "" => None,
+                        word => Some(step(word, "step")?),
+                    },
+                })
+            })
+            .collect::<Read<_>>()?,
     })
 }
 
@@ -91,6 +118,11 @@ fn kind_message(kind: &ConflictKind) -> (pe::ConflictKind, Option<String>) {
             pe::ConflictKind::CONFLICT_KIND_CASE,
             Some(other.as_str().to_owned()),
         ),
+        ConflictKind::Binary => (pe::ConflictKind::CONFLICT_KIND_BINARY, None),
+        ConflictKind::Kind => (pe::ConflictKind::CONFLICT_KIND_KIND, None),
+        ConflictKind::TooLarge => (pe::ConflictKind::CONFLICT_KIND_TOO_LARGE, None),
+        ConflictKind::TimeLimit => (pe::ConflictKind::CONFLICT_KIND_TIME_LIMIT, None),
+        ConflictKind::NeedsCommand => (pe::ConflictKind::CONFLICT_KIND_NEEDS_COMMAND, None),
         // A reserved name; and a kind of a later version, sent as the clash of names it is
         // nearest.
         _ => (pe::ConflictKind::CONFLICT_KIND_RESERVED, None),
@@ -118,6 +150,19 @@ fn kind(message: &pe::Conflict) -> Read<ConflictKind> {
         }
         (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_RESERVED), None) => {
             ConflictKind::Reserved
+        }
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_BINARY), None) => {
+            ConflictKind::Binary
+        }
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_KIND), None) => ConflictKind::Kind,
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_TOO_LARGE), None) => {
+            ConflictKind::TooLarge
+        }
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_TIME_LIMIT), None) => {
+            ConflictKind::TimeLimit
+        }
+        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_NEEDS_COMMAND), None) => {
+            ConflictKind::NeedsCommand
         }
         (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_UNSPECIFIED), _) => {
             return Err(Bad::missing("kind"));
@@ -148,6 +193,11 @@ pub(crate) fn refused_message(why: &LandRefusal) -> Option<pe::LandRefused> {
                         kind: buffa::EnumValue::Known(kind),
                         other,
                         landed: conflict.landed.iter().map(|&id| id_bytes(id)).collect(),
+                        tried: conflict
+                            .tried
+                            .iter()
+                            .map(|step| step.word().to_owned())
+                            .collect(),
                         ..Default::default()
                     }
                 })
@@ -186,6 +236,7 @@ pub(crate) fn refused_message(why: &LandRefusal) -> Option<pe::LandRefused> {
             ..Default::default()
         })),
         LandRefusal::Unsupported => W::Unsupported(Box::default()),
+        LandRefusal::Busy => W::Busy(Box::default()),
         _ => return None,
     };
     Some(pe::LandRefused {
@@ -215,7 +266,11 @@ pub(crate) fn refused(message: &pe::LandRefused) -> Read<LandRefusal> {
                                 .iter()
                                 .map(|bytes| id(bytes, "landed"))
                                 .collect::<Read<_>>()?,
-                            tried: Vec::new(),
+                            tried: conflict
+                                .tried
+                                .iter()
+                                .map(|word| step(word, "tried"))
+                                .collect::<Read<_>>()?,
                         })
                     })
                     .collect::<Read<_>>()?,
@@ -245,6 +300,7 @@ pub(crate) fn refused(message: &pe::LandRefused) -> Read<LandRefusal> {
                 max: size(long.max),
             },
             W::Unsupported(_) => LandRefusal::Unsupported,
+            W::Busy(_) => LandRefusal::Busy,
         },
     )
 }
