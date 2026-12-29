@@ -418,7 +418,17 @@ impl Inner {
             return;
         };
         let shared = &self.0;
-        worker.end();
+        // Killed at once, and waited for on a thread of its own: the lease ends without
+        // waiting the millisecond the kernel takes to end the process.
+        let child = Arc::clone(&worker.child);
+        let _ = lock(&child).kill();
+        let ending = std::thread::Builder::new()
+            .name("urd-syntax-retire".to_owned())
+            .spawn(move || worker.end());
+        if ending.is_err() {
+            // No thread: waited for here.
+            let _ = lock(&child).wait();
+        }
         shared.counts.retired.fetch_add(1, Ordering::Relaxed);
         lock(&shared.state).live -= 1;
         shared.freed.notify_all();
