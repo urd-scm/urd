@@ -37,6 +37,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -444,12 +445,12 @@ fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
 fn thousand_lines() -> Vec<u8> {
     let mut text = String::new();
     for n in 0..100 {
-        text.push_str(&format!("fn f{n}() -> u32 {{\n    let a = {n};\n"));
+        writeln!(text, "fn f{n}() -> u32 {{\n    let a = {n};").unwrap();
         for (from, to) in ["a", "b", "c", "d", "e", "f"]
             .iter()
             .zip(["b", "c", "d", "e", "f", "g"])
         {
-            text.push_str(&format!("    let {to} = {from} + 1;\n"));
+            writeln!(text, "    let {to} = {from} + 1;").unwrap();
         }
         text.push_str("    g\n}\n");
     }
@@ -557,12 +558,12 @@ async fn round(server: &Running, round: usize, text: &[u8], beside: Beside) -> D
             }
         }
     }
-    let moved: Vec<(&str, &[u8])> = names
+    let changed: Vec<(&str, &[u8])> = names
         .iter()
         .zip(&theirs)
         .map(|(name, text)| (name.as_str(), text.as_slice()))
         .collect();
-    let mover = stack(&repo, &format!("r{round}"), base, &moved).await;
+    let mover = stack(&repo, &format!("r{round}"), base, &changed).await;
     repo.land(mover).await.unwrap();
     let others = merges.len() + plain.len();
     let barrier = Arc::new(tokio::sync::Barrier::new(DISJOINT + others + 1));
@@ -582,11 +583,11 @@ async fn round(server: &Running, round: usize, text: &[u8], beside: Beside) -> D
             repo.land(request).await.unwrap();
         });
     }
-    let mut merged = tokio::task::JoinSet::new();
+    let mut others_landing = tokio::task::JoinSet::new();
     for request in merges {
         let repo = server.client("mono");
         let barrier = Arc::clone(&barrier);
-        merged.spawn(async move {
+        others_landing.spawn(async move {
             barrier.wait().await;
             let landed = repo.land(request).await.unwrap();
             assert_eq!(landed.merged.len(), 1);
@@ -596,9 +597,9 @@ async fn round(server: &Running, round: usize, text: &[u8], beside: Beside) -> D
     for request in plain {
         let repo = server.client("mono");
         let barrier = Arc::clone(&barrier);
-        merged.spawn(async move {
+        others_landing.spawn(async move {
             barrier.wait().await;
-            assert!(repo.land(request).await.unwrap().merged.is_empty());
+            assert_eq!(repo.land(request).await.unwrap().merged, []);
         });
     }
     barrier.wait().await;
@@ -607,7 +608,7 @@ async fn round(server: &Running, round: usize, text: &[u8], beside: Beside) -> D
         done.unwrap();
     }
     let took = begun.elapsed();
-    while let Some(done) = merged.join_next().await {
+    while let Some(done) = others_landing.join_next().await {
         done.unwrap();
     }
     took
@@ -676,7 +677,7 @@ fn lands_that_merge_by_syntax_trees_beside_lands_that_do_not() {
                 assert_eq!(landed.merged[0].step, Some(urd_engine::Step::Syntax));
                 merging.push(took);
             } else {
-                assert!(landed.merged.is_empty());
+                assert_eq!(landed.merged, []);
                 plain.push(took);
             }
         }

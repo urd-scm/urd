@@ -17,6 +17,7 @@
 
 mod common;
 
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -107,7 +108,7 @@ async fn overlapping<A: RepoApi>(engine: &A, files: usize) -> Vec<LandRequest> {
         .unwrap();
     let mut requests = Vec::new();
     for (n, name) in names.iter().enumerate() {
-        let workspace = WorkspaceName::new(&format!("w{n}")).unwrap();
+        let workspace = WorkspaceName::new(format!("w{n}")).unwrap();
         let info = engine.make_workspace(&workspace, Some(root)).await.unwrap();
         let bytes = common::changeset_of(&[root], &[(name, OURS)], 3 + i64::try_from(n).unwrap());
         let created = engine
@@ -161,10 +162,10 @@ fn a_worker_that_dies_leaves_its_file_a_conflict_and_the_land_refused_as_one() {
         // A program that says it is ready, as a worker does, then ends.
         let scratch = common::Scratch::new();
         let program = scratch.dir.join("dies");
-        let hello: String = urd_syntax::sandbox::protocol::encode_hello(Hello::Ready)
-            .iter()
-            .map(|byte| format!("\\{byte:03o}"))
-            .collect();
+        let mut hello = String::new();
+        for byte in urd_syntax::sandbox::protocol::encode_hello(Hello::Ready) {
+            write!(hello, "\\{byte:03o}").unwrap();
+        }
         common::write_file(
             &program,
             format!("#!/bin/sh\nprintf '{hello}'\n").as_bytes(),
