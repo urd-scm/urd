@@ -458,6 +458,13 @@ impl<E: Env> ObjectBackend for Objects<E> {
         self.write(async move { self.local.set_record(key, value).await })
     }
 
+    fn set_records(
+        &self,
+        records: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> impl Future<Output = Result<Vec<SetOnce>, StoreError>> + Send {
+        self.write(async move { self.local.set_records(records).await })
+    }
+
     fn record(
         &self,
         key: &[u8],
