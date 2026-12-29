@@ -59,6 +59,7 @@ use urd_local::{Local, Options as LocalOptions};
 use urd_meta::MetaBackend as _;
 use urd_rpc::RemoteClient;
 use urd_types::changeset::{FileChanges, FileKind};
+use urd_types::id::ChangesetId;
 use urdd::Config;
 
 /// The duration at `quantile` of sorted `durations`.
@@ -398,8 +399,7 @@ impl Written {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let line = text
             .lines()
-            .filter(|line| parts.iter().all(|part| line.contains(part)))
-            .last()?
+            .rfind(|line| parts.iter().all(|part| line.contains(part)))?
             .to_owned();
         let after = line.split(&format!("{key}=")).nth(1)?;
         after
@@ -430,78 +430,10 @@ fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
     let (scratch, dir) = servers.block_on(folder_with(&Config::default(), &["mono"]));
     let server = servers.block_on(Running::start(&dir));
     let main = RefName::new("main").unwrap();
-    let requests = run(async {
-        let repo = Arc::new(server.client("mono"));
-        let (base, _) = commit(&*repo, None, 1, "f", b"0\n", 0).await;
-        repo.make_ref(&main, base, RefRules::default())
-            .await
-            .unwrap();
-        let mut tasks = tokio::task::JoinSet::new();
-        for client in 0..LANDERS {
-            let repo = server.client("mono");
-            let main = main.clone();
-            tasks.spawn(async move {
-                let mut requests = Vec::new();
-                for land in 0..LANDS_EACH {
-                    let name = format!("w{client}-{land}");
-                    let workspace = WorkspaceName::new(name.clone()).unwrap();
-                    let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
-                    let bytes = common::content(&name, 0);
-                    repo.put_contents(vec![bytes.clone()]).await.unwrap();
-                    let file = format!("t{client}/{land}");
-                    let (encoded, _) =
-                        common::encoded(&common::changeset(&[base], &file, &bytes, 1));
-                    let created = repo
-                        .create_changesets(&workspace, vec![encoded], info.version)
-                        .await
-                        .unwrap();
-                    requests.push(LandRequest {
-                        workspace,
-                        expected: created.version,
-                        onto: main.clone(),
-                        squash: false,
-                        message: None,
-                    });
-                }
-                requests
-            });
-        }
-        let mut requests = Vec::new();
-        while let Some(made) = tasks.join_next().await {
-            requests.push(made.unwrap());
-        }
-        requests
-    });
+    let requests = run(land_requests(&server, &main));
     servers.block_on(server.stop());
     let server = servers.block_on(Running::start(&dir));
-    let (elapsed, mut times) = run(async {
-        // Each client opens its connection, then all land at once.
-        let barrier = Arc::new(tokio::sync::Barrier::new(LANDERS + 1));
-        let mut tasks = tokio::task::JoinSet::new();
-        for requests in requests {
-            let repo = server.client("mono");
-            let barrier = Arc::clone(&barrier);
-            tasks.spawn(async move {
-                repo.has_contents(&[]).await.unwrap();
-                barrier.wait().await;
-                let mut times = Vec::new();
-                for request in requests {
-                    let begun = Instant::now();
-                    let landed = repo.land(request).await.unwrap();
-                    times.push(begun.elapsed());
-                    assert!(!landed.up_to_date());
-                }
-                times
-            });
-        }
-        barrier.wait().await;
-        let begun = Instant::now();
-        let mut times = Vec::new();
-        while let Some(done) = tasks.join_next().await {
-            times.extend(done.unwrap());
-        }
-        (begun.elapsed(), times)
-    });
+    let (elapsed, mut times) = run(land_at_once(&server, requests));
     servers.block_on(server.stop());
     let barriers = written.last(&["closed", "repo=\"mono\""], "barriers");
     let writes = written.last(&["closed", "repo=\"mono\""], "writes");
@@ -538,6 +470,85 @@ fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
     );
 }
 
+/// Makes the workspaces of the lands of [`lands_of_a_hundred_clients_at_once_onto_one_ref`]
+/// in the repository `mono` of `server`, with `main` at a first changeset: the lands of
+/// each client, in order.
+async fn land_requests(server: &Running, main: &RefName) -> Vec<Vec<LandRequest>> {
+    let repo = server.client("mono");
+    let (base, _) = commit(&repo, None, 1, "f", b"0\n", 0).await;
+    repo.make_ref(main, base, RefRules::default())
+        .await
+        .unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for client in 0..LANDERS {
+        let repo = server.client("mono");
+        let main = main.clone();
+        tasks.spawn(async move {
+            let mut requests = Vec::new();
+            for land in 0..LANDS_EACH {
+                let name = format!("w{client}-{land}");
+                let workspace = WorkspaceName::new(name.clone()).unwrap();
+                let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
+                let bytes = common::content(&name, 0);
+                repo.put_contents(vec![bytes.clone()]).await.unwrap();
+                let file = format!("t{client}/{land}");
+                let (encoded, _) = common::encoded(&common::changeset(&[base], &file, &bytes, 1));
+                let created = repo
+                    .create_changesets(&workspace, vec![encoded], info.version)
+                    .await
+                    .unwrap();
+                requests.push(LandRequest {
+                    workspace,
+                    expected: created.version,
+                    onto: main.clone(),
+                    squash: false,
+                    message: None,
+                });
+            }
+            requests
+        });
+    }
+    let mut requests = Vec::new();
+    while let Some(made) = tasks.join_next().await {
+        requests.push(made.unwrap());
+    }
+    requests
+}
+
+/// Sends the lands of each client of `requests`, the clients at once, each its lands one
+/// after the other: the time from the start to the last answer, and the time of each land.
+async fn land_at_once(
+    server: &Running,
+    requests: Vec<Vec<LandRequest>>,
+) -> (Duration, Vec<Duration>) {
+    // Each client opens its connection, then all land at once.
+    let barrier = Arc::new(tokio::sync::Barrier::new(requests.len() + 1));
+    let mut tasks = tokio::task::JoinSet::new();
+    for requests in requests {
+        let repo = server.client("mono");
+        let barrier = Arc::clone(&barrier);
+        tasks.spawn(async move {
+            repo.has_contents(&[]).await.unwrap();
+            barrier.wait().await;
+            let mut times = Vec::new();
+            for request in requests {
+                let begun = Instant::now();
+                let landed = repo.land(request).await.unwrap();
+                times.push(begun.elapsed());
+                assert!(!landed.up_to_date());
+            }
+            times
+        });
+    }
+    barrier.wait().await;
+    let begun = Instant::now();
+    let mut times = Vec::new();
+    while let Some(done) = tasks.join_next().await {
+        times.extend(done.unwrap());
+    }
+    (begun.elapsed(), times)
+}
+
 /// The changesets on the ref past the base of the land alone.
 const AHEAD: usize = 1_000;
 
@@ -550,9 +561,39 @@ const ALONE: usize = 20;
 /// The calls of each kind made first, untimed.
 const WARM: usize = 3;
 
+/// Moves `main`, at `base`, 1,000 changesets past it, each writing a file of its own, made
+/// on the default workspace at `version`.
+async fn ahead(repo: &RemoteClient, main: &RefName, base: ChangesetId, version: u64) {
+    let contents: Vec<Vec<u8>> = (0..AHEAD as u64)
+        .map(|n| common::content("ahead", n))
+        .collect();
+    repo.put_contents(contents.clone()).await.unwrap();
+    let mut stack = Vec::with_capacity(AHEAD);
+    let mut parent = base;
+    for (n, bytes) in contents.iter().enumerate() {
+        let file = format!("ahead/{:02}/f{n:04}", n % 50);
+        let (encoded, id) = common::encoded(&common::changeset(
+            &[parent],
+            &file,
+            bytes,
+            i64::try_from(n).unwrap(),
+        ));
+        stack.push(encoded);
+        parent = id;
+    }
+    let created = repo
+        .create_changesets(&common::default_workspace(), stack, version)
+        .await
+        .unwrap();
+    let now = repo.reference(main).await.unwrap().unwrap();
+    repo.move_ref(main, created.head, now.version)
+        .await
+        .unwrap();
+}
+
 /// A changeset on `parent` writing [`TEN`] files of `tag`, each its contents numbered `n`:
 /// its bytes, and the contents to put first.
-fn ten_files(parent: urd_types::id::ChangesetId, tag: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
+fn ten_files(parent: ChangesetId, tag: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
     let contents: Vec<Vec<u8>> = (0..TEN as u64).map(|n| common::content(tag, n)).collect();
     let mut changeset = common::changeset(&[parent], "unused", b"", 2);
     changeset.file_changes = FileChanges::Inline(
@@ -596,28 +637,7 @@ fn a_land_alone_and_a_commit_of_ten_files_alone() {
         repo.make_ref(&main, base, RefRules::default())
             .await
             .unwrap();
-        // The ref, 1,000 changesets past the base, each writing a file of its own.
-        let contents: Vec<Vec<u8>> = (0..AHEAD as u64)
-            .map(|n| common::content("ahead", n))
-            .collect();
-        repo.put_contents(contents.clone()).await.unwrap();
-        let mut stack = Vec::with_capacity(AHEAD);
-        let mut parent = base;
-        for (n, bytes) in contents.iter().enumerate() {
-            let file = format!("ahead/{:02}/f{n:04}", n % 50);
-            let (encoded, id) =
-                common::encoded(&common::changeset(&[parent], &file, bytes, n as i64));
-            stack.push(encoded);
-            parent = id;
-        }
-        let created = repo
-            .create_changesets(&common::default_workspace(), stack, version)
-            .await
-            .unwrap();
-        let now = repo.reference(&main).await.unwrap().unwrap();
-        repo.move_ref(&main, created.head, now.version)
-            .await
-            .unwrap();
+        ahead(&repo, &main, base, version).await;
         let mut lands = Vec::with_capacity(ALONE);
         for run in 0..WARM + ALONE {
             let workspace = WorkspaceName::new(format!("land{run}")).unwrap();
