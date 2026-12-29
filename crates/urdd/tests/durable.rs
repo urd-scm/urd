@@ -378,7 +378,9 @@ async fn whole<A: RepoApi>(repo: &A, violations: &mut Vec<String>) -> Result<(),
         match repo.changesets(&[head]).await {
             Ok(found) if found.first().is_some_and(Option::is_some) => {}
             found => {
-                violations.push(format!("the head {head} of {what} does not read: {found:?}"));
+                violations.push(format!(
+                    "the head {head} of {what} does not read: {found:?}"
+                ));
                 continue;
             }
         }
@@ -592,8 +594,14 @@ fn every_method_answers_once_what_it_could_have_seen_is_durable_but_reads_of_obj
     let mut early = Vec::new();
     for ((service, method), took, status, wrote) in &timings {
         // The write itself waited for its barrier.
-        assert!(*wrote >= Duration::from_millis(100), "a write took {wrote:?}");
-        assert!(status.starts_with("HTTP/1.1"), "{service}/{method}: {status}");
+        assert!(
+            *wrote >= Duration::from_millis(100),
+            "a write took {wrote:?}"
+        );
+        assert!(
+            status.starts_with("HTTP/1.1"),
+            "{service}/{method}: {status}"
+        );
         let at_once = AT_ONCE.contains(&(service.as_str(), method.as_str()));
         if at_once {
             assert!(
@@ -979,8 +987,7 @@ enum Phase {
 type Outcomes = Arc<Mutex<Vec<(Phase, Result<(), Error>)>>>;
 
 #[test]
-fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_repository_opens_again()
-{
+fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_repository_opens_again() {
     let mut sim = SimBuilder::new(3)
         .duration(Duration::from_secs(600))
         .tick(Duration::from_millis(1))
@@ -992,8 +999,11 @@ fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_reposit
     sim.set_disk_faults(SERVER, healthy()).unwrap();
     let phase = Arc::new(Mutex::new(Phase::Before));
     let outcomes: Outcomes = Arc::default();
-    let (client_shared, client_phase, client_outcomes) =
-        (Arc::clone(&shared), Arc::clone(&phase), Arc::clone(&outcomes));
+    let (client_shared, client_phase, client_outcomes) = (
+        Arc::clone(&shared),
+        Arc::clone(&phase),
+        Arc::clone(&outcomes),
+    );
     sim.client("writer", move |env| async move {
         let repo = client(&env, &client_shared).await;
         let workspace = default_workspace();
@@ -1086,7 +1096,10 @@ fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_reposit
         .iter()
         .filter(|(at, outcome)| *at == Phase::After && outcome.is_ok())
         .count();
-    assert!(after >= 10, "{after} commits after the repository opened again");
+    assert!(
+        after >= 10,
+        "{after} commits after the repository opened again"
+    );
     assert!(shared.stats().checks > checks, "never checked");
     let violations = std::mem::take(&mut *lock(&shared.violations));
     assert!(violations.is_empty(), "{violations:#?}");

@@ -10,6 +10,10 @@
 //!   over one store and one metadata store each;
 //! - **repositories opened at their first call** and kept open, their lock held, so that a
 //!   local command can't open one meanwhile;
+//! - **writes that share their syncs**: each repository holds its writes back for barriers
+//!   that make many durable at once, and **no answer shows what is not durable yet**: a
+//!   write is answered once it is durable, a read once everything it could have seen is,
+//!   but the reads of objects by their ids, which answer at once;
 //! - **tokens** ([`tokens`]): a private key made with the data folder signs them, `urdd
 //!   token mint` makes them with no server, and the server checks one on every call, before
 //!   the call's body is read, refusing a revoked one from its next call once the list is
@@ -35,6 +39,7 @@
 
 pub mod admin;
 pub mod config;
+mod durable;
 pub mod folder;
 mod lander;
 mod limits;
