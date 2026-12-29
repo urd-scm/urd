@@ -2,11 +2,13 @@
 //! durable: a history of 2,000 files, then 100 changesets that each write 10 of them; two
 //! refs at its head, one with no rules, one with every rule on (a tested tree, one
 //! approval, strict, squash). Each run makes a stack of 10 changesets, each writing one
-//! file of its own, at a base 100 behind or more, in three workspaces; every changeset approved by
-//! another user. Each stack first lands once where it is not measured, so that both
-//! measured lands find their rebased objects stored: onto a third ref, which is then moved
-//! back, for the ref without rules; refused for want of an attestation of its tree, which
-//! is then attested, for the ref with them. Then each lands, squashed, onto its ref, timed.
+//! file of its own, at a base 100 behind or more, in three workspaces: the same changes in
+//! each, by changesets of their own, since a changeset lands once; every changeset of the
+//! ruled workspace approved by another user. Each stack first lands once where it is not
+//! measured, so that both measured lands find their rebased objects stored: onto a third
+//! ref, first moved to the head of the ref without rules, for that ref; refused for want of
+//! an attestation of its tree, which is then attested, for the ref with them. Then each
+//! lands, squashed, onto its ref, timed.
 //! A measurement, run by hand in release:
 //!
 //! ```text
@@ -123,41 +125,42 @@ where
     head.unwrap()
 }
 
-/// Makes the workspaces `names` at `base`, each with the same stack of [`STACK`]
-/// changesets, each writing one file of the stack's own: the changesets, and the version of
-/// each workspace.
+/// Makes the workspaces `names` at `base`, each with a stack of [`STACK`] changesets of
+/// its own, each writing one file of the run's own: the same changes in each, by
+/// changesets made at different times. The changesets of each workspace, and its version.
 async fn stack<E, O, M>(
     engine: &Engine<E, O, M>,
     run: usize,
     names: [&str; 3],
     base: ChangesetId,
-) -> (Vec<ChangesetId>, Vec<u64>)
+) -> (Vec<Vec<ChangesetId>>, Vec<u64>)
 where
     E: urd_env::Env,
     O: ObjectBackend,
     M: MetaBackend,
 {
-    let mut parent = base;
-    let (mut contents, mut ids, mut changesets) = (Vec::new(), Vec::new(), Vec::new());
-    for n in 0..STACK {
-        let bytes = format!("run {run} changeset {n}\n").into_bytes();
-        let changes = BTreeMap::from([(path(&format!("new/r{run}/c{n}.txt")), write(&bytes))]);
-        contents.push(bytes);
-        let made = changeset(&[parent], changes, 1_000_000);
-        let (bytes, id) = encoded(&made);
-        changesets.push(bytes);
-        ids.push(id);
-        parent = id;
-    }
-    engine.put_contents(contents).await.unwrap();
-    let mut versions = Vec::new();
-    for name in names {
+    let contents: Vec<Vec<u8>> = (0..STACK)
+        .map(|n| format!("run {run} changeset {n}\n").into_bytes())
+        .collect();
+    engine.put_contents(contents.clone()).await.unwrap();
+    let (mut ids, mut versions) = (Vec::new(), Vec::new());
+    for (time, name) in (1_000_000..).zip(names) {
+        let mut parent = base;
+        let (mut made, mut changesets) = (Vec::new(), Vec::new());
+        for (n, bytes) in contents.iter().enumerate() {
+            let changes = BTreeMap::from([(path(&format!("new/r{run}/c{n}.txt")), write(bytes))]);
+            let (bytes, id) = encoded(&changeset(&[parent], changes, time));
+            changesets.push(bytes);
+            made.push(id);
+            parent = id;
+        }
         let workspace = WorkspaceName::new(name).unwrap();
         let info = engine.make_workspace(&workspace, Some(base)).await.unwrap();
         let created = engine
-            .create_changesets(&workspace, changesets.clone(), info.version)
+            .create_changesets(&workspace, changesets, info.version)
             .await
             .unwrap();
+        ids.push(made);
         versions.push(created.version);
     }
     (ids, versions)
@@ -193,8 +196,8 @@ fn median(mut times: Vec<Duration>) -> Duration {
 }
 
 /// Lands, unmeasured, the stack of the workspaces `names` at `versions` through `lander`:
-/// the third onto the ref `scratch`, which is then moved back, and the second onto `ruled`,
-/// refused for want of an attestation of its tree, which `ci` then attests.
+/// the third onto the ref `scratch`, first moved to the head of `plain`, and the second
+/// onto `ruled`, refused for want of an attestation of its tree, which `ci` then attests.
 async fn probe<E, O, M>(
     engine: &Engine<E, O, M>,
     lander: &Engine<E, O, M>,
@@ -206,13 +209,14 @@ async fn probe<E, O, M>(
     O: ObjectBackend,
     M: MetaBackend,
 {
-    let before = engine.reference(&name("scratch")).await.unwrap().unwrap();
-    let probed = lander
-        .land(request(names[2], versions[2], "scratch"))
+    let plain = engine.reference(&name("plain")).await.unwrap().unwrap();
+    let scratch = engine.reference(&name("scratch")).await.unwrap().unwrap();
+    engine
+        .move_ref(&name("scratch"), plain.head, scratch.version)
         .await
         .unwrap();
-    engine
-        .move_ref(&name("scratch"), before.head, probed.after.version)
+    lander
+        .land(request(names[2], versions[2], "scratch"))
         .await
         .unwrap();
     match lander.land(request(names[1], versions[1], "ruled")).await {
@@ -282,7 +286,7 @@ fn every_rule_on_costs_a_land_of_ten_changesets_little() {
             let names = [format!("p{run}"), format!("r{run}"), format!("s{run}")];
             let names = [names[0].as_str(), names[1].as_str(), names[2].as_str()];
             let (ids, versions) = stack(&engine, run, names, base).await;
-            for id in &ids {
+            for id in &ids[1] {
                 bob.attest(*id, About::Change, &kind("approval"), None, None)
                     .await
                     .unwrap();
