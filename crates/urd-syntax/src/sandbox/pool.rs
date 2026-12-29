@@ -266,8 +266,12 @@ impl Inner {
     pub(super) fn prepare(&self) {
         loop {
             if self.take_place_for_spare() {
-                self.start_spare();
-                continue;
+                if self.start_spare() {
+                    continue;
+                }
+                // A start that failed is not tried again and again: the next lease or
+                // the next worker retired tries again.
+                return;
             }
             let state = lock(&self.0.state);
             if state.starting == 0 || state.unavailable.is_some() {
@@ -298,8 +302,8 @@ impl Inner {
         true
     }
 
-    /// Starts a spare in a place taken for it.
-    fn start_spare(&self) {
+    /// Starts a spare in a place taken for it: whether it started.
+    fn start_spare(&self) -> bool {
         let started = self.start();
         let mut state = lock(&self.0.state);
         state.starting -= 1;
@@ -309,10 +313,12 @@ impl Inner {
                 state.spares.push(worker);
                 drop(state);
                 self.0.freed.notify_all();
+                true
             }
             Err(failure) => {
                 drop(state);
                 self.start_failed(failure);
+                false
             }
         }
     }
@@ -340,11 +346,12 @@ impl Inner {
             .spawn(move || {
                 while let Some(shared) = pool.upgrade() {
                     let inner = Self(shared);
-                    if !inner.take_place_for_spare() {
+                    // A start that failed ends the thread too, rather than start again at
+                    // once: the next lease or the next worker retired starts it again.
+                    if !inner.take_place_for_spare() || !inner.start_spare() {
                         lock(&inner.0.state).topping = false;
                         return;
                     }
-                    inner.start_spare();
                 }
             });
         if spawned.is_err() {
@@ -394,6 +401,8 @@ impl Inner {
         match self.start() {
             Ok(worker) => {
                 lock(&shared.state).ready = true;
+                // The spares wanted, which none prepared, follow the first lease.
+                self.top_up();
                 Ok(worker)
             }
             Err(failure) => {
@@ -724,7 +733,6 @@ pub(super) struct Leased {
 
 impl Leased {
     pub(super) fn new(pool: Inner) -> Self {
-        pool.top_up();
         Self {
             pool,
             worker: Mutex::new(None),

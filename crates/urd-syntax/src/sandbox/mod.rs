@@ -45,8 +45,10 @@
 //! spare started ahead, or a new one), whose next merges use that worker alone, and whose
 //! end retires it. A worker taken over by a crafted file of one caller so never sees
 //! another's file. The pool keeps [`Config::spares`] fresh workers started ahead, so that a
-//! lease does not wait for one to start, and starts a new spare as a lease takes one; the
-//! spares count toward [`Config::workers`]. A lease waits at most [`Config::timeout`] for a
+//! lease does not wait for one to start: [`Pool::prepare`] starts them, and the pool starts
+//! a new one as a lease takes one or a worker of a lease is retired, but not again at once
+//! after a start that failed, nor for a lease that merged nothing; the spares count toward
+//! [`Config::workers`]. A lease waits at most [`Config::timeout`] for a
 //! place; past it, its merge fails as a worker that fails does.
 //!
 //! The frames over the pipes are length-prefixed and bounded, with strict decoders on both

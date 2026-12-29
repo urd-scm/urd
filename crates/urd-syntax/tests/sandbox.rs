@@ -474,6 +474,35 @@ fn spares_are_started_ahead_and_a_lease_takes_one() {
 }
 
 #[test]
+fn spares_that_fail_to_start_are_not_started_again_and_again_nor_by_a_lease_that_merges_nothing() {
+    // A program that ends at once, never saying it is ready.
+    let pool = Pool::new(Config {
+        workers: 4,
+        timeout: Duration::from_secs(10),
+        program: Some(PathBuf::from("/bin/true")),
+        spares: 2,
+    })
+    .unwrap();
+    pool.prepare();
+    let failed = pool.stats().start_failed;
+    assert!((1..=2).contains(&failed), "{:?}", pool.stats());
+    // A lease that merges nothing starts none either, and one that needs a worker tries
+    // once, then the merge by lines goes on.
+    drop(pool.checkout());
+    assert_eq!(pool.stats().start_failed, failed);
+    let lease = pool.checkout();
+    assert!(matches!(
+        lease.merge_path("lib.rs", BASE, OURS, THEIRS),
+        Answer::Failed(_)
+    ));
+    drop(lease);
+    std::thread::sleep(Duration::from_millis(200));
+    let stats = pool.stats();
+    assert!(stats.start_failed <= failed + 2, "{stats:?}");
+    assert_eq!(stats.live, 0, "{stats:?}");
+}
+
+#[test]
 fn a_worker_that_fails_in_a_lease_is_replaced_by_a_fresh_one_for_the_next_file() {
     let pool = pool();
     let lease = pool.checkout();
