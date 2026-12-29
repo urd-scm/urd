@@ -401,9 +401,27 @@ fn every_method_of_every_service_has_a_class() {
             ("Log", Op::Admin)
         ]
     );
+    // The attachments are read by any reader, set and removed by a writer, whose right to
+    // the subject the handler checks, and redacted by an admin.
+    let attachments: Vec<(&str, Op)> = CLASSES
+        .iter()
+        .filter(|(service, _, _)| *service == urd_proto::ATTACH_SERVICE)
+        .map(|(_, method, op)| (*method, *op))
+        .collect();
+    assert_eq!(
+        attachments,
+        [
+            ("Set", Op::Write),
+            ("Get", Op::Read),
+            ("List", Op::Read),
+            ("Remove", Op::Write),
+            ("Redact", Op::Admin),
+            ("Log", Op::Read)
+        ]
+    );
     for (service, method, op) in CLASSES {
         assert_eq!(urd_rpc::class(service, method), Some(*op));
-        if *service == urd_proto::REGIONS_SERVICE {
+        if [urd_proto::REGIONS_SERVICE, urd_proto::ATTACH_SERVICE].contains(service) {
             continue;
         }
         // The writes are the methods whose names begin with a verb that writes: a table
