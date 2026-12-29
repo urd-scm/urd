@@ -616,4 +616,60 @@ impl<E: Env> RepoApi for NodeRepo<E> {
     async fn land(&self, request: urd_engine::LandRequest) -> Result<urd_engine::Landed, Error> {
         self.written(self.upstream.land(request).await)
     }
+
+    async fn set_attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        content: ContentId,
+        expected: Option<u64>,
+    ) -> Result<urd_engine::Attachment, Error> {
+        self.written(self.upstream.set_attachment(subject, kind, name, content, expected).await)
+    }
+
+    async fn attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+    ) -> Result<Option<urd_engine::Attachment>, Error> {
+        self.noted(self.upstream.attachment(subject, kind, name).await)
+    }
+
+    async fn attachments(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: Option<&urd_engine::AttachmentKind>,
+    ) -> Result<Vec<urd_engine::Attachment>, Error> {
+        self.noted(self.upstream.attachments(subject, kind).await)
+    }
+
+    async fn remove_attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        expected: Option<u64>,
+    ) -> Result<urd_engine::Attachment, Error> {
+        self.written(self.upstream.remove_attachment(subject, kind, name, expected).await)
+    }
+
+    async fn redact_attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        reason: &str,
+    ) -> Result<urd_engine::Redacted, Error> {
+        self.written(self.upstream.redact_attachment(subject, kind, name, reason).await)
+    }
+
+    async fn attachment_log(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::AttachmentLogPage, Error> {
+        self.noted(self.upstream.attachment_log(after, limit).await)
+    }
 }
