@@ -42,6 +42,7 @@ pub fn workers(workers: usize, timeout: Duration) -> Result<Pool, Unavailable> {
         workers,
         timeout,
         program: None,
+        spares: 0,
     })
 }
 

@@ -11,6 +11,10 @@
 //! `_` for `/`. Each file is merged three times each way and the fastest kept; the extra
 //! time is the worker's less the process's. Files under 64 KiB must cost at most 2 ms more
 //! at the median.
+//!
+//! A worker for a lease, which serves one caller and is then retired, starts in at most
+//! 20 ms on average, and a pool with spares hides that start: the first merge of a lease
+//! costs no more than a merge in a worker already started.
 
 #![cfg(all(
     target_os = "linux",
@@ -128,6 +132,7 @@ fn a_merge_in_a_worker_costs_little_more_than_in_process() {
         workers: 1,
         timeout: Duration::from_secs(30),
         program: Some(PathBuf::from(env!("CARGO_BIN_EXE_urd-syntax-worker"))),
+        spares: 0,
     })
     .unwrap();
     pool.check().unwrap();
@@ -198,4 +203,68 @@ fn a_merge_in_a_worker_costs_little_more_than_in_process() {
         percentile(&small, 50)
     );
     assert_eq!(pool.stats().started, 1);
+}
+
+/// The three versions of a merge of Rust that needs the grammar.
+const BASE: &[u8] = b"fn one() -> u32 {\n    1\n}\n";
+const OURS: &[u8] = b"fn one() -> u32 {\n    1\n}\n\nfn two() -> u32 {\n    2\n}\n";
+const THEIRS: &[u8] = b"fn one() -> u32 {\n    1\n}\n\nfn three() -> u32 {\n    3\n}\n";
+
+/// The time of the first merge of each of `leases` leases of `pool`, one after the other,
+/// each dropped before the next, 40 ms apart, as lands come: sorted.
+fn first_merges(pool: &Pool, leases: usize) -> Vec<Duration> {
+    let mut times: Vec<Duration> = (0..leases)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(40));
+            let lease = pool.checkout();
+            let start = Instant::now();
+            assert!(matches!(
+                lease.merge_path("lib.rs", BASE, OURS, THEIRS),
+                Answer::Clean(_)
+            ));
+            start.elapsed()
+        })
+        .collect();
+    times.sort();
+    times
+}
+
+#[test]
+#[ignore = "a measure, run by hand in release"]
+fn a_worker_starts_in_20_ms_and_spares_hide_it() {
+    let program = Some(PathBuf::from(env!("CARGO_BIN_EXE_urd-syntax-worker")));
+    let cold = Pool::new(Config {
+        workers: 2,
+        timeout: Duration::from_secs(30),
+        program: program.clone(),
+        spares: 0,
+    })
+    .unwrap();
+    let without = first_merges(&cold, 30);
+    let stats = cold.stats();
+    let start = stats.start_time / u32::try_from(stats.started).unwrap();
+    let warm = Pool::new(Config {
+        workers: 4,
+        timeout: Duration::from_secs(30),
+        program,
+        spares: 2,
+    })
+    .unwrap();
+    warm.prepare();
+    let with = first_merges(&warm, 30);
+    let warm_stats = warm.stats();
+    println!(
+        "a worker starts in {start:?} on average ({} started); the first merge of a lease: \
+         p50 {:?} without spares, p50 {:?} with two",
+        stats.started,
+        percentile(&without, 50),
+        percentile(&with, 50),
+    );
+    assert_eq!((stats.leases, stats.retired, stats.reused), (30, 30, 0));
+    assert_eq!((warm_stats.leases, warm_stats.reused), (30, 0));
+    assert!(start <= Duration::from_millis(20), "{start:?}");
+    assert!(
+        percentile(&with, 50) < percentile(&without, 50),
+        "{with:?} against {without:?}"
+    );
 }
