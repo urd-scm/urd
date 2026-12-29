@@ -15,7 +15,11 @@
 //!    `rejected`, naming the rule. With `--squash`, the stack lands as one changeset of its
 //!    net changes, its message the `-m` given, else the stack's messages joined. A ref that
 //!    is not there is `no-such-reference`.
-//! 3. The workspace is then at the last changeset landed, and so is the working copy: the
+//! 3. The workspace's plans, its attachments of the kind `plan`, are copied to the change of
+//!    the first changeset landed, so that they outlive the workspace; with
+//!    `--keep-attachments`, every attachment of the workspace. The land done, a copy that
+//!    fails is a warning.
+//! 4. The workspace is then at the last changeset landed, and so is the working copy: the
 //!    files that differ written or removed, as `urd switch` moves them, since the tree
 //!    changed with the rebase. A workspace whose head is in the ref already is up to date:
 //!    nothing moves.
@@ -29,15 +33,16 @@
 //!
 //! The answer is the document `urd.land.v1`: the workspace and the ref, the ref's head
 //! before and after the land, each changeset of the stack with the changeset it became,
-//! whether it landed squashed, what was done (`landed` or `up-to-date`), the changesets
-//! the working copy was and is at, the files written and removed, and, in a virtual working
-//! copy, what `urd.sync.v1` gives of the daemon's merge.
+//! whether it landed squashed, what was done (`landed` or `up-to-date`), the attachments
+//! kept on the change, the changesets the working copy was and is at, the files written and
+//! removed, and, in a virtual working copy, what `urd.sync.v1` gives of the daemon's merge.
 
 use std::io;
 
 use serde::Serialize;
 use urd_engine::{
-    ConflictKind, Error, LandRefusal, LandRequest, Landed, RefName, Refusal, RepoApi, WorkspaceName,
+    ConflictKind, Error, KeepAttachments, LandRefusal, LandRequest, Landed, RefName, Refusal,
+    RepoApi, WorkspaceName,
 };
 use urd_env::Env;
 use urd_meta::MetaBackend;
@@ -45,6 +50,7 @@ use urd_types::id::ChangesetId;
 
 use crate::checkout::Follows;
 use crate::cli::LandArgs;
+use crate::commands::attach::{self, AttachmentEntry};
 use crate::commands::commit::{message_of, moved};
 use crate::commands::switch::{Destination, go, no_such_reference};
 use crate::commands::sync::{clean, write_conflicts, write_settled};
@@ -81,6 +87,8 @@ pub struct Land {
     /// What was done: `landed`, or `up-to-date` when the workspace's head was in the ref
     /// already.
     pub action: &'static str,
+    /// The attachments of the workspace kept on the change of the first changeset landed.
+    pub attachments: Vec<AttachmentEntry>,
     /// The changeset the working copy was at, if any.
     pub from: Option<String>,
     /// The changeset it is at, if any.
@@ -153,6 +161,25 @@ impl Answer for Land {
             self.reference,
             short(&self.after)
         )?;
+        if let Some(first) = self.attachments.first() {
+            let count = self.attachments.len();
+            let what = if count == 1 {
+                "1 attachment".to_owned()
+            } else {
+                format!("{count} attachments")
+            };
+            let change = first.subject.change.as_deref().unwrap_or_default();
+            let named: Vec<String> = self
+                .attachments
+                .iter()
+                .map(|entry| format!("{} {}", entry.kind, entry.name))
+                .collect();
+            writeln!(
+                out,
+                "{what} kept on the change {change}: {}",
+                named.join(", ")
+            )?;
+        }
         if !self.mounted {
             writeln!(
                 out,
@@ -165,11 +192,13 @@ impl Answer for Land {
     }
 }
 
-/// What a land asks: the ref, whether it squashes, and the message of a squash.
+/// What a land asks: the ref, whether it squashes, the message of a squash, and the
+/// attachments it keeps.
 struct Asked {
     onto: RefName,
     squash: bool,
     message: Option<String>,
+    keep: KeepAttachments,
 }
 
 /// Runs `urd land`, a line of progress on `err` at a terminal.
@@ -205,10 +234,27 @@ pub async fn run<E: Env>(
         },
         squash: args.squash,
         message,
+        keep: if args.keep_attachments {
+            KeepAttachments::All
+        } else {
+            KeepAttachments::Plans
+        },
     };
     if let Some(mounted) = context.mounted().await? {
         let allowed = mounted::allowed_by(context).await?;
-        return Box::pin(of_mounted(context, &mounted, &allowed, asked)).await;
+        let mut warnings = Vec::new();
+        let landed = Box::pin(of_mounted(
+            context,
+            &mounted,
+            &allowed,
+            asked,
+            &mut warnings,
+        ))
+        .await;
+        for warning in warnings {
+            context.warn(warning);
+        }
+        return landed;
     }
     let location = context.repository().await?;
     let rules = context.ignore_rules().await?;
@@ -244,6 +290,7 @@ async fn land<E: Env, M: MetaBackend>(
     let expected = scanned.workspace.version;
     let from = scanned.workspace.head;
     let onto = asked.onto.clone();
+    let keep = asked.keep;
     let request = LandRequest {
         workspace: name.clone(),
         expected,
@@ -256,6 +303,7 @@ async fn land<E: Env, M: MetaBackend>(
         .land(request)
         .await
         .map_err(|error| failure(&error, (&name, expected), &onto, location, remote))?;
+    let attachments = kept(&opened.engine, &name, &landed, keep, warnings).await;
     let moved = if landed.up_to_date() {
         Moved::default()
     } else {
@@ -267,6 +315,7 @@ async fn land<E: Env, M: MetaBackend>(
         go(env, opened, location, from, to, line, warnings).await?
     };
     let mut answer = answer(&name, &onto, &landed, from);
+    answer.attachments = attachments;
     answer.written = moved.written;
     answer.removed = moved.removed;
     Ok(answer)
@@ -284,6 +333,7 @@ async fn of_mounted<E: Env>(
     mounted: &Mounted,
     allowed: &urd_node::commands::Allowed,
     asked: Asked,
+    warnings: &mut Vec<String>,
 ) -> Result<Land, Failure> {
     let location = Location::of_top(mounted.top.clone());
     let control = mounted::control(context.env(), &mounted.node).await?;
@@ -294,6 +344,7 @@ async fn of_mounted<E: Env>(
     };
     let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
     let onto = asked.onto.clone();
+    let keep = asked.keep;
     let request = LandRequest {
         workspace: name.clone(),
         expected: kept.version,
@@ -307,6 +358,7 @@ async fn of_mounted<E: Env>(
         .map_err(|error| failure(&error, (&name, kept.version), &onto, &location, true))?;
     let mut answer = answer(&name, &onto, &landed, Some(kept.changeset));
     answer.mounted = true;
+    answer.attachments = self::kept(&client, &name, &landed, keep, warnings).await;
     if let (false, Some(head)) = (landed.up_to_date(), landed.workspace.head) {
         let tree = client
             .root_tree(head)
@@ -328,6 +380,31 @@ async fn of_mounted<E: Env>(
         answer.refused = moved.refused;
     }
     Ok(answer)
+}
+
+/// The attachments of the workspace `name` that `which` names, copied through `api` to the
+/// change of the first changeset `landed` made: none if nothing landed. The land done, a
+/// copy that fails is a warning, and the workspace keeps them.
+async fn kept<A: RepoApi>(
+    api: &A,
+    name: &WorkspaceName,
+    landed: &Landed,
+    which: KeepAttachments,
+    warnings: &mut Vec<String>,
+) -> Vec<AttachmentEntry> {
+    let Some((_, first)) = landed.landed.first() else {
+        return Vec::new();
+    };
+    match attach::keep(api, name, *first, which).await {
+        Ok(kept) => kept,
+        Err(error) => {
+            warnings.push(format!(
+                "the attachments of the workspace {name} were not kept on the change of {first}, \
+                 the workspace keeps them: {error}"
+            ));
+            Vec::new()
+        }
+    }
 }
 
 /// The answer of a land of the workspace `name` onto `onto` that did `landed`, from a
@@ -362,6 +439,7 @@ fn answer(
         } else {
             "landed"
         },
+        attachments: Vec::new(),
         from: from.map(|id| id.to_string()),
         to: to.map(|id| id.to_string()),
         written: 0,
