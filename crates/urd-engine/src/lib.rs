@@ -513,11 +513,11 @@ mod withdrawn;
 mod workspace;
 
 pub use api::{
-    Annotation, ChangesPage, Created, FilesPage, Found, FoundMapped, HistoryPage, HistoryRange,
-    Listing, LogEntry, LogPage, MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING,
-    MAX_MATCHES, MAX_PAGE, MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag,
-    Approvals, MAX_APPROVALS, MAX_APPROVAL_PATHS,
-    TagChangesetsPage, Tagger, TagsPage, Workspace, WorkspaceInfo, WorkspacesPage,
+    Annotation, Approvals, ChangesPage, Created, FilesPage, Found, FoundMapped, HistoryPage,
+    HistoryRange, Listing, LogEntry, LogPage, MAX_APPROVAL_PATHS, MAX_APPROVALS, MAX_BATCH,
+    MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE, MAX_RANGE, Moves,
+    Ref, RefRules, RefsPage, RepoApi, Tag, TagChangesetsPage, Tagger, TagsPage, Workspace,
+    WorkspaceInfo, WorkspacesPage,
 };
 pub use api::{
     Applied, Base, CommitFiles, Committed, Contents, Edit, GRAFT_FROM, Graft, MAX_CONFLICTS,

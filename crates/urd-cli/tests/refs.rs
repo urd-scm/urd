@@ -112,15 +112,15 @@ async fn fixture(env: &SimEnv) -> Fixture {
     history::create(api, vec![bytes]).await;
     c.push(tip);
 
-    let forward = RefRules::default();
+    let forward = RefRules::default;
     let anywhere = RefRules {
         moves: Moves::Anywhere,
         ..RefRules::default()
     };
-    api.make_ref(&name("main"), c[3], forward.clone()).await.unwrap();
+    api.make_ref(&name("main"), c[3], forward()).await.unwrap();
     api.make_ref(&name("dev"), c[1], anywhere).await.unwrap();
-    api.make_ref(&name("both"), c[0], forward.clone()).await.unwrap();
-    api.make_ref(&name("release/1.0"), c[1], forward.clone())
+    api.make_ref(&name("both"), c[0], forward()).await.unwrap();
+    api.make_ref(&name("release/1.0"), c[1], forward())
         .await
         .unwrap();
     // The first digits of `c[1]`, at least four, to the first letter: upper case changes
@@ -130,9 +130,9 @@ async fn fixture(env: &SimEnv) -> Fixture {
         .find(|&len| digits[..len].bytes().any(|byte| byte.is_ascii_alphabetic()))
         .unwrap();
     let hex = digits[..len].to_owned();
-    api.make_ref(&name(&hex), c[1], forward.clone()).await.unwrap();
+    api.make_ref(&name(&hex), c[1], forward()).await.unwrap();
     let free = unused_digits(&c);
-    api.make_ref(&name(&free), c[0], forward.clone()).await.unwrap();
+    api.make_ref(&name(&free), c[0], forward()).await.unwrap();
 
     let tagger = Tagger {
         person: Person {

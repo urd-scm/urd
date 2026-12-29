@@ -374,7 +374,10 @@ Examples:
 
 /// The arguments of `urd ref rules`: the ref, and the rules to change.
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
-#[allow(clippy::struct_excessive_bools, reason = "one flag a rule, and one to turn it off")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "one flag a rule, and one to turn it off"
+)]
 pub struct RefRulesArgs {
     /// The ref
     #[arg(value_name = "REF", value_parser = ref_name)]

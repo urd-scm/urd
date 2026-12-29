@@ -276,9 +276,9 @@ pub(crate) async fn move_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
     // Its rules of lands are checked by a land alone.
     if now.rules.has_land_rules() {
-        return Err(Error::Refused(Refusal::RefRules(RefRulesRefusal::LandsOnly {
-            name: name.clone(),
-        })));
+        return Err(Error::Refused(Refusal::RefRules(
+            RefRulesRefusal::LandsOnly { name: name.clone() },
+        )));
     }
     if now.rules.moves == Moves::Forward && !is_ancestor(engine, now.head, to).await? {
         return Err(Error::Refused(Refusal::NotForward {

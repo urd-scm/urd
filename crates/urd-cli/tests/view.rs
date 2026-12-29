@@ -496,19 +496,19 @@ async fn fixture(env: &SimEnv) -> Vec<String> {
     for id in &c {
         texts.push(id.to_string()[..6].to_owned());
     }
-    let forward = RefRules::default();
+    let forward = RefRules::default;
     let anywhere = RefRules {
         moves: Moves::Anywhere,
         ..RefRules::default()
     };
-    api.make_ref(&name("main"), c[3], forward.clone()).await.unwrap();
+    api.make_ref(&name("main"), c[3], forward()).await.unwrap();
     api.make_ref(&name("dev"), c[1], anywhere).await.unwrap();
-    api.make_ref(&name("both"), c[0], forward.clone()).await.unwrap();
-    api.make_ref(&name("release/1.0"), c[2], forward.clone())
+    api.make_ref(&name("both"), c[0], forward()).await.unwrap();
+    api.make_ref(&name("release/1.0"), c[2], forward())
         .await
         .unwrap();
     let hex = c[1].to_string()[..4].to_owned();
-    api.make_ref(&name(&hex), c[2], forward.clone()).await.unwrap();
+    api.make_ref(&name(&hex), c[2], forward()).await.unwrap();
     let tag = |at: ChangesetId| Tag {
         changeset: at,
         annotation: None,

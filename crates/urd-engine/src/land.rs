@@ -504,6 +504,10 @@ pub struct LandOutcome(Fate);
 
 /// See [`LandOutcome`].
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "an outcome is moved once, from the batch to its member"
+)]
 enum Fate {
     /// Answered.
     Answered(Result<Landed, Error>),
@@ -1028,6 +1032,10 @@ fn refused(why: LandRefusal) -> Step {
 
 /// Prepares a member: reads its workspace and its stack, checks the stack against the tip,
 /// and rebases it there.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the steps of a land in their order, the checks of the ref's rules among them"
+)]
 async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: Context<'_, E, O, M>,
     nodes: &mut Nodes<'_, O>,

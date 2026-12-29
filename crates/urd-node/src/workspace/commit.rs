@@ -748,7 +748,10 @@ mod tests {
             ..RefRules::default()
         };
         let behind = RefName::new("behind").unwrap();
-        up.engine.make_ref(&behind, c1, rules.clone()).await.unwrap();
+        up.engine
+            .make_ref(&behind, c1, rules.clone())
+            .await
+            .unwrap();
         assert_eq!(
             follow_ref(&up.client, &behind, c2, c3).await,
             Vec::<String>::new()

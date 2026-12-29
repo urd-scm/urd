@@ -249,7 +249,7 @@ fn changeset_refusals() -> Vec<ChangesetRefusal> {
 }
 
 fn land_refusals() -> Vec<LandRefusal> {
-    vec![
+    let mut refusals = vec![
         LandRefusal::Conflicts(vec![
             Conflict {
                 path: path("a"),
@@ -340,6 +340,14 @@ fn land_refusals() -> Vec<LandRefusal> {
         },
         LandRefusal::StackTooLong { len: 401, max: 400 },
         LandRefusal::Unsupported,
+    ];
+    refusals.extend(rule_refusals());
+    refusals
+}
+
+/// The refusals of lands by the rules of a ref.
+fn rule_refusals() -> Vec<LandRefusal> {
+    vec![
         LandRefusal::SquashRequired,
         LandRefusal::Unapproved {
             kind: AttestationKind::approval(),

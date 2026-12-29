@@ -412,8 +412,8 @@ async fn tree_attestation<A: RepoApi>(
 /// The failure of a call on an attestation of the tree `tree`, named by its id: `rejected`
 /// for a tree the repository does not hold, else as [`attest_failure`] says.
 fn tree_failure(error: &Error, tree: TreeId, location: &Location) -> Failure {
-    match error {
-        Error::Refused(Refusal::UnknownTree { .. }) => Failure::new(
+    if let Error::Refused(Refusal::UnknownTree { .. }) = error {
+        return Failure::new(
             format!("the repository holds no tree {tree}"),
             Some(
                 "a land refused for want of an attestation names the tree it would move the \
@@ -425,26 +425,23 @@ fn tree_failure(error: &Error, tree: TreeId, location: &Location) -> Failure {
                 changeset: None,
                 path: None,
             },
-        ),
-        _ => {
-            // No changeset to name: the failure of the tree's id, without one.
-            let mut failure = attest_failure(error, ChangesetId::from_hash(tree.hash()), location);
-            if let Details::Rejected { changeset, .. } = &mut *failure.details {
-                *changeset = None;
-            }
-            if matches!(
-                error,
-                Error::Refused(Refusal::Attestation(AttestationRefusal::Missing { .. }))
-            ) {
-                failure.hint = Some(
-                    "`urd attestations REVISION` lists the attestations of a changeset and of \
-                     its tree"
-                        .to_owned(),
-                );
-            }
-            failure
-        }
+        );
     }
+    // No changeset to name: the failure of the tree's id, without one.
+    let mut failure = attest_failure(error, ChangesetId::from_hash(tree.hash()), location);
+    if let Details::Rejected { changeset, .. } = &mut *failure.details {
+        *changeset = None;
+    }
+    if matches!(
+        error,
+        Error::Refused(Refusal::Attestation(AttestationRefusal::Missing { .. }))
+    ) {
+        failure.hint = Some(
+            "`urd attestations REVISION` lists the attestations of a changeset and of its tree"
+                .to_owned(),
+        );
+    }
+    failure
 }
 
 /// The failure of a line that names neither a changeset nor a tree, which the parser

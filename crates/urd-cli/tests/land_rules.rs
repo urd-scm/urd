@@ -41,7 +41,10 @@ fn doc(json: &str) -> Value {
 fn bob() -> BTreeMap<String, OsString> {
     BTreeMap::from([
         ("URD_USER_NAME".to_owned(), OsString::from("Bob")),
-        ("URD_USER_EMAIL".to_owned(), OsString::from("bob@example.com")),
+        (
+            "URD_USER_EMAIL".to_owned(),
+            OsString::from("bob@example.com"),
+        ),
     ])
 }
 
@@ -98,27 +101,25 @@ fn rules_are_shown_set_marked_and_turned_off() {
         assert_eq!(none["action"], "shown", "{none}");
         assert_eq!(none["rules"], serde_json::json!({}), "{none}");
 
-        let set = doc(
-            &ok(
-                &env,
-                &[
-                    "ref",
-                    "rules",
-                    "main",
-                    "--tested",
-                    "--approvals",
-                    "2",
-                    "--approval-path",
-                    "src",
-                    "--approval-path",
-                    "docs",
-                    "--strict",
-                    "--squash",
-                    "--json",
-                ],
-            )
-            .await,
-        );
+        let set = doc(&ok(
+            &env,
+            &[
+                "ref",
+                "rules",
+                "main",
+                "--tested",
+                "--approvals",
+                "2",
+                "--approval-path",
+                "src",
+                "--approval-path",
+                "docs",
+                "--strict",
+                "--squash",
+                "--json",
+            ],
+        )
+        .await);
         assert_eq!(set["action"], "set", "{set}");
         assert_eq!(
             set["rules"],
@@ -134,8 +135,14 @@ fn rules_are_shown_set_marked_and_turned_off() {
         let again = doc(&ok(&env, &["ref", "rules", "main", "--squash", "--json"]).await);
         assert_eq!(again["action"], "unchanged", "{again}");
         let text = ok(&env, &["ref", "rules", "main"]).await;
-        assert!(text.contains("tested     the tree it moves to needs an attestation ci"), "{text}");
-        assert!(text.contains("under docs, src needs 2 approval by others"), "{text}");
+        assert!(
+            text.contains("tested     the tree it moves to needs an attestation ci"),
+            "{text}"
+        );
+        assert!(
+            text.contains("under docs, src needs 2 approval by others"),
+            "{text}"
+        );
         assert!(text.contains("strict"), "{text}");
         assert!(text.contains("lands must be squashed"), "{text}");
 
@@ -147,7 +154,18 @@ fn rules_are_shown_set_marked_and_turned_off() {
         );
         let listed = doc(&ok(&env, &["refs", "--json"]).await);
         assert_eq!(listed["refs"][0]["rules"], set["rules"], "{listed}");
+    });
+}
 
+#[test]
+fn a_ref_with_rules_moves_by_a_land_alone_until_they_are_off() {
+    in_sim(|env: SimEnv| async move {
+        let one = repository(&env).await;
+        ok(
+            &env,
+            &["ref", "rules", "main", "--approvals", "1", "--squash"],
+        )
+        .await;
         // A ref with rules moves only by a land.
         write(&env, Path::new("/w/README"), b"two\n").await;
         ok(&env, &["commit", "-m", "two"]).await;
@@ -156,26 +174,34 @@ fn rules_are_shown_set_marked_and_turned_off() {
         assert!(err.contains("urd land"), "{err}");
 
         // Each turned off; the kind of the CI alone turns `tested` on.
-        let off = doc(
-            &ok(
-                &env,
-                &[
-                    "ref",
-                    "rules",
-                    "main",
-                    "--no-tested",
-                    "--no-approvals",
-                    "--no-strict",
-                    "--no-squash",
-                    "--json",
-                ],
-            )
-            .await,
-        );
+        let off = doc(&ok(
+            &env,
+            &[
+                "ref",
+                "rules",
+                "main",
+                "--no-tested",
+                "--no-approvals",
+                "--no-strict",
+                "--no-squash",
+                "--json",
+            ],
+        )
+        .await);
         assert_eq!(off["rules"], serde_json::json!({}), "{off}");
         assert_eq!(ok(&env, &["refs"]).await, format!("{}  main\n", &one[..12]));
-        let kind = doc(&ok(&env, &["ref", "rules", "main", "--ci-kind", "ci/linux", "--json"]).await);
-        assert_eq!(kind["rules"], serde_json::json!({"tested": "ci/linux"}), "{kind}");
+        // Off, the ref moves again.
+        ok(&env, &["promote", "main", "@"]).await;
+        let kind = doc(&ok(
+            &env,
+            &["ref", "rules", "main", "--ci-kind", "ci/linux", "--json"],
+        )
+        .await);
+        assert_eq!(
+            kind["rules"],
+            serde_json::json!({"tested": "ci/linux"}),
+            "{kind}"
+        );
         // A kind of approvals with no rule of them and no count: a usage error.
         let usage = ran(&env, &["ref", "rules", "main", "--approval-kind", "review"]).await;
         assert_eq!(usage.exit, Exit::Error, "{usage:?}");
@@ -219,7 +245,10 @@ fn a_refused_land_says_what_to_do_and_lands_once_it_is_done() {
         let (details, err) = rejected(&ran(&env, &["land", "--squash", "--json"]).await);
         assert_eq!(details["reason"], "unapproved", "{details}");
         assert_eq!(details["changeset"], topic.as_str(), "{details}");
-        assert!(err.contains(&format!("1 more of {}", &topic[..12])), "{err}");
+        assert!(
+            err.contains(&format!("1 more of {}", &topic[..12])),
+            "{err}"
+        );
         assert!(err.contains("urd attest REVISION --kind approval"), "{err}");
         let approved = urd(&env, Path::new("/w"), &bob(), &["attest", "@"]).await;
         assert_eq!(approved.exit, Exit::Ok, "{approved:?}");
@@ -233,19 +262,24 @@ fn a_refused_land_says_what_to_do_and_lands_once_it_is_done() {
             .find(|word| word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit()))
             .unwrap_or_else(|| panic!("no tree in {doc_message}"))
             .to_owned();
-        assert!(err.contains(&format!("urd attest --tree-id {tree} --kind ci")), "{err}");
-        let attested = doc(
-            &urd(
-                &env,
-                Path::new("/w"),
-                &bob(),
-                &["attest", "--tree-id", &tree, "--kind", "ci", "--json"],
-            )
-            .await
-            .out,
+        assert!(
+            err.contains(&format!("urd attest --tree-id {tree} --kind ci")),
+            "{err}"
         );
+        let attested = doc(&urd(
+            &env,
+            Path::new("/w"),
+            &bob(),
+            &["attest", "--tree-id", &tree, "--kind", "ci", "--json"],
+        )
+        .await
+        .out);
         assert_eq!(attested["attestation"]["about"], "tree", "{attested}");
-        assert_eq!(attested["attestation"]["subject"], tree.as_str(), "{attested}");
+        assert_eq!(
+            attested["attestation"]["subject"],
+            tree.as_str(),
+            "{attested}"
+        );
         assert!(attested.get("changeset").is_none(), "{attested}");
         // A tree the repository does not hold.
         let unknown = ran(&env, &["attest", "--tree-id", &"ab".repeat(32), "--json"]).await;

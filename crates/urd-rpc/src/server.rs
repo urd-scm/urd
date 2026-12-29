@@ -401,7 +401,7 @@ impl<R: Resolve> Handlers<R> {
         // What the repository answered reads: it is written from its own values.
         if let (Ok(name), Some(Ok(now))) = (wire::ref_name(name, "name"), now.map(wire::reference))
         {
-            feed.moved(&name, now);
+            feed.moved(&name, &now);
         }
     }
 

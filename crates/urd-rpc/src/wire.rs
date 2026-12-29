@@ -12,14 +12,13 @@ use std::str::FromStr;
 
 use urd_derive::{KeptDamage, KeptKey, KeptProblem};
 use urd_engine::state::{Cause, Move, decode_tag, encode_tag};
-use urd_engine::{Base, CommitFiles, Contents, Edit, Graft, MergedFile, Revert, Settled, Step};
 use urd_engine::{
     Approvals, AttestationKind, ChangesPage, ContentInfo, FilesPage, Found, FoundMapped,
-    HistoryPage, HistoryRange, Listing,
-    LogEntry, LogPage, Moves, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, SourceId,
-    SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo,
-    WorkspaceName, WorkspacesPage,
+    HistoryPage, HistoryRange, Listing, LogEntry, LogPage, Moves, NoGitTree, Oid, Ref, RefName,
+    RefRules, RefsPage, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage,
+    Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
+use urd_engine::{Base, CommitFiles, Contents, Edit, Graft, MergedFile, Revert, Settled, Step};
 use urd_proto::v1 as pb;
 use urd_proto::v1::__buffa::view;
 use urd_types::Hash;
@@ -459,7 +458,7 @@ pub(crate) fn rules(message: Option<&pb::RefRules>) -> Read<RefRules> {
         .transpose()?;
     let approvals = match message.approvals.as_option() {
         None => None,
-        Some(approvals) => Some(Approvals {
+        Some(approvals) => Some(Box::new(Approvals {
             count: approvals.count,
             kind: kind(&approvals.kind, "approvals.kind")?,
             paths: approvals
@@ -467,7 +466,7 @@ pub(crate) fn rules(message: Option<&pb::RefRules>) -> Read<RefRules> {
                 .iter()
                 .map(|text| path(text, "approvals.paths"))
                 .collect::<Read<_>>()?,
-        }),
+        })),
     };
     Ok(RefRules {
         moves,
