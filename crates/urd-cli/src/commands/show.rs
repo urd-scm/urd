@@ -84,9 +84,9 @@ pub async fn text<E: Env>(
     parts: &mut Parts<'_>,
 ) -> Result<(), Stop> {
     let location = context.repository().await?;
-    let offset = context.utc_offset().unwrap_or(0);
     let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let mut warnings = Vec::new();
+    let offset = || context.utc_offset().unwrap_or(0);
     let written = write(&repo.engine, &location, args, parts, &mut warnings, offset).await;
     repo.close(context).await;
     for warning in warnings {
@@ -128,8 +128,8 @@ pub async fn page<A: RepoApi>(
 }
 
 /// Writes the changeset that `args` names, its attestations and its patch, read through
-/// `api`, to `parts`, the times of the attestations at `offset` minutes from UTC; warnings
-/// go to `warnings`.
+/// `api`, to `parts`, the times of the attestations at the minutes from UTC that `offset`
+/// tells, asked only if there are any; warnings go to `warnings`.
 ///
 /// # Errors
 ///
@@ -140,7 +140,7 @@ pub async fn write<A: RepoApi>(
     args: &ShowArgs,
     parts: &mut Parts<'_>,
     warnings: &mut Vec<String>,
-    offset: i16,
+    offset: impl FnOnce() -> i16,
 ) -> Result<(), Stop> {
     let ((id, changeset), names) = named(api, location, args).await?;
     if args.after.is_none() {
@@ -152,6 +152,7 @@ pub async fn write<A: RepoApi>(
         if let Some(listed) = attest::of_changeset(api, id, location).await?
             && !listed.is_empty()
         {
+            let offset = offset();
             parts.write(|out| writeln!(out, "{}", listed.text(offset)))?;
         }
     }
