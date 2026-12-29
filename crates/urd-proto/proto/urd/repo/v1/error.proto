@@ -1280,6 +1280,11 @@ message LandRefused {
     TooManyItems stack_too_long = 7;
     // The repository does not land.
     Empty unsupported = 8;
+    // What landed on the ref while the land merged its files changed a file of its stack,
+    // each time it merged them: nothing landed, and sent again, the land may. Its code is
+    // `aborted`. A number apart from the others, so that the refusals added beside it keep
+    // theirs.
+    Empty busy = 70;
   }
 }
 
@@ -1303,6 +1308,21 @@ enum ConflictKind {
   CONFLICT_KIND_CASE = 4;
   // A name some systems reserve.
   CONFLICT_KIND_RESERVED = 5;
+  // The file was changed on both sides, and is not text, or the rules merge it whole, and
+  // no rule settled it.
+  CONFLICT_KIND_BINARY = 6;
+  // Both sides changed the kind of the file (regular, executable, a link), differently; or
+  // both changed a link.
+  CONFLICT_KIND_KIND = 7;
+  // The file was changed on both sides, and a version of it has more lines or bytes than a
+  // land merges.
+  CONFLICT_KIND_TOO_LARGE = 8;
+  // The file was changed on both sides, and the time the land may take to merge ran out
+  // before it was merged.
+  CONFLICT_KIND_TIME_LIMIT = 9;
+  // The file was changed on both sides, and its rule is `regenerate`: its command, which a
+  // server never runs, would make it again where a working copy merges it.
+  CONFLICT_KIND_NEEDS_COMMAND = 10;
 }
 
 // A path of a stack that clashes with the ref.
@@ -1315,6 +1335,10 @@ message Conflict {
   optional string other = 3;
   // The changesets that landed and touched it, newest first: their ids.
   repeated bytes landed = 4;
+  // The steps of the merge the land tried on the file, in their order, each by its word
+  // (`re-align`, `union`, `ours`, `theirs`, `syntax`): none but where it merged lines. A
+  // number apart from the others, so that the fields added beside it keep theirs.
+  repeated string tried = 70;
 }
 
 // A changeset of a stack that landed already.

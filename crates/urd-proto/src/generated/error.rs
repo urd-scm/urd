@@ -849,6 +849,21 @@ pub enum ConflictKind {
     CONFLICT_KIND_CASE = 4i32,
     /// A name some systems reserve.
     CONFLICT_KIND_RESERVED = 5i32,
+    /// The file was changed on both sides, and is not text, or the rules merge it whole, and
+    /// no rule settled it.
+    CONFLICT_KIND_BINARY = 6i32,
+    /// Both sides changed the kind of the file (regular, executable, a link), differently; or
+    /// both changed a link.
+    CONFLICT_KIND_KIND = 7i32,
+    /// The file was changed on both sides, and a version of it has more lines or bytes than a
+    /// land merges.
+    CONFLICT_KIND_TOO_LARGE = 8i32,
+    /// The file was changed on both sides, and the time the land may take to merge ran out
+    /// before it was merged.
+    CONFLICT_KIND_TIME_LIMIT = 9i32,
+    /// The file was changed on both sides, and its rule is `regenerate`: its command, which a
+    /// server never runs, would make it again where a working copy merges it.
+    CONFLICT_KIND_NEEDS_COMMAND = 10i32,
 }
 impl ConflictKind {
     ///Idiomatic alias for [`Self::CONFLICT_KIND_UNSPECIFIED`]; `Debug` prints the variant name.
@@ -869,6 +884,21 @@ impl ConflictKind {
     ///Idiomatic alias for [`Self::CONFLICT_KIND_RESERVED`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const Reserved: Self = Self::CONFLICT_KIND_RESERVED;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_BINARY`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Binary: Self = Self::CONFLICT_KIND_BINARY;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_KIND`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Kind: Self = Self::CONFLICT_KIND_KIND;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_TOO_LARGE`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const TooLarge: Self = Self::CONFLICT_KIND_TOO_LARGE;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_TIME_LIMIT`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const TimeLimit: Self = Self::CONFLICT_KIND_TIME_LIMIT;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_NEEDS_COMMAND`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const NeedsCommand: Self = Self::CONFLICT_KIND_NEEDS_COMMAND;
 }
 impl ::core::default::Default for ConflictKind {
     fn default() -> Self {
@@ -884,6 +914,11 @@ impl ::buffa::Enumeration for ConflictKind {
             3i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_NESTED),
             4i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_CASE),
             5i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_RESERVED),
+            6i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_BINARY),
+            7i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_KIND),
+            8i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_TOO_LARGE),
+            9i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_TIME_LIMIT),
+            10i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_NEEDS_COMMAND),
             _ => ::core::option::Option::None,
         }
     }
@@ -898,6 +933,11 @@ impl ::buffa::Enumeration for ConflictKind {
             Self::CONFLICT_KIND_NESTED => "CONFLICT_KIND_NESTED",
             Self::CONFLICT_KIND_CASE => "CONFLICT_KIND_CASE",
             Self::CONFLICT_KIND_RESERVED => "CONFLICT_KIND_RESERVED",
+            Self::CONFLICT_KIND_BINARY => "CONFLICT_KIND_BINARY",
+            Self::CONFLICT_KIND_KIND => "CONFLICT_KIND_KIND",
+            Self::CONFLICT_KIND_TOO_LARGE => "CONFLICT_KIND_TOO_LARGE",
+            Self::CONFLICT_KIND_TIME_LIMIT => "CONFLICT_KIND_TIME_LIMIT",
+            Self::CONFLICT_KIND_NEEDS_COMMAND => "CONFLICT_KIND_NEEDS_COMMAND",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -920,6 +960,21 @@ impl ::buffa::Enumeration for ConflictKind {
             "CONFLICT_KIND_RESERVED" => {
                 ::core::option::Option::Some(Self::CONFLICT_KIND_RESERVED)
             }
+            "CONFLICT_KIND_BINARY" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_BINARY)
+            }
+            "CONFLICT_KIND_KIND" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_KIND)
+            }
+            "CONFLICT_KIND_TOO_LARGE" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_TOO_LARGE)
+            }
+            "CONFLICT_KIND_TIME_LIMIT" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_TIME_LIMIT)
+            }
+            "CONFLICT_KIND_NEEDS_COMMAND" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_NEEDS_COMMAND)
+            }
             _ => ::core::option::Option::None,
         }
     }
@@ -931,6 +986,11 @@ impl ::buffa::Enumeration for ConflictKind {
             Self::CONFLICT_KIND_NESTED,
             Self::CONFLICT_KIND_CASE,
             Self::CONFLICT_KIND_RESERVED,
+            Self::CONFLICT_KIND_BINARY,
+            Self::CONFLICT_KIND_KIND,
+            Self::CONFLICT_KIND_TOO_LARGE,
+            Self::CONFLICT_KIND_TIME_LIMIT,
+            Self::CONFLICT_KIND_NEEDS_COMMAND,
         ]
     }
 }
@@ -17382,6 +17442,14 @@ impl ::buffa::Message for LandRefused {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::land_refused::Why::Busy(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -17445,6 +17513,14 @@ impl ::buffa::Message for LandRefused {
                 __buffa::oneof::land_refused::Why::Unsupported(x) => {
                     ::buffa::types::put_len_delimited_header(
                         8u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::land_refused::Why::Busy(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        70u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -17602,6 +17678,26 @@ impl ::buffa::Message for LandRefused {
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.why = ::core::option::Option::Some(
                         __buffa::oneof::land_refused::Why::Unsupported(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            70u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::land_refused::Why::Busy(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::land_refused::Why::Busy(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
@@ -17767,6 +17863,12 @@ pub struct Conflict {
     ///
     /// Field 4: `landed`
     pub landed: ::buffa::alloc::vec::Vec<::buffa::alloc::vec::Vec<u8>>,
+    /// The steps of the merge the land tried on the file, in their order, each by its word
+    /// (`re-align`, `union`, `ours`, `theirs`, `syntax`): none but where it merged lines. A
+    /// number apart from the others, so that the fields added beside it keep theirs.
+    ///
+    /// Field 70: `tried`
+    pub tried: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -17777,6 +17879,7 @@ impl ::core::fmt::Debug for Conflict {
             .field("kind", &self.kind)
             .field("other", &self.other)
             .field("landed", &self.landed)
+            .field("tried", &self.tried)
             .finish()
     }
 }
@@ -17834,6 +17937,9 @@ impl ::buffa::Message for Conflict {
         for v in &self.landed {
             size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
         }
+        for v in &self.tried {
+            size += 2u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -17858,6 +17964,9 @@ impl ::buffa::Message for Conflict {
         }
         for v in &self.landed {
             ::buffa::types::put_shared_bytes_field(4u32, v, buf);
+        }
+        for v in &self.tried {
+            ::buffa::types::put_string_field(70u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -17907,6 +18016,17 @@ impl ::buffa::Message for Conflict {
                 )?;
                 self.landed.push(__elem);
             }
+            70u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.tried.push(__elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -17919,6 +18039,7 @@ impl ::buffa::Message for Conflict {
         self.kind = ::buffa::EnumValue::from(0);
         self.other = ::core::option::Option::None;
         self.landed.clear();
+        self.tried.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -19879,6 +20000,7 @@ pub mod __buffa {
                     ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
                 ),
                 Unsupported(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                Busy(::buffa::alloc::boxed::Box<crate::v1::Empty>),
             }
             impl ::buffa::Oneof for Why {}
             impl From<super::super::super::Conflicts> for Why {
@@ -19932,16 +20054,6 @@ pub mod __buffa {
             impl From<super::super::super::TooManyItems>
             for ::core::option::Option<Why> {
                 fn from(v: super::super::super::TooManyItems) -> Self {
-                    Self::Some(Why::from(v))
-                }
-            }
-            impl From<crate::v1::Empty> for Why {
-                fn from(v: crate::v1::Empty) -> Self {
-                    Self::Unsupported(::buffa::alloc::boxed::Box::new(v))
-                }
-            }
-            impl From<crate::v1::Empty> for ::core::option::Option<Why> {
-                fn from(v: crate::v1::Empty) -> Self {
                     Self::Some(Why::from(v))
                 }
             }

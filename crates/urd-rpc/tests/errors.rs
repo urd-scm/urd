@@ -32,7 +32,7 @@ use urd_engine::{
     Failure, LandRefusal, Moves, Oid, Ref, RefName, RefRules, Refusal, RegionRefusal, RepoApi,
     SourceId, SourceName, Subject, Tag, Transport, TransportKind, Workspace, WorkspaceName,
 };
-use urd_engine::{MergeConflict, MergeConflictKind};
+use urd_engine::{MergeConflict, MergeConflictKind, Step};
 use urd_env::RealEnv;
 use urd_meta::{InvalidTxn, MetaError, Part};
 use urd_rpc::RemoteCause;
@@ -282,7 +282,44 @@ fn land_refusals() -> Vec<LandRefusal> {
                 landed: Vec::new(),
                 tried: Vec::new(),
             },
+            Conflict {
+                path: path("src/lib.rs"),
+                kind: ConflictKind::BothChanged,
+                landed: vec![changeset(39)],
+                tried: vec![Step::Realign, Step::Union, Step::Syntax],
+            },
+            Conflict {
+                path: path("logo.png"),
+                kind: ConflictKind::Binary,
+                landed: vec![changeset(39)],
+                tried: Vec::new(),
+            },
+            Conflict {
+                path: path("run.sh"),
+                kind: ConflictKind::Kind,
+                landed: vec![changeset(39)],
+                tried: Vec::new(),
+            },
+            Conflict {
+                path: path("data.csv"),
+                kind: ConflictKind::TooLarge,
+                landed: vec![changeset(39)],
+                tried: Vec::new(),
+            },
+            Conflict {
+                path: path("late.rs"),
+                kind: ConflictKind::TimeLimit,
+                landed: vec![changeset(39)],
+                tried: Vec::new(),
+            },
+            Conflict {
+                path: path("Cargo.lock"),
+                kind: ConflictKind::NeedsCommand,
+                landed: vec![changeset(39)],
+                tried: vec![Step::Realign, Step::Ours],
+            },
         ]),
+        LandRefusal::Busy,
         LandRefusal::Conflicts(Vec::new()),
         LandRefusal::StackHasMerge { id: changeset(34) },
         LandRefusal::Snapshot { id: changeset(35) },
@@ -985,9 +1022,15 @@ fn the_code_of_a_refusal_says_whether_the_caller_or_the_call_is_wrong() {
     }
     // A land that breaks a rule of lands: what the repository holds says no, a
     // precondition, whatever the rule.
+    // A land the ref moved under while it merged, each time: sent again, it may land.
     for why in land_refusals() {
+        let expected = if why == LandRefusal::Busy {
+            ErrorCode::Aborted
+        } else {
+            ErrorCode::FailedPrecondition
+        };
         let refusal = Refusal::Land(Box::new(why.clone()));
-        assert_eq!(code(refusal), ErrorCode::FailedPrecondition, "{why:?}");
+        assert_eq!(code(refusal), expected, "{why:?}");
     }
 }
 
