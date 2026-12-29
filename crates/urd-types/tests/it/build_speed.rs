@@ -2,7 +2,8 @@
 //! measurement, run by hand in release:
 //!
 //! ```text
-//! cargo test --release -p urd-types --test build_speed -- --ignored --nocapture --test-threads 1
+//! cargo test --release -p urd-types --test it -- --ignored --nocapture --test-threads 1 \
+//!   build_speed::
 //! ```
 //!
 //! - **A flat tree of 1,024 entries**, files and directories with names of 8 to 30 bytes
