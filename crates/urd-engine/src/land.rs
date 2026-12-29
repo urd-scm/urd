@@ -7,8 +7,23 @@
 //! since the stack's base, rebases each changeset of the stack onto the ref's head as it is,
 //! and moves the ref and the workspace in one transaction, on the conditions of the versions
 //! of both. Lost to another land, it checks again against the new head and tries again; a
-//! file changed both by the stack and by what landed is refused here, as a conflict: a
-//! merger may resolve it ([`LandMerger`]), and the default resolves nothing.
+//! file changed both by the stack and by what landed is refused here, as a conflict, unless
+//! the engine merges ([`LandMerger`]).
+//!
+//! **Merging.** An engine given a merger ([`Engine::with_merger`]) merges such a file as a
+//! working copy that moves merges it, with the steps of the ladder that run no command:
+//! the lines that align again, the rules of the attributes file of the ref's head (never
+//! the stack's, which could otherwise declare that its side wins), and the syntax-tree
+//! merge the merger gives, one for each land. The merge runs outside the round of the
+//! ref's lands, so that a slow one holds back no other land: the round sends a member that
+//! needs one back to its caller, which merges against the ref's head as it reads it, then
+//! lands again with its files merged; the round then checks only what landed since that
+//! head, and a file of the stack that changed since sends the member back to be merged
+//! again, at most [`MERGE_ATTEMPTS`] times ([`LandRefusal::Busy`] past them). A file of
+//! more than 100,000 lines or [`MAX_MERGE_BYTES`] is not merged, and each land has a time
+//! to merge its files ([`LandLimits::merge_time`]): past it, the files left are
+//! conflicts. Each file merged lands, and is named in the answer and in the ref's log with
+//! the highest step that settled it ([`LandMergedFile`]).
 //!
 //! The stack lands as it is: each changeset keeps its author, its times of writing, its
 //! message, its change id, its provenance and its extra data; its committer is the
@@ -32,12 +47,17 @@
 //! twice. A land whose answer was lost, sent again, finds its own transaction in the log of
 //! its workspace and answers the same.
 
+mod merge;
+
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
-use urd_types::changeset::{FileKind, Person};
-use urd_types::id::{ChangesetId, ContentId};
+use urd_text::{Step as LadderStep, SyntaxMerge};
+use urd_types::changeset::Person;
+use urd_types::id::ChangesetId;
 use urd_types::path::RepoPath;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,7 +73,7 @@ use urd_types::object::{Object, ObjectError};
 use urd_types::shard::{
     BuildError, Change, Checked as CheckedNode, CheckedNodes, Fetch, FetchError,
 };
-use urd_types::tree::{self, Entry};
+use urd_types::tree::{self, Entry, File};
 
 use crate::create::Batch;
 use crate::engine::tree_error;
@@ -76,6 +96,21 @@ pub const MAX_STACK: usize = 300;
 /// How many times a land checks again and tries again while other lands move the ref
 /// first.
 pub const LAND_ATTEMPTS: usize = 16;
+
+/// How many times a land merges its files outside the round of the ref's lands: once, and
+/// again each time what landed meanwhile changed a file of its stack, until it is refused
+/// as [`LandRefusal::Busy`].
+pub const MERGE_ATTEMPTS: usize = 3;
+
+/// The largest version of a file a land merges, in bytes: the most the syntax-tree merge
+/// takes of a side. A file larger on any side is a conflict
+/// ([`ConflictKind::TooLarge`]), as one of more than
+/// [`MAX_MERGE_LINES`](crate::MAX_MERGE_LINES) lines is.
+pub const MAX_MERGE_BYTES: u64 = 4 << 20;
+
+/// How long a land may take to merge its files unless its engine is told otherwise
+/// ([`LandLimits::merge_time`]): ten seconds.
+pub const DEFAULT_MERGE_TIME: Duration = Duration::from_secs(10);
 
 /// A request to land the work of a workspace onto a ref.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -112,6 +147,20 @@ pub struct Landed {
     /// The workspace after the land: at the last changeset landed, which is now its base
     /// too.
     pub workspace: Workspace,
+    /// The files the land merged, both its stack and the ref having changed them, in the
+    /// order of paths.
+    pub merged: Vec<LandMergedFile>,
+}
+
+/// A file a land merged, both its stack and the ref having changed it: what lands, and
+/// what the ref's log keeps.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LandMergedFile {
+    /// Its path.
+    pub path: RepoPath,
+    /// The highest step of the ladder that settled it; `None` when the merge by lines
+    /// settled it alone, or a side's whole file was taken.
+    pub step: Option<LadderStep>,
 }
 
 impl Landed {
@@ -181,6 +230,9 @@ pub enum LandRefusal {
     /// The repository does not land: an implementation of the interface that keeps no
     /// refs of its own.
     Unsupported,
+    /// What landed on the ref while the land merged its files changed a file of its stack,
+    /// each of the [`MERGE_ATTEMPTS`] times: nothing landed, and sent again, it may.
+    Busy,
 }
 
 impl fmt::Display for LandRefusal {
@@ -228,6 +280,11 @@ impl fmt::Display for LandRefusal {
                 "the stack holds {len} changesets, more than a land takes, {max}: squash it"
             ),
             Self::Unsupported => f.write_str("this repository does not land"),
+            Self::Busy => write!(
+                f,
+                "the ref moved under the files the land merged, {MERGE_ATTEMPTS} times: send it \
+                 again"
+            ),
         }
     }
 }
@@ -242,6 +299,15 @@ impl fmt::Display for ConflictKind {
             Self::Nested => f.write_str("a file on one side, a directory on the other"),
             Self::Case { other } => write!(f, "differs only in case from {other}"),
             Self::Reserved => f.write_str("a name some systems reserve"),
+            Self::Binary => f.write_str("changed on both sides, and not text"),
+            Self::Kind => f.write_str("made of different kinds on the two sides"),
+            Self::TooLarge => f.write_str("changed on both sides, and too large to merge"),
+            Self::TimeLimit => {
+                f.write_str("changed on both sides, and left when the time to merge ran out")
+            }
+            Self::NeedsCommand => f.write_str(
+                "changed on both sides, and made again by a command, which a server never runs",
+            ),
         }
     }
 }
@@ -256,6 +322,9 @@ pub struct Conflict {
     /// The changesets that landed on the ref since the stack's base and touched the path,
     /// newest first, as far as a land looks for them; empty for a clash of names alone.
     pub landed: Vec<ChangesetId>,
+    /// The steps of the ladder the land tried on the file, in their order: none but where
+    /// it merged lines.
+    pub tried: Vec<LadderStep>,
 }
 
 /// How a path of a stack clashes with the ref it lands onto.
@@ -277,6 +346,21 @@ pub enum ConflictKind {
     },
     /// The stack adds a path with a name that some systems reserve (`CON`, `aux.txt`...).
     Reserved,
+    /// Both sides changed a file that is not text, or that the rules merge whole, and no
+    /// rule settles it.
+    Binary,
+    /// Both sides changed the kind of the file (regular, executable, a link), differently;
+    /// or both changed a link.
+    Kind,
+    /// Both sides changed a file one version of which has more lines or bytes than a land
+    /// merges ([`MAX_MERGE_BYTES`]).
+    TooLarge,
+    /// Both sides changed the file, and the time the land may take to merge ran out before
+    /// it was merged ([`LandLimits::merge_time`]).
+    TimeLimit,
+    /// Both sides changed the file, and its rule is `regenerate`: its command, which a
+    /// server never runs, would make it again where a working copy merges it.
+    NeedsCommand,
 }
 
 /// The bounds a land checks a stack against.
@@ -286,94 +370,120 @@ pub struct LandLimits {
     pub max_file_bytes: u64,
     /// The most files a land changes, its changesets together.
     pub max_files: u64,
+    /// How long a land may take to merge its files, its attempts together: past it, the
+    /// files left are conflicts ([`ConflictKind::TimeLimit`]).
+    pub merge_time: Duration,
 }
 
 impl Default for LandLimits {
-    /// Generous: files of 2 GiB, a million files.
+    /// Generous: files of 2 GiB, a million files; [`DEFAULT_MERGE_TIME`] to merge.
     fn default() -> Self {
         Self {
             max_file_bytes: 2 << 30,
             max_files: 1_000_000,
+            merge_time: DEFAULT_MERGE_TIME,
         }
     }
 }
 
-/// One side of a file that a stack and the ref both changed: its contents and kind, or
-/// `None` where there is no file.
-pub type Side = Option<(ContentId, FileKind)>;
+/// The syntax-tree merge of the files of one land, as a merger gives it.
+pub type SyntaxFuture = Pin<Box<dyn Future<Output = Option<Arc<dyn SyntaxMerge>>> + Send>>;
 
-/// A file the stack and the ref both changed, as a merger is asked about it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct MergeQuestion {
-    /// The path.
-    pub path: RepoPath,
-    /// The file at the stack's base.
-    pub base: Side,
-    /// The file in the ref's head.
-    pub landed: Side,
-    /// The file at the stack's head.
-    pub stack: Side,
-}
-
-/// What a merger answers.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Merged {
-    /// The merged file: stored contents, of this size and kind.
-    File {
-        /// Its contents, which the merger stored.
-        content: ContentId,
-        /// Their size.
-        size: u64,
-        /// Its kind.
-        kind: FileKind,
-    },
-    /// No merge: the file is a conflict.
-    Conflict,
-}
-
-/// What may merge a file that a stack and the ref both changed, before a land refuses it.
+/// What an engine merges the files of its lands with, beyond what it holds itself: the
+/// syntax-tree merge, step 4 of the ladder. An engine given one ([`Engine::with_merger`])
+/// merges each file a stack and the ref both changed (see the [module
+/// documentation](self)); an engine given none refuses each, as a conflict.
 pub trait LandMerger: Send + Sync {
-    /// The merge of the file `question` describes.
-    fn merge(&self, question: &MergeQuestion) -> Pin<Box<dyn Future<Output = Merged> + Send>>;
+    /// The syntax-tree merge of the files of one land: each time a land merges its files,
+    /// it asks for one, uses it for them alone, and drops it once they are merged, so that
+    /// what serves one land (a worker of a sandbox) never serves another. `None` where the
+    /// step is off: the files merge without it.
+    fn syntax(&self) -> SyntaxFuture;
 }
 
-/// The merger of an engine that is given none: it merges nothing.
+/// The merger with no syntax-tree step: the lines that align again, and the rules of the
+/// attributes, alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct NoMerger;
+pub struct NoSyntax;
 
-impl LandMerger for NoMerger {
-    fn merge(&self, _: &MergeQuestion) -> Pin<Box<dyn Future<Output = Merged> + Send>> {
-        Box::pin(std::future::ready(Merged::Conflict))
+impl LandMerger for NoSyntax {
+    fn syntax(&self) -> SyntaxFuture {
+        Box::pin(std::future::ready(None))
     }
 }
 
 /// A request in a batch of lands: the engine of its caller, which acts for the caller and
-/// checks the caller's rights, and the request.
+/// checks the caller's rights, the request, and the files of its stack merged outside the
+/// round, if it merged them.
 pub struct LandMember<E, O, M> {
     /// The engine acting for the caller.
     pub engine: Engine<E, O, M>,
     /// The request.
     pub request: LandRequest,
+    /// The files its stack and the ref both changed, merged against a head of the ref.
+    pub(crate) merged: Option<merge::Premerged>,
+}
+
+impl<E, O, M> LandMember<E, O, M> {
+    /// The request `request`, of the caller `engine` acts for, with nothing merged yet.
+    pub fn new(engine: Engine<E, O, M>, request: LandRequest) -> Self {
+        Self {
+            engine,
+            request,
+            merged: None,
+        }
+    }
 }
 
 impl<E, O, M> fmt::Debug for LandMember<E, O, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LandMember")
             .field("request", &self.request)
+            .field("merged", &self.merged.is_some())
             .finish_non_exhaustive()
     }
 }
 
-/// The answer of a land, as a lander gives it.
-pub type LandAnswer = Pin<Box<dyn Future<Output = Result<Landed, Error>> + Send>>;
+/// What a batch did with a member: answered it, or sent it back to its caller to merge
+/// files its stack and the ref both changed, outside the round, before it lands again.
+#[derive(Debug)]
+pub struct LandOutcome(Fate);
+
+/// See [`LandOutcome`].
+#[derive(Debug)]
+enum Fate {
+    /// Answered.
+    Answered(Result<Landed, Error>),
+    /// To be merged first.
+    Merge,
+}
+
+impl LandOutcome {
+    /// The answer `answer`: what a lander gives a member whose batch failed.
+    pub fn answered(answer: Result<Landed, Error>) -> Self {
+        Self(Fate::Answered(answer))
+    }
+
+    /// The member's answer, if its batch answered it; `None` if the member goes back to
+    /// its caller, to merge first.
+    pub fn answer(self) -> Option<Result<Landed, Error>> {
+        match self.0 {
+            Fate::Answered(answer) => Some(answer),
+            Fate::Merge => None,
+        }
+    }
+}
+
+/// What a lander gives a member, once its batch is done.
+pub type LandAnswer = Pin<Box<dyn Future<Output = LandOutcome> + Send>>;
 
 /// What lands the requests of an engine in batches: a server's queues, one per ref, each
 /// landing what waits in one transaction ([`Engine::land_batch`]). An engine given one
 /// ([`Engine::with_lander`]) hands it each land, with a clone of itself acting for the
-/// caller.
+/// caller; a member sent back to merge, the engine merges, then hands again.
 pub trait Lander<E, O, M>: Send + Sync {
-    /// Lands `request`, for the caller `engine` acts for.
-    fn land(&self, engine: Engine<E, O, M>, request: LandRequest) -> LandAnswer;
+    /// Lands `member` with the members of a batch.
+    fn land(&self, member: LandMember<E, O, M>) -> LandAnswer;
 }
 
 /// What an engine needs to land: who commits, the limits, the merger and the lander.
@@ -382,10 +492,10 @@ pub(crate) struct Landing<E, O, M> {
     pub(crate) committer: Person,
     /// The bounds of a land.
     pub(crate) limits: LandLimits,
-    /// What merges a file both sides changed.
-    pub(crate) merger: std::sync::Arc<dyn LandMerger>,
+    /// What merges a file both sides changed, if anything does.
+    pub(crate) merger: Option<Arc<dyn LandMerger>>,
     /// What lands in batches, if anything does.
-    pub(crate) lander: Option<std::sync::Arc<dyn Lander<E, O, M>>>,
+    pub(crate) lander: Option<Arc<dyn Lander<E, O, M>>>,
 }
 
 impl<E, O, M> Clone for Landing<E, O, M> {
@@ -393,7 +503,7 @@ impl<E, O, M> Clone for Landing<E, O, M> {
         Self {
             committer: self.committer.clone(),
             limits: self.limits,
-            merger: std::sync::Arc::clone(&self.merger),
+            merger: self.merger.clone(),
             lander: self.lander.clone(),
         }
     }
@@ -404,7 +514,7 @@ impl<E, O, M> Default for Landing<E, O, M> {
         Self {
             committer: default_committer(),
             limits: LandLimits::default(),
-            merger: std::sync::Arc::new(NoMerger),
+            merger: None,
             lander: None,
         }
     }
@@ -455,19 +565,76 @@ const RESERVED: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
+/// Lands `request`, for the caller `engine` acts for, through its lander if it has one:
+/// sent back to merge, merges the files its stack and the ref both changed against the
+/// ref's head, outside the round, and lands again, at most [`MERGE_ATTEMPTS`] times. See
+/// [`RepoApi::land`](crate::RepoApi::land).
+pub(crate) async fn land<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    request: LandRequest,
+) -> Result<Landed, Error> {
+    let mut merged = None;
+    let mut attempts = 0;
+    let mut deadline = None;
+    loop {
+        let member = LandMember {
+            engine: engine.clone(),
+            request: request.clone(),
+            merged: merged.take(),
+        };
+        let outcome = match &engine.landing.lander {
+            Some(lander) => lander.land(member).await,
+            None => {
+                let batch: Pin<Box<dyn Future<Output = Vec<LandOutcome>> + Send + '_>> =
+                    Box::pin(land_batch(engine, &request.onto, vec![member]));
+                batch
+                    .await
+                    .pop()
+                    .unwrap_or(LandOutcome::answered(Err(Error::Refused(
+                        Refusal::ChangedDuringCall,
+                    ))))
+            }
+        };
+        if let Some(answer) = outcome.answer() {
+            return answer;
+        }
+        if attempts == MERGE_ATTEMPTS {
+            return Err(Error::Refused(Refusal::Land(Box::new(LandRefusal::Busy))));
+        }
+        attempts += 1;
+        // The time to merge runs from the first merge, over the attempts together.
+        let limit = engine.landing.limits.merge_time.as_millis();
+        let deadline = *deadline.get_or_insert_with(|| {
+            engine
+                .millis()
+                .saturating_add(i64::try_from(limit).unwrap_or(i64::MAX))
+        });
+        let outside: Pin<Box<dyn Future<Output = Result<merge::Outside, Error>> + Send + '_>> =
+            Box::pin(merge::outside(engine, &request, deadline));
+        match outside.await? {
+            merge::Outside::Merged(premerged) => merged = Some(premerged),
+            merge::Outside::Refused(why) => {
+                return Err(Error::Refused(Refusal::Land(Box::new(why))));
+            }
+            // The round answers it, as it finds it.
+            merge::Outside::Again => {}
+        }
+    }
+}
+
 /// Lands `members` onto `onto`, one transaction per round. See [`Engine::land_batch`].
 pub(crate) async fn land_batch<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     onto: &RefName,
     members: Vec<LandMember<E, O, M>>,
-) -> Vec<Result<Landed, Error>> {
-    let mut answers: Vec<Option<Result<Landed, Error>>> = members.iter().map(|_| None).collect();
+) -> Vec<LandOutcome> {
+    let mut answers: Vec<Option<LandOutcome>> = members.iter().map(|_| None).collect();
     let mut pending = Vec::new();
     for (index, member) in members.iter().enumerate() {
         if member.request.onto == *onto {
             pending.push(index);
         } else if let Some(answer) = answers.get_mut(index) {
-            *answer = Some(Err(Error::RefMoved { now: None }));
+            *answer = Some(LandOutcome::answered(Err(Error::RefMoved { now: None })));
         }
     }
     // Each round answers a member, or lost its race to another writer of the ref.
@@ -476,7 +643,9 @@ pub(crate) async fn land_batch<E: Env, O: ObjectBackend, M: MetaBackend>(
         if lost == LAND_ATTEMPTS {
             for index in pending.drain(..) {
                 if let Some(answer) = answers.get_mut(index) {
-                    *answer = Some(Err(Error::Refused(Refusal::ChangedDuringCall)));
+                    *answer = Some(LandOutcome::answered(Err(Error::Refused(
+                        Refusal::ChangedDuringCall,
+                    ))));
                 }
             }
             break;
@@ -496,7 +665,7 @@ pub(crate) async fn land_batch<E: Env, O: ObjectBackend, M: MetaBackend>(
             Err(error) => {
                 for index in pending.drain(..) {
                     if let Some(answer) = answers.get_mut(index) {
-                        *answer = Some(Err(error.clone()));
+                        *answer = Some(LandOutcome::answered(Err(error.clone())));
                     }
                 }
             }
@@ -504,14 +673,18 @@ pub(crate) async fn land_batch<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
     answers
         .into_iter()
-        .map(|answer| answer.unwrap_or(Err(Error::Refused(Refusal::ChangedDuringCall))))
+        .map(|answer| {
+            answer.unwrap_or(LandOutcome::answered(Err(Error::Refused(
+                Refusal::ChangedDuringCall,
+            ))))
+        })
         .collect()
 }
 
 /// What a round of a batch did.
 struct Round {
-    /// The members answered, by their places.
-    answered: Vec<(usize, Result<Landed, Error>)>,
+    /// The members answered, or sent back to merge, by their places.
+    answered: Vec<(usize, LandOutcome)>,
     /// The members for the next round, in order.
     later: Vec<usize>,
     /// Whether another writer moved the ref, or the regions, first.
@@ -530,6 +703,8 @@ struct Prepared {
     made: Vec<ChangesetId>,
     /// Whether it landed squashed.
     squashed: bool,
+    /// The files it merged.
+    merged: Vec<LandMergedFile>,
 }
 
 impl Prepared {
@@ -547,6 +722,8 @@ enum Step {
     Land(Prepared),
     /// For the next round: the transaction has no room left for it.
     Later,
+    /// Back to its caller, to merge the files its stack and the ref both changed.
+    Merge,
 }
 
 /// One round: reads the ref and the regions, prepares each member against the tip the ones
@@ -565,7 +742,12 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     let Some(head) = crate::refs::reference(engine, onto).await? else {
         done.answered = pending
             .iter()
-            .map(|&index| (index, Err(Error::RefMoved { now: None })))
+            .map(|&index| {
+                (
+                    index,
+                    LandOutcome::answered(Err(Error::RefMoved { now: None })),
+                )
+            })
             .collect();
         return Ok(done);
     };
@@ -596,7 +778,8 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             room: MAX_OPS.saturating_sub(ops),
         };
         match Box::pin(prepare(context, &mut nodes)).await {
-            Ok(Step::Answer(answer)) => done.answered.push((index, answer)),
+            Ok(Step::Answer(answer)) => done.answered.push((index, LandOutcome::answered(answer))),
+            Ok(Step::Merge) => done.answered.push((index, LandOutcome(Fate::Merge))),
             Ok(Step::Land(prepared)) => {
                 ops += member_ops(prepared.pairs.len(), prepared.made.len());
                 if let Some(next) = prepared.tip() {
@@ -614,7 +797,9 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
                 done.later.sort_unstable();
                 return Ok(done);
             }
-            Err(error) => done.answered.push((index, Err(error))),
+            Err(error) => done
+                .answered
+                .push((index, LandOutcome::answered(Err(error)))),
         }
     }
     if landing.is_empty() {
@@ -635,13 +820,14 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
                 };
                 done.answered.push((
                     index,
-                    Ok(Landed {
+                    LandOutcome::answered(Ok(Landed {
                         before: head,
                         after,
                         landed: prepared.pairs,
                         squashed: prepared.squashed,
                         workspace,
-                    }),
+                        merged: prepared.merged,
+                    })),
                 ));
             }
         }
@@ -720,6 +906,7 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
             version: prepared.version,
             pairs: prepared.pairs.clone(),
             squashed: prepared.squashed,
+            merged: prepared.merged.clone(),
         });
     }
     let entry = RefLand {
@@ -806,6 +993,7 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
             head: record.head,
             version,
         },
+        merged: Vec::new(),
     }));
     let Some(top) = record.head else {
         return Ok(up_to_date);
@@ -839,9 +1027,11 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
             }));
         }
     }
-    let checked = match check(&context, nodes, &stack, base, top).await? {
-        Ok(checked) => checked,
-        Err(why) => return Ok(refused(why)),
+    let mode = Mode::Round(member.merged.as_ref());
+    let checked = match check(&context, nodes, &stack, base, top, mode).await? {
+        Checks::Done(checked) => checked,
+        Checks::Refused(why) => return Ok(refused(why)),
+        Checks::Merge => return Ok(Step::Merge),
     };
     let fast = base == Some(tip) && checked.resolved.is_empty() && !request.squash;
     let made = if fast {
@@ -870,6 +1060,7 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
                 pairs,
                 made,
                 squashed: request.squash,
+                merged: checked.merged,
             }))
         }
         Err(error) => Ok(Step::Answer(Err(error))),
@@ -941,10 +1132,39 @@ fn list_error(top: FileChangeListId, error: FetchError<StoreError>) -> Error {
     }
 }
 
-/// What the checks of a stack found: the files a merger merged, and, for each, the place
-/// of the last changeset of the stack that changes it.
+/// What the checks of a stack found: the files merged, each with the place of the last
+/// changeset of the stack that changes it, and the record of each merged.
 struct Checked {
     resolved: BTreeMap<RepoPath, (usize, FileChange)>,
+    merged: Vec<LandMergedFile>,
+}
+
+/// What the checks of a stack give.
+enum Checks {
+    /// It may land, with these files merged.
+    Done(Checked),
+    /// It is refused.
+    Refused(LandRefusal),
+    /// It goes back to its caller, to merge the files both it and the ref changed.
+    Merge,
+}
+
+/// How the checks of a stack treat a file both it and the ref changed.
+enum Mode<'a, 'b> {
+    /// In the round of the ref's lands: the member goes back to its caller to merge it, if
+    /// the engine merges and the ref allows it; and a member merged against a head checks
+    /// only what landed since that head, and goes back if a file of its stack changed.
+    Round(Option<&'a merge::Premerged>),
+    /// Outside the round, against the head as read: each merged, here.
+    Merge(&'a mut merge::Merging<'b>),
+}
+
+/// Whether the ref `head` lets a land merge a file that both its stack and the ref changed:
+/// where the rules of a ref that refuse merges belong (one that refuses any overlap, one
+/// that needs approvals for a merge inside a file). Every ref allows it, for now.
+fn merge_allowed(head: &Ref) -> bool {
+    let _ = head.rules;
+    true
 }
 
 /// A path walked down a tree.
@@ -970,10 +1190,18 @@ impl Walked {
         matches!(self.entry, Some(Entry::Dir { .. }))
     }
 
-    /// The file at the path, as a merger is told it.
-    fn side(&self) -> Side {
+    /// The file at the path, if a file is there.
+    fn file(&self) -> Option<File> {
         match self.entry {
-            Some(Entry::File { content, kind, .. }) => Some((content, kind)),
+            Some(Entry::File {
+                content,
+                size,
+                kind,
+            }) => Some(File {
+                content,
+                size,
+                kind,
+            }),
             _ => None,
         }
     }
@@ -1110,20 +1338,29 @@ fn bounded(stack: &[Stacked], limits: LandLimits) -> Result<Bounded, LandRefusal
     Ok((last, sources))
 }
 
+/// What a path that the ref changed since the base, and the stack changes or copies from,
+/// calls for.
+enum Judged {
+    /// Nothing: a copy's source still there.
+    Fine,
+    /// A conflict.
+    Conflict(ConflictKind),
+    /// A file both sides changed, to be merged: the files at the base, in the ref's head
+    /// and at the stack's head.
+    Both([Option<File>; 3]),
+}
+
 /// Judges `path`, which the ref changed since the base (from `on_base` to `on_tip`), and the
-/// stack changes (`changed`, to `on_stack`) or copies from: nothing to say, a conflict, or
-/// the file a merger merged.
-async fn judged<E: Env, O: ObjectBackend, M: MetaBackend>(
-    engine: &Engine<E, O, M>,
-    path: &RepoPath,
-    changed: bool,
-    [on_base, on_tip, on_stack]: [&Walked; 3],
-) -> Option<Result<FileChange, ConflictKind>> {
+/// stack changes (`changed`, to `on_stack`) or copies from.
+fn judged(changed: bool, [on_base, on_tip, on_stack]: [&Walked; 3]) -> Judged {
     if !changed {
         // A copy's source that the ref changed is copied from as it is now; one the ref
         // removed is a conflict.
-        return (!matches!(on_tip.entry, Some(Entry::File { .. })))
-            .then_some(Err(ConflictKind::DeleteChange));
+        return if matches!(on_tip.entry, Some(Entry::File { .. })) {
+            Judged::Fine
+        } else {
+            Judged::Conflict(ConflictKind::DeleteChange)
+        };
     }
     if on_base.blocked != on_tip.blocked
         || on_base.is_dir()
@@ -1131,55 +1368,55 @@ async fn judged<E: Env, O: ObjectBackend, M: MetaBackend>(
         || on_stack.is_dir()
         || on_stack.blocked.is_some()
     {
-        return Some(Err(ConflictKind::Nested));
+        return Judged::Conflict(ConflictKind::Nested);
     }
     if on_base.entry.is_some() && (on_tip.entry.is_none() || on_stack.entry.is_none()) {
-        return Some(Err(ConflictKind::DeleteChange));
+        return Judged::Conflict(ConflictKind::DeleteChange);
     }
-    let question = MergeQuestion {
-        path: path.clone(),
-        base: on_base.side(),
-        landed: on_tip.side(),
-        stack: on_stack.side(),
-    };
-    Some(match engine.landing.merger.merge(&question).await {
-        Merged::File {
-            content,
-            size,
-            kind,
-        } => Ok(FileChange::Change {
-            content,
-            size,
-            kind,
-            copy_from: None,
-        }),
-        Merged::Conflict => Err(ConflictKind::BothChanged),
-    })
+    Judged::Both([on_base.file(), on_tip.file(), on_stack.file()])
 }
 
+/// A conflict found by the checks: its kind, and the steps tried on it.
+type Found = (ConflictKind, Vec<LadderStep>);
+
 /// Checks the stack: its sizes, then each path it changes, or copies from, against what
-/// landed since `base` (the tip's tree against the base's, path by path), then the
-/// portability of the paths it adds. Gives what a merger merged, or the refusal.
+/// landed since `base` (the tip's tree against the base's, path by path), or since the head
+/// its files were merged against, then the portability of the paths it adds. A file both
+/// sides changed is treated as `mode` says. Gives the files merged, or the refusal, or that
+/// the member goes back to merge.
 async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
     nodes: &mut Nodes<'_, O>,
     stack: &[Stacked],
     base: Option<ChangesetId>,
     top: ChangesetId,
-) -> Result<Result<Checked, LandRefusal>, Error> {
+    mut mode: Mode<'_, '_>,
+) -> Result<Checks, Error> {
     let engine = context.engine;
     let (last, sources) = match bounded(stack, engine.landing.limits) {
         Ok(bounded) => bounded,
-        Err(why) => return Ok(Err(why)),
+        Err(why) => return Ok(Checks::Refused(why)),
     };
-    let base_tree = match base {
-        Some(base) => Some(engine.tree_of(base).await?),
+    let premerged = match &mode {
+        Mode::Round(premerged) => *premerged,
+        Mode::Merge(_) => None,
+    };
+    // Merged on another base (the ref moved back), the stack is not the one merged.
+    if premerged.is_some_and(|premerged| premerged.base != base) {
+        return Ok(Checks::Merge);
+    }
+    let since = premerged.map_or(base, |premerged| Some(premerged.against));
+    let since_tree = match since {
+        Some(since) => Some(engine.tree_of(since).await?),
         None => None,
     };
     let tip_tree = engine.tree_of(context.tip).await?;
     let stack_tree = engine.tree_of(top).await?;
-    let mut conflicts: BTreeMap<RepoPath, ConflictKind> = BTreeMap::new();
+    let merges = engine.landing.merger.is_some() && merge_allowed(context.head);
+    let mut conflicts: BTreeMap<RepoPath, Found> = BTreeMap::new();
     let mut resolved = BTreeMap::new();
+    let mut merged = Vec::new();
+    let mut again = false;
     let mut walked_tip = BTreeMap::new();
     let mut walked_stack = BTreeMap::new();
     for path in last
@@ -1188,34 +1425,58 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
     {
         let on_tip = walk(nodes, Some(tip_tree), path).await?;
         let on_stack = walk(nodes, Some(stack_tree), path).await?;
-        if base != Some(context.tip) {
-            let on_base = walk(nodes, base_tree, path).await?;
-            if on_base.state() != on_tip.state() {
-                let place = last.get(path).copied();
-                match judged(
-                    engine,
-                    path,
-                    place.is_some(),
-                    [&on_base, &on_tip, &on_stack],
-                )
-                .await
-                {
-                    None => {}
-                    Some(Ok(change)) => {
-                        resolved.insert(path.clone(), (place.unwrap_or(0), change));
-                    }
-                    Some(Err(kind)) => {
-                        conflicts.insert(path.clone(), kind);
+        let place = last.get(path).copied();
+        if since != Some(context.tip) {
+            let on_since = walk(nodes, since_tree, path).await?;
+            if on_since.state() != on_tip.state() {
+                if premerged.is_some() && place.is_some() {
+                    // What landed since the merge changed a file of the stack.
+                    again = true;
+                } else {
+                    match judged(place.is_some(), [&on_since, &on_tip, &on_stack]) {
+                        Judged::Fine => {}
+                        Judged::Conflict(kind) => {
+                            conflicts.insert(path.clone(), (kind, Vec::new()));
+                        }
+                        Judged::Both(sides) => match &mut mode {
+                            Mode::Round(_) if merges => again = true,
+                            Mode::Round(_) => {
+                                conflicts
+                                    .insert(path.clone(), (ConflictKind::BothChanged, Vec::new()));
+                            }
+                            Mode::Merge(merging) => {
+                                match merging.file(context, path, sides).await? {
+                                    Ok((change, record)) => {
+                                        resolved.insert(path.clone(), (place.unwrap_or(0), change));
+                                        merged.extend(record);
+                                    }
+                                    Err(found) => {
+                                        conflicts.insert(path.clone(), found);
+                                    }
+                                }
+                            }
+                        },
                     }
                 }
             }
+        }
+        if let (Some(premerged), Some(place)) = (premerged, place)
+            && let Some(change) = premerged.files.get(path)
+        {
+            resolved.insert(path.clone(), (place, change.clone()));
         }
         walked_tip.insert(path.clone(), on_tip);
         walked_stack.insert(path.clone(), on_stack);
     }
     portability(nodes, tip_tree, &walked_tip, &walked_stack, &mut conflicts).await?;
     if conflicts.is_empty() {
-        return Ok(Ok(Checked { resolved }));
+        if again {
+            return Ok(Checks::Merge);
+        }
+        if let Some(premerged) = premerged {
+            merged.clone_from(&premerged.merged);
+        }
+        return Ok(Checks::Done(Checked { resolved, merged }));
     }
     let named = if base == Some(context.tip) {
         BTreeMap::new()
@@ -1224,12 +1485,17 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
     };
     let conflicts = conflicts
         .into_iter()
-        .map(|(path, kind)| {
+        .map(|(path, (kind, tried))| {
             let landed = named.get(&path).cloned().unwrap_or_default();
-            Conflict { path, kind, landed }
+            Conflict {
+                path,
+                kind,
+                landed,
+                tried,
+            }
         })
         .collect();
-    Ok(Err(LandRefusal::Conflicts(conflicts)))
+    Ok(Checks::Refused(LandRefusal::Conflicts(conflicts)))
 }
 
 /// Whether `name` is one some systems can't hold: a name of a device that Windows reserves,
@@ -1252,7 +1518,7 @@ async fn portability<O: ObjectBackend>(
     tip_tree: TreeId,
     walked_tip: &BTreeMap<RepoPath, Walked>,
     walked_stack: &BTreeMap<RepoPath, Walked>,
-    conflicts: &mut BTreeMap<RepoPath, ConflictKind>,
+    conflicts: &mut BTreeMap<RepoPath, Found>,
 ) -> Result<(), Error> {
     // The folded names of each directory of the tip that a new name goes into.
     let mut listed: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
@@ -1321,7 +1587,7 @@ async fn portability<O: ObjectBackend>(
             }
         }
         if let Some(kind) = kind {
-            conflicts.insert(path.clone(), kind);
+            conflicts.insert(path.clone(), (kind, Vec::new()));
         }
     }
     Ok(())
@@ -1377,11 +1643,11 @@ async fn touched<E: Env, O: ObjectBackend, M: MetaBackend>(
     nodes: &mut Nodes<'_, O>,
     tip: ChangesetId,
     base: Option<ChangesetId>,
-    conflicts: &BTreeMap<RepoPath, ConflictKind>,
+    conflicts: &BTreeMap<RepoPath, Found>,
 ) -> Result<BTreeMap<RepoPath, Vec<ChangesetId>>, Error> {
     let looked: Vec<(RepoPath, RepoPath)> = conflicts
         .iter()
-        .filter_map(|(path, kind)| match kind {
+        .filter_map(|(path, (kind, _))| match kind {
             ConflictKind::Reserved => None,
             ConflictKind::Case { other } => Some((path.clone(), other.clone())),
             _ => Some((path.clone(), path.clone())),
@@ -1712,5 +1978,6 @@ async fn replay<E: Env, O: ObjectBackend, M: MetaBackend>(
             head: next.after,
             version: revision,
         },
+        merged: mine.merged.clone(),
     })
 }

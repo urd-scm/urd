@@ -8,6 +8,10 @@
 //! would race the others for the ref and lose. A task whose queue is empty ends at once:
 //! no task is left for a ref nobody lands on, and no land waits for a timer.
 //!
+//! A land whose stack and the ref both changed a file goes back to its caller, which merges
+//! the file outside the batch and queues the land again (see [`urd_engine::Lander`]): a
+//! slow merge holds back no other land of the ref.
+//!
 //! The queues are not bounded here: each land that waits is a call in flight, and the
 //! server bounds those.
 
@@ -15,9 +19,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{mpsc, oneshot};
-use urd_engine::{
-    Engine, Error, LandAnswer, LandMember, LandRequest, Landed, Lander, RefName, Refusal,
-};
+use urd_engine::{Error, LandAnswer, LandMember, LandOutcome, Lander, RefName, Refusal};
 use urd_env::Env;
 use urd_local::Local;
 use urd_meta::MetaBackend;
@@ -25,7 +27,7 @@ use urd_meta::MetaBackend;
 /// A land waiting in the queue of its ref, and where its answer goes.
 struct Waiting<E, O, M> {
     member: LandMember<E, O, M>,
-    answer: oneshot::Sender<Result<Landed, Error>>,
+    answer: oneshot::Sender<LandOutcome>,
 }
 
 /// The queue of a ref, where its task takes the lands waiting.
@@ -72,23 +74,18 @@ impl<E, O, M> Landers<E, O, M> {
 }
 
 impl<E: Env, M: MetaBackend> Lander<E, Local<E>, M> for Landers<E, Local<E>, M> {
-    fn land(&self, engine: Engine<E, Local<E>, M>, request: LandRequest) -> LandAnswer {
+    fn land(&self, member: LandMember<E, Local<E>, M>) -> LandAnswer {
         let (answer, answered) = oneshot::channel();
-        let onto = request.onto.clone();
-        Shared::queue(
-            &self.shared,
-            onto,
-            Waiting {
-                member: LandMember { engine, request },
-                answer,
-            },
-        );
+        let onto = member.request.onto.clone();
+        Shared::queue(&self.shared, onto, Waiting { member, answer });
         Box::pin(async move {
             // A task that ended before it answered failed in the middle of a batch: its
             // transaction committed or not, and the land sent again answers which.
             answered
                 .await
-                .unwrap_or(Err(Error::Refused(Refusal::ChangedDuringCall)))
+                .unwrap_or(LandOutcome::answered(Err(Error::Refused(
+                    Refusal::ChangedDuringCall,
+                ))))
         })
     }
 }
@@ -171,7 +168,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    use urd_engine::{RefRules, RepoApi, WorkspaceName};
+    use urd_engine::{Engine, LandRequest, Landed, RefRules, RepoApi, WorkspaceName};
     use urd_env::sim::{SimBuilder, SimEnv};
     use urd_local::Options;
     use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
@@ -291,12 +288,12 @@ mod tests {
             // Queued before the ref's task runs: one batch.
             let answers: Vec<LandAnswer> = requests
                 .into_iter()
-                .map(|request| landers.land(engine.clone(), request))
+                .map(|request| landers.land(LandMember::new(engine.clone(), request)))
                 .collect();
             assert_eq!(landers.running(), 1);
             let mut results = Vec::new();
             for answer in answers {
-                results.push(answer.await);
+                results.push(answer.await.answer().unwrap());
             }
             assert_eq!(landers.sizes(), BTreeMap::from([(6, 1)]));
             let landed: Vec<&Landed> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
@@ -336,10 +333,10 @@ mod tests {
             }
             let answers: Vec<LandAnswer> = requests
                 .into_iter()
-                .map(|request| landers.land(engine.clone(), request))
+                .map(|request| landers.land(LandMember::new(engine.clone(), request)))
                 .collect();
             for answer in answers {
-                answer.await.unwrap();
+                answer.await.answer().unwrap().unwrap();
             }
             assert_eq!(landers.sizes(), BTreeMap::from([(1, 1), (3, 2)]));
             assert_eq!(landers.running(), 0);

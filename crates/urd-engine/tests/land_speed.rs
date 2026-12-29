@@ -334,16 +334,17 @@ fn lands_onto_a_ref_far_ahead_on_a_server() {
         let mut members = Vec::new();
         for n in 0..64 {
             let request = stack(&engine, &format!("g{n}"), head, 1, 1).await;
-            members.push(LandMember {
-                engine: engine.clone(),
-                request,
-            });
+            members.push(LandMember::new(engine.clone(), request));
         }
         let main = RefName::new("main").unwrap();
         let start = Instant::now();
         let answers = engine.land_batch(&main, members).await;
         let batch = start.elapsed();
-        assert!(answers.iter().all(Result::is_ok));
+        assert!(
+            answers
+                .into_iter()
+                .all(|outcome| outcome.answer().is_some_and(|answer| answer.is_ok()))
+        );
         println!("a batch of 64 one-file stacks: {batch:?}");
         println!(
             "summary: 1k behind {behind_thousand:?} (10 files in one changeset: {ten_files_thousand:?}), \

@@ -38,7 +38,7 @@ use crate::{
     SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName,
     WorkspacesPage,
 };
-use crate::{LandLimits, LandMember, LandMerger, LandRequest, Landed, Lander};
+use crate::{LandLimits, LandMember, LandMerger, LandOutcome, LandRequest, Landed, Lander};
 use urd_types::Hash;
 
 /// How many times [`Engine::index`] checks changesets again and writes their entries while
@@ -252,11 +252,13 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         self
     }
 
-    /// The same engine, asking `merger` to merge each file that a stack and the ref both
-    /// changed before it refuses a land. An engine given none merges nothing.
+    /// The same engine, merging each file that a stack and the ref both changed, with the
+    /// syntax-tree merge that `merger` gives for each land, before it refuses a land: see
+    /// [`land`](crate::land). An engine given none merges nothing: each such file is a
+    /// conflict.
     #[must_use]
     pub fn with_merger(mut self, merger: Arc<dyn LandMerger>) -> Self {
-        self.landing.merger = merger;
+        self.landing.merger = Some(merger);
         self
     }
 
@@ -273,9 +275,11 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// against the tip the members before it left, rebased onto it, and the ref moved once
     /// from its head to the last tip, with each member's log entry, workspace and land
     /// records. Gives each member its own answer, in their order: a member refused, or whose
-    /// workspace moved, is answered so, and the others land without it. What a
-    /// [`Lander`] calls, with the members it took from its queue; this engine commits and
-    /// bounds the lands, each member's engine checks its caller's rights.
+    /// workspace moved, is answered so, and the others land without it; a member whose
+    /// stack and the ref both changed a file, with an engine that merges, goes back to its
+    /// caller to merge it outside the batch. What a [`Lander`] calls, with the members it
+    /// took from its queue; this engine commits and bounds the lands, each member's engine
+    /// checks its caller's rights.
     ///
     /// A member that lands onto another ref than `onto` is refused as one whose ref is
     /// not there.
@@ -283,7 +287,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         &self,
         onto: &RefName,
         members: Vec<LandMember<E, O, M>>,
-    ) -> Vec<Result<Landed, Error>> {
+    ) -> Vec<LandOutcome> {
         Box::pin(crate::land::land_batch(self, onto, members)).await
     }
 
@@ -421,6 +425,11 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
                 Err(OpenError::UnknownFormat { found: entry.value })
             }
         }
+    }
+
+    /// The environment: its clock, and its threads that may block.
+    pub(crate) fn env(&self) -> &E {
+        &self.env
     }
 
     /// The time, in milliseconds since the Unix epoch, as the environment's clock says.
@@ -1302,18 +1311,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     }
 
     async fn land(&self, request: LandRequest) -> Result<Landed, Error> {
-        if let Some(lander) = &self.landing.lander {
-            return lander.land(self.clone(), request).await;
-        }
-        let onto = request.onto.clone();
-        let member = LandMember {
-            engine: self.clone(),
-            request,
-        };
-        let mut answers = self.land_batch(&onto, vec![member]).await;
-        answers
-            .pop()
-            .unwrap_or(Err(Error::Refused(Refusal::ChangedDuringCall)))
+        Box::pin(crate::land::land(self, request)).await
     }
 
     async fn commit_files(&self, call: CommitFiles) -> Result<crate::Committed, Error> {

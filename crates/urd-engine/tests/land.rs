@@ -8,7 +8,6 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use common::rules::check_rules;
 use common::{
@@ -23,7 +22,7 @@ use urd_engine::{
 };
 use urd_meta::{MetaBackend, Txn, Write};
 use urd_store::{Namespace, ObjectBackend, RegionId};
-use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
+use urd_types::changeset::{Changeset, FileChange, FileChanges, Person, Timestamp};
 use urd_types::id::{ChangeId, ChangesetId};
 use urd_types::object::ObjectType;
 use urd_types::tree::Entry;
@@ -360,6 +359,7 @@ fn overlapping_paths_are_refused_with_their_kinds_and_nothing_moves() {
             path: path(file),
             kind,
             landed,
+            tried: Vec::new(),
         };
         assert_eq!(
             conflicts,
@@ -520,6 +520,7 @@ fn a_land_is_bounded_in_the_size_of_a_file_and_in_files() {
         let engine = repo.engine.clone().with_land_limits(LandLimits {
             max_file_bytes: 12,
             max_files: 3,
+            ..LandLimits::default()
         });
         let large = b"thirteen bytes".to_vec();
         engine.put_contents(vec![large.clone()]).await.unwrap();
@@ -837,6 +838,7 @@ fn a_copy_is_re_pointed_at_the_same_path_in_the_new_parent() {
                 path: path("b"),
                 kind: ConflictKind::DeleteChange,
                 landed: vec![removed],
+                tried: Vec::new(),
             }])
         );
     });
@@ -862,65 +864,6 @@ fn a_clean_rebase_of_a_changeset_with_a_copy_keeps_its_patch_id() {
         assert_eq!(
             patch_id(engine, landed.tip().unwrap()).await,
             patch_id(engine, ids[0]).await
-        );
-    });
-}
-
-#[test]
-fn a_merger_may_resolve_a_file_both_sides_changed() {
-    use std::future::Future;
-    use std::pin::Pin;
-    use urd_engine::{LandMerger, MergeQuestion, Merged};
-
-    /// Takes the stack's side, and says what it was asked.
-    struct Ours(std::sync::Mutex<Vec<MergeQuestion>>);
-    impl LandMerger for Ours {
-        fn merge(&self, question: &MergeQuestion) -> Pin<Box<dyn Future<Output = Merged> + Send>> {
-            self.0.lock().unwrap().push(question.clone());
-            let merged = match question.stack {
-                Some((content, kind))
-                    if content == urd_types::id::ContentId::of(&content_n(10)) =>
-                {
-                    Merged::File {
-                        content,
-                        size: content_n(10).len() as u64,
-                        kind,
-                    }
-                }
-                _ => Merged::Conflict,
-            };
-            Box::pin(std::future::ready(merged))
-        }
-    }
-    fn content_n(n: u64) -> Vec<u8> {
-        content(n)
-    }
-
-    run(async {
-        let (repo, root) = repository().await;
-        let merger = Arc::new(Ours(std::sync::Mutex::new(Vec::new())));
-        let engine = repo.engine.clone().with_merger(merger.clone());
-        let (_, version) = stack(
-            &engine,
-            "w",
-            root,
-            vec![vec![("a", write(&content(10)))]],
-            10,
-        )
-        .await;
-        advance(&engine, vec![("a", write(&content(20)))], 20).await;
-        let landed = engine.land(request("w", version)).await.unwrap();
-        assert!(holds(&engine, landed.tip().unwrap(), "a", 10).await);
-        let asked = merger.0.lock().unwrap().clone();
-        let side = |n: u64| Some((urd_types::id::ContentId::of(&content(n)), FileKind::Regular));
-        assert_eq!(
-            asked,
-            vec![MergeQuestion {
-                path: path("a"),
-                base: side(1),
-                landed: side(20),
-                stack: side(10),
-            }]
         );
     });
 }
@@ -1075,9 +1018,11 @@ fn a_batch_lands_its_members_in_one_transaction_and_refuses_one_alone() {
         )
         .await;
         let before = engine.reference(&main_ref()).await.unwrap().unwrap();
-        let member = |name: &str, version| urd_engine::LandMember {
-            engine: engine.clone().acting_for(name.to_owned()),
-            request: request(name, version),
+        let member = |name: &str, version| {
+            urd_engine::LandMember::new(
+                engine.clone().acting_for(name.to_owned()),
+                request(name, version),
+            )
         };
         let answers = engine
             .land_batch(
@@ -1092,6 +1037,10 @@ fn a_batch_lands_its_members_in_one_transaction_and_refuses_one_alone() {
                 ],
             )
             .await;
+        let answers: Vec<_> = answers
+            .into_iter()
+            .map(|outcome| outcome.answer().unwrap())
+            .collect();
         let [first, second, third, fourth] = <[_; 4]>::try_from(answers).unwrap();
         let first = first.unwrap();
         let fourth = fourth.unwrap();
@@ -1140,6 +1089,7 @@ fn the_state_of_a_land_decodes_only_as_it_is_written() {
             version: 6,
             pairs: vec![(id(2), id(3))],
             squashed: true,
+            merged: Vec::new(),
         }],
     };
     let bytes = land.encode();

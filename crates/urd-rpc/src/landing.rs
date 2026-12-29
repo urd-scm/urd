@@ -77,6 +77,7 @@ pub(crate) fn landed(message: &pb::LandResponse) -> Read<Landed> {
                 .as_option()
                 .ok_or_else(|| Bad::missing("workspace"))?,
         )?,
+        merged: Vec::new(),
     })
 }
 
@@ -214,6 +215,7 @@ pub(crate) fn refused(message: &pe::LandRefused) -> Read<LandRefusal> {
                                 .iter()
                                 .map(|bytes| id(bytes, "landed"))
                                 .collect::<Read<_>>()?,
+                            tried: Vec::new(),
                         })
                     })
                     .collect::<Read<_>>()?,

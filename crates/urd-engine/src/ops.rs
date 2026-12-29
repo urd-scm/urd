@@ -27,7 +27,9 @@
 //! of it. A file the head did not change since takes the changeset's side whole; a file
 //! the head changed too is merged in three ways, as the client merges a file in a sync,
 //! with the steps of the resolver that run no command and need no syntax: the lines that
-//! align again, and the rules of the head's `.urdattributes`. A file that does not settle,
+//! align again, and the rules of the head's `.urdattributes`, read as a working copy reads
+//! them. The merge of a file is the one a land runs too (`merge`), but for the syntax-tree
+//! step, which a land alone takes. A file that does not settle,
 //! one side's file removed where the other changed it, files of different kinds, a
 //! directory where the other side has a file: each is a conflict, and the call is refused
 //! with all of them, having made nothing. A version of more than
@@ -38,10 +40,9 @@ use std::collections::BTreeMap;
 use urd_env::Env;
 use urd_meta::MetaBackend;
 use urd_store::{Namespace, ObjectBackend, StoreFetch};
-use urd_text::{ATTRIBUTES_FILE, Attributes, Ladder, TextError};
 use urd_types::Hash;
 use urd_types::changeset::{
-    Changeset, FileChange, FileChanges, FileChangesBuilder, FileKind, Person, Timestamp,
+    Changeset, FileChange, FileChanges, FileChangesBuilder, Person, Timestamp,
 };
 use urd_types::hash::Domain;
 use urd_types::id::{ChangeId, ChangesetId, ContentId, TreeId};
@@ -51,13 +52,14 @@ use urd_types::shard::{Change, DiffError, NewObject};
 use urd_types::tree::{self, Entry, File};
 
 use crate::engine::{Engine, tree_error};
+use crate::merge::{Decision, FileMerge, How, Place, both, decide, read_attributes};
 use crate::state::{Cause, WorkspaceRecord};
 use crate::workspace::entry_of;
 use crate::{
     Applied, Base, ChangesetRefusal, CommitFiles, Committed, Contents, Damage, Edit, Error,
-    GRAFT_FROM, Graft, LandRequest, MAX_CONFLICTS, MAX_INLINE_BYTES, MAX_ITEMS, MAX_MERGE_LINES,
-    MergeConflict, MergeConflictKind, MergedFile, RefName, Refusal, RegionMap, RepoApi, Revert,
-    Workspace, WorkspaceName,
+    GRAFT_FROM, Graft, LandRequest, MAX_CONFLICTS, MAX_INLINE_BYTES, MAX_ITEMS, MergeConflict,
+    MergeConflictKind, MergedFile, RefName, Refusal, RegionMap, RepoApi, Revert, Workspace,
+    WorkspaceName,
 };
 
 /// Makes the changeset of `call` on its workspace. See
@@ -660,46 +662,6 @@ struct Sides {
     ours: Option<TreeId>,
 }
 
-/// What a path is in a tree, for a merge.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Place {
-    /// Nothing.
-    Absent,
-    /// A file.
-    File(File),
-    /// A directory of this many files.
-    Dir(u64),
-    /// Nothing, below this file.
-    UnderFile(RepoPath),
-}
-
-/// What a merge does at one path.
-enum Decision {
-    /// Nothing: the head has what the changes lead to.
-    Same,
-    /// The head takes the changes' side: a file, or none.
-    Take(Option<File>),
-    /// Both sides changed the file: merged.
-    Both {
-        /// The file the changes start from, if any.
-        base: Option<File>,
-        /// The head's.
-        ours: File,
-        /// The one the changes lead to.
-        theirs: File,
-    },
-    /// The sides disagree.
-    Conflict(MergeConflictKind),
-}
-
-/// What a merge of a file gives.
-enum Outcome {
-    /// This file.
-    Merged(File, Vec<urd_text::Settled>),
-    /// A conflict.
-    Conflict(MergeConflictKind),
-}
-
 /// The changes that apply the difference from `sides.base` to `sides.theirs` on
 /// `sides.ours`, file by file, with the files a merge settled; refused with the conflicts,
 /// if any. `source` is the changeset reverted or grafted, named by a refusal of a path the
@@ -760,12 +722,16 @@ async fn merge<E: Env, O: ObjectBackend, M: MetaBackend>(
                     None => attributes.insert(read_attributes(engine, regions, sides.ours).await?),
                 };
                 let ns = regions.namespace_of(&path);
-                match both(engine, &ns, &path, attributes.as_ref(), base, ours, theirs).await? {
-                    Outcome::Conflict(kind) => {
-                        conflicts.insert(path, kind);
+                let how = How {
+                    attributes: attributes.as_ref(),
+                    syntax: None,
+                };
+                match both(engine, &ns, &path, how, base, ours, theirs).await? {
+                    FileMerge::Conflict(unsettled) => {
+                        conflicts.insert(path, unsettled.kind);
                     }
-                    Outcome::Merged(file, _) if file == ours => {}
-                    Outcome::Merged(file, settled) => {
+                    FileMerge::Merged(file, _) if file == ours => {}
+                    FileMerge::Merged(file, settled) => {
                         merged.push(MergedFile {
                             path: path.clone(),
                             settled,
@@ -853,193 +819,6 @@ fn diff_error(sides: Sides, error: DiffError<urd_store::StoreError>) -> Error {
         after: sides.theirs,
         error,
     })
-}
-
-/// What a merge does at a path whose file is `base` where the changes start, `theirs`
-/// where they lead, and `ours` in the head.
-fn decide(base: Option<File>, ours: &Place, theirs: Option<File>) -> Decision {
-    let ours_file = match ours {
-        Place::File(file) => Some(*file),
-        Place::Absent | Place::Dir(_) | Place::UnderFile(_) => None,
-    };
-    if ours_file == theirs {
-        return Decision::Same;
-    }
-    if ours_file == base {
-        return Decision::Take(theirs);
-    }
-    // The head changed the file too: the changes start from a file (else the head, with
-    // none, would be where they start).
-    let Some(ours_file) = ours_file else {
-        return Decision::Conflict(if matches!(ours, Place::Dir(_)) {
-            MergeConflictKind::Directory
-        } else {
-            MergeConflictKind::Removed
-        });
-    };
-    let Some(theirs) = theirs else {
-        return Decision::Conflict(MergeConflictKind::Removed);
-    };
-    Decision::Both {
-        base,
-        ours: ours_file,
-        theirs,
-    }
-}
-
-/// The merge of a file that both sides changed: its kind, then its contents, in the
-/// namespace `ns`, by the rules `attributes`.
-async fn both<E: Env, O: ObjectBackend, M: MetaBackend>(
-    engine: &Engine<E, O, M>,
-    ns: &Namespace,
-    path: &RepoPath,
-    attributes: Option<&Attributes>,
-    base: Option<File>,
-    ours: File,
-    theirs: File,
-) -> Result<Outcome, Error> {
-    let Some(kind) = merged_kind(base.map(|file| file.kind), ours.kind, theirs.kind) else {
-        return Ok(Outcome::Conflict(MergeConflictKind::Kind));
-    };
-    let base_content = base.map(|file| file.content);
-    let whole = |file: File| {
-        Ok(Outcome::Merged(
-            File {
-                content: file.content,
-                size: file.size,
-                kind,
-            },
-            Vec::new(),
-        ))
-    };
-    if ours.content == theirs.content || base_content == Some(theirs.content) {
-        return whole(ours);
-    }
-    if base_content == Some(ours.content) {
-        return whole(theirs);
-    }
-    let links = [
-        base.map(|file| file.kind),
-        Some(ours.kind),
-        Some(theirs.kind),
-    ]
-    .contains(&Some(FileKind::Symlink));
-    if links {
-        return Ok(Outcome::Conflict(MergeConflictKind::Content));
-    }
-    let base_bytes = match base {
-        Some(file) => content(engine, ns, file.content).await?,
-        None => Vec::new(),
-    };
-    let ours_bytes = content(engine, ns, ours.content).await?;
-    let theirs_bytes = content(engine, ns, theirs.content).await?;
-    if [&base_bytes, &ours_bytes, &theirs_bytes]
-        .iter()
-        .any(|bytes| lines(bytes) > MAX_MERGE_LINES)
-    {
-        return Ok(Outcome::Conflict(MergeConflictKind::TooLarge));
-    }
-    let ladder = Ladder {
-        attributes,
-        commands: None,
-        syntax: None,
-        known: None,
-    };
-    let resolution = match ladder.resolve(path.as_str(), &base_bytes, &ours_bytes, &theirs_bytes) {
-        Ok(resolution) => resolution,
-        Err(TextError::TooManyLines) => return Ok(Outcome::Conflict(MergeConflictKind::TooLarge)),
-        Err(TextError::NotText) => return Ok(Outcome::Conflict(MergeConflictKind::Binary)),
-        Err(_) => return Ok(Outcome::Conflict(MergeConflictKind::Content)),
-    };
-    let Some(bytes) = resolution.content() else {
-        return Ok(Outcome::Conflict(MergeConflictKind::Content));
-    };
-    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let ids = engine.put_all(ns, vec![(bytes, None)]).await?;
-    let Some(&content) = ids.first() else {
-        return Err(Error::damaged(Damage::Derived(
-            urd_derive::DeriveError::Missing {
-                what: urd_derive::What::Content,
-                id: Hash::of(Domain::Content, b""),
-            },
-        )));
-    };
-    Ok(Outcome::Merged(
-        File {
-            content,
-            size,
-            kind,
-        },
-        resolution.settled().to_vec(),
-    ))
-}
-
-/// The kind of a file merged from `base` (if the file was there), `ours` and `theirs`;
-/// none if both sides changed it, differently.
-fn merged_kind(base: Option<FileKind>, ours: FileKind, theirs: FileKind) -> Option<FileKind> {
-    if ours == theirs {
-        Some(ours)
-    } else if base == Some(ours) {
-        Some(theirs)
-    } else if base == Some(theirs) {
-        Some(ours)
-    } else {
-        None
-    }
-}
-
-/// How many lines `bytes` hold: one per line break, and one more for a last line without
-/// one.
-#[allow(
-    clippy::naive_bytecount,
-    reason = "one count for each file merged, which no dependency is worth"
-)]
-fn lines(bytes: &[u8]) -> usize {
-    let breaks = bytes.iter().filter(|&&byte| byte == b'\n').count();
-    breaks + usize::from(bytes.last().is_some_and(|&byte| byte != b'\n'))
-}
-
-/// The contents `id`, in the namespace `ns`, which a known changeset names.
-async fn content<E: Env, O: ObjectBackend, M: MetaBackend>(
-    engine: &Engine<E, O, M>,
-    ns: &Namespace,
-    id: ContentId,
-) -> Result<Vec<u8>, Error> {
-    match engine.read_content_in(ns, id).await? {
-        Some(bytes) => Ok(bytes),
-        None => Err(Error::damaged(Damage::Derived(
-            urd_derive::DeriveError::Missing {
-                what: urd_derive::What::Content,
-                id: id.hash(),
-            },
-        ))),
-    }
-}
-
-/// The rules of the attributes file of the tree `ours`, if it has one the caller reads.
-async fn read_attributes<E: Env, O: ObjectBackend, M: MetaBackend>(
-    engine: &Engine<E, O, M>,
-    regions: &RegionMap,
-    ours: Option<TreeId>,
-) -> Result<Option<Attributes>, Error> {
-    let Some(ours) = ours else {
-        return Ok(None);
-    };
-    let Ok(path) = RepoPath::new(ATTRIBUTES_FILE) else {
-        return Ok(None);
-    };
-    let Some(Entry::File { content: id, .. }) = engine.lookup(ours, &path).await? else {
-        return Ok(None);
-    };
-    match engine
-        .read_content_in(&regions.namespace_of(&path), id)
-        .await
-    {
-        Ok(Some(bytes)) => Ok(Some(Attributes::parse(&bytes).0)),
-        // Rules the caller may not read are no rules.
-        Ok(None) | Err(Error::Refused(_)) => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 /// What `path` is in the tree `root`.

@@ -33,6 +33,8 @@ urd-engine = { path = ".", features = ["bugs"] }
 urd-env = { workspace = true, features = ["sim"] }
 urd-local = { path = "../urd-local" }
 urd-segstore.workspace = true
+# The syntax-tree merge, in the tests' process, for the lands that merge with it.
+urd-syntax = { path = "../urd-syntax" }
 
 [lints]
 workspace = true

@@ -187,6 +187,7 @@ fn a_land_the_repository_refuses_comes_back_as_the_same_refusal() {
                 path: path("a"),
                 kind: ConflictKind::BothChanged,
                 landed: vec![landed.after.head],
+                tried: Vec::new(),
             }])
         );
         // A ref that is not there, and a version that is not the workspace's.

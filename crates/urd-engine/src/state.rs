@@ -112,14 +112,15 @@ use urd_types::changeset::{Person, Timestamp};
 use urd_types::id::{ChangeId, ChangesetId, ContentId, PatchId, TreeId};
 
 use urd_store::RegionId;
+use urd_text::Step;
 use urd_types::path::RepoPath;
 
 use crate::regions::is_user_name;
 use crate::{
     Annotation, AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentLogEntry,
-    AttachmentName, Attestation, AttestationKind, CopyProgress, LoggedAttachment, Moves, Redaction,
-    RefName, RefRules, Region, RegionChange, RegionMap, RegionState, Revoked, SourceId, SourceName,
-    Subject, Tag, Tagger, WorkspaceName,
+    AttachmentName, Attestation, AttestationKind, CopyProgress, LandMergedFile, LoggedAttachment,
+    Moves, Redaction, RefName, RefRules, Region, RegionChange, RegionMap, RegionState, Revoked,
+    SourceId, SourceName, Subject, Tag, Tagger, WorkspaceName,
 };
 
 /// The key of the format of the engine's state.
@@ -1992,10 +1993,13 @@ const LANDED_CAUSE: u64 = 2;
 /// Its bytes are the map `{0: before, 1: after, 2: time, 3: cause, 4: previous, 5: lands}`,
 /// as a move's for the first four, with the cause `2`; the version of the ref before; and
 /// the lands, an array of at least one, in the order they landed, each the map `{0: by, 1:
-/// workspace, 2: version, 3: pairs, 4: squashed}`: who landed it, a text left out for no
-/// one; the workspace's name and the version it was at; the pairs, an array of arrays of
-/// two ids, each changeset of the stack and the changeset it became; and `true` for a stack
-/// that landed squashed, left out otherwise.
+/// workspace, 2: version, 3: pairs, 4: squashed, 5: merged}`: who landed it, a text left out
+/// for no one; the workspace's name and the version it was at; the pairs, an array of
+/// arrays of two ids, each changeset of the stack and the changeset it became; `true` for a
+/// stack that landed squashed, left out otherwise; and the files the land merged, an array
+/// of maps `{0: path, 1: step}`, the step's word left out when the merge by lines settled
+/// the file alone, the array left out when the land merged none (so an entry of a land that
+/// merged nothing is what it was before lands merged).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RefLand {
     /// The head before.
@@ -2023,6 +2027,8 @@ pub struct LandEntry {
     pub pairs: Vec<(ChangesetId, ChangesetId)>,
     /// Whether the stack landed squashed.
     pub squashed: bool,
+    /// The files the land merged, in the order of paths.
+    pub merged: Vec<LandMergedFile>,
 }
 
 impl RefLand {
@@ -2057,6 +2063,20 @@ impl LandEntry {
         if self.squashed {
             fields.push((4, Value::Bool(true)));
         }
+        if !self.merged.is_empty() {
+            let merged = self
+                .merged
+                .iter()
+                .map(|file| {
+                    let mut entry = vec![(0, Value::Text(file.path.as_str().to_owned()))];
+                    if let Some(step) = file.step {
+                        entry.push((1, Value::Text(step.word().to_owned())));
+                    }
+                    Value::Map(entry)
+                })
+                .collect();
+            fields.push((5, Value::Array(merged)));
+        }
         Value::Map(fields)
     }
 
@@ -2068,6 +2088,7 @@ impl LandEntry {
         };
         let mut by = None;
         let (mut workspace, mut version, mut pairs, mut squashed) = (None, None, None, false);
+        let mut merged = Vec::new();
         let mut last = None;
         for (key, value) in entries {
             if last.is_some_and(|last| last >= key) {
@@ -2100,7 +2121,13 @@ impl LandEntry {
                 }
                 (4, Value::Bool(true)) => squashed = true,
                 (4, Value::Bool(false)) => return Err(fields.error(StateProblem::NotCanonical)),
-                (0..=4, _) => return Err(malformed()),
+                (5, Value::Array(items)) if !items.is_empty() => {
+                    for item in items {
+                        merged.push(merged_file(item).ok_or_else(malformed)?);
+                    }
+                }
+                (5, Value::Array(_)) => return Err(fields.error(StateProblem::NotCanonical)),
+                (0..=5, _) => return Err(malformed()),
                 (key, _) => return Err(fields.error(StateProblem::UnknownField(key))),
             }
         }
@@ -2111,10 +2138,33 @@ impl LandEntry {
                 version,
                 pairs,
                 squashed,
+                merged,
             }),
             _ => Err(malformed()),
         }
     }
+}
+
+/// A file a land merged, from its value in the entry of the land: the map `{0: path}`, or
+/// `{0: path, 1: step}`.
+fn merged_file(value: Value) -> Option<LandMergedFile> {
+    let Value::Map(fields) = value else {
+        return None;
+    };
+    let mut fields = fields.into_iter();
+    let path = match fields.next() {
+        Some((0, Value::Text(path))) => RepoPath::new(path).ok()?,
+        _ => return None,
+    };
+    let step = match fields.next() {
+        None => None,
+        Some((1, Value::Text(word))) => Some(Step::from_word(&word)?),
+        Some(_) => return None,
+    };
+    fields
+        .next()
+        .is_none()
+        .then_some(LandMergedFile { path, step })
 }
 
 /// An entry of a ref's log: a making or a move ([`RefMove`]), or lands ([`RefLand`]).

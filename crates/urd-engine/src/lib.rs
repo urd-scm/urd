@@ -500,6 +500,7 @@ mod error;
 mod join;
 pub mod land;
 mod map;
+mod merge;
 mod name;
 mod ops;
 mod query;
@@ -540,8 +541,9 @@ pub use error::{
 };
 pub use error::{MergeConflict, MergeConflictKind};
 pub use land::{
-    Conflict, ConflictKind, LAND_ATTEMPTS, LandAnswer, LandLimits, LandMember, LandMerger,
-    LandRefusal, LandRequest, Landed, Lander, MAX_STACK, MergeQuestion, Merged, NoMerger,
+    Conflict, ConflictKind, DEFAULT_MERGE_TIME, LAND_ATTEMPTS, LandAnswer, LandLimits, LandMember,
+    LandMergedFile, LandMerger, LandOutcome, LandRefusal, LandRequest, Landed, Lander,
+    MAX_MERGE_BYTES, MAX_STACK, MERGE_ATTEMPTS, NoSyntax, SyntaxFuture,
 };
 pub use name::{
     InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName,
