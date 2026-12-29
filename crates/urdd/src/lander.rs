@@ -12,6 +12,11 @@
 //! the file outside the batch and queues the land again (see [`urd_engine::Lander`]): a
 //! slow merge holds back no other land of the ref.
 //!
+//! A batch's writes are held back for a barrier, as every write of the server's (see
+//! [`durable`](crate::durable)): once it landed, the task waits for the barrier that makes
+//! them durable, then answers every land of the batch, and takes the next. So a batch pays
+//! one barrier, and the next batch, which grows meanwhile, does not write while it runs.
+//!
 //! The queues are not bounded here: each land that waits is a call in flight, and the
 //! server bounds those.
 
@@ -21,8 +26,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, oneshot};
 use urd_engine::{Error, LandAnswer, LandMember, LandOutcome, Lander, RefName, Refusal};
 use urd_env::Env;
-use urd_local::Local;
 use urd_meta::MetaBackend;
+use urd_store::ObjectBackend;
+
+use crate::durable::Coalescer;
 
 /// A land waiting in the queue of its ref, and where its answer goes.
 struct Waiting<E, O, M> {
@@ -34,26 +41,30 @@ struct Waiting<E, O, M> {
 type Queue<E, O, M> = mpsc::UnboundedSender<Waiting<E, O, M>>;
 
 /// The landers of one repository: see the [module documentation](self).
-pub(crate) struct Landers<E, O, M> {
+pub(crate) struct Landers<E: Env, O, M> {
     shared: Arc<Shared<E, O, M>>,
 }
 
 /// What the landers and their tasks share.
-struct Shared<E, O, M> {
+struct Shared<E: Env, O, M> {
     /// The most lands a batch takes, at least one.
     batch: usize,
+    /// What makes a batch's writes durable before it is answered, if anything does.
+    durable: Option<Arc<Coalescer<E>>>,
     /// The queue of each ref whose task runs.
     queues: Mutex<BTreeMap<RefName, Queue<E, O, M>>>,
     /// How many batches of each size were landed.
     sizes: Mutex<BTreeMap<usize, u64>>,
 }
 
-impl<E, O, M> Landers<E, O, M> {
-    /// Landers that land at most `batch` lands in one transaction (at least one).
-    pub(crate) fn new(batch: usize) -> Self {
+impl<E: Env, O, M> Landers<E, O, M> {
+    /// Landers that land at most `batch` lands in one transaction (at least one), and
+    /// answer a batch once `durable` made what it wrote durable, if given.
+    pub(crate) fn new(batch: usize, durable: Option<Arc<Coalescer<E>>>) -> Self {
         Self {
             shared: Arc::new(Shared {
                 batch: batch.max(1),
+                durable,
                 queues: Mutex::default(),
                 sizes: Mutex::default(),
             }),
@@ -73,8 +84,8 @@ impl<E, O, M> Landers<E, O, M> {
     }
 }
 
-impl<E: Env, M: MetaBackend> Lander<E, Local<E>, M> for Landers<E, Local<E>, M> {
-    fn land(&self, member: LandMember<E, Local<E>, M>) -> LandAnswer {
+impl<E: Env, O: ObjectBackend, M: MetaBackend> Lander<E, O, M> for Landers<E, O, M> {
+    fn land(&self, member: LandMember<E, O, M>) -> LandAnswer {
         let (answer, answered) = oneshot::channel();
         let onto = member.request.onto.clone();
         Shared::queue(&self.shared, onto, Waiting { member, answer });
@@ -90,9 +101,9 @@ impl<E: Env, M: MetaBackend> Lander<E, Local<E>, M> for Landers<E, Local<E>, M> 
     }
 }
 
-impl<E: Env, M: MetaBackend> Shared<E, Local<E>, M> {
+impl<E: Env, O: ObjectBackend, M: MetaBackend> Shared<E, O, M> {
     /// Puts `waiting` in the queue of `onto`, and starts the ref's task if it has none.
-    fn queue(shared: &Arc<Self>, onto: RefName, waiting: Waiting<E, Local<E>, M>) {
+    fn queue(shared: &Arc<Self>, onto: RefName, waiting: Waiting<E, O, M>) {
         let mut queues = lock(&shared.queues);
         let waiting = match queues.get(&onto) {
             // The task takes it, as its queue is in the map until the task ends, and it
@@ -119,7 +130,7 @@ impl<E: Env, M: MetaBackend> Shared<E, Local<E>, M> {
     async fn run(
         shared: Arc<Self>,
         onto: RefName,
-        mut taken: mpsc::UnboundedReceiver<Waiting<E, Local<E>, M>>,
+        mut taken: mpsc::UnboundedReceiver<Waiting<E, O, M>>,
     ) {
         loop {
             let mut batch = Vec::new();
@@ -149,6 +160,10 @@ impl<E: Env, M: MetaBackend> Shared<E, Local<E>, M> {
                 continue;
             };
             let results = engine.land_batch(&onto, members).await;
+            if let Some(durable) = &shared.durable {
+                // A failed barrier fails each answer where it waits in turn.
+                drop(durable.settle().await);
+            }
             for (answer, result) in answers.into_iter().zip(results) {
                 // A caller that went away still landed; sent again, its land answers so.
                 drop(answer.send(result));
@@ -173,7 +188,7 @@ mod tests {
         WorkspaceName,
     };
     use urd_env::sim::{SimBuilder, SimEnv};
-    use urd_local::Options;
+    use urd_local::{Local, Options};
     use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
     use urd_types::id::{ChangesetId, ContentId};
     use urd_types::object::{Object, ObjectType};
@@ -277,7 +292,7 @@ mod tests {
     fn lands_queued_at_once_land_in_one_batch_each_answered_alone() {
         simulated(|env| async move {
             let (engine, root) = repository(&env).await;
-            let landers = Arc::new(Landers::new(64));
+            let landers = Arc::new(Landers::new(64, None));
             let engine = engine.with_lander(landers.clone());
             let mut requests = Vec::new();
             for n in 1..=4 {
@@ -328,7 +343,7 @@ mod tests {
     fn a_batch_takes_at_most_its_size_and_a_lander_left_idle_is_gone_then_made_again() {
         simulated(|env| async move {
             let (engine, root) = repository(&env).await;
-            let landers = Arc::new(Landers::new(3));
+            let landers = Arc::new(Landers::new(3, None));
             let engine = engine.with_lander(landers.clone());
             let mut requests = Vec::new();
             for n in 1..=7 {
@@ -394,7 +409,7 @@ mod tests {
         simulated(|env| async move {
             const MERGE: std::time::Duration = std::time::Duration::from_secs(10);
             let (engine, root) = repository(&env).await;
-            let landers = Arc::new(Landers::new(64));
+            let landers = Arc::new(Landers::new(64, None));
             let engine = engine
                 .with_lander(landers.clone())
                 .with_merger(Arc::new(Slow(MERGE)));

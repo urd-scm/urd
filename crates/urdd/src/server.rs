@@ -28,13 +28,14 @@ use tokio_rustls::TlsAcceptor;
 use urd_auth::{Op, Verifier};
 use urd_engine::{Engine, LandLimits, LandMerger, RepoApi};
 use urd_env::{Env, Listener, LockOf};
-use urd_local::Local;
 use urd_meta::MetaBackend;
 use urd_rpc::{Guard, ServiceOptions};
+use urd_store::ObjectBackend;
 use urd_types::changeset::Person;
 
 use crate::admin;
 use crate::config::{Config, Land};
+use crate::durable::{Coalescer, Objects, Settle};
 use crate::folder::{self, FolderError};
 use crate::lander::Landers;
 use crate::limits::{Admission, ConnectionSlots, Metered};
@@ -114,7 +115,8 @@ impl From<FolderError> for ServeError {
 /// 3. waits for the calls in flight up to the stop's time limit (`limits.stop_ms`), then
 ///    cuts those left: their clients see the connection break, and what a cut call did
 ///    is what [`RepoApi`] allows of a call that fails;
-/// 4. closes every repository, so that what it answered is durable and its locks free;
+/// 4. closes every repository, with a last barrier, so that what it holds back is durable
+///    and its locks free;
 /// 5. frees the data folder.
 pub struct Server<E: Env> {
     env: E,
@@ -242,8 +244,14 @@ impl<E: Env> Server<E> {
         let repos = Arc::new(Repos::new(
             self.env.clone(),
             &self.dir,
-            Box::new(move |env, local| {
-                open_engine(env, local, committer.clone(), &land, Arc::clone(&merger))
+            Box::new(move |env, coalescer| {
+                open_engine(
+                    env,
+                    &coalescer,
+                    committer.clone(),
+                    &land,
+                    Arc::clone(&merger),
+                )
             }),
             acting,
         ));
@@ -263,7 +271,8 @@ impl<E: Env> Server<E> {
         let admission: Arc<dyn connectrpc::Interceptor> = Arc::new(admitting);
         // In this order, each before the body of a call is read: the limits bound every
         // call, the token of one that comes through is checked, and only then is its
-        // repository opened.
+        // repository opened. Innermost, every answer waits until what it could show is
+        // durable.
         let options = ServiceOptions::default()
             .with_interceptor(Arc::clone(&admission))
             .with_interceptor(Arc::new(Guard::repositories(
@@ -271,6 +280,7 @@ impl<E: Env> Server<E> {
                 Arc::clone(&self.verifier),
             )))
             .with_interceptor(Arc::new(Opener(Arc::clone(repos))))
+            .with_interceptor(Arc::new(Settle::<E>::new()))
             .with_time_limit(limits.call_time);
         let repos_router = Logged::new(Metered::new(
             urd_rpc::router_with(Resolver(Arc::clone(repos)), &options)
@@ -427,21 +437,23 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
     })
 }
 
-/// The engine over the store `local`, opening: committing what it lands and grafts as
-/// `committer`, within the bounds `land`, its lands onto each ref in batches, the files
-/// both a stack and its ref changed merged with `merger`; with each
+/// The engine over the stores of `coalescer`, opening: committing what it lands and grafts
+/// as `committer`, within the bounds `land`, its lands onto each ref in batches, each batch
+/// answered once one barrier made it durable, the files both a stack and its ref changed
+/// merged with `merger`; with each
 /// removal of a region that stopped half way finished first, or left for the next opening
 /// if the store fails; and, in the background, the copies of the history of regions'
 /// folders, each time a region needs one and at the opening, for those a stop or a failure
 /// cut.
 fn open_engine<E: Env>(
     env: E,
-    local: Local<E>,
+    coalescer: &Arc<Coalescer<E>>,
     committer: Person,
     land: &Land,
     merger: Arc<dyn LandMerger>,
-) -> Opening<Engine<E, Local<E>, impl MetaBackend + use<E>>> {
-    let meta = local.meta().clone();
+) -> Opening<Engine<E, Objects<E>, impl MetaBackend + use<E>>> {
+    let (objects, meta) = (coalescer.objects(), coalescer.meta());
+    let durable = Arc::clone(coalescer);
     let limits = LandLimits {
         max_file_bytes: land.max_file_bytes,
         max_files: land.max_files,
@@ -451,13 +463,13 @@ fn open_engine<E: Env>(
     Box::pin(async move {
         let wake = Arc::new(Notify::new());
         let woken = Arc::clone(&wake);
-        let engine = Engine::open(env, local, meta).await?;
+        let engine = Engine::open(env, objects, meta).await?;
         let engine = engine
             .on_region_copy(move || woken.notify_one())
             .with_committer(committer)
             .with_land_limits(limits)
             .with_merger(merger)
-            .with_lander(Arc::new(Landers::new(batch)));
+            .with_lander(Arc::new(Landers::new(batch, Some(durable))));
         match engine.finish_region_removals().await {
             Ok(dropped) => {
                 for region in dropped {
@@ -483,7 +495,10 @@ const COPY_RETRY: Duration = Duration::from_secs(30);
 
 /// Runs the copies of the history of regions' folders that `engine`'s repository waits for,
 /// then again each time `wake` says a region needs one, until the stop ends it.
-async fn copies<E: Env, M: MetaBackend>(engine: Engine<E, Local<E>, M>, wake: Arc<Notify>) {
+async fn copies<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: Engine<E, O, M>,
+    wake: Arc<Notify>,
+) {
     loop {
         match engine.copy_regions().await {
             Ok(active) => {
@@ -509,10 +524,10 @@ async fn copies<E: Env, M: MetaBackend>(engine: Engine<E, Local<E>, M>, wake: Ar
 /// The engine `engine`, acting for `user`, the caller a token named: the workspaces it
 /// makes are the user's, the moves it makes say the user made them, and it reads and
 /// writes a region's contents only for the region's people.
-fn acting<E: Env, M: MetaBackend>(
-    engine: &Engine<E, Local<E>, M>,
+fn acting<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
     user: &str,
-) -> Engine<E, Local<E>, M> {
+) -> Engine<E, O, M> {
     engine.clone().checked_for(user)
 }
 

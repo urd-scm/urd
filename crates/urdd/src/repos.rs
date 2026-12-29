@@ -6,6 +6,12 @@
 //! may try again. Once open, the server holds the lock until its stop, so a local command is
 //! refused in turn; and the lock of `served` beside it, which tells that command why.
 //!
+//! It opens deferring durability to barriers, which its writes share through its
+//! [`Coalescer`]: the engine's stores are the coalescer's, and the interceptor that opens
+//! the repository of a call leaves the coalescer in the call's extensions, for the answer to
+//! wait on (see [`durable`](crate::durable)). At the stop, the coalescer closes it, with a
+//! last barrier.
+//!
 //! Opening reads the disk, and the [`Resolve`] of `urd-rpc` that finds a repository for each
 //! call does not wait: so an interceptor ([`Opener`]) opens the repository of a call before
 //! the call is read, and the resolver only looks it up.
@@ -33,6 +39,7 @@ use urd_env::{Env, Fs, LockKind, LockOf};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
 use urd_rpc::{ObjectStore, RefFeed, Resolve};
 
+use crate::durable::{Coalescer, Durability};
 use crate::folder::{self, CreateError, SERVED_FILE, STORE_DIR};
 use crate::log::CallName;
 use crate::names::RepoName;
@@ -62,8 +69,8 @@ pub(crate) struct Repos<E: Env, A> {
     stopping: AtomicBool,
     /// Set at the start of the stop: the feed of a repository opened after is closed.
     watches_ended: AtomicBool,
-    /// Opens the engine over a store.
-    engine: Box<dyn Fn(E, Local<E>) -> Opening<A> + Send + Sync>,
+    /// Opens the engine over the stores of a coalescer.
+    engine: Box<dyn Fn(E, Arc<Coalescer<E>>) -> Opening<A> + Send + Sync>,
     /// The engine given, acting for a user.
     acting: fn(&A, &str) -> A,
 }
@@ -71,7 +78,8 @@ pub(crate) struct Repos<E: Env, A> {
 /// A repository held open.
 struct Held<E: Env, A> {
     engine: Arc<A>,
-    local: Local<E>,
+    /// What its writes share their barriers through, and its answers wait on.
+    coalescer: Arc<Coalescer<E>>,
     /// Its store of objects, for the service of objects.
     objects: ObjectStore,
     /// The moves of its refs, for the watches of its refs.
@@ -97,11 +105,11 @@ pub(crate) enum OpenFailure {
 
 impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     /// The repositories of the data folder `dir`, none open yet, whose engines `engine`
-    /// opens, and `acting` gives acting for a caller.
+    /// opens over the stores of their coalescers, and `acting` gives acting for a caller.
     pub(crate) fn new(
         env: E,
         dir: &Path,
-        engine: Box<dyn Fn(E, Local<E>) -> Opening<A> + Send + Sync>,
+        engine: Box<dyn Fn(E, Arc<Coalescer<E>>) -> Opening<A> + Send + Sync>,
         acting: fn(&A, &str) -> A,
     ) -> Self {
         Self {
@@ -129,6 +137,15 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
             .map(|held| Arc::clone(&held.engine))
+    }
+
+    /// The coalescer of the repository `name`, if it is open.
+    pub(crate) fn coalescer(&self, name: &str) -> Option<Arc<Coalescer<E>>> {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .map(|held| Arc::clone(&held.coalescer))
     }
 
     /// The store of objects of the repository `name`, if it is open.
@@ -189,19 +206,19 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             .await
             .map_err(|error| OpenFailure::Failed(format!("can't lock: {error}")))?
             .ok_or(OpenFailure::Busy)?;
-        let local = match Local::open(self.env.clone(), &dir.join(STORE_DIR), Options::default())
-            .await
-        {
+        let options = Options::default().with_defer(true);
+        let local = match Local::open(self.env.clone(), &dir.join(STORE_DIR), options).await {
             Ok(local) => local,
             Err(LocalOpenError::Busy { .. }) => return Err(OpenFailure::Busy),
             Err(LocalOpenError::NotARepository { .. }) => return Err(OpenFailure::NoRepository),
             Err(error) => return Err(OpenFailure::Failed(error.to_string())),
         };
-        let opened = match (self.engine)(self.env.clone(), local.clone()).await {
+        let coalescer = Coalescer::new(name.as_str(), local);
+        let opened = match (self.engine)(self.env.clone(), Arc::clone(&coalescer)).await {
             Ok(opened) => opened,
             Err(error) => {
                 // The failure to report is the first one.
-                let _ = local.close().await;
+                let _ = coalescer.close().await;
                 return Err(OpenFailure::Failed(error.to_string()));
             }
         };
@@ -216,10 +233,10 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             name.as_str().to_owned(),
             Arc::new(Held {
                 engine: Arc::new(opened.engine),
-                objects: ObjectStore::new(local.clone()),
+                objects: ObjectStore::new(coalescer.objects()),
                 feed,
                 background: Mutex::new(background),
-                local,
+                coalescer,
                 _served: held,
             }),
         );
@@ -239,8 +256,8 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         Ok(())
     }
 
-    /// Closes every repository, so that what each answered is durable and its locks are
-    /// free; nothing opens after it.
+    /// Closes every repository, each with a last barrier, so that what it holds back is
+    /// durable and its locks are free; nothing opens after it.
     pub(crate) async fn close_all(&self) {
         let _one = self.one.lock().await;
         self.stopping.store(true, Ordering::SeqCst);
@@ -258,8 +275,15 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
                 task.abort();
                 let _ = task.await;
             }
-            match held.local.close().await {
-                Ok(()) => tracing::info!(repo = name.as_str(), "closed"),
+            let closed = held.coalescer.close().await;
+            let counts = held.coalescer.counts();
+            match closed {
+                Ok(()) => tracing::info!(
+                    repo = name.as_str(),
+                    writes = counts.writes,
+                    barriers = counts.barriers,
+                    "closed"
+                ),
                 Err(error) => {
                     tracing::error!(repo = name.as_str(), %error, "closed, with a failure");
                 }
@@ -296,7 +320,8 @@ impl<E: Env, A: RepoApi + 'static> Resolve for Resolver<E, A> {
 
 /// The interceptor that opens the repository of each call before the call is read, and
 /// refuses a call whose repository does not open, with `not_found` for a name the folder
-/// does not hold and `unavailable` for one that is busy or failed.
+/// does not hold and `unavailable` for one that is busy or failed. It leaves the
+/// repository's coalescer in the extensions of the call, for its answer to wait on.
 pub(crate) struct Opener<E: Env, A>(pub(crate) Arc<Repos<E, A>>);
 
 #[connectrpc::async_trait]
@@ -314,7 +339,12 @@ impl<E: Env, A: RepoApi + 'static> Interceptor for Opener<E, A> {
             return Err(not_found());
         };
         match self.0.open(&name).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(coalescer) = self.0.coalescer(name.as_str()) {
+                    head.extensions_mut().insert(Durability(coalescer));
+                }
+                Ok(())
+            }
             Err(OpenFailure::NoRepository) => Err(not_found()),
             Err(OpenFailure::Busy) => Err(ConnectError::unavailable(format!(
                 "the repository {asked:?} is in use by another program"

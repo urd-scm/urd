@@ -553,9 +553,7 @@ const WARM: usize = 3;
 /// A changeset on `parent` writing [`TEN`] files of `tag`, each its contents numbered `n`:
 /// its bytes, and the contents to put first.
 fn ten_files(parent: urd_types::id::ChangesetId, tag: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let contents: Vec<Vec<u8>> = (0..TEN as u64)
-        .map(|n| common::content(tag, n))
-        .collect();
+    let contents: Vec<Vec<u8>> = (0..TEN as u64).map(|n| common::content(tag, n)).collect();
     let mut changeset = common::changeset(&[parent], "unused", b"", 2);
     changeset.file_changes = FileChanges::Inline(
         contents
