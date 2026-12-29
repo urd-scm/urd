@@ -23,7 +23,7 @@ counts = []
 name = "it"
 path = "tests/it/main.rs"
 
-# Apart: the trial runs alone by name, with many more seeds, before a release.
+# Apart: the gate's trials run it alone by name, with many more seeds.
 [[test]]
 name = "trial"
 path = "tests/trial.rs"
