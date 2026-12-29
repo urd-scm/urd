@@ -44,7 +44,8 @@ Commands:
   diff          Show what differs between two changesets, or between one and the files on disk
   cat           Print the bytes of a file of a changeset
   ls            List a directory of a changeset
-  refs          List the refs, each with its changeset
+  refs          List the refs, each with its changeset and the rules a land onto it keeps
+  ref           Show or set the rules of a ref: what a land onto it needs
   tags          List the tags, each with its changeset, and who made an annotated one, when and why
   attest        Vouch for a changeset's change, or its tree, as an approval or a pass of CI; or revoke such an attestation
   attestations  List the attestations of a changeset's change and of its tree
@@ -177,10 +178,27 @@ const LS_NODE: &str = concat!(
 );
 
 const REFS_NODE: &str = concat!(
-    r#"{"name":"refs","about":"List the refs, each with its changeset","options":["#,
+    r#"{"name":"refs","about":"List the refs, each with its changeset and the rules a land onto it keeps","options":["#,
     r#"{"long":"after","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"List the refs after this name only"},"#,
     r#"{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"List at most N refs"}],"#,
     r#""arguments":[],"commands":[]}"#,
+);
+
+const REF_NODE: &str = concat!(
+    r#"{"name":"ref","about":"Show or set the rules of a ref: what a land onto it needs","options":[],"arguments":[],"commands":["#,
+    r#"{"name":"rules","about":"Show the rules a land onto a ref keeps, or set them: with no option, show them","options":["#,
+    r#"{"long":"tested","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Lands need an attestation of the tree the ref moves to"},"#,
+    r#"{"long":"ci-kind","short":null,"value":"KIND","required":false,"repeats":false,"global":false,"help":"The kind of attestation of the tree that --tested needs: ci if absent"},"#,
+    r#"{"long":"no-tested","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Lands need no attestation of a tree"},"#,
+    r#"{"long":"approvals","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"Each changeset that changes a covered path needs N approvals by other users"},"#,
+    r#"{"long":"approval-kind","short":null,"value":"KIND","required":false,"repeats":false,"global":false,"help":"The kind of attestation that counts as an approval: approval if absent"},"#,
+    r#"{"long":"approval-path","short":null,"value":"PATH","required":false,"repeats":true,"global":false,"help":"Only changesets that change a path under this one need approvals; given again, the paths add up, and replace those set before"},"#,
+    r#"{"long":"no-approvals","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Lands need no approvals"},"#,
+    r#"{"long":"strict","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"A file both the stack and the ref changed is refused, never merged"},"#,
+    r#"{"long":"no-strict","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Files both sides changed may be merged on the server again"},"#,
+    r#"{"long":"squash","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Lands must be squashed"},"#,
+    r#"{"long":"no-squash","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Lands need not be squashed"}],"#,
+    r#""arguments":[{"name":"REF","required":true,"repeats":false,"help":"The ref"}],"commands":[]}]}"#,
 );
 
 const TAGS_NODE: &str = concat!(
@@ -192,13 +210,14 @@ const TAGS_NODE: &str = concat!(
 
 const ATTEST_NODE: &str = concat!(
     r#"{"name":"attest","about":"Vouch for a changeset's change, or its tree, as an approval or a pass of CI; or revoke such an attestation","options":["#,
+    r#"{"long":"tree-id","short":null,"value":"TREE","required":false,"repeats":false,"global":false,"help":"Attest the tree of this id instead, as a refused land onto a tested ref names it"},"#,
     r#"{"long":"kind","short":null,"value":"KIND","required":false,"repeats":false,"global":false,"help":"The kind of attestation: a name such as approval, ci/linux or security-review"},"#,
     r#"{"long":"tree","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Attest the changeset's tree, its exact files, instead of its change"},"#,
     r#"{"long":"note","short":null,"value":"TEXT","required":false,"repeats":false,"global":false,"help":"What to say of it, at most 4 KiB"},"#,
     r#"{"long":"expires","short":null,"value":"WHEN","required":false,"repeats":false,"global":false,"help":"When it stops holding: a span from now, as 7d, or a time, as 2027-01-31"},"#,
     r#"{"long":"revoke","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Revoke the attestation of this kind instead: it stays, marked revoked"},"#,
     r#"{"long":"by","short":null,"value":"USER","required":false,"repeats":false,"global":false,"help":"With --revoke, the author of the attestation, if not the caller"}],"#,
-    r#""arguments":[{"name":"REVISION","required":true,"repeats":false,"help":"The changeset whose change, or tree, to attest"}],"commands":[]}"#,
+    r#""arguments":[{"name":"REVISION","required":false,"repeats":false,"help":"The changeset whose change, or tree, to attest"}],"commands":[]}"#,
 );
 
 const ATTESTATIONS_NODE: &str = concat!(
@@ -308,7 +327,7 @@ const LAND_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{ATTEST_NODE},{ATTESTATIONS_NODE},{ATTACH_NODE},{ATTACHMENTS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REVERT_NODE},{GRAFT_NODE},{COMMIT_FILES_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE},{LAND_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{REF_NODE},{TAGS_NODE},{ATTEST_NODE},{ATTESTATIONS_NODE},{ATTACH_NODE},{ATTACHMENTS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REVERT_NODE},{GRAFT_NODE},{COMMIT_FILES_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE},{LAND_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));
