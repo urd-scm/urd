@@ -554,19 +554,14 @@ impl<E: Env, M: Clone> Clone for Meta<E, M> {
 }
 
 impl<E: Env, M: MetaBackend> MetaBackend for Meta<E, M> {
-    fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
-        async move {
-            // A transaction that writes nothing reads: it is not counted.
-            if txn.writes.is_empty() {
-                return self.meta.txn(txn).await;
-            }
-            self.coalescer
-                .write(
-                    |_| MetaError::Poisoned,
-                    async move { self.meta.txn(txn).await },
-                )
-                .await
+    async fn txn(&self, txn: Txn) -> Result<Outcome, MetaError> {
+        // A transaction that writes nothing reads: it is not counted.
+        if txn.writes.is_empty() {
+            return self.meta.txn(txn).await;
         }
+        self.coalescer
+            .write(|_| MetaError::Poisoned, self.meta.txn(txn))
+            .await
     }
 
     fn get(

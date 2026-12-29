@@ -773,15 +773,11 @@ async fn committer(repo: &RemoteClient, shared: &Shared) {
         };
         n += 1;
         let bytes = format!("commit {n}\n").into_bytes();
-        match repo.put_contents(vec![bytes.clone()]).await {
-            Ok(ids) => {
-                shared.facts().contents.insert(ids[0]);
-            }
-            Err(_) => {
-                shared.failed().await;
-                continue;
-            }
-        }
+        let Ok(ids) = repo.put_contents(vec![bytes.clone()]).await else {
+            shared.failed().await;
+            continue;
+        };
+        shared.facts().contents.insert(ids[0]);
         let parents: Vec<ChangesetId> = head.into_iter().collect();
         let (encoded, id) = encoded(&changeset(&parents, "log.txt", &bytes, n));
         match repo
@@ -822,7 +818,7 @@ async fn committer(repo: &RemoteClient, shared: &Shared) {
 
 /// Lands stacks of one changeset onto `main`, each writing a file of its own, from a
 /// workspace made at the ref's head.
-async fn lander(repo: &RemoteClient, shared: &Shared, lander: usize) {
+async fn lander(repo: &RemoteClient, shared: &Shared, which: usize) {
     let main = main_ref();
     let mut n = 0_i64;
     while !shared.finishing() {
@@ -841,45 +837,33 @@ async fn lander(repo: &RemoteClient, shared: &Shared, lander: usize) {
                 continue;
             }
         };
-        let name = format!("l{lander}-{n}");
+        let name = format!("l{which}-{n}");
         let workspace = WorkspaceName::new(name.as_str()).unwrap();
-        let info = match repo.make_workspace(&workspace, Some(now.head)).await {
-            Ok(info) => {
-                shared.facts().workspace(&name, info.head, info.version);
-                info
-            }
-            Err(_) => {
-                shared.failed().await;
-                continue;
-            }
+        let Ok(info) = repo.make_workspace(&workspace, Some(now.head)).await else {
+            shared.failed().await;
+            continue;
         };
-        let bytes = format!("land {lander} {n}\n").into_bytes();
-        match repo.put_contents(vec![bytes.clone()]).await {
-            Ok(ids) => {
-                shared.facts().contents.insert(ids[0]);
-            }
-            Err(_) => {
-                shared.failed().await;
-                continue;
-            }
-        }
-        let file = format!("l{lander}/{n}");
+        shared.facts().workspace(&name, info.head, info.version);
+        let bytes = format!("land {which} {n}\n").into_bytes();
+        let Ok(ids) = repo.put_contents(vec![bytes.clone()]).await else {
+            shared.failed().await;
+            continue;
+        };
+        shared.facts().contents.insert(ids[0]);
+        let file = format!("l{which}/{n}");
         let (encoded, id) = encoded(&changeset(&[now.head], &file, &bytes, n));
-        let created = match repo
+        let Ok(created) = repo
             .create_changesets(&workspace, vec![encoded], info.version)
             .await
-        {
-            Ok(created) => {
-                let mut facts = shared.facts();
-                facts.changesets.insert(id);
-                facts.workspace(&name, Some(created.head), created.version);
-                created
-            }
-            Err(_) => {
-                shared.failed().await;
-                continue;
-            }
+        else {
+            shared.failed().await;
+            continue;
         };
+        {
+            let mut facts = shared.facts();
+            facts.changesets.insert(id);
+            facts.workspace(&name, Some(created.head), created.version);
+        }
         let request = LandRequest {
             workspace,
             expected: created.version,
@@ -986,29 +970,15 @@ enum Phase {
 /// What a call of the client of the trial of a failed sync gave, in which phase.
 type Outcomes = Arc<Mutex<Vec<(Phase, Result<(), Error>)>>>;
 
-#[test]
-fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_repository_opens_again() {
-    let mut sim = SimBuilder::new(3)
-        .duration(Duration::from_secs(600))
-        .tick(Duration::from_millis(1))
-        .build();
-    let shared = Shared::checking();
-    let host = Arc::clone(&shared);
-    sim.host(SERVER, move |env| server(env, Arc::clone(&host)))
-        .unwrap();
-    sim.set_disk_faults(SERVER, healthy()).unwrap();
-    let phase = Arc::new(Mutex::new(Phase::Before));
-    let outcomes: Outcomes = Arc::default();
-    let (client_shared, client_phase, client_outcomes) = (
-        Arc::clone(&shared),
-        Arc::clone(&phase),
-        Arc::clone(&outcomes),
-    );
+/// The client of the test of a failed sync: one call after the other, a read of the
+/// default workspace, a put, a commit; each outcome recorded with the phase it ended in.
+fn writer(sim: &mut Sim<'_>, shared: &Arc<Shared>, phase: &Arc<Mutex<Phase>>, outcomes: &Outcomes) {
+    let (client_shared, client_phase, client_outcomes) =
+        (Arc::clone(shared), Arc::clone(phase), Arc::clone(outcomes));
     sim.client("writer", move |env| async move {
         let repo = client(&env, &client_shared).await;
         let workspace = default_workspace();
         let mut n = 0_i64;
-        // One call after the other: a commit, then a read of the workspace.
         while !client_shared.finishing() {
             n += 1;
             let made = async {
@@ -1043,6 +1013,22 @@ fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_reposit
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_repository_opens_again() {
+    let mut sim = SimBuilder::new(3)
+        .duration(Duration::from_secs(600))
+        .tick(Duration::from_millis(1))
+        .build();
+    let shared = Shared::checking();
+    let host = Arc::clone(&shared);
+    sim.host(SERVER, move |env| server(env, Arc::clone(&host)))
+        .unwrap();
+    sim.set_disk_faults(SERVER, healthy()).unwrap();
+    let phase = Arc::new(Mutex::new(Phase::Before));
+    let outcomes: Outcomes = Arc::default();
+    writer(&mut sim, &shared, &phase, &outcomes);
     let count = |phase: Phase| {
         lock(&outcomes)
             .iter()

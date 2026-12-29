@@ -48,6 +48,9 @@ use crate::names::RepoName;
 pub(crate) type Opening<A> =
     Pin<Box<dyn Future<Output = Result<Opened<A>, EngineOpenError>> + Send>>;
 
+/// What opens the engine of a repository over the stores of its coalescer.
+pub(crate) type OpenEngine<E, A> = Box<dyn Fn(E, Arc<Coalescer<E>>) -> Opening<A> + Send + Sync>;
+
 /// A repository opened: its engine, and the work it does in the background while it is
 /// held, if any.
 pub(crate) struct Opened<A> {
@@ -70,7 +73,7 @@ pub(crate) struct Repos<E: Env, A> {
     /// Set at the start of the stop: the feed of a repository opened after is closed.
     watches_ended: AtomicBool,
     /// Opens the engine over the stores of a coalescer.
-    engine: Box<dyn Fn(E, Arc<Coalescer<E>>) -> Opening<A> + Send + Sync>,
+    engine: OpenEngine<E, A>,
     /// The engine given, acting for a user.
     acting: fn(&A, &str) -> A,
 }
@@ -109,7 +112,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     pub(crate) fn new(
         env: E,
         dir: &Path,
-        engine: Box<dyn Fn(E, Arc<Coalescer<E>>) -> Opening<A> + Send + Sync>,
+        engine: OpenEngine<E, A>,
         acting: fn(&A, &str) -> A,
     ) -> Self {
         Self {
