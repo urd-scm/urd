@@ -623,6 +623,80 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
             Self::Remote(api) => Box::pin(api.graft(call)).await,
         }
     }
+
+    async fn set_attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        content: ContentId,
+        expected: Option<u64>,
+    ) -> Result<urd_engine::Attachment, Error> {
+        match self {
+            Self::Local(api, _) => api.set_attachment(subject, kind, name, content, expected).await,
+            Self::Remote(api) => Box::pin(api.set_attachment(subject, kind, name, content, expected)).await,
+        }
+    }
+
+    async fn attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+    ) -> Result<Option<urd_engine::Attachment>, Error> {
+        match self {
+            Self::Local(api, _) => api.attachment(subject, kind, name).await,
+            Self::Remote(api) => Box::pin(api.attachment(subject, kind, name)).await,
+        }
+    }
+
+    async fn attachments(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: Option<&urd_engine::AttachmentKind>,
+    ) -> Result<Vec<urd_engine::Attachment>, Error> {
+        match self {
+            Self::Local(api, _) => api.attachments(subject, kind).await,
+            Self::Remote(api) => Box::pin(api.attachments(subject, kind)).await,
+        }
+    }
+
+    async fn remove_attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        expected: Option<u64>,
+    ) -> Result<urd_engine::Attachment, Error> {
+        match self {
+            Self::Local(api, _) => api.remove_attachment(subject, kind, name, expected).await,
+            Self::Remote(api) => Box::pin(api.remove_attachment(subject, kind, name, expected)).await,
+        }
+    }
+
+    async fn redact_attachment(
+        &self,
+        subject: &urd_engine::AttachSubject,
+        kind: &urd_engine::AttachmentKind,
+        name: &urd_engine::AttachmentName,
+        reason: &str,
+    ) -> Result<urd_engine::Redacted, Error> {
+        match self {
+            Self::Local(api, _) => api.redact_attachment(subject, kind, name, reason).await,
+            Self::Remote(api) => Box::pin(api.redact_attachment(subject, kind, name, reason)).await,
+        }
+    }
+
+    async fn attachment_log(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::AttachmentLogPage, Error> {
+        match self {
+            Self::Local(api, _) => api.attachment_log(after, limit).await,
+            Self::Remote(api) => Box::pin(api.attachment_log(after, limit)).await,
+        }
+    }
 }
 
 #[cfg(test)]
