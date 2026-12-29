@@ -172,6 +172,16 @@ pub const OWNED: &[&str] = &[
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Administers(pub(crate) bool);
 
+/// Whether the token of a call writes the repository it names: what a guard leaves in the
+/// extensions of a call that makes an attestation (`Attest` of the service of
+/// attestations), whose attestation records it
+/// ([`Attestation::writer`](urd_engine::Attestation::writer)): only a writer's approval
+/// counts toward a ref's rule of approvals. A resolver hands it to the repository it gives
+/// the call ([`Resolve::resolve_for`](crate::Resolve::resolve_for)), as an engine's
+/// [`writing`](urd_engine::Engine::writing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Writes(pub bool);
+
 /// What the method `method` of the service `service` needs, as [`CLASSES`] says; `None`
 /// for a method it does not class.
 pub fn class(service: &str, method: &str) -> Option<Op> {
@@ -238,6 +248,7 @@ impl<E: Env> Interceptor for Guard<E> {
             ));
         };
         let mut owned = false;
+        let mut attests = false;
         let call = match self.scope {
             Scope::Repositories => {
                 let (service, method) = head
@@ -253,6 +264,7 @@ impl<E: Env> Interceptor for Guard<E> {
                 owned = (service == REPO && OWNED.contains(&method))
                     || (service == ATTEST && ATTEST_ADMINISTERED.contains(&method))
                     || (service == ATTACH && ATTACH_ADMINISTERED.contains(&method));
+                attests = service == ATTEST && method == "Attest";
                 let repo = head
                     .extensions()
                     .get::<RepoName>()
@@ -270,13 +282,20 @@ impl<E: Env> Interceptor for Guard<E> {
         let now = self.env.now();
         match self.verifier.check(token, &call, now) {
             Ok(caller) => {
-                if owned {
-                    let admin = Call {
-                        op: Op::Admin,
-                        ..call
-                    };
-                    let administers = self.verifier.check(token, &admin, now).is_ok();
-                    head.extensions_mut().insert(Administers(administers));
+                // What the token allows beyond the call, checked before the call's borrow of
+                // the head ends.
+                let allows = |op| {
+                    self.verifier
+                        .check(token, &Call { op, ..call }, now)
+                        .is_ok()
+                };
+                let writes = attests.then(|| Writes(allows(Op::Write)));
+                let administers = owned.then(|| Administers(allows(Op::Admin)));
+                if let Some(writes) = writes {
+                    head.extensions_mut().insert(writes);
+                }
+                if let Some(administers) = administers {
+                    head.extensions_mut().insert(administers);
                 }
                 head.extensions_mut().insert(caller);
                 Ok(())

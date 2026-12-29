@@ -74,8 +74,8 @@ pub(crate) struct Repos<E: Env, A> {
     watches_ended: AtomicBool,
     /// Opens the engine over the stores of a coalescer.
     engine: OpenEngine<E, A>,
-    /// The engine given, acting for a user.
-    acting: fn(&A, &str) -> A,
+    /// The engine given, acting for a user, who writes the repository or does not.
+    acting: fn(&A, &str, bool) -> A,
 }
 
 /// A repository held open.
@@ -113,7 +113,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         env: E,
         dir: &Path,
         engine: OpenEngine<E, A>,
-        acting: fn(&A, &str) -> A,
+        acting: fn(&A, &str, bool) -> A,
     ) -> Self {
         Self {
             env,
@@ -127,10 +127,10 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         }
     }
 
-    /// The repository `name`, if it is open, acting for `user`.
-    pub(crate) fn get_for(&self, name: &str, user: &str) -> Option<Arc<A>> {
+    /// The repository `name`, if it is open, acting for `user`, who writes it if `writes`.
+    pub(crate) fn get_for(&self, name: &str, user: &str, writes: bool) -> Option<Arc<A>> {
         self.get(name)
-            .map(|engine| Arc::new((self.acting)(&engine, user)))
+            .map(|engine| Arc::new((self.acting)(&engine, user, writes)))
     }
 
     /// The repository `name`, if it is open.
@@ -305,9 +305,17 @@ impl<E: Env, A: RepoApi + 'static> Resolve for Resolver<E, A> {
         self.0.get(name)
     }
 
+    /// The repository `name`, acting for the caller the guard left, who writes it if the
+    /// guard said so ([`urd_rpc::Writes`], which it says for a call that attests): the
+    /// repository as it is open for a call without a caller.
     fn resolve_for(&self, name: &str, extensions: &http::Extensions) -> Option<Arc<A>> {
         match extensions.get::<urd_auth::Caller>() {
-            Some(caller) => self.0.get_for(name, &caller.user),
+            Some(caller) => {
+                let writes = extensions
+                    .get::<urd_rpc::Writes>()
+                    .is_some_and(|writes| writes.0);
+                self.0.get_for(name, &caller.user, writes)
+            }
             None => self.0.get(name),
         }
     }

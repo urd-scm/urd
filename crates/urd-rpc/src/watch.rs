@@ -354,8 +354,10 @@ fn state_message(name: &RefName, now: Option<&Ref>) -> pw::RefState {
                 .iter()
                 .map(|path| path.as_str().to_owned())
                 .collect(),
+            approvers: approvals.approvers.clone(),
             ..Default::default()
         });
+    let tested = rules.and_then(|rules| rules.tested.as_ref());
     pw::RefState {
         name: name.as_str().to_owned(),
         head: now.map(|now| wire::id_bytes(now.head)),
@@ -364,12 +366,11 @@ fn state_message(name: &RefName, now: Option<&Ref>) -> pw::RefState {
             Some(Moves::Forward) | None => pw::Moves::MOVES_FORWARD,
         }),
         version: now.map_or(0, |now| now.version),
-        tested: rules
-            .and_then(|rules| rules.tested.as_ref())
-            .map(|kind| kind.as_str().to_owned()),
+        tested: tested.map(|tested| tested.kind.as_str().to_owned()),
         approvals: approvals.map_or_else(buffa::MessageField::none, buffa::MessageField::some),
         strict: rules.is_some_and(|rules| rules.strict),
         squash: rules.is_some_and(|rules| rules.squash),
+        tested_by: tested.map_or_else(Vec::new, |tested| tested.by.clone()),
         ..Default::default()
     }
 }
@@ -403,16 +404,18 @@ fn state(message: &pw::__buffa::view::RefStateView<'_>) -> Read<(RefName, Option
                 .iter()
                 .map(|text| wire::path(text, "approvals.paths"))
                 .collect::<Read<_>>()?,
+            approvers: approvals
+                .approvers
+                .iter()
+                .map(|user| (*user).to_owned())
+                .collect(),
         })),
     };
     let now = Ref {
         head: wire::id(head, "head")?,
         rules: RefRules {
             moves,
-            tested: message
-                .tested
-                .map(|text| kind(text, "tested"))
-                .transpose()?,
+            tested: wire::tested_rule(message.tested, &message.tested_by)?,
             approvals,
             strict: message.strict,
             squash: message.squash,

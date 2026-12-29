@@ -327,11 +327,15 @@ fn a_change_of_the_rules_of_a_ref_comes_to_its_watch_with_every_rule() {
         assert_eq!(heads(&mut watch).await[&name("main")], made);
         let rules = RefRules {
             moves: Moves::Forward,
-            tested: Some(urd_engine::AttestationKind::new("ci").unwrap()),
+            tested: Some(Box::new(urd_engine::Tested {
+                kind: urd_engine::AttestationKind::new("ci").unwrap(),
+                by: vec!["ci-bot".to_owned(), "ci-mac".to_owned()],
+            })),
             approvals: Some(Box::new(urd_engine::Approvals {
                 count: 2,
                 kind: urd_engine::AttestationKind::approval(),
                 paths: vec![path("src")],
+                approvers: vec!["bob".to_owned()],
             })),
             strict: true,
             squash: true,

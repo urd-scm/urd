@@ -146,12 +146,17 @@ fn attestation_code(refused: &pe::AttestationRefused) -> Option<ErrorCode> {
 }
 
 /// The Connect code of refused rules of a ref: rules the repository does not keep, rules
-/// that break a bound, a move of a ref that moves only by a land.
+/// that break a bound or name no user or a bad one, a move of a ref that moves only by a
+/// land.
 fn ref_rules_code(refused: &pe::RefRulesRefused) -> Option<ErrorCode> {
     use pe::ref_rules_refused::Why as W;
     Some(match refused.why.as_ref()? {
         W::NotKept(_) => ErrorCode::Unimplemented,
-        W::Approvals(_) | W::TooManyPaths(_) => ErrorCode::InvalidArgument,
+        W::Approvals(_)
+        | W::TooManyPaths(_)
+        | W::NoTesters(_)
+        | W::TooManyUsers(_)
+        | W::BadUser(_) => ErrorCode::InvalidArgument,
         W::LandsOnly(_) => ErrorCode::FailedPrecondition,
     })
 }
@@ -175,6 +180,11 @@ fn ref_rules_refused_message(why: &RefRulesRefusal) -> Option<pe::RefRulesRefuse
             W::TooManyPaths(items(self::count(*count), self::count(*max)))
         }
         RefRulesRefusal::LandsOnly { name } => W::LandsOnly(name.as_str().to_owned()),
+        RefRulesRefusal::NoTesters => W::NoTesters(empty()),
+        RefRulesRefusal::TooManyUsers { count, max } => {
+            W::TooManyUsers(items(self::count(*count), self::count(*max)))
+        }
+        RefRulesRefusal::BadUser { user } => W::BadUser(user.clone()),
         _ => return None,
     };
     Some(pe::RefRulesRefused {
@@ -204,6 +214,12 @@ fn ref_rules_refused(message: &pe::RefRulesRefused) -> Read<RefRulesRefusal> {
                 name: RefName::new(name.as_str())
                     .map_err(|error| Bad::new("lands_only", error.to_string()))?,
             },
+            W::NoTesters(_) => RefRulesRefusal::NoTesters,
+            W::TooManyUsers(too) => RefRulesRefusal::TooManyUsers {
+                count: size(too.count),
+                max: size(too.max),
+            },
+            W::BadUser(user) => RefRulesRefusal::BadUser { user: user.clone() },
         },
     )
 }

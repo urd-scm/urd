@@ -511,6 +511,17 @@ pub struct RefState {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
     )]
     pub squash: bool,
+    /// The users whose attestations of the kind `tested` count, as `urd.repo.v1.RefRules`
+    /// holds them.
+    ///
+    /// Field 9: `tested_by`
+    #[serde(
+        rename = "testedBy",
+        alias = "tested_by",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub tested_by: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -526,6 +537,7 @@ impl ::core::fmt::Debug for RefState {
             .field("approvals", &self.approvals)
             .field("strict", &self.strict)
             .field("squash", &self.squash)
+            .field("tested_by", &self.tested_by)
             .finish()
     }
 }
@@ -607,6 +619,9 @@ impl ::buffa::Message for RefState {
         if self.squash {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
+        for v in &self.tested_by {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -648,6 +663,9 @@ impl ::buffa::Message for RefState {
         }
         if self.squash {
             ::buffa::types::put_bool_field(8u32, self.squash, buf);
+        }
+        for v in &self.tested_by {
+            ::buffa::types::put_string_field(9u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -730,6 +748,17 @@ impl ::buffa::Message for RefState {
                 )?;
                 self.squash = ::buffa::types::decode_bool(buf)?;
             }
+            9u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.tested_by.push(__elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -746,6 +775,7 @@ impl ::buffa::Message for RefState {
         self.approvals = ::buffa::MessageField::none();
         self.strict = false;
         self.squash = false;
+        self.tested_by.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -780,7 +810,8 @@ pub const __REF_STATE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::
 };
 /// The rule of approvals of a ref, as `urd.repo.v1.ApprovalRule` holds it: each changeset of
 /// a stack that changes a path under one of `paths` (any path, if none) needs `count`
-/// attestations of the kind `kind` of its change, by as many users other than its author.
+/// attestations of the kind `kind` of its change, by as many writers other than its author,
+/// among `approvers` if it names some.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -812,6 +843,15 @@ pub struct ApprovalRule {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub paths: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    /// The users whose approvals count, at most 64: none for any writer.
+    ///
+    /// Field 4: `approvers`
+    #[serde(
+        rename = "approvers",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub approvers: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -822,6 +862,7 @@ impl ::core::fmt::Debug for ApprovalRule {
             .field("count", &self.count)
             .field("kind", &self.kind)
             .field("paths", &self.paths)
+            .field("approvers", &self.approvers)
             .finish()
     }
 }
@@ -861,6 +902,9 @@ impl ::buffa::Message for ApprovalRule {
         for v in &self.paths {
             size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
         }
+        for v in &self.approvers {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -879,6 +923,9 @@ impl ::buffa::Message for ApprovalRule {
         }
         for v in &self.paths {
             ::buffa::types::put_string_field(3u32, v, buf);
+        }
+        for v in &self.approvers {
+            ::buffa::types::put_string_field(4u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -918,6 +965,17 @@ impl ::buffa::Message for ApprovalRule {
                 )?;
                 self.paths.push(__elem);
             }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.approvers.push(__elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -929,6 +987,7 @@ impl ::buffa::Message for ApprovalRule {
         self.count = 0u32;
         self.kind.clear();
         self.paths.clear();
+        self.approvers.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -1618,6 +1677,11 @@ pub mod __buffa {
             ///
             /// Field 8: `squash`
             pub squash: bool,
+            /// The users whose attestations of the kind `tested` count, as `urd.repo.v1.RefRules`
+            /// holds them.
+            ///
+            /// Field 9: `tested_by`
+            pub tested_by: ::buffa::RepeatedView<'a, &'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for RefStateView<'a> {
@@ -1732,6 +1796,17 @@ pub mod __buffa {
                         )?;
                         view.squash = ::buffa::types::decode_bool(&mut cur)?;
                     }
+                    9u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::buffa::__private::element_footprint(&__elem),
+                        )?;
+                        view.tested_by.push(__elem);
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -1771,6 +1846,7 @@ pub mod __buffa {
                     },
                     strict: self.strict,
                     squash: self.squash,
+                    tested_by: self.tested_by.iter().map(|s| s.to_string()).collect(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -1819,6 +1895,9 @@ pub mod __buffa {
                 if self.squash {
                     size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
                 }
+                for v in &self.tested_by {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -1861,6 +1940,9 @@ pub mod __buffa {
                 }
                 if self.squash {
                     ::buffa::types::put_bool_field(8u32, self.squash, buf);
+                }
+                for v in &self.tested_by {
+                    ::buffa::types::put_string_field(9u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -1917,6 +1999,9 @@ pub mod __buffa {
                 }
                 if self.squash {
                     __map.serialize_entry("squash", &self.squash)?;
+                }
+                if !self.tested_by.is_empty() {
+                    __map.serialize_entry("testedBy", &*self.tested_by)?;
                 }
                 __map.end()
             }
@@ -2073,6 +2158,14 @@ pub mod __buffa {
             pub fn squash(&self) -> bool {
                 self.0.reborrow().squash
             }
+            /// The users whose attestations of the kind `tested` count, as `urd.repo.v1.RefRules`
+            /// holds them.
+            ///
+            /// Field 9: `tested_by`
+            #[must_use]
+            pub fn tested_by(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+                &self.0.reborrow().tested_by
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<RefStateView<'static>>>
         for RefStateOwnedView {
@@ -2106,7 +2199,8 @@ pub mod __buffa {
         }
         /// The rule of approvals of a ref, as `urd.repo.v1.ApprovalRule` holds it: each changeset of
         /// a stack that changes a path under one of `paths` (any path, if none) needs `count`
-        /// attestations of the kind `kind` of its change, by as many users other than its author.
+        /// attestations of the kind `kind` of its change, by as many writers other than its author,
+        /// among `approvers` if it names some.
         #[derive(Clone, Debug, Default)]
         pub struct ApprovalRuleView<'a> {
             /// How many: 1 to 64.
@@ -2121,6 +2215,10 @@ pub mod __buffa {
             ///
             /// Field 3: `paths`
             pub paths: ::buffa::RepeatedView<'a, &'a str>,
+            /// The users whose approvals count, at most 64: none for any writer.
+            ///
+            /// Field 4: `approvers`
+            pub approvers: ::buffa::RepeatedView<'a, &'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for ApprovalRuleView<'a> {
@@ -2184,6 +2282,17 @@ pub mod __buffa {
                         )?;
                         view.paths.push(__elem);
                     }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::buffa::__private::element_footprint(&__elem),
+                        )?;
+                        view.approvers.push(__elem);
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -2216,6 +2325,7 @@ pub mod __buffa {
                     count: self.count,
                     kind: self.kind.to_string(),
                     paths: self.paths.iter().map(|s| s.to_string()).collect(),
+                    approvers: self.approvers.iter().map(|s| s.to_string()).collect(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -2239,6 +2349,9 @@ pub mod __buffa {
                 for v in &self.paths {
                     size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
                 }
+                for v in &self.approvers {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -2258,6 +2371,9 @@ pub mod __buffa {
                 }
                 for v in &self.paths {
                     ::buffa::types::put_string_field(3u32, v, buf);
+                }
+                for v in &self.approvers {
+                    ::buffa::types::put_string_field(4u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -2292,6 +2408,9 @@ pub mod __buffa {
                 }
                 if !self.paths.is_empty() {
                     __map.serialize_entry("paths", &*self.paths)?;
+                }
+                if !self.approvers.is_empty() {
+                    __map.serialize_entry("approvers", &*self.approvers)?;
                 }
                 __map.end()
             }
@@ -2406,6 +2525,13 @@ pub mod __buffa {
             #[must_use]
             pub fn paths(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
                 &self.0.reborrow().paths
+            }
+            /// The users whose approvals count, at most 64: none for any writer.
+            ///
+            /// Field 4: `approvers`
+            #[must_use]
+            pub fn approvers(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+                &self.0.reborrow().approvers
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<ApprovalRuleView<'static>>>

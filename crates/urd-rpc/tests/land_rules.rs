@@ -21,7 +21,8 @@ use urd_auth::{Grant, Op, Repos, RootKey, Token, Verifier};
 use urd_engine::state::{RefLogEntry, ref_log_prefix};
 use urd_engine::{
     About, Approvals, AttestationKind, Engine, Error, LandRefusal, LandRequest, Moves, RefName,
-    RefRules, RefRulesRefusal, Refusal, RepoApi, Subject, TransportKind, Unapproved, WorkspaceName,
+    RefRules, RefRulesRefusal, Refusal, RepoApi, Subject, Tested, TransportKind, Unapproved,
+    WorkspaceName,
 };
 use urd_env::{Env, RealEnv};
 use urd_meta::{KeyRange, MemMeta, MetaBackend};
@@ -44,7 +45,17 @@ impl Resolve for Acting {
     fn resolve_for(&self, name: &str, extensions: &http::Extensions) -> Option<Arc<Self::Repo>> {
         let engine = self.resolve(name)?;
         Some(match extensions.get::<urd_auth::Caller>() {
-            Some(caller) => Arc::new((*engine).clone().checked_for(caller.user.clone())),
+            Some(caller) => {
+                let writes = extensions
+                    .get::<urd_rpc::Writes>()
+                    .is_some_and(|writes| writes.0);
+                Arc::new(
+                    (*engine)
+                        .clone()
+                        .checked_for(caller.user.clone())
+                        .writing(writes),
+                )
+            }
             None => engine,
         })
     }
@@ -156,11 +167,15 @@ fn transport<T: std::fmt::Debug>(result: Result<T, Error>) -> TransportKind {
 fn all_rules() -> RefRules {
     RefRules {
         moves: Moves::Forward,
-        tested: Some(kind("ci/linux")),
+        tested: Some(Box::new(Tested {
+            kind: kind("ci/linux"),
+            by: vec!["ci-bot".to_owned(), "ci-mac".to_owned()],
+        })),
         approvals: Some(Box::new(Approvals {
             count: 2,
             kind: kind("review"),
             paths: vec![path("api/v1"), path("src")],
+            approvers: vec!["bob".to_owned(), "cleo".to_owned()],
         })),
         strict: true,
         squash: true,
@@ -264,12 +279,25 @@ fn rules_are_set_by_an_admin_alone_and_come_back_as_the_repository_keeps_them() 
                 count: 0,
                 kind: kind("approval"),
                 paths: Vec::new(),
+                approvers: Vec::new(),
             })),
             ..RefRules::default()
         };
         assert_eq!(
             refused(admin.set_ref_rules(&main(), none, set.version).await),
             Refusal::RefRules(RefRulesRefusal::Approvals { count: 0, max: 64 })
+        );
+        // A tested tree that no one may attest.
+        let untestable = RefRules {
+            tested: Some(Box::new(Tested {
+                kind: kind("ci"),
+                by: Vec::new(),
+            })),
+            ..RefRules::default()
+        };
+        assert_eq!(
+            refused(admin.set_ref_rules(&main(), untestable, set.version).await),
+            Refusal::RefRules(RefRulesRefusal::NoTesters)
         );
         // A writer's move of the ref: refused, the ref moves only by a land.
         let (bytes, next) = encoded(&changeset(
@@ -300,15 +328,20 @@ fn the_lands_the_rules_refuse_come_back_as_the_engine_refuses_them() {
         let checked = Checked::start().await;
         let admin = checked.client("root", Op::Admin);
         let ada = checked.client("ada", Op::Write);
-        let bob = checked.client("bob", Op::Read);
+        let rita = checked.client("rita", Op::Read);
+        let bob = checked.client("bob", Op::Write);
         let ci = checked.client("ci-bot", Op::Read);
         let now = admin.reference(&main()).await.unwrap().unwrap();
         let rules = RefRules {
-            tested: Some(kind("ci")),
+            tested: Some(Box::new(Tested {
+                kind: kind("ci"),
+                by: vec!["ci-bot".to_owned()],
+            })),
             approvals: Some(Box::new(Approvals {
                 count: 1,
                 kind: kind("approval"),
                 paths: Vec::new(),
+                approvers: Vec::new(),
             })),
             squash: true,
             ..RefRules::default()
@@ -342,6 +375,15 @@ fn the_lands_the_rules_refuse_come_back_as_the_engine_refuses_them() {
                 }],
             }))
         );
+        // A reader's approval does not count; a writer's does.
+        rita.attest(id, About::Change, &kind("approval"), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            refused(ada.land(land("w", version, true)).await),
+            Refusal::Land(why) if matches!(&*why, LandRefusal::Unapproved { changesets, .. }
+                if changesets[0].approvals == 0)
+        ));
         bob.attest(id, About::Change, &kind("approval"), None, None)
             .await
             .unwrap();

@@ -16,7 +16,7 @@ use urd_engine::{
     Approvals, AttestationKind, ChangesPage, ContentInfo, FilesPage, Found, FoundMapped,
     HistoryPage, HistoryRange, Listing, LogEntry, LogPage, Moves, NoGitTree, Oid, Ref, RefName,
     RefRules, RefsPage, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage,
-    Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
+    Tested, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_engine::{Base, CommitFiles, Contents, Edit, Graft, MergedFile, Revert, Settled, Step};
 use urd_proto::v1 as pb;
@@ -420,6 +420,7 @@ pub(crate) fn rules_message(rules: &RefRules) -> pb::RefRules {
             .iter()
             .map(|path| path.as_str().to_owned())
             .collect(),
+        approvers: approvals.approvers.clone(),
         ..Default::default()
     });
     pb::RefRules {
@@ -427,11 +428,39 @@ pub(crate) fn rules_message(rules: &RefRules) -> pb::RefRules {
             Moves::Forward => pb::Moves::MOVES_FORWARD,
             Moves::Anywhere => pb::Moves::MOVES_ANYWHERE,
         }),
-        tested: rules.tested.as_ref().map(|kind| kind.as_str().to_owned()),
+        tested: rules
+            .tested
+            .as_ref()
+            .map(|tested| tested.kind.as_str().to_owned()),
         approvals: approvals.map_or_else(buffa::MessageField::none, buffa::MessageField::some),
         strict: rules.strict,
         squash: rules.squash,
+        tested_by: rules
+            .tested
+            .as_ref()
+            .map_or_else(Vec::new, |tested| tested.by.clone()),
         ..Default::default()
+    }
+}
+
+/// The rule of a tested tree of a ref, from the wire: the kind `kind`, if there is one, and
+/// the users `by` whose attestations count. Users without a kind are refused; whether the
+/// users are good, the repository checks.
+pub(crate) fn tested_rule<S: AsRef<str>>(
+    kind: Option<&str>,
+    by: &[S],
+) -> Read<Option<Box<Tested>>> {
+    match kind {
+        None if by.is_empty() => Ok(None),
+        None => Err(Bad::new(
+            "tested_by",
+            "users without a rule of a tested tree",
+        )),
+        Some(text) => Ok(Some(Box::new(Tested {
+            kind: AttestationKind::new(text)
+                .map_err(|error| Bad::new("tested", error.to_string()))?,
+            by: by.iter().map(|user| user.as_ref().to_owned()).collect(),
+        }))),
     }
 }
 
@@ -451,11 +480,7 @@ pub(crate) fn rules(message: Option<&pb::RefRules>) -> Read<RefRules> {
     let kind = |text: &str, what| {
         AttestationKind::new(text).map_err(|error| Bad::new(what, error.to_string()))
     };
-    let tested = message
-        .tested
-        .as_deref()
-        .map(|text| kind(text, "tested"))
-        .transpose()?;
+    let tested = tested_rule(message.tested.as_deref(), &message.tested_by)?;
     let approvals = match message.approvals.as_option() {
         None => None,
         Some(approvals) => Some(Box::new(Approvals {
@@ -466,6 +491,7 @@ pub(crate) fn rules(message: Option<&pb::RefRules>) -> Read<RefRules> {
                 .iter()
                 .map(|text| path(text, "approvals.paths"))
                 .collect::<Read<_>>()?,
+            approvers: approvals.approvers.clone(),
         })),
     };
     Ok(RefRules {

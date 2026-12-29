@@ -72,11 +72,15 @@ message RefState {
   bool strict = 7;
   // A land must be squashed.
   bool squash = 8;
+  // The users whose attestations of the kind `tested` count, as `urd.repo.v1.RefRules`
+  // holds them.
+  repeated string tested_by = 9;
 }
 
 // The rule of approvals of a ref, as `urd.repo.v1.ApprovalRule` holds it: each changeset of
 // a stack that changes a path under one of `paths` (any path, if none) needs `count`
-// attestations of the kind `kind` of its change, by as many users other than its author.
+// attestations of the kind `kind` of its change, by as many writers other than its author,
+// among `approvers` if it names some.
 message ApprovalRule {
   // How many: 1 to 64.
   uint32 count = 1;
@@ -84,4 +88,6 @@ message ApprovalRule {
   string kind = 2;
   // The path prefixes that need them, at most 64: none for every path.
   repeated string paths = 3;
+  // The users whose approvals count, at most 64: none for any writer.
+  repeated string approvers = 4;
 }

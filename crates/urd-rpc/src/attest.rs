@@ -261,6 +261,7 @@ fn attestation_message(attestation: &Attestation) -> pa::Attestation {
             .as_ref()
             .map(|revoked| revoked.by.clone()),
         revoked_at: attestation.revoked.as_ref().map(|revoked| revoked.millis),
+        writer: attestation.writer,
         ..Default::default()
     }
 }
@@ -305,6 +306,7 @@ fn attestation(message: &pa::Attestation) -> Read<Attestation> {
         expires: message.expires,
         note: message.note.clone(),
         revoked,
+        writer: message.writer,
     })
 }
 

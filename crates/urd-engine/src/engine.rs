@@ -68,6 +68,8 @@ pub struct Engine<E, O, M> {
     git_ids: GitIdCache,
     /// The user it acts for: who owns the workspaces it makes, and who moved what it moves.
     actor: Option<Arc<str>>,
+    /// Whether its user may write the repository, which its attestations record.
+    writes: bool,
     /// Whether it checks that its user may read and write each region it reads and writes.
     checked: bool,
     /// What it calls once it declared a region whose folder's history is to be copied: what
@@ -107,6 +109,7 @@ impl<E: Clone, O: Clone, M: Clone> Clone for Engine<E, O, M> {
             meta: self.meta.clone(),
             git_ids: self.git_ids.clone(),
             actor: self.actor.clone(),
+            writes: self.writes,
             checked: self.checked,
             wake: self.wake.clone(),
             breaks: self.breaks,
@@ -129,6 +132,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             meta,
             git_ids: GitIdCache::new(GIT_CACHE_BYTES),
             actor: None,
+            writes: true,
             checked: false,
             wake: None,
             breaks: Breaks::default(),
@@ -152,6 +156,25 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// The user it acts for, if any.
     pub fn actor(&self) -> Option<&str> {
         self.actor.as_deref()
+    }
+
+    /// The same engine, saying whether the user it acts for may write the repository: a
+    /// server's engine for a caller says what the caller's token allows. The engine refuses
+    /// nothing by it (a server refuses a reader's writes before they reach the engine); each
+    /// attestation it makes records it ([`Attestation::writer`](crate::Attestation::writer)),
+    /// so that only a writer's approval counts toward a ref's rule of approvals. An engine
+    /// writes unless it is told otherwise: a repository in the caller's own process is
+    /// theirs.
+    #[must_use]
+    pub fn writing(mut self, writes: bool) -> Self {
+        self.writes = writes;
+        self
+    }
+
+    /// Whether the user it acts for may write the repository, as
+    /// [`writing`](Self::writing) said: `true` unless told otherwise.
+    pub fn writes(&self) -> bool {
+        self.writes
     }
 
     /// The same engine, with `cache` as its cache of git's ids, in place of one of

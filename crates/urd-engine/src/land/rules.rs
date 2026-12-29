@@ -31,7 +31,8 @@ pub(super) fn squash_required<E, O, M>(context: &Context<'_, E, O, M>) -> Option
 /// The refusal of a stack, landing from a workspace of `owner`, whose changesets lack the
 /// approvals the ref's rules ask for: each changeset that changes a path the rule covers
 /// needs that many attestations of its kind of its patch id, holding at the time of the
-/// land, by users other than its author (named as its author, the owner, the user who
+/// land, by users who wrote the repository when they made them, among the rule's approvers
+/// if it names some, other than its author (named as its author, the owner, the user who
 /// lands it). With a squash, each changeset of the stack still needs its own.
 pub(super) async fn approvals<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
@@ -70,7 +71,8 @@ pub(super) async fn approvals<E: Env, O: ObjectBackend, M: MetaBackend>(
         let found = found?;
         let users: BTreeSet<&str> = found
             .iter()
-            .filter(|attestation| attestation.holds_at(context.millis))
+            .filter(|attestation| attestation.holds_at(context.millis) && attestation.writer)
+            .filter(|attestation| named(&rule.approvers, &attestation.by))
             .filter(|attestation| !authored(attestation, &stacked.changeset.author, owner, lander))
             .map(|attestation| attestation.by.as_str())
             .collect();
@@ -88,6 +90,15 @@ pub(super) async fn approvals<E: Env, O: ObjectBackend, M: MetaBackend>(
         kind: rule.kind.clone(),
         changesets,
     }))
+}
+
+/// Whether `user` is among `users`, a rule's list of users in their order: any user, if it
+/// names none.
+fn named(users: &[String], user: &str) -> bool {
+    users.is_empty()
+        || users
+            .binary_search_by(|named| named.as_str().cmp(user))
+            .is_ok()
 }
 
 /// Whether `attestation` is by the author of a changeset written by `author`, landing from
@@ -124,21 +135,26 @@ async fn patch_of<O: ObjectBackend>(
 }
 
 /// The refusal of a land whose last changeset, `tip`, has a tree that no attestation of the
-/// kind the ref's rules ask for holds of at the time of the land.
+/// kind the ref's rules ask for, by one of the users they name, holds of at the time of the
+/// land.
 pub(super) async fn tested<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
     tip: ChangesetId,
 ) -> Result<Option<LandRefusal>, Error> {
-    let Some(kind) = &context.head.rules.tested else {
+    let Some(rule) = &context.head.rules.tested else {
         return Ok(None);
     };
+    let kind = &rule.kind;
     let engine = context.engine;
     let tree = engine.tree_of(tip).await?;
     let found = of_kind(engine, &Subject::Tree(tree), kind).await?;
-    if found
-        .iter()
-        .any(|attestation| attestation.holds_at(context.millis))
-    {
+    if found.iter().any(|attestation| {
+        attestation.holds_at(context.millis)
+            && rule
+                .by
+                .binary_search_by(|user| user.as_str().cmp(&attestation.by))
+                .is_ok()
+    }) {
         return Ok(None);
     }
     Ok(Some(LandRefusal::Untested {

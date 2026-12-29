@@ -1,8 +1,9 @@
 //! The attestations over the wire, `urd.attest.v1.Attestations`: on a server that checks
 //! tokens and whose repository acts for each caller, an attestation is the token's user's
 //! whatever the call holds, any token that reads attests, lists and reads the log, and an
-//! attestation is revoked by its author or an admin alone; and every answer and refusal is
-//! the engine's, as a client in the server's process would have it.
+//! attestation is revoked by its author or an admin alone; each attestation says whether
+//! its token wrote the repository; and every answer and refusal is the engine's, as a
+//! client in the server's process would have it.
 
 #![allow(
     clippy::unwrap_used,
@@ -30,8 +31,8 @@ use urd_rpc::{Guard, RemoteClient, Resolve, ServiceOptions};
 use urd_store::MemObjects;
 use urd_types::id::ChangesetId;
 
-/// The repository `mono`, served to each caller as an engine that acts for them, as the
-/// daemon serves it.
+/// The repository `mono`, served to each caller as an engine that acts for them, and knows
+/// whether they write it as the guard said, as the daemon serves it.
 struct Acting {
     engine: Arc<MemEngine<RealEnv>>,
 }
@@ -46,7 +47,17 @@ impl Resolve for Acting {
     fn resolve_for(&self, name: &str, extensions: &http::Extensions) -> Option<Arc<Self::Repo>> {
         let engine = self.resolve(name)?;
         Some(match extensions.get::<urd_auth::Caller>() {
-            Some(caller) => Arc::new((*engine).clone().checked_for(caller.user.clone())),
+            Some(caller) => {
+                let writes = extensions
+                    .get::<urd_rpc::Writes>()
+                    .is_some_and(|writes| writes.0);
+                Arc::new(
+                    (*engine)
+                        .clone()
+                        .checked_for(caller.user.clone())
+                        .writing(writes),
+                )
+            }
             None => engine,
         })
     }
@@ -216,6 +227,63 @@ fn an_attestation_over_the_wire_is_the_token_users() {
             .unwrap();
         assert_eq!(review.by, "ada");
         assert!(listed.of_change.iter().all(|a| a.by == "ada"));
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn an_attestation_over_the_wire_says_whether_its_token_writes_the_repository() {
+    run(async {
+        let checked = Checked::start().await;
+        let head = checked.head;
+        let approval = AttestationKind::approval();
+        let mut marks = Vec::new();
+        for (user, op) in [("rita", Op::Read), ("bob", Op::Write), ("root", Op::Admin)] {
+            let made = checked
+                .client(user, op)
+                .attest(head, About::Change, &approval, None, None)
+                .await
+                .unwrap();
+            marks.push((made.by.clone(), made.writer));
+        }
+        let expected = [
+            ("rita".to_owned(), false),
+            ("bob".to_owned(), true),
+            ("root".to_owned(), true),
+        ];
+        assert_eq!(marks, expected);
+        // Kept so, and listed so to any reader.
+        let listed = checked
+            .client("ada", Op::Read)
+            .attestations(head)
+            .await
+            .unwrap();
+        let mut kept: Vec<(String, bool)> = listed
+            .of_change
+            .iter()
+            .map(|made| (made.by.clone(), made.writer))
+            .collect();
+        kept.sort();
+        let mut sorted = expected.to_vec();
+        sorted.sort();
+        assert_eq!(kept, sorted);
+        assert_eq!(
+            checked.engine.attestations(head).await.unwrap().of_change,
+            listed.of_change
+        );
+        // A tree's too, and the request has no say: a reader's call that claims to write
+        // is kept as a reader's.
+        let token = checked.token("rita", "mono", Op::Read);
+        let body = format!(
+            r#"{{"changeset":"{}","about":"ABOUT_TREE","kind":"ci","writer":true}}"#,
+            base64(head.hash().as_bytes())
+        );
+        let answer = call_json(&checked, "Attest", &body, token.as_str()).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(!answer.contains("\"writer\""), "{answer}");
+        let tree = checked.engine.attestations(head).await.unwrap().of_tree;
+        assert_eq!(tree.len(), 1);
+        assert!(!tree[0].writer);
         checked.server.stop().await;
     });
 }

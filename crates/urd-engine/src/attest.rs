@@ -8,12 +8,15 @@
 //! and the engine finds its patch id or its tree.
 //!
 //! The author of an attestation is the user the engine acts for ([`Engine::acting_for`]),
-//! which a server sets from the token it checked: never a user the call names. Whether an
-//! attestation counts (which users, which kinds) is for a ref's rules to decide; nothing
-//! here enforces one. Who may revoke one (its author, or an admin of the repository) is the
+//! which a server sets from the token it checked: never a user the call names. Each records
+//! whether its author could write the repository, as the engine was told
+//! ([`Engine::writing`]): a server says whether the caller's token writes it. Whether an
+//! attestation counts (which users, which kinds, writers only) is for a ref's rules to
+//! decide; nothing here enforces one. Who may revoke one (its author, or an admin of the repository) is the
 //! server's to check, as it knows the caller's token.
 //!
 //! [`Engine::acting_for`]: crate::Engine::acting_for
+//! [`Engine::writing`]: crate::Engine::writing
 
 use std::fmt;
 use std::ops::Bound;
@@ -145,6 +148,11 @@ pub struct Attestation {
     pub note: Option<String>,
     /// Who revoked it and when, if it is revoked.
     pub revoked: Option<Revoked>,
+    /// Whether its author could write the repository when they made it, as the engine was
+    /// told ([`Engine::writing`](crate::Engine::writing)): on a server, whether their token
+    /// wrote it. Only a writer's approval counts toward a ref's rule of approvals. One made
+    /// before this was recorded is not a writer's.
+    pub writer: bool,
 }
 
 impl Attestation {
@@ -413,6 +421,7 @@ async fn attest_subject<E: Env, O: ObjectBackend, M: MetaBackend>(
         expires,
         note: note.map(str::to_owned),
         revoked: None,
+        writer: engine.writes(),
     };
     let bytes = encode_attestation(&attestation);
     let key = attestation_key(&attestation.subject, &attestation.kind, &attestation.by);

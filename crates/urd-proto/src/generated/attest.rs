@@ -220,6 +220,16 @@ pub struct Attestation {
         skip_serializing_if = "::core::option::Option::is_none"
     )]
     pub revoked_at: ::core::option::Option<i64>,
+    /// Whether the token that made it could write the repository: only a writer's approval
+    /// counts toward a ref's rule of approvals. False for one made before this was recorded.
+    ///
+    /// Field 10: `writer`
+    #[serde(
+        rename = "writer",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub writer: bool,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -236,6 +246,7 @@ impl ::core::fmt::Debug for Attestation {
             .field("note", &self.note)
             .field("revoked_by", &self.revoked_by)
             .field("revoked_at", &self.revoked_at)
+            .field("writer", &self.writer)
             .finish()
     }
 }
@@ -332,6 +343,9 @@ impl ::buffa::Message for Attestation {
         if let Some(v) = self.revoked_at {
             size += 1u64 + ::buffa::types::int64_encoded_len(v) as u64;
         }
+        if self.writer {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -371,6 +385,9 @@ impl ::buffa::Message for Attestation {
         }
         if let Some(v) = self.revoked_at {
             ::buffa::types::put_int64_field(9u32, v, buf);
+        }
+        if self.writer {
+            ::buffa::types::put_bool_field(10u32, self.writer, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -462,6 +479,13 @@ impl ::buffa::Message for Attestation {
                     ::buffa::types::decode_int64(buf)?,
                 );
             }
+            10u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.writer = ::buffa::types::decode_bool(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -479,6 +503,7 @@ impl ::buffa::Message for Attestation {
         self.note = ::core::option::Option::None;
         self.revoked_by = ::core::option::Option::None;
         self.revoked_at = ::core::option::Option::None;
+        self.writer = false;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -2264,6 +2289,11 @@ pub mod __buffa {
             ///
             /// Field 9: `revoked_at`
             pub revoked_at: ::core::option::Option<i64>,
+            /// Whether the token that made it could write the repository: only a writer's approval
+            /// counts toward a ref's rule of approvals. False for one made before this was recorded.
+            ///
+            /// Field 10: `writer`
+            pub writer: bool,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for AttestationView<'a> {
@@ -2367,6 +2397,13 @@ pub mod __buffa {
                         )?;
                         view.revoked_at = Some(::buffa::types::decode_int64(&mut cur)?);
                     }
+                    10u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.writer = ::buffa::types::decode_bool(&mut cur)?;
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -2405,6 +2442,7 @@ pub mod __buffa {
                     note: self.note.map(|s| s.to_string()),
                     revoked_by: self.revoked_by.map(|s| s.to_string()),
                     revoked_at: self.revoked_at,
+                    writer: self.writer,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -2451,6 +2489,9 @@ pub mod __buffa {
                 if let Some(v) = self.revoked_at {
                     size += 1u64 + ::buffa::types::int64_encoded_len(v) as u64;
                 }
+                if self.writer {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -2491,6 +2532,9 @@ pub mod __buffa {
                 }
                 if let Some(v) = self.revoked_at {
                     ::buffa::types::put_int64_field(9u32, v, buf);
+                }
+                if self.writer {
+                    ::buffa::types::put_bool_field(10u32, self.writer, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -2555,6 +2599,9 @@ pub mod __buffa {
                             "revokedAt",
                             &::buffa::json_helpers::ProtoJson(&__v),
                         )?;
+                }
+                if self.writer {
+                    __map.serialize_entry("writer", &self.writer)?;
                 }
                 __map.end()
             }
@@ -2711,6 +2758,14 @@ pub mod __buffa {
             #[must_use]
             pub fn revoked_at(&self) -> ::core::option::Option<i64> {
                 self.0.reborrow().revoked_at
+            }
+            /// Whether the token that made it could write the repository: only a writer's approval
+            /// counts toward a ref's rule of approvals. False for one made before this was recorded.
+            ///
+            /// Field 10: `writer`
+            #[must_use]
+            pub fn writer(&self) -> bool {
+                self.0.reborrow().writer
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<AttestationView<'static>>>

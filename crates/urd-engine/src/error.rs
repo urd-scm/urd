@@ -343,6 +343,22 @@ pub enum RefRulesRefusal {
         /// The ref.
         name: RefName,
     },
+    /// A rule of a tested tree that names no user whose attestations count
+    /// ([`Tested::by`](crate::Tested::by)).
+    NoTesters,
+    /// A rule that names more users than [`MAX_RULE_USERS`](crate::MAX_RULE_USERS).
+    TooManyUsers {
+        /// How many it names, each once.
+        count: usize,
+        /// The most it may.
+        max: usize,
+    },
+    /// A rule that names a user whose name breaks the rules of a user (see
+    /// [`is_user_name`](crate::is_user_name)).
+    BadUser {
+        /// The name.
+        user: String,
+    },
 }
 
 impl fmt::Display for RefRulesRefusal {
@@ -360,6 +376,17 @@ impl fmt::Display for RefRulesRefusal {
             Self::LandsOnly { name } => write!(
                 f,
                 "the ref {name} has rules of lands, and moves only by a land, which checks them"
+            ),
+            Self::NoTesters => f.write_str(
+                "a rule of a tested tree names no user whose attestations of the tree count",
+            ),
+            Self::TooManyUsers { count, max } => {
+                write!(f, "a rule names {count} users, more than {max}")
+            }
+            Self::BadUser { user } => write!(
+                f,
+                "a rule names the user {user:?}, which breaks the rules of a user: 1 to 255 \
+                 bytes, no comma, no control character"
             ),
         }
     }

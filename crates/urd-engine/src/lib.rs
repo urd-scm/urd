@@ -515,9 +515,9 @@ mod workspace;
 pub use api::{
     Annotation, Approvals, ChangesPage, Created, FilesPage, Found, FoundMapped, HistoryPage,
     HistoryRange, Listing, LogEntry, LogPage, MAX_APPROVAL_PATHS, MAX_APPROVALS, MAX_BATCH,
-    MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE, MAX_RANGE, Moves,
-    Ref, RefRules, RefsPage, RepoApi, Tag, TagChangesetsPage, Tagger, TagsPage, Workspace,
-    WorkspaceInfo, WorkspacesPage,
+    MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE, MAX_RANGE,
+    MAX_RULE_USERS, Moves, Ref, RefRules, RefsPage, RepoApi, Tag, TagChangesetsPage, Tagger,
+    TagsPage, Tested, Workspace, WorkspaceInfo, WorkspacesPage,
 };
 pub use api::{
     Applied, Base, CommitFiles, Committed, Contents, Edit, GRAFT_FROM, Graft, MAX_CONFLICTS,
