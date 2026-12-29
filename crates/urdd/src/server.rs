@@ -395,11 +395,12 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
     })
 }
 
-/// The engine over the store `local`, opening: committing what it lands as `committer`,
-/// within the bounds `land`, its lands onto each ref in batches; with each removal of a
-/// region that stopped half way finished first, or left for the next opening if the store
-/// fails; and, in the background, the copies of the history of regions' folders, each time a
-/// region needs one and at the opening, for those a stop or a failure cut.
+/// The engine over the store `local`, opening: committing what it lands and grafts as
+/// `committer`, within the bounds `land`, its lands onto each ref in batches; with each
+/// removal of a region that stopped half way finished first, or left for the next opening
+/// if the store fails; and, in the background, the copies of the history of regions'
+/// folders, each time a region needs one and at the opening, for those a stop or a failure
+/// cut.
 fn open_engine<E: Env>(
     env: E,
     local: Local<E>,

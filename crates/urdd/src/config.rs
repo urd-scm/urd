@@ -11,7 +11,7 @@
 //! | `limits.request_bytes` | integer | 512 MiB | bytes of requests being read, in all |
 //! | `limits.call_ms` | integer | 60,000 | the longest a call may take, its request read included |
 //! | `limits.stop_ms` | integer | 10,000 | at a stop, how long calls in flight may take to finish |
-//! | `server.committer` | string | `urd <urd@localhost>` | who commits the changesets a land makes, as `Name <email>` |
+//! | `server.committer` | string | `urd <urd@localhost>` | who commits the changesets a land makes, and a graft, as `Name <email>` |
 //! | `land.max_file_bytes` | integer | 2 GiB | the largest file a land takes |
 //! | `land.max_files` | integer | 1,000,000 | the most files the stack of a land changes |
 //! | `land.batch` | integer | 64 | the most lands onto one ref in one transaction |
@@ -54,7 +54,8 @@ pub struct Config {
     pub tls: Option<Tls>,
     /// The limits of calls.
     pub limits: Limits,
-    /// Who commits the changesets a land makes: the server's identity.
+    /// Who commits the changesets a land makes, and those a graft makes: the server's
+    /// identity.
     pub committer: Person,
     /// The bounds of lands.
     pub land: Land,

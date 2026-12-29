@@ -1315,13 +1315,7 @@ async fn graft_clean_and_merged<A: RepoApi>(side: &Side<A>) -> Vec<String> {
     assert_eq!(made.author, person("Grace"));
     assert_eq!(made.author_time, fix.author_time);
     assert_eq!(made.message, fix.message);
-    assert_eq!(
-        made.committer,
-        Some(Person {
-            name: "urd".to_owned(),
-            email: String::new()
-        })
-    );
+    assert_eq!(made.committer, Some(urd_engine::land::default_committer()));
     assert_eq!(
         made.commit_time,
         Some(Timestamp {
