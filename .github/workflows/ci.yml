@@ -46,6 +46,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # A package that declares its test programs builds no other: a test file none of them
+      # reaches would never run.
+      - name: Every test file is in a test program
+        run: python3 .github/stray-tests.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
