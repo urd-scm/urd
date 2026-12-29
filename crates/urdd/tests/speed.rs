@@ -314,13 +314,11 @@ fn a_hundred_reads_at_once_across_four_repositories() {
 /// repository `mono` of the stopped server of `dir`: the sizes of the batches it landed.
 async fn batch_sizes(dir: &Path, main: &RefName) -> BTreeMap<usize, usize> {
     let env = RealEnv::new();
-    let local = Local::open(
-        env,
-        &dir.join("repos").join("mono"),
-        LocalOptions::default(),
-    )
-    .await
-    .unwrap();
+    let name = urdd::RepoName::new("mono").unwrap();
+    let store = urdd::folder::repo_dir(dir, &name).join(urdd::folder::STORE_DIR);
+    let local = Local::open(env, &store, LocalOptions::default())
+        .await
+        .unwrap();
     let prefix = urd_engine::state::ref_log_prefix(main);
     let read = local
         .meta()
