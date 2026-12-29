@@ -1641,11 +1641,171 @@ pub trait RepoApi: Send + Sync {
     /// [`Refusal::MergeNeedsParent`](crate::Refusal::MergeNeedsParent) for a merge whose
     /// parent the call does not name.
     fn graft(&self, call: Graft) -> impl Future<Output = Result<Applied, Error>> + Send;
+
+    /// Sets the attachment of `subject` of the kind `kind` named `name` to the contents
+    /// `content`, for the caller, and gives it as the repository keeps it
+    /// ([`Attachment`](crate::Attachment)), with its new version.
+    ///
+    /// `expected` is the version the caller read, or `None` for an attachment that is not
+    /// there yet. The contents must be in the repository, put as a file's
+    /// ([`put_contents`](Self::put_contents)), readable, and at most
+    /// [`MAX_ATTACHMENT_BYTES`](crate::MAX_ATTACHMENT_BYTES) long. A subject holds at most
+    /// [`MAX_ATTACHMENTS`](crate::MAX_ATTACHMENTS); a workspace must be there. The author is
+    /// the caller, as the repository knows it, never one the call names; the time is the
+    /// repository's.
+    ///
+    /// One transaction, which logs the write ([`attachment_log`](Self::attachment_log)),
+    /// after reading the attachment, the counts of its subject and of its contents, and the
+    /// contents' info; a write of the same subject between the read and the write makes it
+    /// read again. A server lets a caller who writes a workspace set its attachments, one who
+    /// writes the repository those of a change, and one who administers it the repository's.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Attachment`](crate::Refusal::Attachment) with
+    /// [`AttachmentRefusal`](crate::AttachmentRefusal): another version found, contents the
+    /// repository lacks or too long, a subject full, a workspace not there, no caller;
+    /// [`Refusal::ChangedDuringCall`](crate::Refusal::ChangedDuringCall) if other writes of
+    /// the subject kept coming between its read and its write; [`Error::Failed`] if a store
+    /// fails; [`Error::Damaged`] if something stored is wrong. The default keeps no
+    /// attachments ([`AttachmentRefusal::NotKept`](crate::AttachmentRefusal::NotKept)).
+    fn set_attachment(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+        content: ContentId,
+        expected: Option<u64>,
+    ) -> impl Future<Output = Result<crate::Attachment, Error>> + Send {
+        let _ = (subject, kind, name, content, expected);
+        std::future::ready(Err(attachments_not_kept()))
+    }
+
+    /// The attachment of `subject` of the kind `kind` named `name`, if there is one. One
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if its value does not
+    /// decode. The default keeps no attachments.
+    fn attachment(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+    ) -> impl Future<Output = Result<Option<crate::Attachment>, Error>> + Send {
+        let _ = (subject, kind, name);
+        std::future::ready(Err(attachments_not_kept()))
+    }
+
+    /// The attachments of `subject`, of the kind `kind` alone if given, by kind then by
+    /// name: at most [`MAX_ATTACHMENTS`](crate::MAX_ATTACHMENTS). One scan. A workspace
+    /// that is not there has none.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if a value does not decode.
+    /// The default keeps no attachments.
+    fn attachments(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: Option<&crate::AttachmentKind>,
+    ) -> impl Future<Output = Result<Vec<crate::Attachment>, Error>> + Send {
+        let _ = (subject, kind);
+        std::future::ready(Err(attachments_not_kept()))
+    }
+
+    /// Removes the attachment of `subject` of the kind `kind` named `name`, for the caller,
+    /// if it is at the version `expected` (at any version for `None`), and gives it as it
+    /// was. Its contents stay, as any contents no longer named: the log names them.
+    ///
+    /// One transaction, which logs the removal.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Attachment`](crate::Refusal::Attachment): no such attachment, another
+    /// version, no caller; [`Refusal::ChangedDuringCall`](crate::Refusal::ChangedDuringCall);
+    /// [`Error::Failed`] if a store fails. The default keeps no attachments.
+    fn remove_attachment(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+        expected: Option<u64>,
+    ) -> impl Future<Output = Result<crate::Attachment, Error>> + Send {
+        let _ = (subject, kind, name, expected);
+        std::future::ready(Err(attachments_not_kept()))
+    }
+
+    /// Redacts the attachment of `subject` of the kind `kind` named `name`, for the caller,
+    /// for `reason` (1 to [`MAX_REASON`](crate::MAX_REASON) bytes), and says what it did
+    /// ([`Redacted`](crate::Redacted)).
+    ///
+    /// The attachment is removed, if it is there. Every entry of the log that names it keeps
+    /// who did what and when, and gains who redacted it, when and why, but no longer names
+    /// its contents; one more entry logs the redaction. Each of the contents those entries
+    /// and the attachment named is deleted: no read by its id finds it
+    /// ([`read_content`](Self::read_content), [`has_contents`](Self::has_contents),
+    /// [`content_infos`](Self::content_infos), [`withdrawn`](Self::withdrawn)) until its
+    /// bytes are put again. Unless another attachment holds it, or a file at a public path
+    /// of a changeset, which it walks every changeset's tree to learn: then it is kept, and
+    /// the answer says why. An attachment removed before is redacted all the same. Sent
+    /// again, it finds nothing left to do.
+    ///
+    /// One transaction, or one for each 128 contents or 512 entries past those; the first
+    /// removes the attachment and logs the redaction. Each is made on the conditions
+    /// that no attachment came to hold what it deletes, and that no changeset was made known
+    /// and no region changed since the walk: else it reads again. A server lets only a
+    /// token that administers the repository redact.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Attachment`](crate::Refusal::Attachment): no reason or one too long, no
+    /// caller, no such attachment and nothing of it in the log;
+    /// [`Refusal::ChangedDuringCall`](crate::Refusal::ChangedDuringCall) if the repository
+    /// kept changing under it; [`Error::Failed`] if a store fails; [`Error::Damaged`] if
+    /// something stored is wrong. The default keeps no attachments.
+    fn redact_attachment(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+        reason: &str,
+    ) -> impl Future<Output = Result<crate::Redacted, Error>> + Send {
+        let _ = (subject, kind, name, reason);
+        std::future::ready(Err(attachments_not_kept()))
+    }
+
+    /// A page of the log of attachments, the oldest first: what each call did, after the
+    /// sequence `after` if given, at most `limit`, cut to [`MAX_PAGE`]. One scan.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if an entry does not decode.
+    /// The default logs nothing.
+    fn attachment_log(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> impl Future<Output = Result<crate::AttachmentLogPage, Error>> + Send {
+        let _ = after;
+        std::future::ready(if limit == 0 {
+            Err(Error::Refused(Refusal::ZeroLimit))
+        } else {
+            Ok(crate::AttachmentLogPage::default())
+        })
+    }
 }
 
 /// The refusal of a call on attestations by an implementation that keeps none.
 fn not_kept() -> Error {
     Error::Refused(Refusal::Attestation(crate::AttestationRefusal::NotKept))
+}
+
+/// The refusal of a call on attachments by an implementation that keeps none.
+fn attachments_not_kept() -> Error {
+    Error::Refused(Refusal::Attachment(crate::AttachmentRefusal::NotKept))
 }
 
 /// The refusal of a call in the namespace of `region`, which the repository does not have.

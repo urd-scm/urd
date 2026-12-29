@@ -3,7 +3,8 @@
 //!
 //! A key `withdrawn/<id>` ([`withdrawn_key`]) names the region whose copy wrote it: from the
 //! moment that region is active, the public namespace holds no content `id` for any read.
-//! While it is copying, the key withdraws nothing. A repository that never withdrew anything
+//! While it is copying, the key withdraws nothing. A key written by the redaction of an
+//! attachment names no region, and withdraws at once. A repository that never withdrew anything
 //! has no such key, and each read checks that with one look at the first. A read of a few
 //! ids looks each up; a read of more ids than there are keys reads every key once.
 
@@ -18,7 +19,7 @@ use urd_types::id::ContentId;
 
 use crate::engine::Engine;
 use crate::join::join_all;
-use crate::state::{WITHDRAWN_PREFIX, decode_withdrawn, withdrawn_key};
+use crate::state::{WITHDRAWN_PREFIX, WithdrawnBy, decode_withdrawn, withdrawn_key};
 use crate::{Error, RegionMap};
 
 /// The most keys a transaction that removes keys of withdrawn copies removes.
@@ -82,7 +83,11 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
                 flags.push(false);
                 continue;
             };
-            let region = decode_withdrawn(key, &value)?;
+            let WithdrawnBy::Region(region) = decode_withdrawn(key, &value)? else {
+                // A redaction withdraws at once, whatever the regions.
+                flags.push(true);
+                continue;
+            };
             let map = match (regions, &read_regions) {
                 (Some(map), _) | (None, Some(map)) => map,
                 (None, None) => read_regions.insert(self.read_regions().await?.0),
