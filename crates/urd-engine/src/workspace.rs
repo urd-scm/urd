@@ -1,6 +1,7 @@
 //! Workspaces: made by a user at a changeset, listed, read with their logs, put back to a
 //! version of their logs, and deleted. Each write is one transaction with the entry of the
-//! workspace's log, on the condition of the version the caller read.
+//! workspace's log, on the condition of the version the caller read. A deletion takes the
+//! workspace's attachments in its transaction.
 
 use std::ops::Bound;
 
@@ -23,6 +24,10 @@ use crate::{
 /// How many times a making of a workspace is tried again when the workspace it found in
 /// its way is gone by the time it reads it: deleted meanwhile.
 const MAKE_TRIES: usize = 8;
+
+/// How many times a deletion of a workspace reads its attachments again, when a write of
+/// one came between its read and its write.
+const DELETE_TRIES: usize = 16;
 
 /// How many entries of a log are read at a time to find the entry before one that does not
 /// name it: an entry written before the versions were kept.
@@ -365,34 +370,52 @@ pub(crate) async fn restore<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
 }
 
-/// Deletes the workspace `name`. See
+/// Deletes the workspace `name`, and its attachments with it. See
 /// [`RepoApi::delete_workspace`](crate::RepoApi::delete_workspace).
 pub(crate) async fn delete<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     name: &WorkspaceName,
     expected: u64,
 ) -> Result<(), Error> {
-    let record = at_expected(engine, name, expected).await?;
-    let moved = Move {
-        before: record.head,
-        after: None,
-        millis: engine.millis(),
-        cause: Cause::Deleted,
-        by: engine.actor().map(str::to_owned),
-        previous: Some(expected),
-    };
     let key = workspace_key(name);
-    let mut writes = vec![Write::Delete(key.clone())];
-    if let Some(user) = &record.owner {
-        writes.push(Write::Delete(note_of(user, name)?));
+    for _ in 0..DELETE_TRIES {
+        let record = at_expected(engine, name, expected).await?;
+        let millis = engine.millis();
+        let by = engine.actor().map(str::to_owned);
+        let going = crate::attach::going_with(engine, name, by.as_deref(), millis).await?;
+        let moved = Move {
+            before: record.head,
+            after: None,
+            millis,
+            cause: Cause::Deleted,
+            by,
+            previous: Some(expected),
+        };
+        let mut writes = vec![Write::Delete(key.clone())];
+        if let Some(user) = &record.owner {
+            writes.push(Write::Delete(note_of(user, name)?));
+        }
+        writes.push(Write::Append {
+            prefix: log_prefix(name),
+            value: moved.encode(),
+        });
+        writes.extend(going.writes);
+        // The workspace's own condition first: its failure is a lost race.
+        let mut conditions = vec![Cond::VersionEq(key.clone(), expected)];
+        conditions.extend(going.conditions);
+        match engine
+            .meta
+            .txn(Txn::new(conditions, writes))
+            .await
+            .map_err(Error::meta)?
+        {
+            Outcome::Committed { .. } => return Ok(()),
+            Outcome::Conflict { failed } if failed.contains(&0) => {
+                return Err(lost(engine, name).await);
+            }
+            // Its attachments changed meanwhile: read them again.
+            Outcome::Conflict { .. } => {}
+        }
     }
-    writes.push(Write::Append {
-        prefix: log_prefix(name),
-        value: moved.encode(),
-    });
-    let txn = Txn::new(vec![Cond::VersionEq(key, expected)], writes);
-    match engine.meta.txn(txn).await.map_err(Error::meta)? {
-        Outcome::Committed { .. } => Ok(()),
-        Outcome::Conflict { .. } => Err(lost(engine, name).await),
-    }
+    Err(Error::Refused(Refusal::ChangedDuringCall))
 }

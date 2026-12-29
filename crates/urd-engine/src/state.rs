@@ -26,6 +26,11 @@
 //! | `attest/`, `c` for a change or `t` for a tree, its 32 bytes, the kind, the byte 0, the user ([`attestation_key`]) | the attestation ([`encode_attestation`]) |
 //! | `attestlog/`, then 8 bytes ([`ATTESTATION_LOG_PREFIX`]) | one attestation as a call made or revoked it ([`encode_attestation`]) |
 //! | `landed/`, then the 32 bytes of a changeset's id ([`landed_key`]) | the changeset it became when its stack landed ([`encode_landed`]), set once |
+//! | `attach/`, the subject ([`attach_subject_bytes`]), the kind, the byte 0, the name ([`attachment_key`]) | the attachment ([`encode_attachment`]) |
+//! | `attachn/`, then the subject ([`attachment_count_key`]) | how many attachments the subject has, never none ([`encode_attachment_count`]) |
+//! | `attachuse/`, then the 32 bytes of a content's id ([`attachment_use_key`]) | how many attachments hold the content, never none ([`encode_attachment_count`]) |
+//! | `attachlog/`, then 8 bytes ([`ATTACHMENT_LOG_PREFIX`]) | what one call did to attachments ([`encode_attachment_entry`]) |
+//! | `attachhist/`, the subject, the kind, the byte 0, the name, the byte 0, then 8 bytes ([`attachment_history_prefix`]) | empty: the entry of the log of that revision names the attachment |
 //!
 //! A workspace's name has no `/` (see [`WorkspaceName`]), so the keys of one workspace
 //! never start with those of another: `wslog/a/` is not a prefix of `wslog/a.b/`. The keys
@@ -79,9 +84,22 @@
 //! version read. Each appends the attestation as it left it to the log, in the same
 //! transaction.
 //!
+//! The attachments of a subject lie together under its prefix, by kind and then by name: a
+//! kind holds no byte 0, a workspace's name neither, and a name of an attachment no byte 0,
+//! so the key of one attachment never starts with another's. Each write of an attachment is
+//! one transaction on the conditions of the versions it read: of the attachment (its
+//! version is that of its key, which the caller compares), of the count of its subject
+//! (put again by every write, so that writes of one subject are one after the other and the
+//! count holds), of the count of its contents, and of the key that would withdraw them. It
+//! appends what it did to the log, and notes the entry under the attachment's history. A
+//! workspace deleted takes its attachments in the same transaction. A redaction rewrites
+//! the entries of its attachment's history without their contents, and withdraws the
+//! public copy of each content that no other attachment and no public path holds, with a
+//! key `withdrawn/<id>` whose value is empty ([`REDACTED_VALUE`]).
+//!
 //! Values are canonical CBOR (see [`urd_types::cbor`]): maps with small unsigned keys, a
 //! field left out when it has no value; but a key of `withdrawn/` holds the id of its
-//! region as it is, in ASCII. Decoding is strict: bytes that are not canonical,
+//! region as it is, in ASCII, or nothing for a redaction. Decoding is strict: bytes that are not canonical,
 //! a key of a map that is not known, a field of the wrong type and an unknown cause are
 //! all refused with a [`StateError`] that names the key of the metadata store.
 
@@ -91,16 +109,17 @@ use std::fmt;
 use urd_types::Hash;
 use urd_types::cbor::{self, DecodeError, Value};
 use urd_types::changeset::{Person, Timestamp};
-use urd_types::id::{ChangesetId, ContentId, PatchId, TreeId};
+use urd_types::id::{ChangeId, ChangesetId, ContentId, PatchId, TreeId};
 
 use urd_store::RegionId;
 use urd_types::path::RepoPath;
 
 use crate::regions::is_user_name;
 use crate::{
-    Annotation, Attestation, AttestationKind, CopyProgress, Moves, RefName, RefRules, Region,
-    RegionChange, RegionMap, RegionState, Revoked, SourceId, SourceName, Subject, Tag, Tagger,
-    WorkspaceName,
+    Annotation, AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentLogEntry,
+    AttachmentName, Attestation, AttestationKind, CopyProgress, LoggedAttachment, Moves, RefName,
+    RefRules, Redaction, Region, RegionChange, RegionMap, RegionState, Revoked, SourceId,
+    SourceName, Subject, Tag, Tagger, WorkspaceName,
 };
 
 /// The key of the format of the engine's state.
@@ -144,6 +163,26 @@ pub const ATTESTATION_PREFIX: &[u8] = b"attest/";
 /// What the key of an entry of the log of attestations starts with: the revision of its
 /// transaction follows, in 8 big-endian bytes.
 pub const ATTESTATION_LOG_PREFIX: &[u8] = b"attestlog/";
+
+/// What the key of an attachment starts with: the subject, the kind and the name follow
+/// ([`attachment_key`]).
+pub const ATTACHMENT_PREFIX: &[u8] = b"attach/";
+
+/// What the key of the count of the attachments of a subject starts with: the subject
+/// follows ([`attachment_count_key`]).
+pub const ATTACHMENT_COUNT_PREFIX: &[u8] = b"attachn/";
+
+/// What the key of the count of the attachments of a content starts with: the 32 bytes of
+/// its id follow ([`attachment_use_key`]).
+pub const ATTACHMENT_USE_PREFIX: &[u8] = b"attachuse/";
+
+/// What the key of an entry of the log of attachments starts with: the revision of its
+/// transaction follows, in 8 big-endian bytes.
+pub const ATTACHMENT_LOG_PREFIX: &[u8] = b"attachlog/";
+
+/// What the key that notes an entry of the log naming an attachment starts with: the
+/// attachment and the entry's revision follow ([`attachment_history_prefix`]).
+pub const ATTACHMENT_HISTORY_PREFIX: &[u8] = b"attachhist/";
 
 /// The value of an entry of the index of changesets: empty. The metadata store takes an
 /// empty value as a value.
@@ -1098,16 +1137,35 @@ pub fn withdrawn_key(content: ContentId) -> Vec<u8> {
     [WITHDRAWN_PREFIX, content.hash().as_bytes()].concat()
 }
 
-/// The region whose copy wrote the key `key` that withdraws a public copy, from its value
-/// `bytes`: the id of the region, in ASCII.
+/// The value of a key that withdraws a public copy for a redaction: empty, which no region's
+/// id is.
+pub const REDACTED_VALUE: &[u8] = b"";
+
+/// What withdrew a public copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WithdrawnBy {
+    /// The copy of the history of a region's folder: withdrawn from the moment the region
+    /// is active.
+    Region(RegionId),
+    /// The redaction of an attachment ([`REDACTED_VALUE`]): withdrawn at once, whatever the
+    /// regions.
+    Redaction,
+}
+
+/// What wrote the key `key` that withdraws a public copy, from its value `bytes`: the id of
+/// a region, in ASCII, or [`REDACTED_VALUE`].
 ///
 /// # Errors
 ///
-/// A [`StateError`] naming `key` if `bytes` are not the id of a region.
-pub fn decode_withdrawn(key: &[u8], bytes: &[u8]) -> Result<RegionId, StateError> {
+/// A [`StateError`] naming `key` if `bytes` are neither.
+pub fn decode_withdrawn(key: &[u8], bytes: &[u8]) -> Result<WithdrawnBy, StateError> {
+    if bytes == REDACTED_VALUE {
+        return Ok(WithdrawnBy::Redaction);
+    }
     std::str::from_utf8(bytes)
         .ok()
         .and_then(|id| RegionId::new(id).ok())
+        .map(WithdrawnBy::Region)
         .ok_or_else(|| StateError {
             key: key.to_vec(),
             problem: StateProblem::NotCanonical,
@@ -1227,6 +1285,323 @@ pub fn decode_attestation(key: &[u8], bytes: &[u8]) -> Result<Attestation, State
         expires,
         note,
         revoked,
+    })
+}
+
+/// The bytes of `subject` in the keys of attachments: `r` for the repository; `w`, the
+/// workspace's name and the byte 0 for a workspace; `c` and the 16 bytes of the change id
+/// for a change. No subject's bytes start another's.
+pub fn attach_subject_bytes(subject: &AttachSubject) -> Vec<u8> {
+    match subject {
+        AttachSubject::Repo => vec![b'r'],
+        AttachSubject::Workspace(name) => [b"w", name.as_str().as_bytes(), &[NAME_END]].concat(),
+        AttachSubject::Change(change) => [&b"c"[..], change.as_bytes()].concat(),
+    }
+}
+
+/// The prefix of the keys of the attachments of `subject`, and of those of the kind `kind`
+/// alone if given: [`ATTACHMENT_PREFIX`], the subject's bytes ([`attach_subject_bytes`]),
+/// then the kind and the byte 0.
+pub fn attachment_prefix(subject: &AttachSubject, kind: Option<&AttachmentKind>) -> Vec<u8> {
+    let mut prefix = [ATTACHMENT_PREFIX, &attach_subject_bytes(subject)].concat();
+    if let Some(kind) = kind {
+        prefix.extend_from_slice(kind.as_str().as_bytes());
+        prefix.push(NAME_END);
+    }
+    prefix
+}
+
+/// The key of the attachment of `subject` of the kind `kind` named `name`: the prefix of
+/// its subject and kind ([`attachment_prefix`]), then the name.
+pub fn attachment_key(
+    subject: &AttachSubject,
+    kind: &AttachmentKind,
+    name: &AttachmentName,
+) -> Vec<u8> {
+    [
+        &attachment_prefix(subject, Some(kind))[..],
+        name.as_str().as_bytes(),
+    ]
+    .concat()
+}
+
+/// The key of the count of the attachments of `subject`: [`ATTACHMENT_COUNT_PREFIX`], then
+/// the subject's bytes.
+pub fn attachment_count_key(subject: &AttachSubject) -> Vec<u8> {
+    [ATTACHMENT_COUNT_PREFIX, &attach_subject_bytes(subject)].concat()
+}
+
+/// The key of the count of the attachments whose contents are `content`:
+/// [`ATTACHMENT_USE_PREFIX`], then the 32 bytes of its id.
+pub fn attachment_use_key(content: ContentId) -> Vec<u8> {
+    [ATTACHMENT_USE_PREFIX, content.hash().as_bytes()].concat()
+}
+
+/// The prefix of the keys that note the entries of the log that name the attachment of
+/// `subject` of the kind `kind` named `name`: [`ATTACHMENT_HISTORY_PREFIX`], the subject's
+/// bytes, the kind, the byte 0, the name, the byte 0. The revision of the entry follows.
+pub fn attachment_history_prefix(
+    subject: &AttachSubject,
+    kind: &AttachmentKind,
+    name: &AttachmentName,
+) -> Vec<u8> {
+    [
+        ATTACHMENT_HISTORY_PREFIX,
+        &attach_subject_bytes(subject),
+        kind.as_str().as_bytes(),
+        &[NAME_END],
+        name.as_str().as_bytes(),
+        &[NAME_END],
+    ]
+    .concat()
+}
+
+/// The value of the field of a subject that says it is the repository.
+const SUBJECT_REPO: u64 = 0;
+
+/// The value of the field of a subject that says it is a workspace.
+const SUBJECT_WORKSPACE: u64 = 1;
+
+/// The value of the field of a subject that says it is a change.
+const SUBJECT_CHANGE: u64 = 2;
+
+/// The fields `n` and `n + 1` of `subject`: what it is (`0` the repository, `1` a workspace,
+/// `2` a change), then its workspace's name as a text or its change id's 16 bytes, left out
+/// for the repository.
+fn subject_fields(n: u64, subject: &AttachSubject) -> Vec<(u64, Value)> {
+    match subject {
+        AttachSubject::Repo => vec![(n, Value::Unsigned(SUBJECT_REPO))],
+        AttachSubject::Workspace(name) => vec![
+            (n, Value::Unsigned(SUBJECT_WORKSPACE)),
+            (n + 1, Value::Text(name.as_str().to_owned())),
+        ],
+        AttachSubject::Change(change) => vec![
+            (n, Value::Unsigned(SUBJECT_CHANGE)),
+            (n + 1, Value::Bytes(change.as_bytes().to_vec())),
+        ],
+    }
+}
+
+/// The bytes of `attachment`, the value of its key.
+///
+/// They are the map `{0: subject, 1: workspace or change, 2: kind, 3: name, 4: contents, 5:
+/// size, 6: by, 7: time}`: the subject as [`subject_fields`] writes it; the kind and the
+/// name, texts; the 32 bytes of the contents' id and their length; who set it, a text; when,
+/// in milliseconds since the Unix epoch. Its version is that of its key.
+pub fn encode_attachment(attachment: &Attachment) -> Vec<u8> {
+    let mut fields = subject_fields(0, &attachment.subject);
+    fields.extend([
+        (2, Value::Text(attachment.kind.as_str().to_owned())),
+        (3, Value::Text(attachment.name.as_str().to_owned())),
+        (4, Value::Bytes(attachment.content.hash().as_bytes().to_vec())),
+        (5, Value::Unsigned(attachment.size)),
+        (6, Value::Text(attachment.by.clone())),
+        (7, Value::int(attachment.millis)),
+    ]);
+    encode(&Value::Map(fields))
+}
+
+/// The attachment whose bytes, at `key`, are `bytes`, of the version `version`: the reverse
+/// of [`encode_attachment`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not exactly what [`encode_attachment`]
+/// writes, or name another attachment than the key.
+pub fn decode_attachment(
+    key: &[u8],
+    bytes: &[u8],
+    version: u64,
+) -> Result<Attachment, StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let subject = fields.subject(0)?;
+    let kind = fields.kind(2)?;
+    let name = fields.name(3)?;
+    let content = fields
+        .hash(4)?
+        .map(ContentId::from_hash)
+        .ok_or_else(|| fields.error(StateProblem::MissingField(4)))?;
+    let size = fields.unsigned(5)?;
+    let by = fields
+        .text(6)?
+        .ok_or_else(|| fields.error(StateProblem::MissingField(6)))?;
+    if !is_user_name(&by) {
+        return Err(fields.error(StateProblem::Malformed(6)));
+    }
+    let millis = fields.millis(7)?;
+    fields.finish()?;
+    if attachment_key(&subject, &kind, &name) != key {
+        return Err(fields.error(StateProblem::Inconsistent));
+    }
+    Ok(Attachment {
+        subject,
+        kind,
+        name,
+        content,
+        size,
+        version,
+        by,
+        millis,
+    })
+}
+
+/// The bytes of a count of attachments: the map `{0: count}`, never written for none.
+pub fn encode_attachment_count(count: u64) -> Vec<u8> {
+    encode(&Value::Map(vec![(0, Value::Unsigned(count))]))
+}
+
+/// The count whose bytes, at `key`, are `bytes`: the reverse of
+/// [`encode_attachment_count`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not exactly what
+/// [`encode_attachment_count`] writes: a count of none is not written.
+pub fn decode_attachment_count(key: &[u8], bytes: &[u8]) -> Result<u64, StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let count = fields.unsigned(0)?;
+    fields.finish()?;
+    if count == 0 {
+        return Err(fields.error(StateProblem::NotCanonical));
+    }
+    Ok(count)
+}
+
+/// The value of the field of an entry of the log of attachments that says what was done.
+fn action_code(action: AttachmentAction) -> u64 {
+    match action {
+        AttachmentAction::Set => 0,
+        AttachmentAction::Removed => 1,
+        AttachmentAction::WentWithWorkspace => 2,
+        AttachmentAction::Redacted => 3,
+    }
+}
+
+/// The bytes of `entry`, an entry of the log of attachments; its sequence is that of its
+/// key.
+///
+/// They are the map `{0: action, 1: subject, 2: workspace or change, 3: by, 4: time, 5:
+/// attachments}`: what was done, `0` set, `1` removed, `2` gone with its workspace, `3`
+/// redacted; the subject as [`subject_fields`] writes it; who did it, a text left out for
+/// no one; when, in milliseconds since the Unix epoch; and the attachments, an array of
+/// maps `{0: kind, 1: name, 2: contents, 3: redacted by, 4: redacted at, 5: reason}`, the 32
+/// bytes of the contents left out once redacted, the last three left out until then.
+pub fn encode_attachment_entry(entry: &AttachmentLogEntry) -> Vec<u8> {
+    let mut fields = vec![(0, Value::Unsigned(action_code(entry.action)))];
+    fields.extend(subject_fields(1, &entry.subject));
+    if let Some(by) = &entry.by {
+        fields.push((3, Value::Text(by.clone())));
+    }
+    fields.push((4, Value::int(entry.millis)));
+    let items = entry
+        .attachments
+        .iter()
+        .map(|item| {
+            let mut fields = vec![
+                (0, Value::Text(item.kind.as_str().to_owned())),
+                (1, Value::Text(item.name.as_str().to_owned())),
+            ];
+            if let Some(content) = item.content {
+                fields.push((2, Value::Bytes(content.hash().as_bytes().to_vec())));
+            }
+            if let Some(redaction) = &item.redaction {
+                fields.push((3, Value::Text(redaction.by.clone())));
+                fields.push((4, Value::int(redaction.millis)));
+                fields.push((5, Value::Text(redaction.reason.clone())));
+            }
+            Value::Map(fields)
+        })
+        .collect();
+    fields.push((5, Value::Array(items)));
+    encode(&Value::Map(fields))
+}
+
+/// The entry of the log of attachments whose bytes, at `key`, are `bytes`, of the sequence
+/// `sequence`: the reverse of [`encode_attachment_entry`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not exactly what
+/// [`encode_attachment_entry`] writes.
+pub fn decode_attachment_entry(
+    key: &[u8],
+    bytes: &[u8],
+    sequence: u64,
+) -> Result<AttachmentLogEntry, StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let action = match fields.unsigned(0)? {
+        0 => AttachmentAction::Set,
+        1 => AttachmentAction::Removed,
+        2 => AttachmentAction::WentWithWorkspace,
+        3 => AttachmentAction::Redacted,
+        code => return Err(fields.error(StateProblem::UnknownCause(code))),
+    };
+    let subject = fields.subject(1)?;
+    let by = fields.text(3)?;
+    if by.as_deref().is_some_and(|by| !is_user_name(by)) {
+        return Err(fields.error(StateProblem::Malformed(3)));
+    }
+    let millis = fields.millis(4)?;
+    let Some(Value::Array(items)) = fields.take(5) else {
+        return Err(fields.error(StateProblem::MissingField(5)));
+    };
+    fields.finish()?;
+    let attachments = items
+        .into_iter()
+        .map(|item| match item {
+            Value::Map(item) => decode_logged(item),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| fields.error(StateProblem::Malformed(5)))?;
+    Ok(AttachmentLogEntry {
+        sequence,
+        action,
+        subject,
+        by,
+        millis,
+        attachments,
+    })
+}
+
+/// An attachment of an entry of the log, from the fields of its map; `None` if they are not
+/// what [`encode_attachment_entry`] writes.
+fn decode_logged(fields: Vec<(u64, Value)>) -> Option<LoggedAttachment> {
+    let mut kind = None;
+    let mut name = None;
+    let mut content = None;
+    let mut redacted_by = None;
+    let mut redacted_at = None;
+    let mut reason = None;
+    let mut last = None;
+    for (key, value) in fields {
+        if last.is_some_and(|last| last >= key) {
+            return None;
+        }
+        last = Some(key);
+        match (key, value) {
+            (0, Value::Text(text)) => kind = Some(AttachmentKind::new(text).ok()?),
+            (1, Value::Text(text)) => name = Some(AttachmentName::new(text).ok()?),
+            (2, Value::Bytes(bytes)) => {
+                let bytes = <[u8; Hash::LEN]>::try_from(bytes).ok()?;
+                content = Some(ContentId::from_hash(Hash::from_bytes(bytes)));
+            }
+            (3, Value::Text(user)) if is_user_name(&user) => redacted_by = Some(user),
+            (4, value) => redacted_at = Some(signed(&value)?),
+            (5, Value::Text(text)) => reason = Some(text),
+            _ => return None,
+        }
+    }
+    let redaction = match (redacted_by, redacted_at, reason) {
+        (Some(by), Some(millis), Some(reason)) => Some(Redaction { by, millis, reason }),
+        (None, None, None) => None,
+        _ => return None,
+    };
+    Some(LoggedAttachment {
+        kind: kind?,
+        name: name?,
+        content,
+        redaction,
     })
 }
 
@@ -1517,6 +1892,45 @@ impl<'a> Fields<'a> {
             users.insert(user);
         }
         Ok(users)
+    }
+
+    /// The fields `n` and `n + 1`, a subject of attachments as [`subject_fields`] writes it.
+    fn subject(&mut self, n: u64) -> Result<AttachSubject, StateError> {
+        match self.unsigned(n)? {
+            SUBJECT_REPO => Ok(AttachSubject::Repo),
+            SUBJECT_WORKSPACE => {
+                let name = self
+                    .text(n + 1)?
+                    .ok_or_else(|| self.error(StateProblem::MissingField(n + 1)))?;
+                WorkspaceName::new(name)
+                    .map(AttachSubject::Workspace)
+                    .map_err(|_| self.error(StateProblem::Malformed(n + 1)))
+            }
+            SUBJECT_CHANGE => match self.take(n + 1) {
+                Some(Value::Bytes(bytes)) => <[u8; ChangeId::LEN]>::try_from(bytes)
+                    .map(|bytes| AttachSubject::Change(ChangeId::from_bytes(bytes)))
+                    .map_err(|_| self.error(StateProblem::Malformed(n + 1))),
+                Some(_) => Err(self.error(StateProblem::Malformed(n + 1))),
+                None => Err(self.error(StateProblem::MissingField(n + 1))),
+            },
+            _ => Err(self.error(StateProblem::Malformed(n))),
+        }
+    }
+
+    /// The field `n`, the kind of an attachment.
+    fn kind(&mut self, n: u64) -> Result<AttachmentKind, StateError> {
+        let text = self
+            .text(n)?
+            .ok_or_else(|| self.error(StateProblem::MissingField(n)))?;
+        AttachmentKind::new(text).map_err(|_| self.error(StateProblem::Malformed(n)))
+    }
+
+    /// The field `n`, the name of an attachment.
+    fn name(&mut self, n: u64) -> Result<AttachmentName, StateError> {
+        let text = self
+            .text(n)?
+            .ok_or_else(|| self.error(StateProblem::MissingField(n)))?;
+        AttachmentName::new(text).map_err(|_| self.error(StateProblem::Malformed(n)))
     }
 
     /// Fails if a field was not taken: a key this version does not know, or one out of

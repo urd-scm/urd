@@ -491,6 +491,7 @@ macro_rules! planted {
 }
 
 mod api;
+mod attach;
 mod attest;
 mod bug;
 mod create;
@@ -519,6 +520,12 @@ pub use api::{
 pub use api::{
     Applied, Base, CommitFiles, Committed, Contents, Edit, GRAFT_FROM, Graft, MAX_CONFLICTS,
     MAX_INLINE_BYTES, MAX_MERGE_LINES, MergedFile, Revert,
+};
+pub use attach::{
+    AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentLogEntry,
+    AttachmentLogPage, AttachmentName, AttachmentRefusal, InvalidAttachmentKind,
+    InvalidAttachmentName, KeepAttachments, KeptBy, LoggedAttachment, MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS, MAX_REASON, Redacted, RedactedContent, Redaction, keep_attachments,
 };
 pub use attest::{
     About, Attestation, AttestationKind, AttestationLogEntry, AttestationLogPage,

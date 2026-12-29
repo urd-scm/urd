@@ -1327,4 +1327,63 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     async fn graft(&self, call: Graft) -> Result<Applied, Error> {
         crate::ops::graft(self, call).await
     }
+
+    async fn set_attachment(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+        content: ContentId,
+        expected: Option<u64>,
+    ) -> Result<crate::Attachment, Error> {
+        Box::pin(crate::attach::set(
+            self, subject, kind, name, content, expected,
+        ))
+        .await
+    }
+
+    async fn attachment(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+    ) -> Result<Option<crate::Attachment>, Error> {
+        crate::attach::get(self, subject, kind, name).await
+    }
+
+    async fn attachments(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: Option<&crate::AttachmentKind>,
+    ) -> Result<Vec<crate::Attachment>, Error> {
+        crate::attach::list(self, subject, kind).await
+    }
+
+    async fn remove_attachment(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+        expected: Option<u64>,
+    ) -> Result<crate::Attachment, Error> {
+        Box::pin(crate::attach::remove(self, subject, kind, name, expected)).await
+    }
+
+    async fn redact_attachment(
+        &self,
+        subject: &crate::AttachSubject,
+        kind: &crate::AttachmentKind,
+        name: &crate::AttachmentName,
+        reason: &str,
+    ) -> Result<crate::Redacted, Error> {
+        Box::pin(crate::attach::redact(self, subject, kind, name, reason)).await
+    }
+
+    async fn attachment_log(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<crate::AttachmentLogPage, Error> {
+        crate::attach::log(self, after, limit).await
+    }
 }

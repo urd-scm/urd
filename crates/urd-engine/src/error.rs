@@ -15,7 +15,8 @@ use urd_types::shard::{DiffError, ReadError};
 
 use crate::state::StateError;
 use crate::{
-    AttestationRefusal, Ref, RefName, SourceId, SourceName, Tag, Workspace, WorkspaceName,
+    AttachmentRefusal, AttestationRefusal, Ref, RefName, SourceId, SourceName, Tag, Workspace,
+    WorkspaceName,
 };
 
 /// Why a call of [`RepoApi`](crate::RepoApi) failed.
@@ -303,6 +304,8 @@ pub enum Refusal {
         /// Whether more follow the last.
         more: bool,
     },
+    /// A call on attachments that breaks a rule of attachments.
+    Attachment(AttachmentRefusal),
 }
 
 /// A file that a revert or a graft does not settle.
@@ -848,6 +851,7 @@ impl fmt::Display for Refusal {
             | Self::MergeNeedsParent { .. }
             | Self::CopyFromMissing { .. }
             | Self::Conflicts { .. } => made_text(self, f),
+            Self::Attachment(why) => write!(f, "attachment: {why}"),
         }
     }
 }

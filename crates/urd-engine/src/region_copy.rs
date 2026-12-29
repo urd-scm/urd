@@ -696,7 +696,7 @@ impl FolderWalk {
 
 /// The walk of the public paths of the trees of changesets: the region folders left out,
 /// each directory that holds no region, and is in none, walked once wherever it is met.
-struct PublicWalk {
+pub(crate) struct PublicWalk {
     /// The regions.
     regions: RegionMap,
     /// The directories walked that touch no region.
@@ -707,7 +707,7 @@ struct PublicWalk {
 
 impl PublicWalk {
     /// The walk of the public paths with `regions`.
-    fn new(regions: &RegionMap) -> Self {
+    pub(crate) fn new(regions: &RegionMap) -> Self {
         Self {
             regions: regions.clone(),
             plain: BTreeSet::new(),
@@ -716,7 +716,7 @@ impl PublicWalk {
     }
 
     /// Adds to `used` each of `wanted` that a public path of the tree `root` holds.
-    async fn uses<E: Env, O: ObjectBackend, M: MetaBackend>(
+    pub(crate) async fn uses<E: Env, O: ObjectBackend, M: MetaBackend>(
         &mut self,
         engine: &Engine<E, O, M>,
         root: TreeId,
