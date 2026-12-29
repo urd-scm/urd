@@ -23,6 +23,8 @@ bytes.workspace = true
 clap.workspace = true
 # The admin service and its client, the limits of calls, and the serving of a connection.
 connectrpc = { workspace = true, features = ["client", "server"] }
+# The stream of a watch, each part of which waits until what it shows is durable.
+futures-util.workspace = true
 http.workspace = true
 http-body.workspace = true
 # The adapter from a stream of the environment to what the admin client's HTTP/2 reads.
@@ -46,7 +48,11 @@ urd-engine = { path = "../urd-engine" }
 urd-env.workspace = true
 urd-local = { path = "../urd-local" }
 urd-meta.workspace = true
+# The names of the services, for the reads of objects that answer at once.
+urd-proto.workspace = true
 urd-rpc = { path = "../urd-rpc" }
+# The interfaces of the stores, which the server wraps to count its writes.
+urd-store.workspace = true
 urd-types.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -63,8 +69,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-mu
 # A local command on a repository a server holds.
 urd-cli = { path = "../urd-cli" }
 urd-env = { workspace = true, features = ["sim"] }
-# A store in memory to fetch a repository's objects into.
-urd-store.workspace = true
 
 [lints]
 workspace = true

@@ -10,11 +10,16 @@
 //! 30 MiB; a hundred small reads at once across four repositories on the loopback, each under
 //! 5 ms at the 99th percentile. The reads are also timed on a server of `urd-rpc` alone, to
 //! show what the server's layers add. And lands of a hundred clients at once onto one ref,
-//! at least 300 a second, with the sizes of the batches the server made of them. And lands
-//! that merge a file of a thousand lines by syntax trees: at most 30 ms more than a land
-//! with nothing to merge, and the disjoint lands of a hundred clients at least 90% as fast
-//! beside ten of them as alone. It measures, and fails only if a call fails: timings on a
-//! shared machine vary too much for a verdict.
+//! at least 300 a second, with the sizes of the batches the server made of them, and the
+//! writes and barriers it made for them. And lands that merge a file of a thousand lines by
+//! syntax trees: at most 30 ms more than a land with nothing to merge, and the disjoint
+//! lands of a hundred clients at least 90% as fast beside ten of them as alone. And, one
+//! call at a time, a land of a changeset of 10 files onto a ref 1,000 changesets past its
+//! base, and a commit of 10 small files given whole. It measures, and fails only if a call
+//! fails: timings on a shared machine vary too much for a verdict.
+//!
+//! The repositories are made under the system's temporary folder: run it with `TMPDIR` on a
+//! disk for durable writes to cost what they cost there.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -45,11 +50,15 @@ use std::time::Duration;
 
 use common::{Running, commit, folder_with, raw, read_file, run};
 use tokio::time::Instant;
-use urd_engine::{Engine, RefName, RefRules, RepoApi};
+use urd_engine::{
+    Base, CommitFiles, Contents, Edit, Engine, LandRequest, RefName, RefRules, RepoApi,
+    WorkspaceName,
+};
 use urd_env::{Env, Fs, Listener, Net, RealEnv};
 use urd_local::{Local, Options as LocalOptions};
 use urd_meta::MetaBackend as _;
 use urd_rpc::RemoteClient;
+use urd_types::changeset::{FileChanges, FileKind};
 use urdd::Config;
 
 /// The duration at `quantile` of sorted `durations`.
@@ -347,16 +356,72 @@ const LANDERS: usize = 100;
 /// The lands each client sends, one after the other.
 const LANDS_EACH: usize = 5;
 
+/// What the server's log wrote, for the counts it gives at its stop.
+#[derive(Clone, Default)]
+struct Written(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Written {
+    /// The log, from now on: what this process logs goes there.
+    fn capture() -> Self {
+        let written = Self::default();
+        let sink = written.clone();
+        // Another measure of the same run may have taken the log first.
+        let _ = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .try_init();
+        written
+    }
+
+    /// The number after `key=` on the last line that holds every one of `parts`.
+    fn last(&self, parts: &[&str], key: &str) -> Option<u64> {
+        let bytes = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let line = text
+            .lines()
+            .filter(|line| parts.iter().all(|part| line.contains(part)))
+            .last()?
+            .to_owned();
+        let after = line.split(&format!("{key}=")).nth(1)?;
+        after
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .ok()
+    }
+}
+
 /// Lands of a hundred clients at once onto one ref, through the server on the loopback: each
 /// client lands stacks of one changeset, each writing a file of its own on the ref's first
-/// head, so that every land but the first of a batch is rebased and none clashes. The lands
-/// a second, the time of each land, and the sizes of the batches the server landed them in,
-/// read from the ref's log once it stopped. The repositories are made under the system's
-/// temporary folder: run it with `TMPDIR` on a disk for durable writes to cost what they
-/// cost there.
+/// head, so that every land but the first of a batch is rebased and none clashes. The
+/// workspaces are made first; the server is then started again, so that what it counts at
+/// its stop (its writes and its barriers) is of the lands alone. The lands a second, the
+/// time of each land, the sizes of the batches the server landed them in, read from the
+/// ref's log once it stopped, and the barriers a second.
 #[test]
 #[ignore = "a measure, run by hand in release"]
 fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
+    let written = Written::capture();
     let servers = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -365,23 +430,21 @@ fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
     let (scratch, dir) = servers.block_on(folder_with(&Config::default(), &["mono"]));
     let server = servers.block_on(Running::start(&dir));
     let main = RefName::new("main").unwrap();
-    let (elapsed, mut times) = run(async {
+    let requests = run(async {
         let repo = Arc::new(server.client("mono"));
         let (base, _) = commit(&*repo, None, 1, "f", b"0\n", 0).await;
         repo.make_ref(&main, base, RefRules::default())
             .await
             .unwrap();
-        // Each client makes its workspaces, then all land at once.
-        let barrier = Arc::new(tokio::sync::Barrier::new(LANDERS + 1));
         let mut tasks = tokio::task::JoinSet::new();
         for client in 0..LANDERS {
             let repo = server.client("mono");
-            let (barrier, main) = (Arc::clone(&barrier), main.clone());
+            let main = main.clone();
             tasks.spawn(async move {
                 let mut requests = Vec::new();
                 for land in 0..LANDS_EACH {
                     let name = format!("w{client}-{land}");
-                    let workspace = urd_engine::WorkspaceName::new(name.clone()).unwrap();
+                    let workspace = WorkspaceName::new(name.clone()).unwrap();
                     let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
                     let bytes = common::content(&name, 0);
                     repo.put_contents(vec![bytes.clone()]).await.unwrap();
@@ -392,7 +455,7 @@ fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
                         .create_changesets(&workspace, vec![encoded], info.version)
                         .await
                         .unwrap();
-                    requests.push(urd_engine::LandRequest {
+                    requests.push(LandRequest {
                         workspace,
                         expected: created.version,
                         onto: main.clone(),
@@ -400,6 +463,26 @@ fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
                         message: None,
                     });
                 }
+                requests
+            });
+        }
+        let mut requests = Vec::new();
+        while let Some(made) = tasks.join_next().await {
+            requests.push(made.unwrap());
+        }
+        requests
+    });
+    servers.block_on(server.stop());
+    let server = servers.block_on(Running::start(&dir));
+    let (elapsed, mut times) = run(async {
+        // Each client opens its connection, then all land at once.
+        let barrier = Arc::new(tokio::sync::Barrier::new(LANDERS + 1));
+        let mut tasks = tokio::task::JoinSet::new();
+        for requests in requests {
+            let repo = server.client("mono");
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                repo.has_contents(&[]).await.unwrap();
                 barrier.wait().await;
                 let mut times = Vec::new();
                 for request in requests {
@@ -420,17 +503,31 @@ fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
         (begun.elapsed(), times)
     });
     servers.block_on(server.stop());
+    let barriers = written.last(&["closed", "repo=\"mono\""], "barriers");
+    let writes = written.last(&["closed", "repo=\"mono\""], "writes");
     let sizes = run(batch_sizes(&dir, &main));
     drop(scratch);
     times.sort();
     let lands = LANDERS * LANDS_EACH;
     let rate = lands as f64 / elapsed.as_secs_f64();
+    let barriers = barriers.map_or_else(
+        || "barriers: none counted".to_owned(),
+        |barriers| {
+            format!(
+                "{barriers} barriers for {} writes, {:.0} a second",
+                writes.unwrap_or_default(),
+                barriers as f64 / elapsed.as_secs_f64()
+            )
+        },
+    );
     println!(
         "{lands} lands from {LANDERS} clients at once onto one ref: {elapsed:?}, {rate:.0} lands/s \
-         (budget 300: {}); each land p50 {:.1} ms, p99 {:.1} ms; batches by size {sizes:?}",
+         (budget 300: {}); each land p50 {:.1} ms, p99 {:.1} ms (budget 300 ms: {}); batches by \
+         size {sizes:?}; {barriers}",
         verdict(rate >= 300.0),
         millis(at(&times, 0.5)),
         millis(at(&times, 0.99)),
+        verdict(at(&times, 0.99) <= Duration::from_millis(300)),
     );
     assert_eq!(
         sizes
@@ -438,6 +535,152 @@ fn lands_of_a_hundred_clients_at_once_onto_one_ref() {
             .map(|(size, count)| size * count)
             .sum::<usize>(),
         lands
+    );
+}
+
+/// The changesets on the ref past the base of the land alone.
+const AHEAD: usize = 1_000;
+
+/// The files of the changeset of the land alone, and of the commit alone.
+const TEN: usize = 10;
+
+/// The calls of each kind timed one at a time, after [`WARM`] untimed.
+const ALONE: usize = 20;
+
+/// The calls of each kind made first, untimed.
+const WARM: usize = 3;
+
+/// A changeset on `parent` writing [`TEN`] files of `tag`, each its contents numbered `n`:
+/// its bytes, and the contents to put first.
+fn ten_files(parent: urd_types::id::ChangesetId, tag: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let contents: Vec<Vec<u8>> = (0..TEN as u64)
+        .map(|n| common::content(tag, n))
+        .collect();
+    let mut changeset = common::changeset(&[parent], "unused", b"", 2);
+    changeset.file_changes = FileChanges::Inline(
+        contents
+            .iter()
+            .enumerate()
+            .map(|(n, bytes)| (common::path(&format!("{tag}/f{n}")), common::write(bytes)))
+            .collect(),
+    );
+    (common::encoded(&changeset).0, contents)
+}
+
+/// The median and the 90th percentile of `durations`, in milliseconds, for a line.
+fn spread(mut durations: Vec<Duration>) -> String {
+    durations.sort();
+    format!(
+        "median {:>6.1} ms   p90 {:>6.1} ms",
+        millis(at(&durations, 0.5)),
+        millis(at(&durations, 0.9))
+    )
+}
+
+/// One call at a time, through the server on the loopback: a land of a changeset of 10
+/// files made on a base the ref is 1,000 changesets past, each in a workspace of its own,
+/// so that each is rebased; and a commit of 10 small files given whole, each making a
+/// workspace of its own at the ref's head.
+#[test]
+#[ignore = "a measure, run by hand in release"]
+fn a_land_alone_and_a_commit_of_ten_files_alone() {
+    let servers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (scratch, dir) = servers.block_on(folder_with(&Config::default(), &["mono"]));
+    let server = servers.block_on(Running::start(&dir));
+    let main = RefName::new("main").unwrap();
+    let (lands, commits) = run(async {
+        let repo = server.client("mono");
+        let (base, version) = commit(&repo, None, 1, "base", b"0\n", 0).await;
+        repo.make_ref(&main, base, RefRules::default())
+            .await
+            .unwrap();
+        // The ref, 1,000 changesets past the base, each writing a file of its own.
+        let contents: Vec<Vec<u8>> = (0..AHEAD as u64)
+            .map(|n| common::content("ahead", n))
+            .collect();
+        repo.put_contents(contents.clone()).await.unwrap();
+        let mut stack = Vec::with_capacity(AHEAD);
+        let mut parent = base;
+        for (n, bytes) in contents.iter().enumerate() {
+            let file = format!("ahead/{:02}/f{n:04}", n % 50);
+            let (encoded, id) =
+                common::encoded(&common::changeset(&[parent], &file, bytes, n as i64));
+            stack.push(encoded);
+            parent = id;
+        }
+        let created = repo
+            .create_changesets(&common::default_workspace(), stack, version)
+            .await
+            .unwrap();
+        let now = repo.reference(&main).await.unwrap().unwrap();
+        repo.move_ref(&main, created.head, now.version)
+            .await
+            .unwrap();
+        let mut lands = Vec::with_capacity(ALONE);
+        for run in 0..WARM + ALONE {
+            let workspace = WorkspaceName::new(format!("land{run}")).unwrap();
+            let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
+            let (encoded, contents) = ten_files(base, &format!("land{run}"));
+            repo.put_contents(contents).await.unwrap();
+            let created = repo
+                .create_changesets(&workspace, vec![encoded], info.version)
+                .await
+                .unwrap();
+            let request = LandRequest {
+                workspace,
+                expected: created.version,
+                onto: main.clone(),
+                squash: false,
+                message: None,
+            };
+            let begun = Instant::now();
+            let landed = repo.land(request).await.unwrap();
+            if run >= WARM {
+                lands.push(begun.elapsed());
+            }
+            assert!(!landed.up_to_date());
+        }
+        let mut commits = Vec::with_capacity(ALONE);
+        for run in 0..WARM + ALONE {
+            let edits = (0..TEN as u64)
+                .map(|n| {
+                    let edit = Edit::Put {
+                        contents: Contents::Bytes(common::content(&format!("commit{run}"), n)),
+                        kind: FileKind::Regular,
+                    };
+                    (common::path(&format!("commit{run}/f{n}")), edit)
+                })
+                .collect();
+            let call = CommitFiles {
+                workspace: WorkspaceName::new(format!("commit{run}")).unwrap(),
+                expected: 0,
+                base: Some(Base::Ref(main.clone())),
+                edits,
+                message: format!("commit {run}\n"),
+                author: None,
+                land: None,
+            };
+            let begun = Instant::now();
+            repo.commit_files(call).await.unwrap();
+            if run >= WARM {
+                commits.push(begun.elapsed());
+            }
+        }
+        (lands, commits)
+    });
+    servers.block_on(server.stop());
+    drop(scratch);
+    println!(
+        "a land alone, 1 changeset of {TEN} files, {AHEAD} behind      {}",
+        spread(lands)
+    );
+    println!(
+        "a commit of {TEN} small files alone                     {}",
+        spread(commits)
     );
 }
 
@@ -472,8 +715,8 @@ async fn stack(
     name: &str,
     base: urd_types::id::ChangesetId,
     files: &[(&str, &[u8])],
-) -> urd_engine::LandRequest {
-    let workspace = urd_engine::WorkspaceName::new(name).unwrap();
+) -> LandRequest {
+    let workspace = WorkspaceName::new(name).unwrap();
     let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
     repo.put_contents(files.iter().map(|(_, bytes)| bytes.to_vec()).collect())
         .await
@@ -486,7 +729,7 @@ async fn stack(
         )
         .await
         .unwrap();
-    urd_engine::LandRequest {
+    LandRequest {
         workspace,
         expected: created.version,
         onto: RefName::new("main").unwrap(),
