@@ -308,6 +308,55 @@ fn a_repository_that_defers_makes_a_region_durable_at_its_barrier() {
 }
 
 #[test]
+fn a_drop_in_a_repository_that_defers_makes_what_came_before_it_durable_first() {
+    let mut machine = Machine::new(9);
+    let (id, bytes) = content(6, 2000);
+    let kept = bytes.clone();
+    machine.run(move |env| async move {
+        let options = Options::default().with_defer(true);
+        let local = Local::init(env.clone(), &repo(), options).await.unwrap();
+        local
+            .put_in(&region("a"), ObjectType::Content, id, kept.clone())
+            .await
+            .unwrap();
+        local.barrier().await.unwrap();
+        // What a removal writes before it drops the region: its contents copied out, and a
+        // record that the region is gone.
+        local.put(ObjectType::Content, id, kept).await.unwrap();
+        local
+            .set_record(b"gone/a".to_vec(), b"yes".to_vec())
+            .await
+            .unwrap();
+        local
+            .drop_region(&RegionId::new("a").unwrap())
+            .await
+            .unwrap();
+        // A power cut: no barrier, no close.
+        std::mem::forget(local);
+    });
+    machine.crash();
+    let (public, record, held) = machine.run(move |env| async move {
+        let local = open(&env).await.unwrap();
+        let public = local.get(id).await.unwrap();
+        let record = local.record(b"gone/a").await.unwrap();
+        let held = local.regions_held().await.unwrap();
+        local.close().await.unwrap();
+        (public, record, held)
+    });
+    // What came before the drop is there (had it been lost, the region would be back in the
+    // record without its folder), and the drop answered is whole.
+    assert!(held.is_empty(), "{held:?}");
+    assert_eq!(record, Some(b"yes".to_vec()));
+    assert_eq!(
+        public,
+        Some(Stored {
+            ty: ObjectType::Content,
+            bytes
+        })
+    );
+}
+
+#[test]
 fn a_dropped_region_leaves_no_folder_no_index_and_no_record() {
     let mut machine = Machine::new(8);
     machine.run(|env| async move {
