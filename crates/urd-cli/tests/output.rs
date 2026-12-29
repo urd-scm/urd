@@ -300,7 +300,8 @@ const LAND_NODE: &str = concat!(
     r#"{"name":"land","about":"Land the stack of the workspace onto a ref, rebased onto its head, the files following","options":["#,
     r#"{"long":"onto","short":null,"value":"REF","required":false,"repeats":false,"global":false,"help":"The ref to land onto: `main` if not given"},"#,
     r#"{"long":"squash","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Land the stack as one changeset of its net changes"},"#,
-    r#"{"long":"message","short":"m","value":"MESSAGE","required":false,"repeats":true,"global":false,"help":"The message of the squashed changeset, each -m a paragraph: the stack's messages joined if not given"}],"#,
+    r#"{"long":"message","short":"m","value":"MESSAGE","required":false,"repeats":true,"global":false,"help":"The message of the squashed changeset, each -m a paragraph: the stack's messages joined if not given"},"#,
+    r#"{"long":"keep-attachments","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Keep every attachment of the workspace on the change of the stack's first changeset: its plans alone if not given"}],"#,
     r#""arguments":[],"commands":[]}"#,
 );
 

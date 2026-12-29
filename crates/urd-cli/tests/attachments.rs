@@ -1,7 +1,8 @@
 //! `urd attach` and `urd attachments` in a local repository: a plan attached to the working
 //! copy's workspace, to a change or to the repository, by the configured name; listed,
 //! written back, shown by `urd show`, removed and redacted; the change's kept through an
-//! amend; and the refusals.
+//! amend; a workspace's plans kept on its change by `urd land`, every kind with
+//! `--keep-attachments`; and the refusals.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,7 +19,7 @@ use support::{Ran, identity, in_sim, init, no_vars, urd, urd_raw, write};
 use urd_cli::Exit;
 use urd_cli::repo;
 use urd_cli::repository::Location;
-use urd_engine::{RepoApi, WorkspaceName};
+use urd_engine::{RefName, RefRules, RepoApi, WorkspaceName};
 use urd_env::sim::SimEnv;
 use urd_types::id::{ChangeId, ChangesetId, ContentId};
 use urd_types::object::{Object as _, ObjectType};
@@ -70,6 +71,12 @@ async fn committed(env: &SimEnv) -> ChangesetId {
     write(env, &notes().join("plan.md"), b"# plan\n\n1. tests\n").await;
     write(env, &notes().join("rules.md"), b"be kind\n").await;
     support::head(env, &top()).await.unwrap()
+}
+
+/// The changeset the working copy is at, as `urd show` names it.
+async fn shown_head(env: &SimEnv) -> ChangesetId {
+    let shown = ok(env, &["show", "--json"]).await;
+    shown["changeset"]["id"].as_str().unwrap().parse().unwrap()
 }
 
 /// `entry` without the time a run can't fix, checked to be one.
@@ -407,5 +414,90 @@ fn an_attachment_needs_a_name_a_file_of_at_most_four_mebibytes_and_one_kind_for_
             help.out.contains("don't put secrets in attachments"),
             "{help:?}"
         );
+    });
+}
+
+#[test]
+fn a_land_keeps_the_workspaces_plans_on_its_first_change_and_every_kind_when_asked() {
+    in_sim(|env: SimEnv| async move {
+        let one = committed(&env).await;
+        let location = Location::of_top(top());
+        let opened = repo::open(&env, &location).await.unwrap();
+        let main = RefName::new("main").unwrap();
+        opened
+            .engine
+            .make_ref(&main, one, RefRules::default())
+            .await
+            .unwrap();
+        opened.local.close().await.unwrap();
+        let one = one.to_string();
+        ok(&env, &["ws", "new", "feature", "--from", &one, "--json"]).await;
+        ok(&env, &["switch", "feature", "--json"]).await;
+        ok(&env, &["attach", "/notes/plan.md", "--json"]).await;
+        ok(
+            &env,
+            &["attach", "/notes/rules.md", "--kind", "notes", "--json"],
+        )
+        .await;
+        write(&env, &top().join("a.txt"), b"a\n").await;
+        ok(&env, &["commit", "-m", "a", "--json"]).await;
+        let first = shown_head(&env).await;
+        write(&env, &top().join("b.txt"), b"b\n").await;
+        ok(&env, &["commit", "-m", "b", "--json"]).await;
+        let change = support::changeset(&env, &top(), first)
+            .await
+            .change_id
+            .unwrap();
+
+        // The plan, on the change of the stack's first changeset; the notes stay behind.
+        let landed = ok(&env, &["land", "--json"]).await;
+        let kept: Vec<(&str, &str)> = landed["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["kind"].as_str().unwrap(),
+                    a["subject"]["change"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let letters = change.to_string();
+        assert_eq!(kept, [("plan", letters.as_str())], "{landed}");
+        let first = first.to_string();
+        let listed = ok(&env, &["attachments", "--change", &first, "--json"]).await;
+        assert_eq!(listed["attachments"][0]["name"], "plan.md");
+        assert_eq!(listed["attachments"].as_array().unwrap().len(), 1);
+        let said = text(&env, &["attachments", "--change", &first]).await;
+        assert!(said.contains("plan.md"), "{said}");
+
+        // With --keep-attachments, every kind.
+        write(&env, &top().join("c.txt"), b"c\n").await;
+        ok(&env, &["commit", "-m", "c", "--json"]).await;
+        let third = shown_head(&env).await.to_string();
+        let landed = ok(&env, &["land", "--keep-attachments", "--json"]).await;
+        let kinds: Vec<&str> = landed["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["notes", "plan"], "{landed}");
+        let text = text(&env, &["attachments", "--change", &third]).await;
+        assert!(text.contains("rules.md"), "{text}");
+
+        // The workspace deleted, the change keeps them.
+        ok(&env, &["switch", "default", "--json"]).await;
+        ok(&env, &["ws", "delete", "feature", "--json"]).await;
+        let gone = urd(
+            &env,
+            &top(),
+            &identity(),
+            &["attachments", "--workspace", "feature", "--json"],
+        )
+        .await;
+        assert_eq!(doc(&gone.out)["attachments"], json!([]), "{gone:?}");
+        let listed = ok(&env, &["attachments", "--change", &first, "--json"]).await;
+        assert_eq!(listed["attachments"].as_array().unwrap().len(), 1);
     });
 }
