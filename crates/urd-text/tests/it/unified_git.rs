@@ -30,7 +30,7 @@
     reason = "writes files and runs git, which nothing else in this crate does"
 )]
 
-mod unified_cases;
+use crate::unified_cases;
 
 use std::fs;
 use std::io::{self, Write as _};

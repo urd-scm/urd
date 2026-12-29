@@ -13,8 +13,8 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
-mod unified_cases;
-mod unified_reader;
+use crate::unified_cases;
+use crate::unified_reader;
 
 use proptest::collection::vec;
 use proptest::prelude::*;
