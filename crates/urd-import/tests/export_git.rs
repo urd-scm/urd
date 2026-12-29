@@ -658,6 +658,7 @@ async fn a_target_that_has_part_is_given_only_what_it_lacks() {
                 back,
                 urd_engine::RefRules {
                     moves: urd_engine::Moves::Anywhere,
+                    ..urd_engine::RefRules::default()
                 },
             )
             .await

@@ -423,6 +423,7 @@ async fn commit_makes_and_adds<A: RepoApi>(side: &Side<A>) -> Vec<String> {
         base,
         RefRules {
             moves: Moves::Forward,
+            ..RefRules::default()
         },
     )
     .await
@@ -1757,7 +1758,7 @@ async fn land_refused<A: RepoApi>(side: &Side<A>) -> Vec<String> {
     // Sent again after its land: the same answer, and nothing moves.
     let again = repo.commit_files(call).await.unwrap();
     assert_eq!(again, landed);
-    assert_eq!(repo.reference(&main_ref()).await.unwrap(), Some(main_now));
+    assert_eq!(repo.reference(&main_ref()).await.unwrap(), Some(main_now.clone()));
 
     // The same file changed on another workspace from the base: the land is refused as
     // a conflict, and the workspace keeps its new changeset.
@@ -1780,7 +1781,7 @@ async fn land_refused<A: RepoApi>(side: &Side<A>) -> Vec<String> {
     let made = kept.head.unwrap();
     assert_eq!(changeset(repo, made).await.parents, vec![base]);
     assert_eq!(file(repo, made, "a").await.as_deref(), Some("two\n"));
-    assert_eq!(repo.reference(&main_ref()).await.unwrap(), Some(main_now));
+    assert_eq!(repo.reference(&main_ref()).await.unwrap(), Some(main_now.clone()));
     // Sent again: nothing new is made, and the land is refused again.
     let again = repo.commit_files(call).await.unwrap_err();
     is(&again, &refused);

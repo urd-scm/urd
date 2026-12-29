@@ -73,6 +73,7 @@ fn two_moves_of_one_ref_from_one_version_one_wins() {
         let main = name("main");
         let rules = RefRules {
             moves: Moves::Anywhere,
+            ..RefRules::default()
         };
         let made = gated_make(&one, &other, &main, c[0], rules).await;
         let (first, second) = tokio::join!(
@@ -101,7 +102,7 @@ async fn gated_make(
 ) -> urd_engine::Ref {
     let beside = name(&format!("other-{ref_name}"));
     let (made, _) = tokio::join!(
-        one.make_ref(ref_name, head, rules),
+        one.make_ref(ref_name, head, rules.clone()),
         other.make_ref(&beside, head, rules)
     );
     made.unwrap()

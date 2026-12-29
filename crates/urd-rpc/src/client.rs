@@ -1006,7 +1006,7 @@ impl RepoApi for RemoteClient {
         let request = pb::MakeRefRequest {
             name: name.as_str().to_owned(),
             head: id_bytes(head),
-            rules: buffa::MessageField::some(wire::rules_message(rules)),
+            rules: buffa::MessageField::some(wire::rules_message(&rules)),
             ..Default::default()
         };
         let answer = self
@@ -1025,6 +1025,28 @@ impl RepoApi for RemoteClient {
         };
         let answer = self
             .call(self.client.move_ref_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(required_ref(&answer.r#ref))
+    }
+
+    async fn set_ref_rules(
+        &self,
+        name: &RefName,
+        rules: RefRules,
+        expected: u64,
+    ) -> Result<Ref, Error> {
+        let request = pb::SetRefRulesRequest {
+            name: name.as_str().to_owned(),
+            rules: buffa::MessageField::some(wire::rules_message(&rules)),
+            expected,
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .set_ref_rules_with_options(request, self.options()),
+            )
             .await?
             .into_owned();
         self::answer(required_ref(&answer.r#ref))
@@ -1471,6 +1493,25 @@ impl RepoApi for RemoteClient {
         by: &str,
     ) -> Result<urd_engine::Attestation, Error> {
         self.revoke_remotely(of, about, kind, by).await
+    }
+
+    async fn attest_tree(
+        &self,
+        tree: TreeId,
+        kind: &urd_engine::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<urd_engine::Attestation, Error> {
+        self.attest_tree_remotely(tree, kind, note, expires).await
+    }
+
+    async fn revoke_tree(
+        &self,
+        tree: TreeId,
+        kind: &urd_engine::AttestationKind,
+        by: &str,
+    ) -> Result<urd_engine::Attestation, Error> {
+        self.revoke_tree_remotely(tree, kind, by).await
     }
 
     async fn attestation_log(

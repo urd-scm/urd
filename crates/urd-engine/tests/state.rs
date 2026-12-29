@@ -603,12 +603,13 @@ fn the_bytes_of_a_ref_are_frozen() {
     assert_eq!(forward.moves, Moves::Forward);
     let anywhere = RefRules {
         moves: Moves::Anywhere,
+        ..RefRules::default()
     };
     // {0: id, 1: {0: 0}}, and {0: id, 1: {0: 1}}.
     let forward_bytes = [&[0xa2, 0x00][..], &id_bytes(7), &[0x01, 0xa1, 0x00, 0x00]].concat();
     let anywhere_bytes = [&[0xa2, 0x00][..], &id_bytes(7), &[0x01, 0xa1, 0x00, 0x01]].concat();
-    assert_eq!(encode_ref(id(7), forward), forward_bytes);
-    assert_eq!(encode_ref(id(7), anywhere), anywhere_bytes);
+    assert_eq!(encode_ref(id(7), &forward), forward_bytes);
+    assert_eq!(encode_ref(id(7), &anywhere), anywhere_bytes);
     assert_eq!(decode_ref(b"ref/a", &forward_bytes), Ok((id(7), forward)));
     assert_eq!(decode_ref(b"ref/a", &anywhere_bytes), Ok((id(7), anywhere)));
 }
@@ -785,8 +786,8 @@ fn a_ref_and_its_moves_decode_strictly_and_name_their_keys() {
         wrong(key, StateProblem::UnknownRule(0))
     );
     assert_eq!(
-        decode_ref(key, &rules(&[0xa2, 0x00, 0x00, 0x01, 0x00])).map(drop),
-        wrong(key, StateProblem::UnknownRule(1))
+        decode_ref(key, &rules(&[0xa2, 0x00, 0x00, 0x17, 0x00])).map(drop),
+        wrong(key, StateProblem::UnknownRule(23))
     );
     // {}: the rules are written whole.
     assert_eq!(

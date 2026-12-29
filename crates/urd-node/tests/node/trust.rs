@@ -224,6 +224,7 @@ fn what_the_daemon_keeps_of_the_calls_of_a_repository_is_refused_to_a_token_of_a
         let release = RefName::new("release").unwrap();
         let anywhere = RefRules {
             moves: Moves::Anywhere,
+            ..RefRules::default()
         };
         engine.make_ref(&release, head, anywhere).await.unwrap();
         let daemon = Daemon::start(&guarded.env, &scratch.dir.join("node"), options()).await;

@@ -362,6 +362,7 @@ async fn of_mounted<E: Env>(
             None => {
                 let rules = RefRules {
                     moves: Moves::Forward,
+                    ..RefRules::default()
                 };
                 client
                     .make_ref(name, base, rules)
@@ -450,6 +451,7 @@ async fn sync_ref<E: Env>(
         (None, Some(base)) => {
             let rules = RefRules {
                 moves: Moves::Forward,
+                ..RefRules::default()
             };
             remote
                 .make_ref(name, base, rules)

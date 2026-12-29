@@ -431,6 +431,7 @@ fn promote_moves_a_ref_forward_only() {
             let at = one.parse().unwrap();
             let rules = RefRules {
                 moves: Moves::Forward,
+                ..RefRules::default()
             };
             opened.engine.make_ref(&main, at, rules).await.unwrap();
             opened.local.close().await.unwrap();

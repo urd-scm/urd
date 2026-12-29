@@ -265,7 +265,7 @@ fn a_changeset_stored_without_its_index_entry_is_unknown_once_its_public_content
         // now: the first is known, the second stays unknown.
         let rules = RefRules::default();
         let kept = RefName::new("kept").unwrap();
-        plain.make_ref(&kept, readme, rules).await.unwrap();
+        plain.make_ref(&kept, readme, rules.clone()).await.unwrap();
         assert_eq!(plain.reference(&kept).await.unwrap().unwrap().head, readme);
         assert!(matches!(
             plain.make_ref(&RefName::new("leak").unwrap(), old, rules).await,

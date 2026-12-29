@@ -100,7 +100,13 @@ pub struct State {
 
 /// What a store of objects may keep in the metadata store, besides the engine: its records,
 /// and the index of its objects.
-const OTHERS: &[&[u8]] = &[b"once/", urd_local::OBJECT_INDEX_PREFIX];
+/// Prefixes of keys whose own tests check them: attestations, and the objects' index.
+const OTHERS: &[&[u8]] = &[
+    b"once/",
+    urd_local::OBJECT_INDEX_PREFIX,
+    urd_engine::state::ATTESTATION_PREFIX,
+    urd_engine::state::ATTESTATION_LOG_PREFIX,
+];
 
 fn id(bytes: &[u8]) -> Option<ChangesetId> {
     let bytes: [u8; 32] = bytes.try_into().ok()?;
@@ -419,6 +425,10 @@ fn fits(moved: &RefLogEntry, at: Option<ChangesetId>, last_revision: Option<u64>
             };
             moved.cause == cause
         }
+        // A change of the rules moves no head.
+        RefLogEntry::Rules(change) => {
+            at == Some(change.head) && last_revision == Some(change.previous)
+        }
         RefLogEntry::Land(land) => {
             at.is_some()
                 && last_revision == Some(land.previous)
@@ -467,7 +477,8 @@ pub async fn check_refs<O: ObjectBackend>(
     state: &State,
 ) -> Result<BTreeSet<ChangesetId>, Problem> {
     let mut named = BTreeSet::new();
-    for (name, &(head, rules, version)) in &state.refs {
+    for (name, (head, rules, version)) in &state.refs {
+        let (head, version) = (*head, *version);
         let log = state
             .ref_logs
             .get(name)

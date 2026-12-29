@@ -132,6 +132,7 @@ fn a_ref_is_made_or_moved_in_one_transaction_and_read_in_one_read() {
         let any = name("deploy");
         let rules = RefRules {
             moves: Moves::Anywhere,
+            ..RefRules::default()
         };
         let made = engine.make_ref(&any, c[9_999], rules).await.unwrap();
         setup.take();

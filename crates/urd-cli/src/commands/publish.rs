@@ -443,6 +443,7 @@ pub async fn publish<E: Env, B: ObjectBackend, M: MetaBackend>(
                 head: base,
                 rules: RefRules {
                     moves: Moves::Forward,
+                    ..RefRules::default()
                 },
                 version: 0,
             },
@@ -1009,7 +1010,7 @@ async fn put_ref(client: &RemoteClient, name: &RefName, here: &Ref) -> Result<bo
     for _ in 0..8 {
         let outcome = match client.reference(name).await? {
             None => client
-                .make_ref(name, here.head, here.rules)
+                .make_ref(name, here.head, here.rules.clone())
                 .await
                 .map(|_| ()),
             Some(there) if there.head == here.head => return Ok(true),

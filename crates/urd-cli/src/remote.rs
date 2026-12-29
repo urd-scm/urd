@@ -508,6 +508,7 @@ impl<E: Env> Remote<E> {
                         to,
                         RefRules {
                             moves: Moves::Forward,
+                            ..RefRules::default()
                         },
                     )
                     .await
@@ -879,6 +880,15 @@ impl<E: Env> RepoApi for Remote<E> {
         self.inner.client.move_ref(name, to, expected).await
     }
 
+    async fn set_ref_rules(
+        &self,
+        name: &RefName,
+        rules: RefRules,
+        expected: u64,
+    ) -> Result<Ref, Error> {
+        self.inner.client.set_ref_rules(name, rules, expected).await
+    }
+
     async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
         self.inner.client.tag(name).await
     }
@@ -1094,6 +1104,28 @@ impl<E: Env> RepoApi for Remote<E> {
 
     async fn attestations(&self, of: ChangesetId) -> Result<urd_engine::Attestations, Error> {
         self.inner.client.attestations(of).await
+    }
+
+    async fn attest_tree(
+        &self,
+        tree: TreeId,
+        kind: &urd_engine::AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<urd_engine::Attestation, Error> {
+        self.inner
+            .client
+            .attest_tree(tree, kind, note, expires)
+            .await
+    }
+
+    async fn revoke_tree(
+        &self,
+        tree: TreeId,
+        kind: &urd_engine::AttestationKind,
+        by: &str,
+    ) -> Result<urd_engine::Attestation, Error> {
+        self.inner.client.revoke_tree(tree, kind, by).await
     }
 
     async fn revoke(

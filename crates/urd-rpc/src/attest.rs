@@ -109,18 +109,29 @@ mod calls {
         _: &Who,
         request: pa::AttestRequest,
     ) -> Answer<pa::AttestResponse> {
-        let of = wire::id(&request.changeset, "changeset")?;
         let kind = kind(&request.kind)?;
-        let made = repo
-            .attest(
-                of,
-                about(request.about),
-                &kind,
-                request.note.as_deref(),
-                request.expires,
-            )
-            .await
-            .map_err(|error| failed(&error))?;
+        let made = match request.tree.as_deref() {
+            Some(tree) => {
+                repo.attest_tree(
+                    wire::id(tree, "tree")?,
+                    &kind,
+                    request.note.as_deref(),
+                    request.expires,
+                )
+                .await
+            }
+            None => {
+                repo.attest(
+                    wire::id(&request.changeset, "changeset")?,
+                    about(request.about),
+                    &kind,
+                    request.note.as_deref(),
+                    request.expires,
+                )
+                .await
+            }
+        }
+        .map_err(|error| failed(&error))?;
         Ok(pa::AttestResponse {
             attestation: buffa::MessageField::some(attestation_message(&made)),
             ..Default::default()
@@ -152,7 +163,15 @@ mod calls {
         who: &Who,
         request: pa::RevokeRequest,
     ) -> Answer<pa::RevokeResponse> {
-        let of = wire::id(&request.changeset, "changeset")?;
+        let tree = request
+            .tree
+            .as_deref()
+            .map(|tree| wire::id(tree, "tree"))
+            .transpose()?;
+        let of = match tree {
+            Some(_) => None,
+            None => Some(wire::id(&request.changeset, "changeset")?),
+        };
         let kind = kind(&request.kind)?;
         if request.by.is_empty() {
             return Err(Bad::missing("by").into());
@@ -162,10 +181,15 @@ mod calls {
                 by: request.by,
             })));
         }
-        let revoked = repo
-            .revoke(of, about(request.about), &kind, &request.by)
-            .await
-            .map_err(|error| failed(&error))?;
+        let revoked = match (tree, of) {
+            (Some(tree), _) => repo.revoke_tree(tree, &kind, &request.by).await,
+            (None, Some(of)) => {
+                repo.revoke(of, about(request.about), &kind, &request.by)
+                    .await
+            }
+            (None, None) => return Err(Bad::missing("changeset").into()),
+        }
+        .map_err(|error| failed(&error))?;
         Ok(pa::RevokeResponse {
             attestation: buffa::MessageField::some(attestation_message(&revoked)),
             ..Default::default()
@@ -361,6 +385,52 @@ impl RemoteClient {
         let client = self.attest_client();
         let answer = self
             .call(client.attest_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(held(&answer.attestation))
+    }
+
+    /// [`RepoApi::attest_tree`], asked of the server.
+    pub(crate) async fn attest_tree_remotely(
+        &self,
+        tree: TreeId,
+        kind: &AttestationKind,
+        note: Option<&str>,
+        expires: Option<i64>,
+    ) -> Result<Attestation, Error> {
+        let request = pa::AttestRequest {
+            tree: Some(wire::id_bytes(tree)),
+            about: about_message(About::Tree),
+            kind: kind.as_str().to_owned(),
+            note: note.map(str::to_owned),
+            expires,
+            ..Default::default()
+        };
+        let client = self.attest_client();
+        let answer = self
+            .call(client.attest_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(held(&answer.attestation))
+    }
+
+    /// [`RepoApi::revoke_tree`], asked of the server.
+    pub(crate) async fn revoke_tree_remotely(
+        &self,
+        tree: TreeId,
+        kind: &AttestationKind,
+        by: &str,
+    ) -> Result<Attestation, Error> {
+        let request = pa::RevokeRequest {
+            tree: Some(wire::id_bytes(tree)),
+            about: about_message(About::Tree),
+            kind: kind.as_str().to_owned(),
+            by: by.to_owned(),
+            ..Default::default()
+        };
+        let client = self.attest_client();
+        let answer = self
+            .call(client.revoke_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(held(&answer.attestation))

@@ -61,6 +61,7 @@ async fn mark_older<A: RepoApi>(api: &A, changesets: &[ChangesetId]) -> Export {
             changeset,
             RefRules {
                 moves: Moves::Anywhere,
+                ..RefRules::default()
             },
         )
         .await

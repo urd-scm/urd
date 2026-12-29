@@ -10,13 +10,13 @@ use urd_types::id::ChangesetId;
 use crate::engine::Engine;
 use crate::query::{is_ancestor, page_limit};
 use crate::state::{
-    DIR_VALUE, REF_DIR_PREFIX, REF_PREFIX, RefCause, RefMove, TAG_DIR_PREFIX, TAG_PREFIX,
-    decode_ref, decode_tag, decode_tag_changeset, encode_ref, encode_tag, ref_key, ref_log_prefix,
-    tag_key,
+    DIR_VALUE, REF_DIR_PREFIX, REF_PREFIX, RefCause, RefMove, RefRulesChange, TAG_DIR_PREFIX,
+    TAG_PREFIX, decode_ref, decode_tag, decode_tag_changeset, encode_ref, encode_tag, ref_key,
+    ref_log_prefix, tag_key,
 };
 use crate::{
-    Damage, Error, Moves, Ref, RefName, RefRules, RefsPage, Refusal, Tag, TagChangesetsPage,
-    TagsPage,
+    Damage, Error, MAX_APPROVAL_PATHS, MAX_APPROVALS, Moves, Ref, RefName, RefRules,
+    RefRulesRefusal, RefsPage, Refusal, Tag, TagChangesetsPage, TagsPage,
 };
 
 /// The keys of one set of names, refs or tags: of a name, and of a directory of names.
@@ -173,19 +173,20 @@ pub(crate) async fn refs<E: Env, O: ObjectBackend, M: MetaBackend>(
     Ok(RefsPage { refs, more })
 }
 
-/// Commits a making or a move of the ref `name`: `conditions`, the write of the ref `put`,
-/// the entry of its log `entry`, and `writes` besides, in one transaction.
+/// Commits a making, a move or a change of the rules of the ref `name`: `conditions`, the
+/// write of the ref `put`, the entry of its log, `entry`, and `writes` besides, in one
+/// transaction.
 async fn commit<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     name: &RefName,
     conditions: Vec<Cond>,
     put: Write,
-    entry: &RefMove,
+    entry: Vec<u8>,
     mut writes: Vec<Write>,
 ) -> Result<Outcome, Error> {
     let log = Write::Append {
         prefix: ref_log_prefix(name),
-        value: entry.encode(),
+        value: entry,
     };
     writes.insert(0, put);
     if planted!(engine, RefLogApart) {
@@ -219,18 +220,19 @@ pub(crate) async fn make_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
     head: ChangesetId,
     rules: RefRules,
 ) -> Result<Ref, Error> {
+    let rules = kept(rules)?;
     if !engine.known_named(head).await? {
         return Err(Error::Refused(Refusal::UnknownChangeset(head)));
     }
     let (conditions, writes) = REFS.guard(name);
-    let put = Write::Put(ref_key(name), encode_ref(head, rules));
+    let put = Write::Put(ref_key(name), encode_ref(head, &rules));
     let made = RefMove {
         before: None,
         after: head,
         millis: engine.millis(),
         cause: RefCause::Made,
     };
-    match commit(engine, name, conditions, put, &made, writes).await? {
+    match commit(engine, name, conditions, put, made.encode(), writes).await? {
         Outcome::Committed { revision } => Ok(Ref {
             head,
             rules,
@@ -272,6 +274,12 @@ pub(crate) async fn move_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
     if now.version != expected && !unconditional {
         return Err(Error::RefMoved { now: Some(now) });
     }
+    // Its rules of lands are checked by a land alone.
+    if now.rules.has_land_rules() {
+        return Err(Error::Refused(Refusal::RefRules(RefRulesRefusal::LandsOnly {
+            name: name.clone(),
+        })));
+    }
     if now.rules.moves == Moves::Forward && !is_ancestor(engine, now.head, to).await? {
         return Err(Error::Refused(Refusal::NotForward {
             name: name.clone(),
@@ -285,14 +293,14 @@ pub(crate) async fn move_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
     } else {
         vec![Cond::VersionEq(key.clone(), expected)]
     };
-    let put = Write::Put(key, encode_ref(to, now.rules));
+    let put = Write::Put(key, encode_ref(to, &now.rules));
     let moved = RefMove {
         before: Some(now.head),
         after: to,
         millis: engine.millis(),
         cause: RefCause::Moved,
     };
-    match commit(engine, name, conditions, put, &moved, Vec::new()).await? {
+    match commit(engine, name, conditions, put, moved.encode(), Vec::new()).await? {
         Outcome::Committed { revision } => Ok(Ref {
             head: to,
             rules: now.rules,
@@ -300,6 +308,74 @@ pub(crate) async fn move_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
         }),
         Outcome::Conflict { .. } => match reference(engine, name).await? {
             Some(now) if now.head == to => Ok(now),
+            now => Err(Error::RefMoved { now }),
+        },
+    }
+}
+
+/// `rules` as a ref keeps them, the paths of its approvals in their order, each once; or
+/// the refusal of a bound they break.
+fn kept(mut rules: RefRules) -> Result<RefRules, Error> {
+    let refused = |why| Err(Error::Refused(Refusal::RefRules(why)));
+    if let Some(approvals) = &mut rules.approvals {
+        if approvals.count == 0 || approvals.count > MAX_APPROVALS {
+            return refused(RefRulesRefusal::Approvals {
+                count: approvals.count,
+                max: MAX_APPROVALS,
+            });
+        }
+        approvals.paths.sort();
+        approvals.paths.dedup();
+        if approvals.paths.len() > MAX_APPROVAL_PATHS {
+            return refused(RefRulesRefusal::TooManyPaths {
+                count: approvals.paths.len(),
+                max: MAX_APPROVAL_PATHS,
+            });
+        }
+    }
+    // Bounded so, with kinds and paths bounded, the ref's value stays far below the largest
+    // value of the store.
+    Ok(rules)
+}
+
+/// Sets the rules of the ref `name` to `rules` if it is at version `expected`. See
+/// [`RepoApi::set_ref_rules`](crate::RepoApi::set_ref_rules).
+pub(crate) async fn set_ref_rules<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    name: &RefName,
+    rules: RefRules,
+    expected: u64,
+) -> Result<Ref, Error> {
+    let rules = kept(rules)?;
+    let Some(now) = reference(engine, name).await? else {
+        return Err(Error::RefMoved { now: None });
+    };
+    // As they are already: set by this call, its answer lost, or by another.
+    if now.rules == rules {
+        return Ok(now);
+    }
+    if now.version != expected {
+        return Err(Error::RefMoved { now: Some(now) });
+    }
+    let key = ref_key(name);
+    let conditions = vec![Cond::VersionEq(key.clone(), expected)];
+    let put = Write::Put(key, encode_ref(now.head, &rules));
+    let change = RefRulesChange {
+        head: now.head,
+        millis: engine.millis(),
+        previous: now.version,
+        by: engine.actor().map(str::to_owned),
+        before: now.rules,
+        after: rules.clone(),
+    };
+    match commit(engine, name, conditions, put, change.encode(), Vec::new()).await? {
+        Outcome::Committed { revision } => Ok(Ref {
+            head: now.head,
+            rules,
+            version: revision,
+        }),
+        Outcome::Conflict { .. } => match reference(engine, name).await? {
+            Some(now) if now.rules == rules => Ok(now),
             now => Err(Error::RefMoved { now }),
         },
     }

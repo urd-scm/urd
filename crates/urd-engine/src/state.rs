@@ -13,7 +13,7 @@
 //! | `wsown/`, the length of an owner's name in one byte, the name, then a workspace's ([`owner_key`]) | empty ([`DIR_VALUE`]): the workspace is the owner's |
 //! | `idx/cs/`, then the 32 bytes of an id ([`index_key`]) | empty ([`INDEX_VALUE`]) |
 //! | `ref/<name>` ([`ref_key`]) | the head of the ref and its rules ([`encode_ref`]) |
-//! | `reflog/<name>`, the byte 0, then 8 bytes ([`ref_log_prefix`]) | one move of the ref ([`RefMove`]), or the lands of one transaction ([`RefLand`]); [`RefLogEntry`] reads both |
+//! | `reflog/<name>`, the byte 0, then 8 bytes ([`ref_log_prefix`]) | one move of the ref ([`RefMove`]), the lands of one transaction ([`RefLand`]), or a change of its rules ([`RefRulesChange`]); [`RefLogEntry`] reads them all |
 //! | `refdir/<directory>` ([`ref_dir_key`]) | empty ([`DIR_VALUE`]): a ref's name is below it |
 //! | `tag/<name>` ([`tag_key`]) | the tag ([`encode_tag`]), read whole, or only as far as its changeset ([`decode_tag_changeset`]) |
 //! | `tagdir/<directory>` ([`tag_dir_key`]) | empty ([`DIR_VALUE`]): a tag's name is below it |
@@ -133,10 +133,11 @@ use urd_types::path::RepoPath;
 
 use crate::regions::is_user_name;
 use crate::{
-    Annotation, AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentLogEntry,
-    AttachmentName, AttachmentVersion, Attestation, AttestationKind, CopyProgress, LandMergedFile,
-    LoggedAttachment, Moves, Redaction, RefName, RefRules, Region, RegionChange, RegionMap,
-    RegionState, Revoked, SourceId, SourceName, Subject, Tag, Tagger, WorkspaceName,
+    Annotation, Approvals, AttachSubject, Attachment, AttachmentAction, AttachmentKind,
+    AttachmentLogEntry, AttachmentName, AttachmentVersion, Attestation, AttestationKind,
+    CopyProgress, LandMergedFile, LoggedAttachment, Moves, Redaction, RefName, RefRules, Region,
+    RegionChange, RegionMap, RegionState, Revoked, SourceId, SourceName, Subject, Tag, Tagger,
+    WorkspaceName,
 };
 
 /// The key of the format of the engine's state.
@@ -322,8 +323,7 @@ pub fn map_key(source: &SourceName, id: &SourceId) -> Vec<u8> {
 }
 
 /// The bytes of a ref at `head` with `rules`: the map `{0: id, 1: rules}`, the 32 bytes of
-/// the id, and the rules a map `{0: how it moves}`: `0` only forward, `1` anywhere. Every
-/// rule is written, its default too.
+/// the id, and the rules a map ([`rules_value`]).
 ///
 /// ```
 /// use urd_engine::RefRules;
@@ -332,17 +332,52 @@ pub fn map_key(source: &SourceName, id: &SourceId) -> Vec<u8> {
 /// use urd_types::id::ChangesetId;
 ///
 /// let head = ChangesetId::from_hash(Hash::from_bytes([1; 32]));
-/// let bytes = encode_ref(head, RefRules::default());
+/// let bytes = encode_ref(head, &RefRules::default());
 /// assert_eq!(bytes[bytes.len() - 4..], [0x01, 0xa1, 0x00, 0x00]);
 /// assert_eq!(decode_ref(b"ref/main", &bytes), Ok((head, RefRules::default())));
 /// ```
-pub fn encode_ref(head: ChangesetId, rules: RefRules) -> Vec<u8> {
+pub fn encode_ref(head: ChangesetId, rules: &RefRules) -> Vec<u8> {
+    encode(&Value::Map(vec![(0, id_value(head)), (1, rules_value(rules))]))
+}
+
+/// The rules of a ref, as its value and its log hold them: the map `{0: how it moves, 1:
+/// tested, 2: approvals, 3: strict, 4: squash}`. How it moves is always written, `0` only
+/// forward and `1` anywhere; each rule of lands is left out when it is off, so the rules of a
+/// ref made before rules of lands existed are what they were. `tested` is the kind of
+/// attestation that counts, a text; `approvals` the map `{0: count, 1: kind, 2: paths}`, the
+/// paths an array of texts in their order, each once, left out when there are none;
+/// `strict` and `squash` are `true`.
+pub fn rules_value(rules: &RefRules) -> Value {
     let moves = match rules.moves {
         Moves::Forward => 0,
         Moves::Anywhere => 1,
     };
-    let rules = Value::Map(vec![(0, Value::Unsigned(moves))]);
-    encode(&Value::Map(vec![(0, id_value(head)), (1, rules)]))
+    let mut fields = vec![(0, Value::Unsigned(moves))];
+    if let Some(kind) = &rules.tested {
+        fields.push((1, Value::Text(kind.as_str().to_owned())));
+    }
+    if let Some(approvals) = &rules.approvals {
+        let mut entry = vec![
+            (0, Value::Unsigned(u64::from(approvals.count))),
+            (1, Value::Text(approvals.kind.as_str().to_owned())),
+        ];
+        if !approvals.paths.is_empty() {
+            let paths = approvals
+                .paths
+                .iter()
+                .map(|path| Value::Text(path.as_str().to_owned()))
+                .collect();
+            entry.push((2, Value::Array(paths)));
+        }
+        fields.push((2, Value::Map(entry)));
+    }
+    if rules.strict {
+        fields.push((3, Value::Bool(true)));
+    }
+    if rules.squash {
+        fields.push((4, Value::Bool(true)));
+    }
+    Value::Map(fields)
 }
 
 /// The head and the rules of a ref, from the bytes of its value at `key`: the reverse of
@@ -357,27 +392,86 @@ pub fn decode_ref(key: &[u8], bytes: &[u8]) -> Result<(ChangesetId, RefRules), S
     let head = fields.required_id(0)?;
     let rules = match fields.take(1) {
         None => return Err(fields.error(StateProblem::MissingField(1))),
-        Some(Value::Map(rules)) => decode_rules(&fields, rules)?,
-        Some(_) => return Err(fields.error(StateProblem::Malformed(1))),
+        Some(value) => decode_rules(&fields, 1, value)?,
     };
     fields.finish()?;
     Ok((head, rules))
 }
 
-/// The rules of a ref, from the fields of their map.
-fn decode_rules(fields: &Fields<'_>, rules: Vec<(u64, Value)>) -> Result<RefRules, StateError> {
+/// The rules of a ref, from their map, the field `n` of the value `fields` reads.
+fn decode_rules(fields: &Fields<'_>, n: u64, value: Value) -> Result<RefRules, StateError> {
+    let malformed = || fields.error(StateProblem::Malformed(n));
+    let Value::Map(rules) = value else {
+        return Err(malformed());
+    };
     let mut rules = rules.into_iter();
     let moves = match rules.next() {
         Some((0, Value::Unsigned(0))) => Moves::Forward,
         Some((0, Value::Unsigned(1))) => Moves::Anywhere,
         Some((0, Value::Unsigned(_))) => return Err(fields.error(StateProblem::UnknownRule(0))),
-        Some((0, _)) => return Err(fields.error(StateProblem::Malformed(1))),
+        Some((0, _)) => return Err(malformed()),
         _ => return Err(fields.error(StateProblem::MissingRule(0))),
     };
-    if let Some((key, _)) = rules.next() {
-        return Err(fields.error(StateProblem::UnknownRule(key)));
+    let mut decoded = RefRules {
+        moves,
+        ..RefRules::default()
+    };
+    let mut last = 0;
+    for (key, value) in rules {
+        if key <= last {
+            return Err(fields.error(StateProblem::NotCanonical));
+        }
+        last = key;
+        match (key, value) {
+            (1, Value::Text(kind)) => {
+                decoded.tested = Some(AttestationKind::new(kind).map_err(|_| malformed())?);
+            }
+            (2, Value::Map(entry)) => {
+                decoded.approvals = Some(decode_approvals(entry).ok_or_else(malformed)?);
+            }
+            (3, Value::Bool(true)) => decoded.strict = true,
+            (4, Value::Bool(true)) => decoded.squash = true,
+            // Off is written by leaving the rule out.
+            (3 | 4, Value::Bool(false)) => return Err(fields.error(StateProblem::NotCanonical)),
+            (1..=4, _) => return Err(malformed()),
+            (key, _) => return Err(fields.error(StateProblem::UnknownRule(key))),
+        }
     }
-    Ok(RefRules { moves })
+    Ok(decoded)
+}
+
+/// The rule of approvals of a ref, from its map: `None` if it is not one
+/// [`rules_value`] writes.
+fn decode_approvals(entry: Vec<(u64, Value)>) -> Option<Approvals> {
+    let mut entry = entry.into_iter();
+    let count = match entry.next() {
+        Some((0, Value::Unsigned(count))) if count > 0 => u32::try_from(count).ok()?,
+        _ => return None,
+    };
+    let kind = match entry.next() {
+        Some((1, Value::Text(kind))) => AttestationKind::new(kind).ok()?,
+        _ => return None,
+    };
+    let paths = match entry.next() {
+        None => Vec::new(),
+        Some((2, Value::Array(items))) if !items.is_empty() => {
+            let mut paths: Vec<RepoPath> = Vec::with_capacity(items.len());
+            for item in items {
+                let Value::Text(text) = item else {
+                    return None;
+                };
+                let path = RepoPath::new(text).ok()?;
+                // In their order, each once.
+                if paths.last().is_some_and(|last| *last >= path) {
+                    return None;
+                }
+                paths.push(path);
+            }
+            paths
+        }
+        Some(_) => return None,
+    };
+    entry.next().is_none().then_some(Approvals { count, kind, paths })
 }
 
 /// One move of a ref: an entry of its log.
@@ -2016,6 +2110,14 @@ impl<'a> Fields<'a> {
         self.fields.next().map(|(_, value)| value)
     }
 
+    /// The field `n`, which must be there, of the rules of a ref ([`rules_value`]).
+    fn rules(&mut self, n: u64) -> Result<RefRules, StateError> {
+        match self.take(n) {
+            None => Err(self.error(StateProblem::MissingField(n))),
+            Some(value) => decode_rules(self, n, value),
+        }
+    }
+
     /// The field `n`, which must be there, of the 32 bytes of an id.
     fn required_id(&mut self, n: u64) -> Result<ChangesetId, StateError> {
         self.id(n)?
@@ -2388,13 +2490,85 @@ fn merged_file(value: Value) -> Option<LandMergedFile> {
         .then_some(LandMergedFile { path, step })
 }
 
-/// An entry of a ref's log: a making or a move ([`RefMove`]), or lands ([`RefLand`]).
+/// The code of the cause of an entry of a ref's log that changes its rules
+/// ([`RefRulesChange`]).
+const RULES_CAUSE: u64 = 3;
+
+/// A change of the rules of a ref: an entry of its log, beside its makings, moves and lands.
+///
+/// Its bytes are the map `{1: head, 2: time, 3: cause, 4: previous, 5: by, 6: before, 7:
+/// after}`: the head, which does not move, as a move writes the head after; the time, in
+/// milliseconds since the Unix epoch; the cause `3`; the version of the ref before; who
+/// changed them, a text left out for no one; and the rules before and after, each a map as
+/// [`rules_value`] writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RefRulesChange {
+    /// The head of the ref, which the change does not move.
+    pub head: ChangesetId,
+    /// When the rules changed, in milliseconds since the Unix epoch.
+    pub millis: i64,
+    /// The version of the ref before.
+    pub previous: u64,
+    /// Who changed them: the user the engine acted for, if any.
+    pub by: Option<String>,
+    /// The rules before.
+    pub before: RefRules,
+    /// The rules after.
+    pub after: RefRules,
+}
+
+impl RefRulesChange {
+    /// The bytes of the entry.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut fields = vec![
+            (1, id_value(self.head)),
+            (2, Value::int(self.millis)),
+            (3, Value::Unsigned(RULES_CAUSE)),
+            (4, Value::Unsigned(self.previous)),
+        ];
+        if let Some(by) = &self.by {
+            fields.push((5, Value::Text(by.clone())));
+        }
+        fields.push((6, rules_value(&self.before)));
+        fields.push((7, rules_value(&self.after)));
+        encode(&Value::Map(fields))
+    }
+
+    /// The entry from the fields of its value.
+    fn decode(mut fields: Fields<'_>) -> Result<Self, StateError> {
+        let head = fields.required_id(1)?;
+        let millis = fields.millis(2)?;
+        let _ = fields.unsigned(3)?;
+        let previous = fields.unsigned(4)?;
+        let by = match fields.take(5) {
+            None => None,
+            Some(Value::Text(by)) => Some(by),
+            Some(_) => return Err(fields.error(StateProblem::Malformed(5))),
+        };
+        let before = fields.rules(6)?;
+        let after = fields.rules(7)?;
+        fields.finish()?;
+        Ok(Self {
+            head,
+            millis,
+            previous,
+            by,
+            before,
+            after,
+        })
+    }
+}
+
+/// An entry of a ref's log: a making or a move ([`RefMove`]), lands ([`RefLand`]), or a
+/// change of its rules ([`RefRulesChange`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RefLogEntry {
     /// A making or a move.
     Move(RefMove),
     /// Lands.
     Land(RefLand),
+    /// A change of its rules.
+    Rules(RefRulesChange),
 }
 
 impl RefLogEntry {
@@ -2403,6 +2577,7 @@ impl RefLogEntry {
         match self {
             Self::Move(moved) => moved.before,
             Self::Land(land) => Some(land.before),
+            Self::Rules(change) => Some(change.head),
         }
     }
 
@@ -2411,6 +2586,7 @@ impl RefLogEntry {
         match self {
             Self::Move(moved) => moved.after,
             Self::Land(land) => land.after,
+            Self::Rules(change) => change.head,
         }
     }
 
@@ -2419,15 +2595,16 @@ impl RefLogEntry {
         match self {
             Self::Move(moved) => moved.encode(),
             Self::Land(land) => land.encode(),
+            Self::Rules(change) => change.encode(),
         }
     }
 
     /// The entry whose bytes, at `key`, are `bytes`: a move as [`RefMove::decode`] reads
-    /// it, or lands.
+    /// it, lands, or a change of the rules.
     ///
     /// # Errors
     ///
-    /// A [`StateError`] naming `key` if `bytes` are not exactly what one of the two
+    /// A [`StateError`] naming `key` if `bytes` are not exactly what one of the three
     /// writes.
     pub fn decode(key: &[u8], bytes: &[u8]) -> Result<Self, StateError> {
         let probe = Fields::decode(key, bytes)?;
@@ -2436,6 +2613,9 @@ impl RefLogEntry {
             .clone()
             .find(|(n, _)| *n == 3)
             .map(|(_, value)| value);
+        if cause == Some(Value::Unsigned(RULES_CAUSE)) {
+            return RefRulesChange::decode(probe).map(Self::Rules);
+        }
         if cause != Some(Value::Unsigned(LANDED_CAUSE)) {
             return RefMove::decode(key, bytes).map(Self::Move);
         }

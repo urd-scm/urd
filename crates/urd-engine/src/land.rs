@@ -48,6 +48,7 @@
 //! its workspace and answers the same.
 
 mod merge;
+mod rules;
 
 use std::fmt;
 use std::future::Future;
@@ -68,7 +69,7 @@ use urd_meta::{Cond, KeyRange, MetaBackend, Outcome, Txn, Write, append_key};
 use urd_store::{ObjectBackend, StoreError, StoreFetch};
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges, Timestamp, file_changes_async};
-use urd_types::id::{FileChangeListId, TreeId};
+use urd_types::id::{FileChangeListId, PatchId, TreeId};
 use urd_types::object::{Object, ObjectError};
 use urd_types::shard::{
     BuildError, Change, Checked as CheckedNode, CheckedNodes, Fetch, FetchError,
@@ -84,8 +85,8 @@ use crate::state::{
     landed_key, log_prefix, ref_key, ref_log_prefix, workspace_key,
 };
 use crate::{
-    ChangesetRefusal, Damage, Engine, Error, MAX_PAGE, Ref, RefName, Refusal, RegionMap, Workspace,
-    WorkspaceName,
+    AttestationKind, ChangesetRefusal, Damage, Engine, Error, MAX_PAGE, Ref, RefName, Refusal,
+    RegionMap, Workspace, WorkspaceName,
 };
 
 /// The most changesets a stack may hold: each costs a condition and a write of its land
@@ -233,6 +234,42 @@ pub enum LandRefusal {
     /// What landed on the ref while the land merged its files changed a file of its stack,
     /// each of the [`MERGE_ATTEMPTS`] times: nothing landed, and sent again, it may.
     Busy,
+    /// The ref's lands are squashed ([`RefRules::squash`](crate::RefRules::squash)), and
+    /// this one is not.
+    SquashRequired,
+    /// Changesets of the stack lack approvals that the ref's rules ask for
+    /// ([`RefRules::approvals`](crate::RefRules::approvals)).
+    Unapproved {
+        /// The kind of attestation that counts.
+        kind: AttestationKind,
+        /// Each changeset that lacks some, in the order of the stack.
+        changesets: Vec<Unapproved>,
+    },
+    /// The ref needs an attestation of the tree it moves to
+    /// ([`RefRules::tested`](crate::RefRules::tested)), and none of that kind holds of the
+    /// tree this land would move it to. Its changesets stay stored, so the tree is read by
+    /// its id ([`list_tree`](crate::RepoApi::list_tree)); once attested
+    /// ([`attest_tree`](crate::RepoApi::attest_tree)), the same land sent again makes the
+    /// same tree and lands, if the ref has not moved.
+    Untested {
+        /// The tree.
+        tree: TreeId,
+        /// The kind of attestation that counts.
+        kind: AttestationKind,
+    },
+}
+
+/// A changeset of a stack that lacks approvals.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Unapproved {
+    /// The changeset, as the stack holds it.
+    pub id: ChangesetId,
+    /// Its patch id: what its approvals are of.
+    pub patch: PatchId,
+    /// The approvals that count, holding, by users other than its author.
+    pub approvals: u32,
+    /// How many it needs.
+    pub needed: u32,
 }
 
 impl fmt::Display for LandRefusal {
@@ -284,6 +321,22 @@ impl fmt::Display for LandRefusal {
                 f,
                 "the ref moved under the files the land merged, {MERGE_ATTEMPTS} times: send it \
                  again"
+            ),
+            Self::SquashRequired => f.write_str("the ref takes only squashed lands"),
+            Self::Unapproved { kind, changesets } => {
+                f.write_str("the stack lacks approvals ")?;
+                write!(f, "({kind}):")?;
+                for (n, one) in changesets.iter().enumerate() {
+                    let lacks = one.needed.saturating_sub(one.approvals);
+                    let separator = if n == 0 { "" } else { "," };
+                    write!(f, "{separator} changeset {} needs {lacks} more", one.id)?;
+                }
+                Ok(())
+            }
+            Self::Untested { tree, kind } => write!(
+                f,
+                "the ref needs an attestation {kind} of the tree it moves to, and the tree {tree} \
+                 has none"
             ),
         }
     }
@@ -735,7 +788,7 @@ fn committed(
 ) -> impl Iterator<Item = (usize, LandOutcome)> {
     let after = Ref {
         head: tip,
-        rules: head.rules,
+        rules: head.rules.clone(),
         version: revision,
     };
     landing.into_iter().map(move |(index, prepared)| {
@@ -746,8 +799,8 @@ fn committed(
         (
             index,
             LandOutcome::answered(Ok(Landed {
-                before: head,
-                after,
+                before: head.clone(),
+                after: after.clone(),
                 landed: prepared.pairs,
                 squashed: prepared.squashed,
                 workspace,
@@ -874,7 +927,7 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
     };
     let mut conditions = vec![Cond::VersionEq(key.clone(), head.version), regions];
     let mut lands = Vec::with_capacity(landing.len());
-    let mut writes = vec![Write::Put(key, encode_ref(tip, head.rules))];
+    let mut writes = vec![Write::Put(key, encode_ref(tip, &head.rules))];
     let mut moves = Vec::new();
     for (index, prepared) in landing {
         let Some(member) = members.get(*index) else {
@@ -996,8 +1049,8 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
         ));
     }
     let up_to_date = Step::Answer(Ok(Landed {
-        before: *head,
-        after: *head,
+        before: head.clone(),
+        after: head.clone(),
         landed: Vec::new(),
         squashed: request.squash,
         workspace: Workspace {
@@ -1015,6 +1068,9 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
     };
     if stack.is_empty() {
         return Ok(up_to_date);
+    }
+    if let Some(why) = rules::squash_required(&context) {
+        return Ok(refused(why));
     }
     if member_ops(stack.len(), stack.len()) > context.room {
         return Ok(Step::Later);
@@ -1044,6 +1100,10 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
         Checks::Refused(why) => return Ok(refused(why)),
         Checks::Merge => return Ok(Step::Merge),
     };
+    let owner = record.owner.as_deref();
+    if let Some(why) = rules::approvals(&context, nodes, &stack, owner).await? {
+        return Ok(refused(why));
+    }
     let fast = base == Some(tip) && checked.resolved.is_empty() && !request.squash;
     let made = if fast {
         rights(&context, &stack)?;
@@ -1058,6 +1118,11 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
     };
     match made {
         Ok(pairs) => {
+            if let Some(&(_, last)) = pairs.last()
+                && let Some(why) = rules::tested(&context, last).await?
+            {
+                return Ok(refused(why));
+            }
             let mut made: Vec<ChangesetId> = if fast {
                 Vec::new()
             } else {
@@ -1171,11 +1236,10 @@ enum Mode<'a, 'b> {
 }
 
 /// Whether the ref `head` lets a land merge a file that both its stack and the ref changed:
-/// where the rules of a ref that refuse merges belong (one that refuses any overlap, one
-/// that needs approvals for a merge inside a file). Every ref allows it, for now.
+/// not one that refuses any overlap (`strict`), nor one that needs approvals, as a merge
+/// inside a file would land lines nobody approved.
 fn merge_allowed(head: &Ref) -> bool {
-    let _ = head.rules;
-    true
+    head.rules.merges()
 }
 
 /// A path walked down a tree.
@@ -1408,8 +1472,11 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
         Ok(bounded) => bounded,
         Err(why) => return Ok(Checks::Refused(why)),
     };
+    let allowed = merge_allowed(context.head);
     let premerged = match &mode {
-        Mode::Round(premerged) => *premerged,
+        // Merged while the ref allowed it, then its rules changed: checked as merged by no
+        // one, against the rules read with the head.
+        Mode::Round(premerged) => premerged.filter(|_| allowed),
         Mode::Merge(_) => None,
     };
     // Merged on another base (the ref moved back), the stack is not the one merged.
@@ -1423,7 +1490,7 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
     };
     let tip_tree = engine.tree_of(context.tip).await?;
     let stack_tree = engine.tree_of(top).await?;
-    let may_merge = engine.landing.merger.is_some() && merge_allowed(context.head);
+    let may_merge = engine.landing.merger.is_some() && allowed;
     let mut conflicts: BTreeMap<RepoPath, Found> = BTreeMap::new();
     let mut resolved = BTreeMap::new();
     let mut merged = Vec::new();
@@ -1451,11 +1518,7 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
                         }
                         Judged::Both(sides) => match &mut mode {
                             Mode::Round(_) if may_merge => again = true,
-                            Mode::Round(_) => {
-                                conflicts
-                                    .insert(path.clone(), (ConflictKind::BothChanged, Vec::new()));
-                            }
-                            Mode::Merge(merging) => {
+                            Mode::Merge(merging) if allowed => {
                                 match merging.file(context, path, sides).await? {
                                     Ok((change, record)) => {
                                         resolved.insert(path.clone(), (place.unwrap_or(0), change));
@@ -1465,6 +1528,10 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
                                         conflicts.insert(path.clone(), found);
                                     }
                                 }
+                            }
+                            _ => {
+                                conflicts
+                                    .insert(path.clone(), (ConflictKind::BothChanged, Vec::new()));
                             }
                         },
                     }
@@ -1986,7 +2053,7 @@ async fn replay<E: Env, O: ObjectBackend, M: MetaBackend>(
     Ok(Landed {
         before: Ref {
             head: land.before,
-            rules: now.rules,
+            rules: now.rules.clone(),
             version: land.previous,
         },
         after: Ref {

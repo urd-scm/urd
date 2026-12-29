@@ -88,10 +88,11 @@ fn pages_and_answers_at_their_edges_are_the_repository_s_own() {
         let ids = make(engine, &line).await;
         let anywhere = RefRules {
             moves: Moves::Anywhere,
+            ..RefRules::default()
         };
         for (n, name) in ["main", "next", "old"].into_iter().enumerate() {
             let name = RefName::new(name).unwrap();
-            engine.make_ref(&name, ids[n], anywhere).await.unwrap();
+            engine.make_ref(&name, ids[n], anywhere.clone()).await.unwrap();
         }
         for (n, name) in ["v1", "v2"].into_iter().enumerate() {
             let tag = Tag {

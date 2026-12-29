@@ -484,8 +484,8 @@ pub(crate) struct Who {
 /// The trait of the service, one method per call, each handed to the function of the same
 /// name in [`calls`]: with the repository alone, or for the calls that make or move a
 /// workspace, with the repository acting for the caller and who the caller is. A call marked
-/// `[moved]` makes or moves the ref its request names, and its answer holds the ref as it is
-/// now: the feed of the repository's refs is told before the call is answered, so that a
+/// `[moved]` makes or moves the ref its request names, or sets its rules, and its answer
+/// holds the ref as it is now: the feed of the repository's refs is told before the call is answered, so that a
 /// watcher hears of the move about when its caller does. An acting call marked with a method
 /// of [`Handlers`] hands it the request and the answer, to tell the feed so; marked with a
 /// method and a field of the request, `[method: field]`, it hands the field alone, so that
@@ -551,6 +551,7 @@ handlers! {
     refs: RefsRequest => RefsResponse,
     make_ref: MakeRefRequest => MakeRefResponse [moved],
     move_ref: MoveRefRequest => MoveRefResponse [moved],
+    set_ref_rules: SetRefRulesRequest => SetRefRulesResponse [moved],
     tag: TagRequest => TagResponse,
     tags: TagsRequest => TagsResponse,
     tag_changesets: TagChangesetsRequest => TagChangesetsResponse,
@@ -1032,6 +1033,22 @@ mod calls {
             .map_err(failed)?;
         Ok(pb::MoveRefResponse {
             r#ref: buffa::MessageField::some(wire::ref_message(&moved)),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn set_ref_rules<A: RepoApi>(
+        repo: &A,
+        request: pb::SetRefRulesRequest,
+    ) -> Answer<pb::SetRefRulesResponse> {
+        let name = wire::ref_name(&request.name, "name")?;
+        let rules = wire::rules(request.rules.as_option())?;
+        let set = repo
+            .set_ref_rules(&name, rules, request.expected)
+            .await
+            .map_err(failed)?;
+        Ok(pb::SetRefRulesResponse {
+            r#ref: buffa::MessageField::some(wire::ref_message(&set)),
             ..Default::default()
         })
     }
