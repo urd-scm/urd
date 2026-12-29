@@ -11,7 +11,7 @@
     reason = "the changesets of a history drawn in a comment are named by letters"
 )]
 
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

@@ -15,8 +15,8 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod common;
-mod scratch;
+use crate::common;
+use crate::scratch;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
