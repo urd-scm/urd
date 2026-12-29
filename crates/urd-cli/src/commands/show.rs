@@ -18,8 +18,10 @@
 //! Either way, the changeset comes with the refs and tags at it, read beside it (see
 //! [`names`](crate::names)), and with the attestations of its change and of its tree when it
 //! has any (see [`attest`]): for a person, after the changeset; for a program, as
-//! `attestations`, as `urd attestations` writes them. A repository that keeps none, as a
-//! server of an earlier version, shows none.
+//! `attestations`, as `urd attestations` writes them. And with the attachments of its
+//! change, by its change id, when it has any (see [`attach`]): for a person, one line each
+//! after the attestations; for a program, as `attachments`, as `urd attachments` writes
+//! them. A repository that keeps none, as a server of an earlier version, shows none.
 
 use serde::Serialize;
 use urd_engine::RepoApi;
@@ -29,6 +31,7 @@ use urd_types::id::ChangesetId;
 
 use crate::changeset::{self, ChangesetEntry, Shown};
 use crate::cli::ShowArgs;
+use crate::commands::attach::{self, AttachmentEntry};
 use crate::commands::attest::{self, AttestationsEntry};
 use crate::commands::commit::short;
 use crate::commands::diff::{self, Asked};
@@ -54,6 +57,9 @@ pub struct Show {
     /// The attestations of its change and of its tree, if it has any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attestations: Option<AttestationsEntry>,
+    /// The attachments of its change, if it has any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentEntry>,
 }
 
 impl Document for Show {
@@ -107,7 +113,7 @@ pub async fn page<A: RepoApi>(
 ) -> Result<Show, Failure> {
     let ((id, changeset), names) = named(api, location, args).await?;
     let first = changeset.parents.first().copied();
-    let (page, attestations) = tokio::join!(
+    let (page, attestations, attachments) = tokio::join!(
         diff::tree_page(
             api,
             location,
@@ -116,7 +122,8 @@ pub async fn page<A: RepoApi>(
             args.after.as_ref(),
             document_limit(args.limit),
         ),
-        attest::of_changeset(api, id, location)
+        attest::of_changeset(api, id, location),
+        attach::of_change(api, changeset.change_id, location)
     );
     let (changes, more) = page?;
     Ok(Show {
@@ -124,12 +131,14 @@ pub async fn page<A: RepoApi>(
         changes,
         more,
         attestations: attestations?.filter(|listed| !listed.is_empty()),
+        attachments: attachments?,
     })
 }
 
-/// Writes the changeset that `args` names, its attestations and its patch, read through
-/// `api`, to `parts`, the times of the attestations at the minutes from UTC that `offset`
-/// tells, asked only if there are any; warnings go to `warnings`.
+/// Writes the changeset that `args` names, its attestations, the attachments of its change
+/// and its patch, read through `api`, to `parts`, the times of the attestations and the
+/// attachments at the minutes from UTC that `offset` tells, asked only if there are any;
+/// warnings go to `warnings`.
 ///
 /// # Errors
 ///
@@ -149,11 +158,22 @@ pub async fn write<A: RepoApi>(
             imported: true,
         };
         parts.write(|out| changeset::write_text(id, &changeset, shown, out))?;
-        if let Some(listed) = attest::of_changeset(api, id, location).await?
-            && !listed.is_empty()
-        {
+        let (attestations, attachments) = tokio::join!(
+            attest::of_changeset(api, id, location),
+            attach::of_change(api, changeset.change_id, location)
+        );
+        let attestations = attestations?.filter(|listed| !listed.is_empty());
+        let attachments = attachments?;
+        if attestations.is_some() || !attachments.is_empty() {
             let offset = offset();
-            parts.write(|out| writeln!(out, "{}", listed.text(offset)))?;
+            if let Some(listed) = attestations {
+                parts.write(|out| writeln!(out, "{}", listed.text(offset)))?;
+            }
+            if let (Some(change), false) = (changeset.change_id, attachments.is_empty()) {
+                let title = format!("attachments of the change {change}");
+                let text = attach::lines(&title, &attachments, offset);
+                parts.write(|out| writeln!(out, "{text}"))?;
+            }
         }
     }
     let asked = Asked {

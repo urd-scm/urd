@@ -117,7 +117,7 @@
 //! | `nothing-to-commit` | 1 | no file differs from the head |
 //! | `changed-during-read` | 4 | a file changed while a command read it: run the command again |
 //! | `workspace-moved` | 2 | another command moved the workspace while a commit ran |
-//! | `rejected` | 3 | the repository refused what a command sent it: a changeset that breaks its rules, a region over a folder with files in history, an attestation with a note too long or the revocation of one that is not there, a land that breaks a rule of lands (a merge or a snapshot in the stack, a changeset landed already, a file or a stack too large) |
+//! | `rejected` | 3 | the repository refused what a command sent it: a changeset that breaks its rules, a region over a folder with files in history, an attestation with a note too long or the revocation of one that is not there, a land that breaks a rule of lands (a merge or a snapshot in the stack, a changeset landed already, a file or a stack too large), an attachment of more than 4 MiB, of a subject that holds 64, or of a name no attachment has or several kinds hold without `--kind` |
 //! | `not-a-git-repository` | 1 | the path given as a repository of git is none, or not its top |
 //! | `git-failed` | 1 | git could not be run, is too old, refuses the repository or can't read it whole, or failed while reading it |
 //! | `other-configuration` | 3 | the source of an import was imported with another configuration: nothing was written |
@@ -135,7 +135,7 @@
 //! | `invalid-token` | 1 | `urd login` found no token on standard input, or text that does not read as one |
 //! | `unreachable` | 4 | the server could not be reached, the connection broke during a call, or no answer came in time |
 //! | `unauthenticated` | 1 | the server takes no call without a good token, and the command had none: none kept for the server, or one expired, revoked or of another server |
-//! | `denied` | 3 | the token is good, and does not allow the call: a write with a token that reads, a call of another repository, a change of the regions without a token that administers the repository, a read of a region by a user who is not of its readers, a write by one not of its writers, the revocation of another's attestation without a token that administers the repository |
+//! | `denied` | 3 | the token is good, and does not allow the call: a write with a token that reads, a call of another repository, a change of the regions without a token that administers the repository, a read of a region by a user who is not of its readers, a write by one not of its writers, the revocation of another's attestation without a token that administers the repository, a write of an attachment of another's workspace, or of the repository or a redaction without a token that administers it |
 //! | `server-failed` | 1 | the server has no repository of the URL's name, refused the call for a reason of its own, or gave an answer the command can't read |
 //! | `already-remote` | 1 | `urd publish` in a repository that has a server already |
 //! | `not-remote` | 1 | `urd sync` or `urd region` in a repository without a server |
@@ -747,6 +747,14 @@ async fn dispatch<E: Env>(
         }
         Some(Command::Attest(args)) => reply(commands::attest::run(&args, context).await),
         Some(Command::Attestations(args)) => reply(commands::attest::list(&args, context).await),
+        Some(Command::Attach(args)) => match commands::attach::run(&args, context).await {
+            Ok(commands::attach::AttachAnswer::Attached(attached)) => reply(Ok(attached)),
+            Ok(commands::attach::AttachAnswer::Shown(shown)) => reply(Ok(*shown)),
+            Err(failure) => reply::<commands::attach::Attached>(Err(failure)),
+        },
+        Some(Command::Attachments(args)) => {
+            reply(commands::attach::list(&args, context).await)
+        }
         Some(command @ (Command::Import(_) | Command::Export(_))) => {
             Box::pin(dispatch_import_export(command, json, context, out, err)).await
         }

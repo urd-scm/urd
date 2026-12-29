@@ -6,6 +6,7 @@
 //! time.
 
 pub mod apply;
+pub mod attach;
 pub mod attest;
 pub mod cat;
 pub mod clone;

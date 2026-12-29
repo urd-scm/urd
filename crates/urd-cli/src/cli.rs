@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
-use urd_engine::{AttestationKind, RefName, WorkspaceName};
+use urd_engine::{AttachmentKind, AttachmentName, AttestationKind, RefName, WorkspaceName};
 use urd_store::RegionId;
 use urd_types::path::RepoPath;
 
@@ -98,6 +98,12 @@ pub enum Command {
     Attest(AttestArgs),
     /// List the attestations of a changeset's change and of its tree
     Attestations(AttestationsArgs),
+    /// Attach a file, such as a plan, to the working copy's workspace, a change or the
+    /// repository; or write one back, remove it or redact it
+    #[command(after_help = ATTACH_HELP)]
+    Attach(AttachArgs),
+    /// List the attachments of the working copy's workspace, a change or the repository
+    Attachments(AttachmentsArgs),
     /// Import a history from another system, or check an import again
     #[command(after_help = IMPORT_EXAMPLE)]
     Import(ImportArgs),
@@ -1184,4 +1190,108 @@ pub struct AttestationsArgs {
 /// The kind of an attestation.
 fn attestation_kind(text: &str) -> Result<AttestationKind, String> {
     AttestationKind::new(text).map_err(|error| format!("not a kind of attestation: {error}"))
+}
+
+/// What the help of `urd attach` says after its options.
+const ATTACH_HELP: &str = "\
+An attachment is a file kept beside the history, outside every tree, such as the plan of a
+piece of work, notes, or the context of a session: of the workspace the working copy
+follows, unless --change names a changeset, whose change it is then tied to by its change
+id, through amends and rebases, or --repo the repository. Each has a kind and a name, the
+file's name if --name is absent; attaching the same kind and name again replaces it. It
+holds at most 4 MiB, and a workspace, a change or the repository at most 64. The
+attachments of a workspace go when it is deleted.
+
+--show writes its bytes back, --remove removes it, --redact removes it and deletes its
+bytes, and the log keeps who redacted it and why, but no longer names its contents. With
+--show, --remove and --redact, --kind may be left out when one kind alone holds the name.
+
+Anyone who reads the repository reads its attachments: don't put secrets in attachments.
+On a server, an attachment of a change is written with a token that writes the repository,
+one of a workspace by its owner, one of the repository with a token that administers it,
+and any is redacted with a token that administers it.";
+
+/// The arguments of `urd attach`.
+#[derive(Clone, Debug, PartialEq, Eq, Args)]
+pub struct AttachArgs {
+    /// The file to attach
+    #[arg(
+        value_name = "FILE",
+        required_unless_present_any = ["remove", "show", "redact"],
+        conflicts_with_all = ["remove", "show", "redact"]
+    )]
+    pub file: Option<PathBuf>,
+    /// The kind: a name such as plan, notes or context; plan for a file attached, and the one
+    /// that holds the name otherwise
+    #[arg(long, value_name = "KIND", value_parser = attachment_kind)]
+    pub kind: Option<AttachmentKind>,
+    /// Its name, a path such as plans/next.md: the file's name if absent
+    #[arg(long, value_name = "NAME", value_parser = attachment_name, requires = "file")]
+    pub name: Option<AttachmentName>,
+    /// What it is of
+    #[command(flatten)]
+    pub subject: SubjectArgs,
+    /// Write the bytes of the attachment of this name instead
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_parser = attachment_name,
+        conflicts_with_all = ["remove", "redact"]
+    )]
+    pub show: Option<AttachmentName>,
+    /// Remove the attachment of this name instead
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_parser = attachment_name,
+        conflicts_with = "redact"
+    )]
+    pub remove: Option<AttachmentName>,
+    /// Redact the attachment of this name instead: remove it and delete its bytes
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_parser = attachment_name,
+        requires = "reason"
+    )]
+    pub redact: Option<AttachmentName>,
+    /// With --redact, why, kept in the log: at most 4 KiB
+    #[arg(long, value_name = "TEXT", requires = "redact")]
+    pub reason: Option<String>,
+}
+
+/// What attachments are of: the working copy's workspace if none is named.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+#[group(multiple = false)]
+pub struct SubjectArgs {
+    /// Of the change of this changeset, by its change id, which amends and rebases keep
+    #[arg(long, value_name = "REVISION")]
+    pub change: Option<String>,
+    /// Of this workspace, not the working copy's
+    #[arg(long, value_name = "NAME", value_parser = workspace_name)]
+    pub workspace: Option<WorkspaceName>,
+    /// Of the repository
+    #[arg(long)]
+    pub repo: bool,
+}
+
+/// The arguments of `urd attachments`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct AttachmentsArgs {
+    /// What they are of
+    #[command(flatten)]
+    pub subject: SubjectArgs,
+    /// Of this kind alone
+    #[arg(long, value_name = "KIND", value_parser = attachment_kind)]
+    pub kind: Option<AttachmentKind>,
+}
+
+/// The kind of an attachment.
+fn attachment_kind(text: &str) -> Result<AttachmentKind, String> {
+    AttachmentKind::new(text).map_err(|error| format!("not a kind of attachment: {error}"))
+}
+
+/// The name of an attachment.
+fn attachment_name(text: &str) -> Result<AttachmentName, String> {
+    AttachmentName::new(text).map_err(|error| format!("not a name of attachment: {error}"))
 }
