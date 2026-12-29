@@ -582,18 +582,17 @@ pub(crate) async fn land<E: Env, O: ObjectBackend, M: MetaBackend>(
             request: request.clone(),
             merged: merged.take(),
         };
-        let outcome = match &engine.landing.lander {
-            Some(lander) => lander.land(member).await,
-            None => {
-                let batch: Pin<Box<dyn Future<Output = Vec<LandOutcome>> + Send + '_>> =
-                    Box::pin(land_batch(engine, &request.onto, vec![member]));
-                batch
-                    .await
-                    .pop()
-                    .unwrap_or(LandOutcome::answered(Err(Error::Refused(
-                        Refusal::ChangedDuringCall,
-                    ))))
-            }
+        let outcome = if let Some(lander) = &engine.landing.lander {
+            lander.land(member).await
+        } else {
+            let batch: Pin<Box<dyn Future<Output = Vec<LandOutcome>> + Send + '_>> =
+                Box::pin(land_batch(engine, &request.onto, vec![member]));
+            batch
+                .await
+                .pop()
+                .unwrap_or(LandOutcome::answered(Err(Error::Refused(
+                    Refusal::ChangedDuringCall,
+                ))))
         };
         if let Some(answer) = outcome.answer() {
             return answer;
@@ -726,6 +725,38 @@ enum Step {
     Merge,
 }
 
+/// The answers of the members `landing` of a round from `head` that committed at
+/// `revision`, the ref then at `tip`.
+fn committed(
+    landing: Vec<(usize, Prepared)>,
+    head: Ref,
+    tip: ChangesetId,
+    revision: u64,
+) -> impl Iterator<Item = (usize, LandOutcome)> {
+    let after = Ref {
+        head: tip,
+        rules: head.rules,
+        version: revision,
+    };
+    landing.into_iter().map(move |(index, prepared)| {
+        let workspace = Workspace {
+            head: prepared.tip(),
+            version: revision,
+        };
+        (
+            index,
+            LandOutcome::answered(Ok(Landed {
+                before: head,
+                after,
+                landed: prepared.pairs,
+                squashed: prepared.squashed,
+                workspace,
+                merged: prepared.merged,
+            })),
+        )
+    })
+}
+
 /// One round: reads the ref and the regions, prepares each member against the tip the ones
 /// before it left, and moves the ref in one transaction.
 async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
@@ -808,28 +839,8 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     let txn = transaction(onto, &head, regions_version, members, &landing, millis);
     match engine.meta.txn(txn).await.map_err(Error::meta)? {
         Outcome::Committed { revision } => {
-            let after = Ref {
-                head: tip,
-                rules: head.rules,
-                version: revision,
-            };
-            for (index, prepared) in landing {
-                let workspace = Workspace {
-                    head: prepared.tip(),
-                    version: revision,
-                };
-                done.answered.push((
-                    index,
-                    LandOutcome::answered(Ok(Landed {
-                        before: head,
-                        after,
-                        landed: prepared.pairs,
-                        squashed: prepared.squashed,
-                        workspace,
-                        merged: prepared.merged,
-                    })),
-                ));
-            }
+            done.answered
+                .extend(committed(landing, head, tip, revision));
         }
         Outcome::Conflict { failed } => {
             // The ref or the regions moved: a lost race. A member's workspace or land
@@ -1027,8 +1038,8 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
             }));
         }
     }
-    let mode = Mode::Round(member.merged.as_ref());
-    let checked = match check(&context, nodes, &stack, base, top, mode).await? {
+    let in_round = Mode::Round(member.merged.as_ref());
+    let checked = match check(&context, nodes, &stack, base, top, in_round).await? {
         Checks::Done(checked) => checked,
         Checks::Refused(why) => return Ok(refused(why)),
         Checks::Merge => return Ok(Step::Merge),
@@ -1412,7 +1423,7 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
     };
     let tip_tree = engine.tree_of(context.tip).await?;
     let stack_tree = engine.tree_of(top).await?;
-    let merges = engine.landing.merger.is_some() && merge_allowed(context.head);
+    let may_merge = engine.landing.merger.is_some() && merge_allowed(context.head);
     let mut conflicts: BTreeMap<RepoPath, Found> = BTreeMap::new();
     let mut resolved = BTreeMap::new();
     let mut merged = Vec::new();
@@ -1439,7 +1450,7 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
                             conflicts.insert(path.clone(), (kind, Vec::new()));
                         }
                         Judged::Both(sides) => match &mut mode {
-                            Mode::Round(_) if merges => again = true,
+                            Mode::Round(_) if may_merge => again = true,
                             Mode::Round(_) => {
                                 conflicts
                                     .insert(path.clone(), (ConflictKind::BothChanged, Vec::new()));
@@ -1478,10 +1489,21 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
         }
         return Ok(Checks::Done(Checked { resolved, merged }));
     }
+    conflicted(context, nodes, base, conflicts).await
+}
+
+/// The refusal of a stack on `base` for `conflicts`, each naming the changesets that
+/// landed since and touched its path.
+async fn conflicted<E: Env, O: ObjectBackend, M: MetaBackend>(
+    context: &Context<'_, E, O, M>,
+    nodes: &mut Nodes<'_, O>,
+    base: Option<ChangesetId>,
+    conflicts: BTreeMap<RepoPath, Found>,
+) -> Result<Checks, Error> {
     let named = if base == Some(context.tip) {
         BTreeMap::new()
     } else {
-        touched(engine, nodes, context.tip, base, &conflicts).await?
+        touched(context.engine, nodes, context.tip, base, &conflicts).await?
     };
     let conflicts = conflicts
         .into_iter()

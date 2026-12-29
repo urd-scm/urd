@@ -20,6 +20,7 @@
 
 mod common;
 
+use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -276,6 +277,10 @@ const RUST_OURS: &str = "fn one() -> u32 {\n    1\n}\n\nfn two() -> u32 {\n    2
 const RUST_THEIRS: &str = "fn one() -> u32 {\n    1\n}\n\nfn three() -> u32 {\n    3\n}\n";
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "each step of the ladder, one after the other, in one repository"
+)]
 fn each_step_of_the_ladder_settles_a_file_and_the_land_and_its_log_say_which() {
     run(async {
         let (repo, root) = repository(&[
@@ -834,22 +839,22 @@ fn a_conflict_no_merge_settles_refuses_the_land_before_any_merge() {
 
 /// The version of `f` in the tests of merging again: ten lines, the last one `last`.
 fn ten(first: &str, last: &str) -> Vec<u8> {
-    let mut lines = vec![first.to_owned()];
-    lines.extend((2..10).map(|n| n.to_string()));
-    lines.push(last.to_owned());
-    lines
-        .iter()
-        .map(|line| format!("{line}\n"))
-        .collect::<String>()
-        .into_bytes()
+    let mut text = format!("{first}\n");
+    for n in 2..10 {
+        writeln!(text, "{n}").unwrap();
+    }
+    writeln!(text, "{last}").unwrap();
+    text.into_bytes()
 }
+
+/// What runs before each merge of [`land_while_the_ref_moves`]: given the engine and how
+/// many lands the merger served, a future that may move the ref.
+type Moves = fn(MemEngine, usize) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Lands a stack that changes the first line of `f` onto a ref that changed its last, with
 /// a merger that runs `moves` (given the engine and how many lands it served) before each
 /// merge: the answer, and how many merges there were.
-async fn land_while_the_ref_moves(
-    moves: fn(MemEngine, usize) -> Pin<Box<dyn Future<Output = ()> + Send>>,
-) -> (Result<Landed, Error>, usize, MemEngine) {
+async fn land_while_the_ref_moves(moves: Moves) -> (Result<Landed, Error>, usize, MemEngine) {
     let (repo, root) = repository(&[("f", &ten("1", "10")), ("other", b"o\n")]).await;
     let mut contents = vec![ten("one", "10"), ten("1", "ten-0"), b"o2\n".to_vec()];
     contents.extend((1..=4).map(|n| ten("1", &format!("ten-{n}"))));
@@ -858,10 +863,10 @@ async fn land_while_the_ref_moves(
         &contents.iter().map(Vec::as_slice).collect::<Vec<_>>(),
     )
     .await;
-    let mover = repo.engine.clone();
+    let moving = repo.engine.clone();
     let (merger, served) = Merger::with(
         Arc::new(InProcess),
-        Box::new(move |served| moves(mover.clone(), served)),
+        Box::new(move |served| moves(moving.clone(), served)),
     );
     let engine = repo.engine.clone().with_merger(merger);
     let version = stack(
@@ -1061,20 +1066,17 @@ async fn lands_as_a_working_copy_merges(case: &Case) {
     let version = stack(&engine, "w", root, vec![vec![(file, text(ours))]], 30).await;
     advance(&engine, vec![(file, text(theirs))], 40).await;
     let answer = engine.land(request("w", version)).await;
-    match expected {
-        Some(expected) => {
-            let landed = answer.unwrap_or_else(|why| panic!("{name}: refused: {why:?}"));
-            assert_eq!(
-                bytes(&engine, landed.tip().unwrap(), file).await,
-                expected,
-                "{name}"
-            );
-        }
-        None => {
-            let refused = conflicts(answer);
-            assert_eq!(refused.len(), 1, "{name}");
-            assert_eq!(refused[0].path, path(file), "{name}");
-        }
+    if let Some(expected) = expected {
+        let landed = answer.unwrap_or_else(|why| panic!("{name}: refused: {why:?}"));
+        assert_eq!(
+            bytes(&engine, landed.tip().unwrap(), file).await,
+            expected,
+            "{name}"
+        );
+    } else {
+        let refused = conflicts(answer);
+        assert_eq!(refused.len(), 1, "{name}");
+        assert_eq!(refused[0].path, path(file), "{name}");
     }
 }
 
@@ -1094,11 +1096,11 @@ fn a_land_merges_the_corpus_as_a_working_copy_does() {
 
 /// The text of the functions `items`, each a name and a value, in Rust.
 fn functions(items: &[(u8, u8)]) -> Vec<u8> {
-    items
-        .iter()
-        .map(|(name, value)| format!("fn f{name}() -> u32 {{\n    {value}\n}}\n\n"))
-        .collect::<String>()
-        .into_bytes()
+    let mut text = String::new();
+    for (name, value) in items {
+        write!(text, "fn f{name}() -> u32 {{\n    {value}\n}}\n\n").unwrap();
+    }
+    text.into_bytes()
 }
 
 /// `items` changed by `edits`: each removes, changes or adds a function at a place.

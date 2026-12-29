@@ -2120,13 +2120,15 @@ impl LandEntry {
                     pairs = Some(read);
                 }
                 (4, Value::Bool(true)) => squashed = true,
-                (4, Value::Bool(false)) => return Err(fields.error(StateProblem::NotCanonical)),
                 (5, Value::Array(items)) if !items.is_empty() => {
                     for item in items {
                         merged.push(merged_file(item).ok_or_else(malformed)?);
                     }
                 }
-                (5, Value::Array(_)) => return Err(fields.error(StateProblem::NotCanonical)),
+                // False and empty are written by leaving the field out.
+                (4, Value::Bool(false)) | (5, Value::Array(_)) => {
+                    return Err(fields.error(StateProblem::NotCanonical));
+                }
                 (0..=5, _) => return Err(malformed()),
                 (key, _) => return Err(fields.error(StateProblem::UnknownField(key))),
             }

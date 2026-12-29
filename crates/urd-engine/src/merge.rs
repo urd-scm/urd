@@ -134,6 +134,29 @@ impl Unsettled {
             tried: Vec::new(),
         }
     }
+
+    /// A file of `kind` that the ladder did not settle, with the rule `rule` and, if
+    /// `syntax`, the syntax-tree step: the steps tried, those that merge contents.
+    fn tried(kind: MergeConflictKind, rule: Option<&MergeRule>, syntax: bool) -> Self {
+        let mut tried = Vec::new();
+        if kind == MergeConflictKind::Content {
+            tried.push(Step::Realign);
+            match rule {
+                Some(MergeRule::Union) => tried.push(Step::Union),
+                Some(MergeRule::Ours) => tried.push(Step::Ours),
+                Some(MergeRule::Theirs) => tried.push(Step::Theirs),
+                _ => {}
+            }
+            if syntax {
+                tried.push(Step::Syntax);
+            }
+        }
+        Self {
+            kind,
+            command: matches!(rule, Some(MergeRule::Regenerate(_))),
+            tried,
+        }
+    }
 }
 
 /// The merge of a file that both sides changed, `ours` and `theirs`, from `base`: its kind,
@@ -197,52 +220,15 @@ pub(crate) async fn both<E: Env, O: ObjectBackend, M: MetaBackend>(
     let rule = how
         .attributes
         .and_then(|attributes| attributes.rules(path.as_str()).merge.cloned());
-    let settled = match how.syntax {
-        // The syntax-tree merge waits on a worker: on a thread that may block.
-        Some(syntax) => {
-            let (attributes, syntax) = (how.attributes.cloned(), Arc::clone(syntax));
-            let text = path.as_str().to_owned();
-            engine
-                .env()
-                .blocking(move || {
-                    ladder(
-                        attributes.as_deref(),
-                        Some(&*syntax),
-                        &text,
-                        [&base_bytes, &ours_bytes, &theirs_bytes],
-                    )
-                })
-                .await
-        }
-        None => ladder(
-            how.attributes.map(|attributes| &**attributes),
-            None,
-            path.as_str(),
-            [&base_bytes, &ours_bytes, &theirs_bytes],
-        ),
-    };
+    let settled = laddered(engine, path, how, [base_bytes, ours_bytes, theirs_bytes]).await;
     let (bytes, settled) = match settled {
         Ok(merged) => merged,
         Err(kind) => {
-            let command = matches!(rule, Some(MergeRule::Regenerate(_)));
-            let mut tried = Vec::new();
-            if kind == MergeConflictKind::Content {
-                tried.push(Step::Realign);
-                match rule {
-                    Some(MergeRule::Union) => tried.push(Step::Union),
-                    Some(MergeRule::Ours) => tried.push(Step::Ours),
-                    Some(MergeRule::Theirs) => tried.push(Step::Theirs),
-                    _ => {}
-                }
-                if how.syntax.is_some() {
-                    tried.push(Step::Syntax);
-                }
-            }
-            return Ok(FileMerge::Conflict(Unsettled {
+            return Ok(FileMerge::Conflict(Unsettled::tried(
                 kind,
-                command,
-                tried,
-            }));
+                rule.as_ref(),
+                how.syntax.is_some(),
+            )));
         }
     };
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -263,6 +249,39 @@ pub(crate) async fn both<E: Env, O: ObjectBackend, M: MetaBackend>(
         },
         settled,
     ))
+}
+
+/// As [`ladder`], with the rules and the syntax-tree merge of `how`: on a thread that may
+/// block when the syntax-tree merge waits on a worker.
+async fn laddered<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    path: &RepoPath,
+    how: How<'_>,
+    [base, ours, theirs]: [Vec<u8>; 3],
+) -> Result<(Vec<u8>, Vec<Settled>), MergeConflictKind> {
+    match how.syntax {
+        Some(syntax) => {
+            let (attributes, syntax) = (how.attributes.cloned(), Arc::clone(syntax));
+            let text = path.as_str().to_owned();
+            engine
+                .env()
+                .blocking(move || {
+                    ladder(
+                        attributes.as_deref(),
+                        Some(&*syntax),
+                        &text,
+                        [&base, &ours, &theirs],
+                    )
+                })
+                .await
+        }
+        None => ladder(
+            how.attributes.map(|attributes| &**attributes),
+            None,
+            path.as_str(),
+            [&base, &ours, &theirs],
+        ),
+    }
 }
 
 /// The three versions `[base, ours, theirs]` of the file at `path` merged by the ladder
