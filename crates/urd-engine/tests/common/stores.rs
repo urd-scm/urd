@@ -24,8 +24,12 @@ pub struct Log {
     pub puts: Vec<(ObjectType, Hash)>,
     /// The calls to `has`.
     pub has: usize,
-    /// The keys of the records read, in order.
+    /// The keys of the records read, in order, one at a time or several together.
     pub records: Vec<Vec<u8>>,
+    /// The calls that read one record.
+    pub record_calls: usize,
+    /// The calls that read several records together.
+    pub records_calls: usize,
     /// The keys of the records written, in order.
     pub set_records: Vec<Vec<u8>>,
 }
@@ -133,8 +137,20 @@ impl<B: ObjectBackend> ObjectBackend for Counting<B> {
         &self,
         key: &[u8],
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
-        self.log.lock().unwrap().records.push(key.to_vec());
+        let mut log = self.log.lock().unwrap();
+        log.records.push(key.to_vec());
+        log.record_calls += 1;
         self.inner.record(key)
+    }
+
+    fn records(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, StoreError>> + Send {
+        let mut log = self.log.lock().unwrap();
+        log.records.extend(keys.iter().cloned());
+        log.records_calls += 1;
+        self.inner.records(keys)
     }
 }
 
@@ -515,7 +531,11 @@ impl MetaBackend for Paused {
 #[derive(Clone, Debug, Default)]
 pub struct MetaLog {
     pub txns: usize,
+    /// The keys read, one at a time or several together.
     pub gets: Vec<Vec<u8>>,
+    /// The calls that read several keys together, and the keys they read.
+    pub get_manys: usize,
+    pub many_keys: usize,
     pub scans: usize,
     /// The keys the scans gave.
     pub scanned: usize,
@@ -553,6 +573,17 @@ impl<M: MetaBackend> MetaBackend for CountingMeta<M> {
     ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send {
         self.log.lock().unwrap().gets.push(key.to_vec());
         self.inner.get(key)
+    }
+
+    fn get_many(
+        &self,
+        keys: Vec<Key>,
+    ) -> impl Future<Output = Result<Read<Vec<Option<Entry>>>, MetaError>> + Send {
+        let mut log = self.log.lock().unwrap();
+        log.get_manys += 1;
+        log.many_keys += keys.len();
+        log.gets.extend(keys.iter().cloned());
+        self.inner.get_many(keys)
     }
 
     fn scan(
