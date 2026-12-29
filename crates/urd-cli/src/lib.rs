@@ -717,10 +717,10 @@ async fn dispatch<E: Env>(
             written(commands::log::text(&args, context, &mut Parts::new(out)).await)
         }
         Some(Command::Show(args)) if json => {
-            document(commands::show::document(&args, context).await)
+            document(Box::pin(commands::show::document(&args, context)).await)
         }
         Some(Command::Show(args)) => {
-            written(commands::show::text(&args, context, &mut Parts::new(out)).await)
+            written(Box::pin(commands::show::text(&args, context, &mut Parts::new(out))).await)
         }
         Some(Command::Diff(args)) if json => {
             document(commands::diff::document(&args, context).await)
@@ -745,14 +745,22 @@ async fn dispatch<E: Env>(
         Some(Command::Tags(args)) => {
             written(commands::tags::text(&args, context, &mut Parts::new(out)).await)
         }
-        Some(Command::Attest(args)) => reply(commands::attest::run(&args, context).await),
-        Some(Command::Attestations(args)) => reply(commands::attest::list(&args, context).await),
-        Some(Command::Attach(args)) => match commands::attach::run(&args, context).await {
-            Ok(commands::attach::AttachAnswer::Attached(attached)) => reply(Ok(*attached)),
-            Ok(commands::attach::AttachAnswer::Shown(shown)) => reply(Ok(*shown)),
-            Err(failure) => reply::<commands::attach::Attached>(Err(failure)),
-        },
-        Some(Command::Attachments(args)) => reply(commands::attach::list(&args, context).await),
+        // The commands of attestations and attachments, and `show`, which lists both, are
+        // boxed: inline, they made the future of `run` outgrow its bound on Windows.
+        Some(Command::Attest(args)) => reply(Box::pin(commands::attest::run(&args, context)).await),
+        Some(Command::Attestations(args)) => {
+            reply(Box::pin(commands::attest::list(&args, context)).await)
+        }
+        Some(Command::Attach(args)) => {
+            match Box::pin(commands::attach::run(&args, context)).await {
+                Ok(commands::attach::AttachAnswer::Attached(attached)) => reply(Ok(*attached)),
+                Ok(commands::attach::AttachAnswer::Shown(shown)) => reply(Ok(*shown)),
+                Err(failure) => reply::<commands::attach::Attached>(Err(failure)),
+            }
+        }
+        Some(Command::Attachments(args)) => {
+            reply(Box::pin(commands::attach::list(&args, context)).await)
+        }
         Some(command @ (Command::Import(_) | Command::Export(_))) => {
             Box::pin(dispatch_import_export(command, json, context, out, err)).await
         }
