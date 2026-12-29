@@ -748,13 +748,11 @@ async fn dispatch<E: Env>(
         Some(Command::Attest(args)) => reply(commands::attest::run(&args, context).await),
         Some(Command::Attestations(args)) => reply(commands::attest::list(&args, context).await),
         Some(Command::Attach(args)) => match commands::attach::run(&args, context).await {
-            Ok(commands::attach::AttachAnswer::Attached(attached)) => reply(Ok(attached)),
+            Ok(commands::attach::AttachAnswer::Attached(attached)) => reply(Ok(*attached)),
             Ok(commands::attach::AttachAnswer::Shown(shown)) => reply(Ok(*shown)),
             Err(failure) => reply::<commands::attach::Attached>(Err(failure)),
         },
-        Some(Command::Attachments(args)) => {
-            reply(commands::attach::list(&args, context).await)
-        }
+        Some(Command::Attachments(args)) => reply(commands::attach::list(&args, context).await),
         Some(command @ (Command::Import(_) | Command::Export(_))) => {
             Box::pin(dispatch_import_export(command, json, context, out, err)).await
         }

@@ -10,12 +10,14 @@
 mod common;
 
 use common::stores::Paused;
-use common::{EPOCH_MILLIS, Repo, changes, changeset, content, encoded, put_all, refusal, run, write};
+use common::{
+    EPOCH_MILLIS, Repo, changes, changeset, content, encoded, put_all, refusal, run, write,
+};
 use urd_engine::state::{ATTACHMENT_PREFIX, ATTACHMENT_USE_PREFIX, WITHDRAWN_PREFIX};
 use urd_engine::{
-    AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentName,
-    AttachmentRefusal, Engine, KeepAttachments, KeptBy, LoggedAttachment, MAX_ATTACHMENT_BYTES,
-    MAX_ATTACHMENTS, Redaction, Refusal, RepoApi, WorkspaceName, keep_attachments,
+    AttachSubject, Attachment, AttachmentAction, AttachmentKind, AttachmentName, AttachmentRefusal,
+    Engine, KeepAttachments, KeptBy, LoggedAttachment, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS,
+    Redaction, Refusal, RepoApi, WorkspaceName, keep_attachments,
 };
 use urd_types::id::{ChangeId, ChangesetId, ContentId};
 
@@ -138,7 +140,7 @@ fn an_attachment_of_each_subject_is_set_read_listed_and_removed() {
                     .unwrap(),
                 None
             );
-            assert!(repo.engine.attachments(subject, None).await.unwrap().is_empty());
+            assert_eq!(repo.engine.attachments(subject, None).await.unwrap(), []);
         }
     });
 }
@@ -150,15 +152,26 @@ fn the_attachments_of_a_subject_are_listed_by_kind_then_name_and_filtered_by_kin
         let ada = as_user(&repo, "ada");
         let content = put(&repo, &plan(1)).await;
         let subject = AttachSubject::Change(change(1));
-        for (k, n) in [("plan", "b"), ("notes", "z"), ("plan", "a/b.md"), ("context", "x")] {
+        for (k, n) in [
+            ("plan", "b"),
+            ("notes", "z"),
+            ("plan", "a/b.md"),
+            ("context", "x"),
+        ] {
             ada.set_attachment(&subject, &kind(k), &name(n), content, None)
                 .await
                 .unwrap();
         }
         // Another subject's are not among them.
-        ada.set_attachment(&AttachSubject::Change(change(2)), &kind("plan"), &name("c"), content, None)
-            .await
-            .unwrap();
+        ada.set_attachment(
+            &AttachSubject::Change(change(2)),
+            &kind("plan"),
+            &name("c"),
+            content,
+            None,
+        )
+        .await
+        .unwrap();
         let listed: Vec<(String, String)> = repo
             .engine
             .attachments(&subject, None)
@@ -174,7 +187,12 @@ fn the_attachments_of_a_subject_are_listed_by_kind_then_name_and_filtered_by_kin
         };
         assert_eq!(
             listed,
-            pairs(&[("context", "x"), ("notes", "z"), ("plan", "a/b.md"), ("plan", "b")])
+            pairs(&[
+                ("context", "x"),
+                ("notes", "z"),
+                ("plan", "a/b.md"),
+                ("plan", "b")
+            ])
         );
         let plans: Vec<String> = repo
             .engine
@@ -239,7 +257,13 @@ fn a_set_compares_the_version_it_expects_and_a_conflict_names_the_one_found() {
         );
         // The version read: a new version.
         let again = ada
-            .set_attachment(&subject, &kind("plan"), &name("p"), second, Some(set.version))
+            .set_attachment(
+                &subject,
+                &kind("plan"),
+                &name("p"),
+                second,
+                Some(set.version),
+            )
             .await
             .unwrap();
         assert!(again.version > set.version);
@@ -247,8 +271,14 @@ fn a_set_compares_the_version_it_expects_and_a_conflict_names_the_one_found() {
         // An old version.
         assert_eq!(
             attachment_refused(
-                ada.set_attachment(&subject, &kind("plan"), &name("p"), first, Some(set.version))
-                    .await
+                ada.set_attachment(
+                    &subject,
+                    &kind("plan"),
+                    &name("p"),
+                    first,
+                    Some(set.version)
+                )
+                .await
             ),
             AttachmentRefusal::Conflict {
                 expected: Some(set.version),
@@ -338,9 +368,15 @@ fn a_subject_holds_sixty_four_attachments_and_refuses_one_more_but_takes_a_new_v
         let mut last = None;
         for n in 0..MAX_ATTACHMENTS {
             last = Some(
-                ada.set_attachment(&subject, &kind("notes"), &name(&format!("n{n}")), content, None)
-                    .await
-                    .unwrap(),
+                ada.set_attachment(
+                    &subject,
+                    &kind("notes"),
+                    &name(&format!("n{n}")),
+                    content,
+                    None,
+                )
+                .await
+                .unwrap(),
             );
         }
         assert_eq!(
@@ -353,13 +389,25 @@ fn a_subject_holds_sixty_four_attachments_and_refuses_one_more_but_takes_a_new_v
             }
         );
         let last = last.unwrap();
-        ada.set_attachment(&subject, &kind("notes"), &last.name, other, Some(last.version))
-            .await
-            .unwrap();
+        ada.set_attachment(
+            &subject,
+            &kind("notes"),
+            &last.name,
+            other,
+            Some(last.version),
+        )
+        .await
+        .unwrap();
         // Another subject has room of its own; one removed makes room.
-        ada.set_attachment(&AttachSubject::Repo, &kind("notes"), &name("one-more"), content, None)
-            .await
-            .unwrap();
+        ada.set_attachment(
+            &AttachSubject::Repo,
+            &kind("notes"),
+            &name("one-more"),
+            content,
+            None,
+        )
+        .await
+        .unwrap();
         ada.remove_attachment(&subject, &kind("notes"), &name("n0"), None)
             .await
             .unwrap();
@@ -382,8 +430,14 @@ fn contents_the_repository_lacks_a_missing_workspace_and_no_author_are_refused()
         let lacked = ContentId::of(b"never put");
         assert_eq!(
             attachment_refused(
-                ada.set_attachment(&AttachSubject::Repo, &kind("plan"), &name("p"), lacked, None)
-                    .await
+                ada.set_attachment(
+                    &AttachSubject::Repo,
+                    &kind("plan"),
+                    &name("p"),
+                    lacked,
+                    None
+                )
+                .await
             ),
             AttachmentRefusal::MissingContent { content: lacked }
         );
@@ -398,26 +452,37 @@ fn contents_the_repository_lacks_a_missing_workspace_and_no_author_are_refused()
                 )
                 .await
             ),
-            AttachmentRefusal::NoWorkspace { name: ws("nowhere") }
+            AttachmentRefusal::NoWorkspace {
+                name: ws("nowhere")
+            }
         );
         // An attachment names who set it.
         assert_eq!(
             attachment_refused(
                 repo.engine
-                    .set_attachment(&AttachSubject::Repo, &kind("plan"), &name("p"), content, None)
+                    .set_attachment(
+                        &AttachSubject::Repo,
+                        &kind("plan"),
+                        &name("p"),
+                        content,
+                        None
+                    )
                     .await
             ),
             AttachmentRefusal::NoUser
         );
         // Nothing was kept or logged.
-        assert!(
+        assert_eq!(
             repo.engine
                 .attachments(&AttachSubject::Repo, None)
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            []
         );
-        assert!(repo.engine.attachment_log(None, 10).await.unwrap().entries.is_empty());
+        assert_eq!(
+            repo.engine.attachment_log(None, 10).await.unwrap().entries,
+            []
+        );
     });
 }
 
@@ -435,7 +500,13 @@ fn an_attachment_of_a_change_follows_its_change_id_through_an_amend_and_a_rebase
         let id = change_of(&repo, work).await;
         let plan_id = put(&repo, &plan(1)).await;
         let set = ada
-            .set_attachment(&AttachSubject::Change(id), &kind("plan"), &name("plan.md"), plan_id, None)
+            .set_attachment(
+                &AttachSubject::Change(id),
+                &kind("plan"),
+                &name("plan.md"),
+                plan_id,
+                None,
+            )
             .await
             .unwrap();
         // Amended: other files, the same change id; then landed: rebased onto `other`.
@@ -485,7 +556,7 @@ fn the_attachments_of_a_workspace_go_with_it_and_its_log_says_so() {
         let bob = as_user(&repo, "bob");
         repo.clock.set(EPOCH_MILLIS + 99);
         bob.delete_workspace(&feature, info.version).await.unwrap();
-        assert!(repo.engine.attachments(&subject, None).await.unwrap().is_empty());
+        assert_eq!(repo.engine.attachments(&subject, None).await.unwrap(), []);
         assert_eq!(
             repo.engine
                 .attachments(
@@ -522,7 +593,7 @@ fn the_attachments_of_a_workspace_go_with_it_and_its_log_says_so() {
         );
         // A workspace made again under the name starts with none.
         ada.make_workspace(&feature, None).await.unwrap();
-        assert!(repo.engine.attachments(&subject, None).await.unwrap().is_empty());
+        assert_eq!(repo.engine.attachments(&subject, None).await.unwrap(), []);
         // And the room of the old one is free again.
         ada.set_attachment(&subject, &kind("plan"), &name("plan.md"), first, None)
             .await
@@ -554,7 +625,11 @@ fn keeping_attachments_copies_a_workspaces_plans_or_all_to_a_change_kind_and_nam
         assert_eq!(repo.engine.attachments(&to, None).await.unwrap(), kept);
         assert_eq!(kept.len(), 1);
         assert_eq!(
-            (kept[0].kind.as_str(), kept[0].name.as_str(), kept[0].content),
+            (
+                kept[0].kind.as_str(),
+                kept[0].name.as_str(),
+                kept[0].content
+            ),
             ("plan", "plan.md", first)
         );
         // Every one, a plan kept already given a new version.
@@ -565,7 +640,10 @@ fn keeping_attachments_copies_a_workspaces_plans_or_all_to_a_change_kind_and_nam
             .iter()
             .map(|a| (a.kind.as_str(), a.name.as_str(), a.content))
             .collect();
-        assert_eq!(pairs, vec![("notes", "n", second), ("plan", "plan.md", first)]);
+        assert_eq!(
+            pairs,
+            vec![("notes", "n", second), ("plan", "plan.md", first)]
+        );
         assert!(all[1].version > kept[0].version);
         // The workspace goes; the change keeps them.
         let info = repo.engine.workspace_info(&feature).await.unwrap().unwrap();
@@ -593,7 +671,13 @@ fn every_set_and_removal_is_logged_with_who_when_and_what_a_page_at_a_time() {
             .unwrap();
         repo.clock.set(EPOCH_MILLIS + 2);
         let again = bob
-            .set_attachment(&subject, &kind("plan"), &name("p"), second, Some(set.version))
+            .set_attachment(
+                &subject,
+                &kind("plan"),
+                &name("p"),
+                second,
+                Some(set.version),
+            )
             .await
             .unwrap();
         repo.clock.set(EPOCH_MILLIS + 3);
@@ -621,9 +705,24 @@ fn every_set_and_removal_is_logged_with_who_when_and_what_a_page_at_a_time() {
         assert_eq!(
             summary,
             vec![
-                (AttachmentAction::Set, Some("ada"), EPOCH_MILLIS + 1, Some(first)),
-                (AttachmentAction::Set, Some("bob"), EPOCH_MILLIS + 2, Some(second)),
-                (AttachmentAction::Removed, Some("bob"), EPOCH_MILLIS + 3, Some(second)),
+                (
+                    AttachmentAction::Set,
+                    Some("ada"),
+                    EPOCH_MILLIS + 1,
+                    Some(first)
+                ),
+                (
+                    AttachmentAction::Set,
+                    Some("bob"),
+                    EPOCH_MILLIS + 2,
+                    Some(second)
+                ),
+                (
+                    AttachmentAction::Removed,
+                    Some("bob"),
+                    EPOCH_MILLIS + 3,
+                    Some(second)
+                ),
             ]
         );
         // The sequence of a set is the version it gave.
@@ -662,7 +761,13 @@ async fn secret_plan(repo: &Repo) -> (Attachment, ContentId, ContentId) {
         .await
         .unwrap();
     let set = ada
-        .set_attachment(&subject, &kind("context"), &name("session"), second, Some(set.version))
+        .set_attachment(
+            &subject,
+            &kind("context"),
+            &name("session"),
+            second,
+            Some(set.version),
+        )
         .await
         .unwrap();
     (set, first, second)
@@ -676,7 +781,12 @@ fn a_redaction_removes_the_attachment_strips_its_log_and_deletes_its_contents() 
         let root = as_user(&repo, "root");
         repo.clock.set(EPOCH_MILLIS + 50);
         let redacted = root
-            .redact_attachment(&set.subject, &set.kind, &set.name, "a token in a transcript")
+            .redact_attachment(
+                &set.subject,
+                &set.kind,
+                &set.name,
+                "a token in a transcript",
+            )
             .await
             .unwrap();
         assert_eq!(redacted.attachment, Some(set.clone()));
@@ -701,8 +811,14 @@ fn a_redaction_removes_the_attachment_strips_its_log_and_deletes_its_contents() 
         // Its bytes can't be read back by id, in any way.
         for content in [first, second] {
             assert_eq!(repo.engine.read_content(content).await.unwrap(), None);
-            assert_eq!(repo.engine.has_contents(&[content]).await.unwrap(), vec![false]);
-            assert_eq!(repo.engine.content_infos(&[content]).await.unwrap(), vec![None]);
+            assert_eq!(
+                repo.engine.has_contents(&[content]).await.unwrap(),
+                vec![false]
+            );
+            assert_eq!(
+                repo.engine.content_infos(&[content]).await.unwrap(),
+                vec![None]
+            );
         }
         // Its entries keep who and when, and say who redacted it, when and why, without the
         // contents; one more says the redaction.
@@ -752,7 +868,7 @@ fn a_redaction_removes_the_attachment_strips_its_log_and_deletes_its_contents() 
             .unwrap();
         assert_eq!(again.attachment, None);
         assert_eq!(again.entries, 0);
-        assert!(again.contents.is_empty());
+        assert_eq!(again.contents, []);
         assert_eq!(repo.engine.attachment_log(None, 100).await.unwrap(), log);
     });
 }
@@ -771,9 +887,15 @@ fn contents_another_attachment_or_a_file_holds_are_kept_and_the_answer_says_why(
         ada.set_attachment(&subject, &kind("plan"), &name("a"), shared, None)
             .await
             .unwrap();
-        ada.set_attachment(&AttachSubject::Repo, &kind("plan"), &name("b"), shared, None)
-            .await
-            .unwrap();
+        ada.set_attachment(
+            &AttachSubject::Repo,
+            &kind("plan"),
+            &name("b"),
+            shared,
+            None,
+        )
+        .await
+        .unwrap();
         ada.set_attachment(&subject, &kind("notes"), &name("c"), filed, None)
             .await
             .unwrap();
@@ -800,7 +922,12 @@ fn contents_another_attachment_or_a_file_holds_are_kept_and_the_answer_says_why(
         );
         // The last attachment of `shared` redacted, its bytes go.
         let three = root
-            .redact_attachment(&AttachSubject::Repo, &kind("plan"), &name("b"), "by mistake")
+            .redact_attachment(
+                &AttachSubject::Repo,
+                &kind("plan"),
+                &name("b"),
+                "by mistake",
+            )
             .await
             .unwrap();
         assert_eq!(three.contents[0].kept, None);
@@ -826,15 +953,27 @@ fn a_redacted_content_is_refused_to_a_new_attachment_until_its_bytes_are_put_aga
         let ada = as_user(&repo, "ada");
         assert_eq!(
             attachment_refused(
-                ada.set_attachment(&AttachSubject::Repo, &kind("plan"), &name("p"), second, None)
-                    .await
+                ada.set_attachment(
+                    &AttachSubject::Repo,
+                    &kind("plan"),
+                    &name("p"),
+                    second,
+                    None
+                )
+                .await
             ),
             AttachmentRefusal::MissingContent { content: second }
         );
         put(&repo, b"token=hunter3\n").await;
-        ada.set_attachment(&AttachSubject::Repo, &kind("plan"), &name("p"), second, None)
-            .await
-            .unwrap();
+        ada.set_attachment(
+            &AttachSubject::Repo,
+            &kind("plan"),
+            &name("p"),
+            second,
+            None,
+        )
+        .await
+        .unwrap();
     });
 }
 
@@ -929,8 +1068,14 @@ fn writes_of_one_subject_at_once_never_pass_its_limit() {
             let ada = ada.clone();
             let subject = subject.clone();
             sets.spawn(async move {
-                ada.set_attachment(&subject, &kind("notes"), &name(&format!("n{n}")), content, None)
-                    .await
+                ada.set_attachment(
+                    &subject,
+                    &kind("notes"),
+                    &name(&format!("n{n}")),
+                    content,
+                    None,
+                )
+                .await
             });
         }
         let answers = sets.join_all().await;
@@ -960,9 +1105,15 @@ fn a_workspace_deleted_while_an_attachment_is_set_takes_that_one_too() {
         let other = put(&repo, &plan(2)).await;
         // Held by the repository too: the deletion puts the count of its holders, and waits
         // there.
-        ada.set_attachment(&AttachSubject::Repo, &kind("plan"), &name("p"), content, None)
-            .await
-            .unwrap();
+        ada.set_attachment(
+            &AttachSubject::Repo,
+            &kind("plan"),
+            &name("p"),
+            content,
+            None,
+        )
+        .await
+        .unwrap();
         ada.set_attachment(&subject, &kind("plan"), &name("first"), content, None)
             .await
             .unwrap();
@@ -972,15 +1123,16 @@ fn a_workspace_deleted_while_an_attachment_is_set_takes_that_one_too() {
             .await
             .unwrap()
             .acting_for("bob");
-        let (deleted, ()) = tokio::join!(deleting.delete_workspace(&feature, info.version), async {
-            reached.await.unwrap();
-            ada.set_attachment(&subject, &kind("plan"), &name("second"), other, None)
-                .await
-                .unwrap();
-            go.send(()).unwrap();
-        });
+        let (deleted, ()) =
+            tokio::join!(deleting.delete_workspace(&feature, info.version), async {
+                reached.await.unwrap();
+                ada.set_attachment(&subject, &kind("plan"), &name("second"), other, None)
+                    .await
+                    .unwrap();
+                go.send(()).unwrap();
+            });
         deleted.unwrap();
-        assert!(repo.engine.attachments(&subject, None).await.unwrap().is_empty());
+        assert_eq!(repo.engine.attachments(&subject, None).await.unwrap(), []);
         let log = repo.engine.attachment_log(None, 100).await.unwrap();
         let last = log.entries.last().unwrap();
         assert_eq!(last.action, AttachmentAction::WentWithWorkspace);
@@ -1012,9 +1164,15 @@ fn a_redaction_keeps_contents_an_attachment_came_to_hold_while_it_ran() {
             root.redact_attachment(&set.subject, &set.kind, &set.name, "secret"),
             async {
                 reached.await.unwrap();
-                ada.set_attachment(&AttachSubject::Repo, &kind("context"), &name("copy"), first, None)
-                    .await
-                    .unwrap();
+                ada.set_attachment(
+                    &AttachSubject::Repo,
+                    &kind("context"),
+                    &name("copy"),
+                    first,
+                    None,
+                )
+                .await
+                .unwrap();
                 go.send(()).unwrap();
             }
         );

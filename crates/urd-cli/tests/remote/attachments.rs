@@ -97,7 +97,9 @@ fn attachments_on_a_server_are_the_token_users_written_per_subject_and_redacted_
         let failure = refused(&env, &p, &bob, &["attach", plan, "--repo", "--json"]).await;
         assert_eq!(failure["code"], "denied", "{failure}");
         // Bob writes those of a change; a reader writes none.
-        let change = ["attach", session, "--kind", "context", "--change", "@", "--json"];
+        let change = [
+            "attach", session, "--kind", "context", "--change", "@", "--json",
+        ];
         let session_set = doc(&ok(&env, &p, &bob, &change).await);
         assert_eq!(session_set["attachment"]["by"], "bob", "{session_set}");
         let failure = refused(&env, &p, &reader, &change).await;
@@ -110,7 +112,10 @@ fn attachments_on_a_server_are_the_token_users_written_per_subject_and_redacted_
         // Any reader lists them, and `urd show` too.
         let listed = ["attachments", "--change", "@", "--json"];
         let listed = doc(&ok(&env, &p, &reader, &listed).await);
-        assert_eq!(listed["attachments"], json!([session_set["attachment"].clone()]));
+        assert_eq!(
+            listed["attachments"],
+            json!([session_set["attachment"].clone()])
+        );
         let shown = doc(&ok(&env, &p, &reader, &["show", "--json"]).await);
         assert_eq!(shown["attachments"], listed["attachments"]);
         let text = ok(&env, &p, &reader, &["show"]).await;
@@ -138,7 +143,10 @@ fn attachments_on_a_server_are_the_token_users_written_per_subject_and_redacted_
         );
         let back = ["attach", "--show", "session.txt", "--change", "@", "--json"];
         let failure = refused(&env, &p, &reader, &back).await;
-        assert_eq!(failure["details"]["reason"], "no-such-attachment", "{failure}");
+        assert_eq!(
+            failure["details"]["reason"], "no-such-attachment",
+            "{failure}"
+        );
         let listed = ["attachments", "--change", "@", "--json"];
         let listed = doc(&ok(&env, &p, &reader, &listed).await);
         assert_eq!(listed["attachments"], json!([]));

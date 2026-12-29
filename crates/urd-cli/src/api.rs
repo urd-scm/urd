@@ -633,8 +633,13 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         expected: Option<u64>,
     ) -> Result<urd_engine::Attachment, Error> {
         match self {
-            Self::Local(api, _) => api.set_attachment(subject, kind, name, content, expected).await,
-            Self::Remote(api) => Box::pin(api.set_attachment(subject, kind, name, content, expected)).await,
+            Self::Local(api, _) => {
+                api.set_attachment(subject, kind, name, content, expected)
+                    .await
+            }
+            Self::Remote(api) => {
+                Box::pin(api.set_attachment(subject, kind, name, content, expected)).await
+            }
         }
     }
 
@@ -670,7 +675,9 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
     ) -> Result<urd_engine::Attachment, Error> {
         match self {
             Self::Local(api, _) => api.remove_attachment(subject, kind, name, expected).await,
-            Self::Remote(api) => Box::pin(api.remove_attachment(subject, kind, name, expected)).await,
+            Self::Remote(api) => {
+                Box::pin(api.remove_attachment(subject, kind, name, expected)).await
+            }
         }
     }
 

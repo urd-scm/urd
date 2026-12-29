@@ -166,9 +166,11 @@ mod calls {
             .await
             .map_err(|error| to_connect(&error))?;
         Ok(pt::GetResponse {
-            attachment: found.as_ref().map_or_else(buffa::MessageField::none, |found| {
-                buffa::MessageField::some(attachment_message(found))
-            }),
+            attachment: found
+                .as_ref()
+                .map_or_else(buffa::MessageField::none, |found| {
+                    buffa::MessageField::some(attachment_message(found))
+                }),
             ..Default::default()
         })
     }
@@ -268,7 +270,11 @@ fn subject(message: Option<&pt::Subject>) -> Read<AttachSubject> {
             .map_err(|_| {
                 Bad::new(
                     "change",
-                    format!("a change id of {} bytes, not {}", ChangeId::LEN, bytes.len()),
+                    format!(
+                        "a change id of {} bytes, not {}",
+                        ChangeId::LEN,
+                        bytes.len()
+                    ),
                 )
             }),
     }
@@ -350,7 +356,9 @@ fn action(value: buffa::EnumValue<pt::Action>) -> Read<AttachmentAction> {
             Ok(AttachmentAction::WentWithWorkspace)
         }
         buffa::EnumValue::Known(pt::Action::ACTION_REDACTED) => Ok(AttachmentAction::Redacted),
-        buffa::EnumValue::Unknown(_) => Err(Bad::new("action", "an action this version does not know")),
+        buffa::EnumValue::Unknown(_) => {
+            Err(Bad::new("action", "an action this version does not know"))
+        }
     }
 }
 
@@ -369,17 +377,17 @@ fn entry_message(entry: &AttachmentLogEntry) -> pt::LogEntry {
                 kind: item.kind.as_str().to_owned(),
                 name: item.name.as_str().to_owned(),
                 content: item.content.map(wire::id_bytes),
-                redaction: item
-                    .redaction
-                    .as_ref()
-                    .map_or_else(buffa::MessageField::none, |redaction| {
+                redaction: item.redaction.as_ref().map_or_else(
+                    buffa::MessageField::none,
+                    |redaction| {
                         buffa::MessageField::some(pt::Redaction {
                             by: redaction.by.clone(),
                             millis: redaction.millis,
                             reason: redaction.reason.clone(),
                             ..Default::default()
                         })
-                    }),
+                    },
+                ),
                 ..Default::default()
             })
             .collect(),

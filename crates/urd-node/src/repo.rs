@@ -625,7 +625,11 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         content: ContentId,
         expected: Option<u64>,
     ) -> Result<urd_engine::Attachment, Error> {
-        self.written(self.upstream.set_attachment(subject, kind, name, content, expected).await)
+        self.written(
+            self.upstream
+                .set_attachment(subject, kind, name, content, expected)
+                .await,
+        )
     }
 
     async fn attachment(
@@ -652,7 +656,11 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         name: &urd_engine::AttachmentName,
         expected: Option<u64>,
     ) -> Result<urd_engine::Attachment, Error> {
-        self.written(self.upstream.remove_attachment(subject, kind, name, expected).await)
+        self.written(
+            self.upstream
+                .remove_attachment(subject, kind, name, expected)
+                .await,
+        )
     }
 
     async fn redact_attachment(
@@ -662,7 +670,11 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         name: &urd_engine::AttachmentName,
         reason: &str,
     ) -> Result<urd_engine::Redacted, Error> {
-        self.written(self.upstream.redact_attachment(subject, kind, name, reason).await)
+        self.written(
+            self.upstream
+                .redact_attachment(subject, kind, name, reason)
+                .await,
+        )
     }
 
     async fn attachment_log(

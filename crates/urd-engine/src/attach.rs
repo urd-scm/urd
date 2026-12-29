@@ -45,9 +45,7 @@ use crate::state::{
     encode_attachment, encode_attachment_count, encode_attachment_entry, withdrawn_key,
     workspace_key,
 };
-use crate::{
-    Damage, Error, InvalidWorkspaceName, Refusal, RepoApi, WorkspaceName,
-};
+use crate::{Damage, Error, InvalidWorkspaceName, Refusal, RepoApi, WorkspaceName};
 
 /// The largest contents of an attachment, in bytes: 4 MiB.
 pub const MAX_ATTACHMENT_BYTES: u64 = 4 << 20;
@@ -538,8 +536,8 @@ fn author<E: Env, O: ObjectBackend, M: MetaBackend>(
 struct Count {
     /// Its key.
     key: Vec<u8>,
-    /// The count.
-    count: u64,
+    /// How many.
+    n: u64,
     /// The version of its key, if it is there.
     version: Option<u64>,
 }
@@ -550,11 +548,11 @@ impl Count {
         Ok(match entry {
             None => Self {
                 key,
-                count: 0,
+                n: 0,
                 version: None,
             },
             Some(entry) => Self {
-                count: decode_attachment_count(&key, &entry.value)?,
+                n: decode_attachment_count(&key, &entry.value)?,
                 version: Some(entry.version),
                 key,
             },
@@ -647,6 +645,73 @@ fn logged(entry: &AttachmentLogEntry) -> Vec<Write> {
     writes
 }
 
+/// What a set reads, and the conditions that it is as read: the attachment there, the counts
+/// of its subject and of its contents, whether its contents are withdrawn, and the version
+/// of its workspace.
+struct ForSet {
+    /// The attachment there, if any.
+    old: Option<Attachment>,
+    /// The count of the attachments of its subject.
+    count: Count,
+    /// The count of the attachments that hold its contents.
+    used: Count,
+    /// That each read is as it was.
+    conditions: Vec<Cond>,
+}
+
+/// What a set of the attachment at `key` of `subject` to `content` reads.
+async fn read_for_set<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    subject: &AttachSubject,
+    key: &[u8],
+    content: ContentId,
+) -> Result<ForSet, Error> {
+    let count_key = attachment_count_key(subject);
+    let workspace = match subject {
+        AttachSubject::Workspace(name) => Some((name, workspace_key(name))),
+        _ => None,
+    };
+    let mut keys = vec![
+        key.to_vec(),
+        count_key.clone(),
+        attachment_use_key(content),
+        withdrawn_key(content),
+    ];
+    keys.extend(workspace.as_ref().map(|(_, key)| key.clone()));
+    let mut read = read_keys(engine, &keys).await?.into_iter();
+    let (record, count, used, withdrawn) = (read.next(), read.next(), read.next(), read.next());
+    let mut conditions = Vec::new();
+    if let Some((name, ws_key)) = &workspace {
+        let Some(entry) = read.next().flatten() else {
+            return Err(refused(AttachmentRefusal::NoWorkspace {
+                name: (*name).clone(),
+            }));
+        };
+        conditions.push(Cond::VersionEq(ws_key.clone(), entry.version));
+    }
+    let old = record
+        .flatten()
+        .map(|entry| decode_attachment(key, &entry.value, entry.version))
+        .transpose()?;
+    let count = Count::of(count_key, count.flatten())?;
+    let used = Count::of(attachment_use_key(content), used.flatten())?;
+    conditions.extend([
+        condition(key, old.as_ref().map(|old| old.version)),
+        count.condition(),
+        used.condition(),
+        condition(
+            &withdrawn_key(content),
+            withdrawn.flatten().map(|entry| entry.version),
+        ),
+    ]);
+    Ok(ForSet {
+        old,
+        count,
+        used,
+        conditions,
+    })
+}
+
 /// See [`RepoApi::set_attachment`](crate::RepoApi::set_attachment).
 pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
@@ -658,51 +723,23 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
 ) -> Result<Attachment, Error> {
     let by = author(engine)?;
     let key = attachment_key(subject, kind, name);
-    let count_key = attachment_count_key(subject);
-    let workspace = match subject {
-        AttachSubject::Workspace(name) => Some((name, workspace_key(name))),
-        _ => None,
-    };
     for _ in 0..ATTEMPTS {
         let size = size_of(engine, content).await?;
-        let mut keys = vec![
-            key.clone(),
-            count_key.clone(),
-            attachment_use_key(content),
-            withdrawn_key(content),
-        ];
-        keys.extend(workspace.as_ref().map(|(_, key)| key.clone()));
-        let mut read = read_keys(engine, &keys).await?.into_iter();
-        let (record, count, used, withdrawn) = (read.next(), read.next(), read.next(), read.next());
-        let (record, count, used, withdrawn) = (
-            record.flatten(),
-            count.flatten(),
-            used.flatten(),
-            withdrawn.flatten(),
-        );
-        let mut conditions = Vec::new();
-        if let Some((name, ws_key)) = &workspace {
-            let Some(entry) = read.next().flatten() else {
-                return Err(refused(AttachmentRefusal::NoWorkspace {
-                    name: (*name).clone(),
-                }));
-            };
-            conditions.push(Cond::VersionEq(ws_key.clone(), entry.version));
-        }
-        let old = record
-            .map(|entry| decode_attachment(&key, &entry.value, entry.version))
-            .transpose()?;
+        let ForSet {
+            old,
+            count,
+            used,
+            mut conditions,
+        } = read_for_set(engine, subject, &key, content).await?;
         let found = old.as_ref().map(|old| old.version);
         if found != expected {
             return Err(refused(AttachmentRefusal::Conflict { expected, found }));
         }
-        let count = Count::of(count_key.clone(), count)?;
-        if old.is_none() && count.count >= MAX_ATTACHMENTS as u64 {
+        if old.is_none() && count.n >= MAX_ATTACHMENTS as u64 {
             return Err(refused(AttachmentRefusal::TooMany {
                 max: MAX_ATTACHMENTS,
             }));
         }
-        let used = Count::of(attachment_use_key(content), used)?;
         let attachment = Attachment {
             subject: subject.clone(),
             kind: kind.clone(),
@@ -713,26 +750,20 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
             by: by.clone(),
             millis: engine.millis(),
         };
-        conditions.extend([
-            condition(&key, found),
-            count.condition(),
-            used.condition(),
-            condition(&withdrawn_key(content), withdrawn.map(|entry| entry.version)),
-        ]);
         let mut writes = vec![
             Write::Put(key.clone(), encode_attachment(&attachment)),
             // Put again even when the count stays: writes of one subject are one after the
             // other, and a deletion of its workspace finds every one.
-            count.write((count.count + u64::from(old.is_none())).max(1)),
+            count.write((count.n + u64::from(old.is_none())).max(1)),
         ];
         match &old {
             Some(old) if old.content == content => {}
-            _ => writes.push(used.write(used.count + 1)),
+            _ => writes.push(used.write(used.n + 1)),
         }
         if let Some(old) = old.as_ref().filter(|old| old.content != content) {
             let before = uses(engine, &[old.content]).await?.remove(0);
             conditions.push(before.condition());
-            writes.push(before.write(before.count.saturating_sub(1)));
+            writes.push(before.write(before.n.saturating_sub(1)));
         }
         writes.extend(logged(&AttachmentLogEntry {
             sequence: 0,
@@ -848,8 +879,8 @@ pub(crate) async fn remove<E: Env, O: ObjectBackend, M: MetaBackend>(
         let used = uses(engine, &[old.content]).await?.remove(0);
         let mut writes = vec![
             Write::Delete(key.clone()),
-            count.write(count.count.saturating_sub(1)),
-            used.write(used.count.saturating_sub(1)),
+            count.write(count.n.saturating_sub(1)),
+            used.write(used.n.saturating_sub(1)),
         ];
         writes.extend(logged(&AttachmentLogEntry {
             sequence: 0,
@@ -903,7 +934,12 @@ pub(crate) async fn going_with<E: Env, O: ObjectBackend, M: MetaBackend>(
 ) -> Result<Going, Error> {
     let subject = AttachSubject::Workspace(name.clone());
     let count_key = attachment_count_key(&subject);
-    let entry = engine.meta.get(&count_key).await.map_err(Error::meta)?.value;
+    let entry = engine
+        .meta
+        .get(&count_key)
+        .await
+        .map_err(Error::meta)?
+        .value;
     let count = Count::of(count_key, entry)?;
     let mut going = Going {
         conditions: vec![count.condition()],
@@ -918,9 +954,13 @@ pub(crate) async fn going_with<E: Env, O: ObjectBackend, M: MetaBackend>(
         *held.entry(attachment.content).or_default() += 1;
     }
     let contents: Vec<ContentId> = held.keys().copied().collect();
-    for (used, gone) in uses(engine, &contents).await?.into_iter().zip(held.values()) {
+    for (used, gone) in uses(engine, &contents)
+        .await?
+        .into_iter()
+        .zip(held.values())
+    {
         going.conditions.push(used.condition());
-        going.writes.push(used.write(used.count.saturating_sub(*gone)));
+        going.writes.push(used.write(used.n.saturating_sub(*gone)));
     }
     going.writes.push(count.write(0));
     going.writes.extend(
@@ -1105,7 +1145,11 @@ async fn redactable<E: Env, O: ObjectBackend, M: MetaBackend>(
 }
 
 /// The contents of the attachment `kind` `name` that `entry` names, if it names any.
-fn content_of(entry: &AttachmentLogEntry, kind: &AttachmentKind, name: &AttachmentName) -> Option<ContentId> {
+fn content_of(
+    entry: &AttachmentLogEntry,
+    kind: &AttachmentKind,
+    name: &AttachmentName,
+) -> Option<ContentId> {
     entry
         .attachments
         .iter()
@@ -1114,7 +1158,10 @@ fn content_of(entry: &AttachmentLogEntry, kind: &AttachmentKind, name: &Attachme
 }
 
 /// See [`RepoApi::redact_attachment`](crate::RepoApi::redact_attachment).
-#[allow(clippy::too_many_lines, reason = "one transaction, read, decided and written")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one transaction, read, decided and written"
+)]
 pub(crate) async fn redact<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     subject: &AttachSubject,
@@ -1175,7 +1222,7 @@ pub(crate) async fn redact<E: Env, O: ObjectBackend, M: MetaBackend>(
         let others: Vec<u64> = contents
             .iter()
             .zip(&counts)
-            .map(|(&content, count)| count.count.saturating_sub(u64::from(held == Some(content))))
+            .map(|(&content, count)| count.n.saturating_sub(u64::from(held == Some(content))))
             .collect();
         let candidates: BTreeSet<ContentId> = contents
             .iter()
@@ -1189,9 +1236,9 @@ pub(crate) async fn redact<E: Env, O: ObjectBackend, M: MetaBackend>(
         let known = read.next().flatten().map(|entry| entry.version);
         let regions = read.next().flatten().map(|entry| entry.version);
         if !candidates.is_empty() {
-            let fresh = walk.as_ref().is_none_or(|walk| {
-                walk.regions != regions || !candidates.is_subset(&walk.wanted)
-            });
+            let fresh = walk
+                .as_ref()
+                .is_none_or(|walk| walk.regions != regions || !candidates.is_subset(&walk.wanted));
             if fresh {
                 walk = Some(HistoryWalk::new(engine, candidates.clone()).await?);
             }
@@ -1207,7 +1254,10 @@ pub(crate) async fn redact<E: Env, O: ObjectBackend, M: MetaBackend>(
             .map(|(content, &others)| {
                 if others > 0 {
                     Some(KeptBy::Attachments(others))
-                } else if walk.as_ref().is_some_and(|walk| walk.used.contains(content)) {
+                } else if walk
+                    .as_ref()
+                    .is_some_and(|walk| walk.used.contains(content))
+                {
                     Some(KeptBy::Files)
                 } else {
                     None
@@ -1220,13 +1270,13 @@ pub(crate) async fn redact<E: Env, O: ObjectBackend, M: MetaBackend>(
             conditions.push(condition(&key, Some(record.version)));
             conditions.push(found.count.condition());
             writes.push(Write::Delete(key.clone()));
-            writes.push(found.count.write(found.count.count.saturating_sub(1)));
+            writes.push(found.count.write(found.count.n.saturating_sub(1)));
         }
         let mut deletes = false;
         for ((&content, count), kept) in contents.iter().zip(&counts).zip(&kept) {
             if held == Some(content) {
                 conditions.push(count.condition());
-                writes.push(count.write(count.count.saturating_sub(1)));
+                writes.push(count.write(count.n.saturating_sub(1)));
             }
             if kept.is_none() {
                 if held != Some(content) {

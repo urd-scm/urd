@@ -59,7 +59,10 @@ fn millis(duration: Duration) -> f64 {
 /// Bytes of `SIZE` numbered `n`, unlike those of any other `n`.
 fn bytes(n: usize) -> Vec<u8> {
     let mut bytes = format!("# plan {n}\n").into_bytes();
-    let mut state = u64::try_from(n).unwrap().wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut state = u64::try_from(n)
+        .unwrap()
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        | 1;
     while bytes.len() < SIZE {
         state ^= state << 13;
         state ^= state >> 7;
@@ -97,7 +100,10 @@ async fn sets<A: RepoApi>(repo: &A, subject: &AttachSubject) -> Vec<Duration> {
 
 /// Fills `subject` of `repo` with as many attachments as a subject holds.
 async fn filled<A: RepoApi>(repo: &A, subject: &AttachSubject) {
-    let put = repo.put_contents(vec![bytes(0)[..1024].to_vec()]).await.unwrap();
+    let put = repo
+        .put_contents(vec![bytes(0)[..1024].to_vec()])
+        .await
+        .unwrap();
     let kind = AttachmentKind::new("notes").unwrap();
     for n in 0..MAX_ATTACHMENTS {
         let name = AttachmentName::new(format!("notes/{n:02}.md")).unwrap();
