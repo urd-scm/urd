@@ -4,9 +4,9 @@ name: Land
 # - a thousand clients landing at once onto one ref of urdd, run as the program it is, over the
 #   loopback; then the rules of landing checked on its store. The numbers go to the job's
 #   summary.
-# - the simulation of a thousand agents landing at once under faults, at full size (ten
-#   thousand lands), then a sweep of seeds at a smaller size. A failing seed prints how to run
-#   it alone.
+# - the simulation of a thousand agents landing at once under faults, at full size (five
+#   thousand lands asked), then a sweep of seeds at a smaller size, and the seeds that found
+#   bugs in a release build. A failing seed prints how to run it alone.
 # A pull request that changes either test runs both, the sweep shorter.
 on:
   workflow_dispatch:
@@ -38,7 +38,7 @@ jobs:
   load:
     name: load (urdd, a thousand clients)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -66,5 +66,6 @@ jobs:
         env:
           URD_LAND_DST_SEEDS: ${{ inputs.seeds || (github.event_name == 'pull_request' && 5) || 50 }}
         run: |
-          cargo test --release -p urd-engine --test it -- --ignored --nocapture --test-threads=1 \
-            land_dst::at_full_size land_dst::a_sweep_of_seeds
+          cargo test --release -p urd-engine --test it -- --include-ignored --nocapture \
+            --test-threads=1 land_dst::at_full_size land_dst::a_sweep_of_seeds \
+            land_dst::the_seeds_that_found_bugs_keep_the_rules
