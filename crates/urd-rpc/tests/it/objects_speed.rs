@@ -4,7 +4,7 @@
 //! built for release:
 //!
 //! ```text
-//! cargo test --release -p urd-rpc --test objects_speed -- --ignored --nocapture
+//! cargo test --release -p urd-rpc --test it -- --ignored --nocapture objects_speed::
 //! ```
 //!
 //! It prints the round trips of a fetch through one expansion and level by level, its time
@@ -34,7 +34,7 @@
               and runs git"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

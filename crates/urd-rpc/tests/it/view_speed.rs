@@ -2,7 +2,7 @@
 //! release:
 //!
 //! ```text
-//! cargo test --release -p urd-rpc --test view_speed -- --ignored --nocapture
+//! cargo test --release -p urd-rpc --test it -- --ignored --nocapture view_speed::
 //! ```
 //!
 //! It prints the median of each view against its budget: a changeset decoded 0.5 ms, a
@@ -25,7 +25,7 @@
     reason = "timings in microseconds, for a person to read"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

@@ -17,7 +17,7 @@
     reason = "the streams of the real network are tokio's, which a reset needs"
 )]
 
-mod common;
+use crate::common;
 
 use std::future::Future;
 use std::io;
