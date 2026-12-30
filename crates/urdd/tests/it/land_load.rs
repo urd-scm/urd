@@ -26,10 +26,13 @@
 //! measures.
 //!
 //! It prints, and adds to the job's summary when `GITHUB_STEP_SUMMARY` names one: the lands a
-//! second (budget 300 for the lands of one file each), each land's time at the 50th and 99th
-//! percentiles, the sizes of the batches, and every answer that was not a land. It fails if a
-//! rule is broken or a land is lost for another reason than `busy`, never on a time. `URD_LOAD_CLIENTS` and `URD_LOAD_LANDS`
-//! set the clients and the lands of each.
+//! second (budget 300 for the lands of one file each, 500 for the merging run), each land's
+//! time at the 50th and 99th percentiles, the sizes of the batches, every answer that was not
+//! a land, the lands of the manifest that took more than [`BUDGET_SENDS`] sends (budget
+//! none), the calls of the setup sent again (budget none), the limit of open files, and what
+//! the server warned of in its log. It fails if a rule is broken or a land is lost for
+//! another reason than `busy`, never on a time. `URD_LOAD_CLIENTS` and `URD_LOAD_LANDS` set
+//! the clients and the lands of each.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -97,6 +100,15 @@ const MERGING_EVERY: usize = 10;
 /// merges: past this, a land that the ref's moves keep sending back only slows the others.
 const SENDS: usize = 20;
 
+/// The budget of the merging run, in lands a second.
+const BUDGET_MERGING: f64 = 500.0;
+
+/// The sends a land of the manifest may take, at most, in the budget of the merging run.
+const BUDGET_SENDS: usize = 3;
+
+/// The lines of the server's log shown, at most, of those that warn.
+const WARNINGS_SHOWN: usize = 10;
+
 /// The budget of the lands of one file each, a second.
 const BUDGET: f64 = 300.0;
 
@@ -131,14 +143,42 @@ struct Program {
     port: u16,
 }
 
-/// Starts the program serving `dir`, once it answers `/healthz`.
+/// The file of the data folder the server's log goes to.
+const LOG: &str = "urdd.log";
+
+/// The lines of the log of the server of `dir` that warn or tell of an error, the first
+/// [`WARNINGS_SHOWN`] of them, and how many there are.
+fn warnings(dir: &Path) -> (Vec<String>, usize) {
+    let text = String::from_utf8_lossy(&read_file(&dir.join(LOG)).unwrap_or_default()).into_owned();
+    let warned: Vec<String> = text
+        .lines()
+        .filter(|line| line.contains("WARN") || line.contains("ERROR"))
+        .map(str::to_owned)
+        .collect();
+    let count = warned.len();
+    (warned.into_iter().take(WARNINGS_SHOWN).collect(), count)
+}
+
+/// The limit of open files of this process, which the server it starts inherits.
+fn open_files() -> String {
+    let shown = |limit: Option<u64>| limit.map_or_else(|| "none".to_owned(), |n| n.to_string());
+    let (soft, hard) = common::open_files();
+    format!("{} (hard limit {})", shown(soft), shown(hard))
+}
+
+/// Starts the program serving `dir`, its log to [`LOG`], once it answers `/healthz`.
+#[allow(
+    clippy::disallowed_types,
+    reason = "the file of the program's log, handed to it as its standard error"
+)]
 fn start(dir: &Path) -> Program {
     let begun = std::time::Instant::now();
+    let log = std::fs::File::create(dir.join(LOG)).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_urdd"))
         .args(["serve", dir.to_str().unwrap()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(log)
         .spawn()
         .unwrap();
     loop {
@@ -402,6 +442,8 @@ async fn read_back(
 struct Answered {
     request: LandRequest,
     landed: Landed,
+    /// The times it was sent.
+    sends: usize,
 }
 
 /// What the lands got.
@@ -459,7 +501,11 @@ async fn land_all(port: u16, token: &Token, prepared: &Prepared) -> Landing {
                     match repo.land(request.clone()).await {
                         Ok(landed) => {
                             landing.times.push(begun.elapsed());
-                            landing.answered.push(Answered { request, landed });
+                            landing.answered.push(Answered {
+                                request,
+                                landed,
+                                sends,
+                            });
                             break;
                         }
                         Err(error) => {
@@ -772,6 +818,12 @@ struct Measured {
     gave_up: usize,
     lost: usize,
     problems: Vec<String>,
+    /// The lands of the manifest, and those that took more than [`BUDGET_SENDS`] sends or
+    /// never landed.
+    manifest: usize,
+    past_sends: usize,
+    /// The lines of the server's log that warn, the first of them, and how many.
+    warnings: (Vec<String>, usize),
 }
 
 impl Measured {
@@ -795,14 +847,16 @@ impl Measured {
         let budget = match self.mix {
             Mix::Disjoint if self.rate() >= BUDGET => " (budget 300: within)",
             Mix::Disjoint => " (budget 300: OVER)",
-            Mix::Merging => "",
+            Mix::Merging if self.rate() >= BUDGET_MERGING => " (budget 500: within)",
+            Mix::Merging => " (budget 500: OVER)",
         };
         format!(
             "{:?}: {} lands of {} clients at once in {:.1?}, {:.0} lands/s{budget}; each land p50 \
              {:.1} ms, p99 {:.1} ms, max {:.1} ms; {} merged a file; batches of {:.1} lands on \
              average, by size {:?}; answers not landed {:?}; landed unanswered {}; still busy \
              after {SENDS} sends {}; lost {}; problems {}; stacks made in {:.1?}, {} calls of \
-             it sent again",
+             it sent again; lands of the manifest {}, of which past {BUDGET_SENDS} sends {}; \
+             open files {}; the server's log warned {} times: {:#?}",
             self.mix,
             self.landing.answered.len(),
             self.clients,
@@ -821,6 +875,11 @@ impl Measured {
             self.problems.len(),
             self.prepared,
             self.setup_again,
+            self.manifest,
+            self.past_sends,
+            open_files(),
+            self.warnings.1,
+            self.warnings.0,
         )
     }
 }
@@ -852,7 +911,9 @@ fn measure(mix: Mix) -> Measured {
     let landing = run(land_all(program.port, &token, &prepared));
     stop(program);
     let stored = run(read_store(&dir, prepared.base));
+    let warnings = warnings(&dir);
     drop(scratch);
+    let (manifest, past_sends) = past_sends(&prepared, &landing);
     let (mut problems, unanswered) = check(&prepared, &landing, &stored);
     // A land never answered as landed, and not in the log, is lost, unless the server still
     // sent it back at its last send.
@@ -904,7 +965,36 @@ fn measure(mix: Mix) -> Measured {
         gave_up,
         lost: lost_count,
         problems,
+        manifest,
+        past_sends,
+        warnings,
     }
+}
+
+/// The lands of `prepared` that change the manifest, and of those, how many took more than
+/// [`BUDGET_SENDS`] sends to be answered as landed, or never were.
+fn past_sends(prepared: &Prepared, landing: &Landing) -> (usize, usize) {
+    let sends: BTreeMap<&str, usize> = landing
+        .answered
+        .iter()
+        .map(|one| (one.request.workspace.as_str(), one.sends))
+        .collect();
+    let manifest: Vec<&str> = prepared
+        .stacks
+        .iter()
+        .flatten()
+        .filter(|made| made.line.is_some())
+        .map(|made| made.request.workspace.as_str())
+        .collect();
+    let past = manifest
+        .iter()
+        .filter(|workspace| {
+            sends
+                .get(*workspace)
+                .is_none_or(|&sends| sends > BUDGET_SENDS)
+        })
+        .count();
+    (manifest.len(), past)
 }
 
 /// The runs as a table of the job's summary.
@@ -912,15 +1002,16 @@ fn summary(runs: &[Measured]) -> String {
     let mut text = String::from(
         "## Lands of many clients at once onto one ref of urdd\n\n\
          | run | clients | lands | lands/s | p50 | p99 | max | merged | mean batch | answers not \
-         landed | landed unanswered | still busy at the last send | lost | rules broken |\n\
-         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+         landed | landed unanswered | still busy at the last send | lost | rules broken | \
+         manifest lands past 3 sends | setup sent again |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for run in runs {
         let times = &run.landing.times;
         writeln!(
             text,
             "| {:?} | {} | {} | {:.0} | {:.1} ms | {:.1} ms | {:.1} ms | {} | {:.1} | {} | {} | {} \
-             | {} | {} |",
+             | {} | {} | {} of {} | {} |",
             run.mix,
             run.clients,
             run.landing.answered.len(),
@@ -935,15 +1026,20 @@ fn summary(runs: &[Measured]) -> String {
             run.gave_up,
             run.lost,
             run.problems.len() - run.lost,
+            run.past_sends,
+            run.manifest,
+            run.setup_again,
         )
         .unwrap();
     }
     text.push('\n');
+    writeln!(text, "- open files: {}", open_files()).unwrap();
     for run in runs {
         writeln!(
             text,
-            "- {:?}: batches by size {:?}; answers not landed {:?}",
-            run.mix, run.batches, run.landing.others
+            "- {:?}: batches by size {:?}; answers not landed {:?}; the server's log warned {} \
+             times: {:?}",
+            run.mix, run.batches, run.landing.others, run.warnings.1, run.warnings.0
         )
         .unwrap();
     }
