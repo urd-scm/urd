@@ -5,7 +5,7 @@
 //! hand, built for release:
 //!
 //! ```text
-//! cargo test --release -p urd-vfs --test speed -- --ignored --nocapture --test-threads 1
+//! cargo test --release -p urd-vfs --test it -- --ignored --nocapture --test-threads 1 speed::
 //! ```
 //!
 //! It prints each measure against its budget: a lookup or a getattr of an inode in memory,
@@ -27,7 +27,7 @@
     reason = "timings, for a person to read"
 )]
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 
