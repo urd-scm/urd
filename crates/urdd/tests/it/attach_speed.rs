@@ -6,7 +6,7 @@
 //! release:
 //!
 //! ```text
-//! cargo test --release -p urdd --test attach_speed -- --ignored --nocapture
+//! cargo test --release -p urdd --test it -- --ignored --nocapture attach_speed::
 //! ```
 //!
 //! It prints each measure against its budget: a set of 100 KiB under 20 ms, the list of
@@ -22,7 +22,7 @@
     reason = "tests"
 )]
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

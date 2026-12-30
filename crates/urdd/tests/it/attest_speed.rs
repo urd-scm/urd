@@ -3,7 +3,7 @@
 //! the loopback. Run by hand, built for release:
 //!
 //! ```text
-//! cargo test --release -p urdd --test attest_speed -- --ignored --nocapture
+//! cargo test --release -p urdd --test it -- --ignored --nocapture attest_speed::
 //! ```
 //!
 //! It prints each measure against its budget: the list of a changeset with twenty
@@ -17,7 +17,7 @@
     reason = "tests"
 )]
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

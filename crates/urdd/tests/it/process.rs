@@ -14,7 +14,7 @@
     reason = "these tests run the program, and signal it by the id of the process they started"
 )]
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};

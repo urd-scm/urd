@@ -15,7 +15,7 @@
     reason = "a test makes a program of its own on the disk"
 )]
 
-mod common;
+use crate::common;
 
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
