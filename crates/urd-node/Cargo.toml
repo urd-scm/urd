@@ -7,6 +7,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# The integration tests are the programs below, each a folder of tests/ with its main.rs: a
+# test file is a module of one of them, as a file directly under tests/ would not be built.
+autotests = false
+
+[[test]]
+name = "node"
+path = "tests/node/main.rs"
+
+# Apart: CI runs them alone by name, through real mounts, and as root through the helper.
+[[test]]
+name = "mount"
+path = "tests/mount/main.rs"
+
+[[test]]
+name = "nfs"
+path = "tests/nfs/main.rs"
 
 [dependencies]
 # The names of the folders of the caches, and the keys of the tokens it trusts, in memory.
