@@ -29,7 +29,7 @@ use urd_auth::{Op, Verifier};
 use urd_engine::{Engine, LandLimits, LandMerger, RepoApi};
 use urd_env::{Env, Listener, LockOf};
 use urd_meta::MetaBackend;
-use urd_rpc::{Guard, ServiceOptions};
+use urd_rpc::{Guard, ServiceOptions, WorkspaceFeed};
 use urd_store::ObjectBackend;
 use urd_types::changeset::Person;
 
@@ -244,10 +244,11 @@ impl<E: Env> Server<E> {
         let repos = Arc::new(Repos::new(
             self.env.clone(),
             &self.dir,
-            Box::new(move |env, coalescer| {
+            Box::new(move |env, coalescer, workspaces| {
                 open_engine(
                     env,
                     &coalescer,
+                    workspaces,
                     committer.clone(),
                     &land,
                     Arc::clone(&merger),
@@ -385,7 +386,7 @@ impl<E: Env> Server<E> {
         }
         accepting.store(false, Ordering::SeqCst);
         drop((listener, admin));
-        // A watch of refs lasts until it is ended: ended now, it holds up no connection.
+        // A watch lasts until it is ended: ended now, it holds up no connection.
         repos.end_watches();
         tracing::info!(
             connections = connections.len(),
@@ -437,8 +438,9 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
     })
 }
 
-/// The engine over the stores of `coalescer`, opening: committing what it lands and grafts
-/// as `committer`, within the bounds `land`, its lands onto each ref in batches, each batch
+/// The engine over the stores of `coalescer`, opening: telling `workspaces` of each move of a
+/// workspace once it applied (a watcher's part waits until it is durable, as any answer);
+/// committing what it lands and grafts as `committer`, within the bounds `land`, its lands onto each ref in batches, each batch
 /// answered once one barrier made it durable, the files both a stack and its ref changed
 /// merged with `merger`; with each
 /// removal of a region that stopped half way finished first, or left for the next opening
@@ -448,6 +450,7 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
 fn open_engine<E: Env>(
     env: E,
     coalescer: &Arc<Coalescer<E>>,
+    workspaces: WorkspaceFeed,
     committer: Person,
     land: &Land,
     merger: Arc<dyn LandMerger>,
@@ -466,6 +469,7 @@ fn open_engine<E: Env>(
         let engine = Engine::open(env, objects, meta).await?;
         let engine = engine
             .on_region_copy(move || woken.notify_one())
+            .on_workspace_move(move |name, entry| workspaces.moved(name, entry))
             .with_committer(committer)
             .with_land_limits(limits)
             .with_merger(merger)

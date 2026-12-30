@@ -9,7 +9,10 @@
 //!   each boot, before it serves, the server's software opens the repository and checks
 //!   that everything an answer showed is there (each content and changeset acknowledged,
 //!   each workspace and ref at least at the version an answer showed, a write's or a
-//!   read's), and that what is there is whole (the changeset and the tree of each head);
+//!   read's), and that what is there is whole (the changeset and the tree of each head); a
+//!   watcher of the default workspace, opened again after each cut from the last version
+//!   it was given, gets each version after it once and in order, and is never told to
+//!   forget one, as it would be if a cut took a move it was given;
 //! - a failed sync: the answers waiting for the barrier fail, every later answer fails until
 //!   the server opens the repository again, and what it finds then is whole.
 //!
@@ -43,7 +46,7 @@ use urd_engine::{
 use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv};
 use urd_env::{Env, File as _, Fs, Net, OpenOptions};
 use urd_local::{Local, Options as LocalOptions};
-use urd_rpc::RemoteClient;
+use urd_rpc::{RemoteClient, WorkspaceEvent};
 use urd_types::id::{ChangesetId, ContentId};
 use urdd::{
     CommandError, Config, CreateError, FolderError, Limits, Options, Server, admin, folder, tokens,
@@ -130,6 +133,8 @@ struct Stats {
     lands: usize,
     reads: usize,
     watched: usize,
+    /// The moves of the default workspace its watcher was given.
+    workspace_moves: usize,
     failed_calls: usize,
     power_cuts: usize,
     stops: usize,
@@ -637,6 +642,7 @@ fn no_answer_shows_what_a_power_cut_takes() {
         total.lands += stats.lands;
         total.reads += stats.reads;
         total.watched += stats.watched;
+        total.workspace_moves += stats.workspace_moves;
         total.failed_calls += stats.failed_calls;
         total.power_cuts += stats.power_cuts;
         total.stops += stats.stops;
@@ -646,7 +652,10 @@ fn no_answer_shows_what_a_power_cut_takes() {
     println!("{seeds} seeds: {total:?}");
     let floor = usize::try_from(seeds).unwrap();
     assert!(
-        total.power_cuts >= floor && total.stops >= 1 && total.watched >= floor,
+        total.power_cuts >= floor
+            && total.stops >= 1
+            && total.watched >= floor
+            && total.workspace_moves >= floor,
         "{seeds} seeds did too little: {total:?}"
     );
 }
@@ -736,7 +745,7 @@ fn nemesis(sim: &mut Sim<'_>, shared: &Shared) {
 
 /// The clients, at once until the trial finishes: one commits on the default workspace and
 /// makes the ref `main`; three land stacks onto it, each in a workspace of its own; one
-/// reads the refs and the workspaces; one watches the refs.
+/// reads the refs and the workspaces; one watches the refs, and one the default workspace.
 async fn writers(env: SimEnv, shared: Arc<Shared>) -> io::Result<()> {
     let repo = client(&env, &shared).await;
     tokio::join!(
@@ -746,6 +755,8 @@ async fn writers(env: SimEnv, shared: Arc<Shared>) -> io::Result<()> {
         lander(&repo, &shared, 2),
         reader(&repo, &shared),
         watcher(&repo, &shared),
+        // On the heap: the clients' futures together are too big for a thread's stack.
+        Box::pin(workspace_watcher(&repo, &shared)),
     );
     Ok(())
 }
@@ -948,6 +959,65 @@ async fn watcher(repo: &RemoteClient, shared: &Shared) {
                 }
                 Ok(Ok(None) | Err(_)) => break,
                 Err(_) => {}
+            }
+        }
+    }
+}
+
+/// Watches the default workspace, again from the last version given after each cut: each
+/// move given must follow the last, and no start may forget it.
+async fn workspace_watcher(repo: &RemoteClient, shared: &Shared) {
+    let workspace = default_workspace();
+    let mut held: Option<u64> = None;
+    while !shared.finishing() {
+        let Ok(mut watch) = repo.watch_workspaces(&[(workspace.clone(), held)]).await else {
+            shared.failed().await;
+            continue;
+        };
+        while !shared.finishing() {
+            let part = match tokio::time::timeout(Duration::from_millis(100), watch.next()).await {
+                Ok(Ok(Some(part))) => part,
+                Ok(Ok(None) | Err(_)) => break,
+                Err(_) => continue,
+            };
+            let (mut violations, mut moves) = (Vec::new(), 0);
+            let mut facts = shared.facts();
+            for event in &part.events {
+                match event {
+                    WorkspaceEvent::Now {
+                        version,
+                        head,
+                        exists,
+                        reset,
+                        ..
+                    } => {
+                        if *reset || !*exists {
+                            violations.push(format!(
+                                "the watch from {held:?} of the default workspace forgot it: \
+                                 {event:?}"
+                            ));
+                        }
+                        facts.workspace(workspace.as_str(), *head, *version);
+                        held = Some(*version);
+                    }
+                    WorkspaceEvent::Moved { entry, .. } => {
+                        if held.is_some() && entry.moved.previous != held {
+                            violations.push(format!(
+                                "the watch of the default workspace, at {held:?}, was given \
+                                 {} after {:?}",
+                                entry.version, entry.moved.previous
+                            ));
+                        }
+                        facts.workspace(workspace.as_str(), entry.moved.after, entry.version);
+                        held = Some(entry.version);
+                        moves += 1;
+                    }
+                }
+            }
+            drop(facts);
+            shared.stats().workspace_moves += moves;
+            for violation in violations {
+                shared.violation(violation);
             }
         }
     }
