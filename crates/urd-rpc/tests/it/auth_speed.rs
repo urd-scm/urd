@@ -2,7 +2,7 @@
 //! loopback with and without one. Run by hand, built for release:
 //!
 //! ```text
-//! cargo test --release -p urd-rpc --test auth_speed -- --ignored --nocapture
+//! cargo test --release -p urd-rpc --test it -- --ignored --nocapture auth_speed::
 //! ```
 //!
 //! It prints each timing against its budget: a check of a token seen before at most 50 µs,
@@ -23,7 +23,7 @@
     reason = "timings in microseconds, for a person to read"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

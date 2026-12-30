@@ -2,7 +2,7 @@
 //! a client and a server on the loopback, timed. Run by hand, built for release:
 //!
 //! ```text
-//! cargo test --release -p urd-rpc --test speed -- --ignored --nocapture
+//! cargo test --release -p urd-rpc --test it -- --ignored --nocapture speed:: --skip _speed::
 //! ```
 //!
 //! It prints each timing against its budget: a call through the loopback should cost at most
@@ -23,7 +23,7 @@
     reason = "timings in microseconds, for a person to read"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::future::Future;

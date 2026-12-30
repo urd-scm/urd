@@ -15,7 +15,7 @@
     reason = "a scenario is one story, told in order"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
