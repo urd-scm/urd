@@ -28,9 +28,9 @@
 //! **Step 5.** The conflicts those steps leave are looked up among the resolutions the ref
 //! keeps, learned from its own landed history alone: a file a land was refused for, which
 //! the same workspace then landed settled onto the same ref, teaches what took each
-//! conflict's place ([`known`], [`Engine::learn`]). Remembering a refusal is one read and one
-//! transaction in the refusal's path; the records ride along with a land's own read and
-//! transaction, so a land makes no call more for them; and the learning runs after the
+//! conflict's place ([`Engine::learn`], [`KnownLimits`]). Remembering a refusal is one read
+//! and one transaction in the refusal's path; the records ride along with a land's own read
+//! and transaction, so a land makes no call more for them; and the learning runs after the
 //! answer, in a task of its own.
 //!
 //! The stack lands as it is: each changeset keeps its author, its times of writing, its
