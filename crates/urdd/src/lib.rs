@@ -19,7 +19,10 @@
 //!   the call's body is read, refusing a revoked one from its next call once the list is
 //!   read again;
 //! - **users** ([`users`]), each a file of the folder's `users/` with its SSH keys and
-//!   what it may do, which `urdd user` changes with no server;
+//!   what it may do, which `urdd user` changes with no server and the service of users
+//!   changes for a token allowed to;
+//! - **sign-ins** ([`login`]): a user signs a challenge of the server with one of its SSH
+//!   keys, and gets a token of its grants;
 //! - **an admin service** ([`admin`]) that makes and lists repositories, on a loopback
 //!   address of its own, for admin tokens alone;
 //! - **TLS**, or plain HTTP on a loopback address only, unless told otherwise at the start;
@@ -36,9 +39,9 @@
 //! run the whole server in the simulation, where a stop or a power cut comes in the middle
 //! of calls.
 //!
-//! Left to others: logins that give tokens, the client's remote commands, and packaging the
-//! program for a host.
+//! Left to others: the client's remote commands, and packaging the program for a host.
 
+mod accounts;
 pub mod admin;
 pub mod config;
 mod durable;
@@ -47,6 +50,7 @@ mod lander;
 mod limits;
 mod linger;
 mod log;
+pub mod login;
 mod names;
 mod repos;
 mod server;
@@ -57,7 +61,7 @@ pub mod tokens;
 pub mod users;
 
 pub use admin::{AdminClient, AdminError, CommandError, Done};
-pub use config::{Config, ConfigError, Land, Limits, Tls};
+pub use config::{Config, ConfigError, Land, Limits, Login, Tls};
 pub use folder::{CreateError, FolderError};
 pub use names::{InvalidRepoName, RepoName};
 pub use server::{Options, ServeError, Server};

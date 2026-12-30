@@ -18,6 +18,9 @@
 //! | `land.batch` | integer | 64 | the most lands onto one ref in one transaction |
 //! | `land.merge_ms` | integer | 10,000 | the longest a land may take to merge the files its stack and the ref both changed |
 //! | `land.spares` | integer | 2 | the workers of the syntax-tree merge started ahead, each for one land, from 0 to 16 |
+//! | `login.ttl` | string | `8h` | how long the token of a sign-in with an SSH key lasts, such as `30m` or `12h`: at most 24 hours |
+//! | `login.addresses` | array of strings | none | the addresses a client names the server by, as `host` or `host:port`: a sign-in at another is refused. None: any |
+//! | `login.per_second` | integer | 256 | the calls of signing in answered a second, in all |
 //!
 //! `tls` gives both keys or neither. Without it the server speaks plain HTTP, which it does
 //! only on a loopback address unless told otherwise at its start (see
@@ -62,6 +65,33 @@ pub struct Config {
     pub committer: Person,
     /// The bounds of lands.
     pub land: Land,
+    /// The bounds of sign-ins.
+    pub login: Login,
+}
+
+/// The bounds of sign-ins with an SSH key (see [`crate::login`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Login {
+    /// How long the token of a sign-in lasts: at most [`MAX_LOGIN_TTL`].
+    pub ttl: Duration,
+    /// The addresses a client names the server by, in lower case, as the host of a URL and
+    /// its port if the URL names one: a challenge for another is refused. Empty: any.
+    pub addresses: Vec<String>,
+    /// The calls of the service of signing in answered a second, in all.
+    pub per_second: u32,
+}
+
+/// The longest a token of a sign-in lasts: a day.
+pub const MAX_LOGIN_TTL: Duration = Duration::from_hours(24);
+
+impl Default for Login {
+    fn default() -> Self {
+        Self {
+            ttl: Duration::from_hours(8),
+            addresses: Vec::new(),
+            per_second: 256,
+        }
+    }
 }
 
 /// The bounds of lands.
@@ -147,6 +177,7 @@ impl Default for Config {
             limits: Limits::default(),
             committer: urd_engine::land::default_committer(),
             land: Land::default(),
+            login: Login::default(),
         }
     }
 }
@@ -257,6 +288,7 @@ impl Config {
                         }
                     }
                 }
+                "login" => config.login = login(table_of(name, value.get_ref())?)?,
                 _ => return Err(bad(name, "unknown key")),
             }
         }
@@ -328,7 +360,16 @@ impl Config {
              # changed, in milliseconds: past it, the files left are conflicts.\n\
              merge_ms = {merge_ms}\n\
              # The workers of the syntax-tree merge started ahead, each for one land.\n\
-             spares = {spares}\n",
+             spares = {spares}\n\
+             \n\
+             [login]\n\
+             # How long the token of a sign-in with an SSH key lasts: at most 24h.\n\
+             ttl = \"{ttl}s\"\n\
+             # The addresses clients name this server by, as `host` or `host:port`, the port if\n\
+             # their URLs name it: a sign-in at another is refused. Empty: any.\n\
+             addresses = [{addresses}]\n\
+             # The calls of signing in answered a second, in all.\n\
+             per_second = {per_second}\n",
             listen = self.listen,
             admin = self.admin,
             connections = limits.connections,
@@ -346,8 +387,62 @@ impl Config {
             batch = self.land.batch,
             merge_ms = self.land.merge_time.as_millis(),
             spares = self.land.spares,
+            ttl = self.login.ttl.as_secs(),
+            addresses = self
+                .login
+                .addresses
+                .iter()
+                .map(|address| quoted(address))
+                .collect::<Vec<_>>()
+                .join(", "),
+            per_second = self.login.per_second,
         )
     }
+}
+
+/// The bounds of sign-ins of the table `login`.
+fn login(table: &DeTable<'_>) -> Result<Login, ConfigError> {
+    let mut login = Login::default();
+    for (name, value) in table {
+        let full = format!("login.{}", name.get_ref());
+        match name.get_ref().as_ref() {
+            "ttl" => {
+                let text = string(&full, value.get_ref())?;
+                let ttl = crate::tokens::parse_ttl(text)
+                    .map_err(|error| bad(&full, error.to_string()))?;
+                if ttl > MAX_LOGIN_TTL {
+                    return Err(bad(&full, "must be at most 24h"));
+                }
+                login.ttl = ttl;
+            }
+            "addresses" => {
+                let DeValue::Array(items) = value.get_ref() else {
+                    return Err(bad(&full, "must be an array of strings"));
+                };
+                for item in &**items {
+                    let address = string(&full, item.get_ref())?;
+                    let fits = !address.is_empty()
+                        && address.len() <= 255
+                        && address
+                            .bytes()
+                            .all(|b| b.is_ascii_graphic() && !b.is_ascii_uppercase())
+                        && !address.contains(['/', '@', '?', '#']);
+                    if !fits {
+                        return Err(bad(
+                            &full,
+                            format!(
+                                "{address:?} is no address of a server: a host in lower case, and its port if a URL names it"
+                            ),
+                        ));
+                    }
+                    login.addresses.push(address.to_owned());
+                }
+            }
+            "per_second" => login.per_second = small(&full, positive(&full, value.get_ref())?)?,
+            _ => return Err(bad(&full, "unknown key")),
+        }
+    }
+    Ok(login)
 }
 
 /// The person `text`, the value of `key`: a name, a space and an email between `<` and

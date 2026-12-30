@@ -1,0 +1,317 @@
+//! The service of users: an admin does everything; a holder of the users right of some
+//! repositories manages, within them, the users who hold no more than it may grant, and
+//! sees no more of them; a user shows itself and adds its own keys with a proof; a token
+//! narrowed for a program reaches none of it.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests"
+)]
+
+use crate::common;
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use common::keys::{TestKey, login_message};
+use common::signin::{add, add_key, challenge, failure, grant, list, remove_key, show, sign_in};
+use common::{Running, folder_with, run};
+use urd_auth::{Narrowing, Op, Repos, Rights, Token};
+use urd_engine::TransportKind;
+use urd_env::{Env as _, RealEnv};
+use urd_rpc::RemoteClient;
+use urdd::users::{self, Access};
+use urdd::{Config, folder};
+
+fn scope(repos: &[&str]) -> BTreeSet<String> {
+    repos.iter().map(|repo| (*repo).to_owned()).collect()
+}
+
+fn one(repo: &str) -> Repos {
+    Repos::One(repo.to_owned())
+}
+
+/// A token of `user`, signed by the folder `dir`'s key, with `grants` and the users right
+/// of `managed`.
+async fn token(
+    dir: &std::path::Path,
+    user: &str,
+    grants: &[(Repos, Op)],
+    managed: &[Repos],
+) -> Token {
+    let env = RealEnv::new();
+    folder::read_key(&env, dir)
+        .await
+        .unwrap()
+        .mint_rights(
+            &env,
+            &Rights {
+                user: user.to_owned(),
+                grants: grants.to_vec(),
+                users: managed.to_vec(),
+                expires: env.now() + Duration::from_hours(1),
+            },
+        )
+        .unwrap()
+}
+
+fn with(running: &Running, token: &Token) -> RemoteClient {
+    running.bare_client("mono").with_token(token)
+}
+
+fn kind<T: std::fmt::Debug>(result: Result<T, urd_engine::Error>) -> TransportKind {
+    failure(result).0
+}
+
+/// A served folder with the repositories `mono` and `docs`.
+async fn served() -> (common::Scratch, std::path::PathBuf, Running) {
+    let (scratch, dir) = folder_with(&Config::default(), &["mono", "docs"]).await;
+    let running = Running::start(&dir).await;
+    (scratch, dir, running)
+}
+
+#[test]
+fn an_admin_makes_users_adds_and_removes_keys_and_grants() {
+    run(async {
+        let (_scratch, _dir, running) = served().await;
+        let admin = running.client("mono");
+        let made = add(&admin, "ada").await.unwrap();
+        assert_eq!(made.name, "ada");
+        assert!(made.keys.is_empty() && made.grants.is_empty());
+        assert_eq!(kind(add(&admin, "ada").await), TransportKind::Rejected);
+        let key = TestKey::new(1, "ada@laptop");
+        let added = add_key(&admin, "ada", &key.line(), None).await.unwrap();
+        assert_eq!(added.fingerprint, key.fingerprint());
+        assert_eq!(added.scope, ["*"]);
+        assert_eq!(added.added_by, "test");
+        assert_eq!(added.public_key, key.line());
+        grant(&admin, "ada", "mono", "admin").await.unwrap();
+        let ada = grant(&admin, "ada", "*", "users").await.unwrap();
+        assert_eq!(ada.grants.len(), 1);
+        assert_eq!(
+            (ada.grants[0].repo.as_str(), ada.grants[0].op.as_str()),
+            ("mono", "admin")
+        );
+        assert_eq!(ada.users, ["*"]);
+        assert_eq!(show(&admin, "ada").await.unwrap(), ada);
+        add(&admin, "bob").await.unwrap();
+        assert_eq!(list(&admin).await.unwrap(), ["ada", "bob"]);
+        remove_key(&admin, "ada", &key.fingerprint()).await.unwrap();
+        assert_eq!(show(&admin, "ada").await.unwrap().keys, []);
+        assert_eq!(
+            kind(remove_key(&admin, "ada", &key.fingerprint()).await),
+            TransportKind::NoRepository
+        );
+        assert_eq!(
+            kind(show(&admin, "carol").await),
+            TransportKind::NoRepository
+        );
+        assert_eq!(
+            kind(grant(&admin, "ada", "mono", "everything").await),
+            TransportKind::Rejected
+        );
+        // No token, no call.
+        let anonymous = running.bare_client("mono");
+        assert_eq!(kind(list(&anonymous).await), TransportKind::Unauthenticated);
+    });
+}
+
+#[test]
+fn the_users_right_manages_within_its_repositories_and_never_more_than_writing() {
+    run(async {
+        let (_scratch, dir, running) = served().await;
+        let env = RealEnv::new();
+        let admin = running.client("mono");
+        // ada administers mono: no holder of the users right of mono manages her.
+        add(&admin, "ada").await.unwrap();
+        grant(&admin, "ada", "mono", "admin").await.unwrap();
+        let ada_key = TestKey::new(1, "ada");
+        add_key(&admin, "ada", &ada_key.line(), None).await.unwrap();
+        // bob reads docs and mono.
+        add(&admin, "bob").await.unwrap();
+        grant(&admin, "bob", "docs", "read").await.unwrap();
+        grant(&admin, "bob", "mono", "read").await.unwrap();
+        let bob_key = TestKey::new(2, "bob");
+        add_key(&admin, "bob", &bob_key.line(), None).await.unwrap();
+
+        let lead = with(&running, &token(&dir, "lead", &[], &[one("mono")]).await);
+        // Makes users, and lists them all.
+        add(&lead, "carol").await.unwrap();
+        assert_eq!(list(&lead).await.unwrap(), ["ada", "bob", "carol"]);
+        // Grants read and write within mono, and takes them away.
+        grant(&lead, "carol", "mono", "write").await.unwrap();
+        grant(&lead, "bob", "mono", "write").await.unwrap();
+        grant(&lead, "bob", "mono", "none").await.unwrap();
+        grant(&lead, "bob", "mono", "read").await.unwrap();
+        for (repo, op) in [
+            ("mono", "admin"),
+            ("mono", "users"),
+            ("docs", "read"),
+            ("*", "read"),
+        ] {
+            assert_eq!(
+                kind(grant(&lead, "carol", repo, op).await),
+                TransportKind::Denied,
+                "{repo} {op}"
+            );
+        }
+        // Its keys have its scope.
+        let carol_key = TestKey::new(3, "carol");
+        let added = add_key(&lead, "carol", &carol_key.line(), None)
+            .await
+            .unwrap();
+        assert_eq!(added.scope, ["mono"]);
+        assert_eq!(added.added_by, "lead");
+        let carol = users::read(&env, &dir, &users::UserName::new("carol").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(carol.keys[0].scope, scope(&["mono"]));
+        // Sees of bob what is within mono alone: neither docs nor his key of every
+        // repository.
+        let bob = show(&lead, "bob").await.unwrap();
+        assert_eq!(bob.grants.len(), 1);
+        assert_eq!(bob.grants[0].repo, "mono");
+        assert_eq!(bob.keys, []);
+        // Removes only the keys within its scope.
+        assert_eq!(
+            kind(remove_key(&lead, "bob", &bob_key.fingerprint()).await),
+            TransportKind::NoRepository
+        );
+        remove_key(&lead, "carol", &carol_key.fingerprint())
+            .await
+            .unwrap();
+        // Manages no admin of its repositories: no key, no grant, no removal.
+        let mine = TestKey::new(4, "lead's own");
+        assert_eq!(
+            kind(add_key(&lead, "ada", &mine.line(), None).await),
+            TransportKind::Denied
+        );
+        assert_eq!(
+            kind(grant(&lead, "ada", "mono", "read").await),
+            TransportKind::Denied
+        );
+        assert_eq!(
+            kind(remove_key(&lead, "ada", &ada_key.fingerprint()).await),
+            TransportKind::Denied
+        );
+        // Nor a holder of the users right.
+        users::grant(&env, &dir, "carol", "mono", Access::Users, "urdd")
+            .await
+            .unwrap();
+        assert_eq!(
+            kind(grant(&lead, "carol", "mono", "read").await),
+            TransportKind::Denied
+        );
+        // A token narrowed to reads holds no users right.
+        let narrowed = token(&dir, "lead", &[], &[one("mono")])
+            .await
+            .narrow(&env, &[Narrowing::AtMost(Op::Read)])
+            .unwrap();
+        assert_eq!(
+            kind(list(&with(&running, &narrowed)).await),
+            TransportKind::Denied
+        );
+    });
+}
+
+#[test]
+fn a_user_shows_itself_and_adds_its_own_keys_with_a_proof() {
+    run(async {
+        let (_scratch, dir, running) = served().await;
+        let env = RealEnv::new();
+        let admin = running.client("mono");
+        add(&admin, "ada").await.unwrap();
+        grant(&admin, "ada", "mono", "write").await.unwrap();
+        add(&admin, "bob").await.unwrap();
+        let laptop = TestKey::new(1, "ada@laptop");
+        users::add_key(&env, &dir, "ada", &laptop.line(), scope(&["mono"]), "urdd")
+            .await
+            .unwrap();
+        let bob_key = TestKey::new(2, "bob");
+        add_key(&admin, "bob", &bob_key.line(), None).await.unwrap();
+        let signed = sign_in(&running.bare_client("mono"), "ada", &laptop)
+            .await
+            .unwrap();
+        let ada = with(&running, &signed.token.parse().unwrap());
+        let me = show(&ada, "").await.unwrap();
+        assert_eq!(me.name, "ada");
+        assert_eq!(me.keys.len(), 1);
+        assert_eq!(kind(show(&ada, "bob").await), TransportKind::Denied);
+        assert_eq!(kind(list(&ada).await), TransportKind::Denied);
+        assert_eq!(kind(add(&ada, "eve").await), TransportKind::Denied);
+        assert_eq!(
+            kind(grant(&ada, "ada", "mono", "admin").await),
+            TransportKind::Denied
+        );
+        assert_eq!(
+            kind(remove_key(&ada, "ada", &laptop.fingerprint()).await),
+            TransportKind::Denied
+        );
+
+        // A new key needs the proof of one she holds, and takes its scope.
+        let phone = TestKey::new(5, "ada@phone");
+        assert_eq!(
+            kind(add_key(&ada, "", &phone.line(), None).await),
+            TransportKind::Denied
+        );
+        let proof = |key: &TestKey, user: &str| {
+            let client = running.bare_client("mono");
+            let (key_line, user) = (key.line(), user.to_owned());
+            async move {
+                let given = challenge(&client, &user, &key_line).await.unwrap();
+                (given.challenge.clone(), given.address.clone())
+            }
+        };
+        let (bytes, address) = proof(&laptop, "ada").await;
+        let signature = laptop.sign("urd-login", &login_message(&address, "ada", &bytes));
+        let added = add_key(
+            &ada,
+            "",
+            &phone.line(),
+            Some((bytes.clone(), signature.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(added.scope, ["mono"]);
+        assert_eq!(added.added_by, "ada");
+        // A proof serves once.
+        let tablet = TestKey::new(6, "ada@tablet");
+        assert_eq!(
+            kind(add_key(&ada, "", &tablet.line(), Some((bytes, signature))).await),
+            TransportKind::Unauthenticated
+        );
+        // The proof of a key she does not hold proves nothing, nor one of bob's.
+        for (key, user) in [(&tablet, "ada"), (&bob_key, "bob")] {
+            let (bytes, address) = proof(key, user).await;
+            let signature = key.sign("urd-login", &login_message(&address, user, &bytes));
+            assert_eq!(
+                kind(add_key(&ada, "", &tablet.line(), Some((bytes, signature))).await),
+                TransportKind::Unauthenticated
+            );
+        }
+        // Nor to bob's user.
+        let (bytes, address) = proof(&laptop, "ada").await;
+        let signature = laptop.sign("urd-login", &login_message(&address, "ada", &bytes));
+        assert_eq!(
+            kind(add_key(&ada, "bob", &tablet.line(), Some((bytes, signature))).await),
+            TransportKind::Denied
+        );
+        assert_eq!(show(&ada, "").await.unwrap().keys.len(), 2);
+
+        // A token narrowed for a program reaches none of it.
+        let token: Token = signed.token.parse().unwrap();
+        for narrowing in [
+            Narrowing::AtMost(Op::Write),
+            Narrowing::Repo("mono".to_owned()),
+        ] {
+            let narrowed = token.narrow(&env, &[narrowing]).unwrap();
+            assert_eq!(
+                kind(show(&with(&running, &narrowed), "").await),
+                TransportKind::Denied
+            );
+        }
+    });
+}

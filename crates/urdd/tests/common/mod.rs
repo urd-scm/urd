@@ -11,6 +11,7 @@
 )]
 
 pub mod keys;
+pub mod signin;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

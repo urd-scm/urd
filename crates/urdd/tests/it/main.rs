@@ -5,6 +5,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod accounts;
 mod amend_speed;
 mod attach_speed;
 mod attest_speed;
@@ -15,10 +16,12 @@ mod folder;
 mod generated;
 mod land_load;
 mod limits;
+mod login;
 mod process;
 mod regions;
 mod serve;
 mod speed;
+mod ssh_keygen;
 mod stop;
 mod sync_speed;
 mod syntax;
