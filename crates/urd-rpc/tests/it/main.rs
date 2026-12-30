@@ -12,6 +12,7 @@ mod attestations;
 mod auth;
 mod auth_speed;
 mod bounds;
+mod conflicts;
 mod differential;
 mod errors;
 mod fetch;

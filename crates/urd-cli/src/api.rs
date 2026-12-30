@@ -126,6 +126,27 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 
+    async fn read_conflict_in(
+        &self,
+        ns: &Namespace,
+        id: urd_types::id::ConflictId,
+    ) -> Result<Option<urd_types::conflict::Conflict>, Error> {
+        match self {
+            Self::Local(api, _) => api.read_conflict_in(ns, id).await,
+            Self::Remote(api) => Box::pin(api.read_conflict_in(ns, id)).await,
+        }
+    }
+
+    async fn conflicts(
+        &self,
+        at: ChangesetId,
+    ) -> Result<Vec<(RepoPath, urd_types::id::ConflictId)>, Error> {
+        match self {
+            Self::Local(api, _) => api.conflicts(at).await,
+            Self::Remote(api) => Box::pin(api.conflicts(at)).await,
+        }
+    }
+
     async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
         match self {
             Self::Local(api, _) => api.content_infos(ids).await,

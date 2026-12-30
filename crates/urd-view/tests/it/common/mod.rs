@@ -35,16 +35,20 @@ pub type Files = BTreeMap<RepoPath, (Vec<u8>, FileKind)>;
 /// A repository in memory.
 pub struct Repo {
     pub engine: Arc<MemEngine>,
+    /// Its store of objects, for the objects no call puts.
+    pub objects: MemObjects,
 }
 
 impl Repo {
     pub async fn new() -> Self {
-        let (engine, made) = Engine::init(RealEnv::new(), MemObjects::new(), MemMeta::new())
+        let objects = MemObjects::new();
+        let (engine, made) = Engine::init(RealEnv::new(), objects.clone(), MemMeta::new())
             .await
             .unwrap();
         assert_eq!(made, Initialised::Made);
         Self {
             engine: Arc::new(engine),
+            objects,
         }
     }
 }

@@ -131,6 +131,8 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (REPO, "Amend", Op::Write),
     (REPO, "ChangeVersions", Op::Read),
     (REPO, "Sync", Op::Write),
+    (REPO, "ReadConflict", Op::Read),
+    (REPO, "Conflicts", Op::Read),
     (VIEW, "Changesets", Op::Read),
     (VIEW, "History", Op::Read),
     (VIEW, "Diff", Op::Read),

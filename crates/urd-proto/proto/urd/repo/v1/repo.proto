@@ -135,6 +135,11 @@ service Repo {
   // conflicts in the changesets that change the paths, on a workspace at the version
   // expected.
   rpc Sync(SyncRequest) returns (SyncResponse);
+  // A conflict object, read in the namespace of its path with the rights of that namespace,
+  // as contents are.
+  rpc ReadConflict(ReadConflictRequest) returns (ReadConflictResponse);
+  // The conflicts the tree of a changeset holds: each path with its conflict object.
+  rpc Conflicts(ConflictsRequest) returns (ConflictsResponse);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1037,6 +1042,31 @@ message ChangedFilesResponse {
   repeated FileDiff files = 1;
   // Whether more files follow the last one.
   bool more = 2;
+  // The paths of the page where either tree holds a conflict, in the order of paths, with
+  // what each tree holds there. A file replaced by a conflict, or a conflict by a file, is
+  // in `files` too, as the file removed or added.
+  repeated ConflictedPath conflicted = 3;
+}
+
+// What a tree holds at a path that is not a directory.
+message Leaf {
+  // Which.
+  oneof leaf {
+    // A file.
+    File file = 1;
+    // A conflict: the id of its conflict object.
+    bytes conflict = 2;
+  }
+}
+
+// A path where either of two trees holds a conflict.
+message ConflictedPath {
+  // The path.
+  string path = 1;
+  // What the first tree holds; absent for nothing.
+  Leaf before = 2;
+  // What the second tree holds; absent for nothing.
+  Leaf after = 3;
 }
 
 // What `Land` is given.
@@ -1385,4 +1415,40 @@ message ChangeVersionsResponse {
   repeated ChangeVersion versions = 1;
   // Whether later versions follow the last one.
   bool more = 2;
+}
+
+// What `ReadConflict` is given.
+message ReadConflictRequest {
+  // The id of the conflict object.
+  bytes id = 1;
+  // The region whose namespace it is read from: that of its path; absent for the public
+  // namespace.
+  optional string region = 2;
+}
+
+// What `ReadConflict` answers.
+message ReadConflictResponse {
+  // The conflict object's bytes, its canonical encoding; absent if the namespace does not
+  // hold it.
+  optional bytes conflict = 1;
+}
+
+// What `Conflicts` is given.
+message ConflictsRequest {
+  // The changeset.
+  bytes changeset = 1;
+}
+
+// A path of a tree that holds a conflict.
+message ConflictAt {
+  // The path.
+  string path = 1;
+  // The id of its conflict object.
+  bytes conflict = 2;
+}
+
+// What `Conflicts` answers.
+message ConflictsResponse {
+  // The conflicts, in the order of paths.
+  repeated ConflictAt conflicts = 1;
 }

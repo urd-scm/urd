@@ -353,7 +353,8 @@ pub(crate) struct Node {
     pub(crate) shards: Vec<Hash>,
     /// The roots of its subdirectories.
     pub(crate) dirs: Vec<Hash>,
-    /// The contents of its files, with their sizes.
+    /// The contents of its files, with their sizes; and its conflicts' objects, as files of
+    /// no bytes.
     pub(crate) files: Vec<(Hash, u64)>,
 }
 
@@ -380,9 +381,9 @@ pub(crate) fn node(ty: ObjectType, bytes: &[u8]) -> Result<Node, String> {
         match entry {
             Entry::Dir { tree, .. } => node.dirs.push(tree.hash()),
             Entry::File { content, size, .. } => node.files.push((content.hash(), size)),
-            // A conflict is held by a workspace's changeset alone, which no copy of
-            // objects follows.
-            Entry::Conflict { .. } => {}
+            // A conflict travels as the contents of a file of no bytes, in the namespace of
+            // its path: a working copy of its changeset reads it.
+            Entry::Conflict { conflict } => node.files.push((conflict.hash(), 0)),
         }
     }
     Ok(node)
@@ -399,7 +400,7 @@ pub(crate) fn named_node(ty: ObjectType, bytes: &[u8]) -> Result<NamedNode, Stri
         match entry {
             Entry::Dir { tree, .. } => node.dirs.push((name, tree.hash())),
             Entry::File { content, size, .. } => node.files.push((name, content.hash(), size)),
-            Entry::Conflict { .. } => {}
+            Entry::Conflict { conflict } => node.files.push((name, conflict.hash(), 0)),
         }
     }
     Ok(node)

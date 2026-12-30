@@ -524,6 +524,8 @@ pub(crate) async fn make_tag<E: Env, O: ObjectBackend, M: MetaBackend>(
     if !engine.known_named(made.changeset).await? {
         return Err(Error::Refused(Refusal::UnknownChangeset(made.changeset)));
     }
+    // A tag names a changeset with its ancestors, as a ref does.
+    Box::pin(refuse_conflicted(engine, made.changeset)).await?;
     let (conditions, mut writes) = TAGS.guard(name);
     let put = Write::Put(tag_key(name), value);
     writes.push(put.clone());

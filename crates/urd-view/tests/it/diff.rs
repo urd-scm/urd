@@ -687,3 +687,79 @@ fn a_file_in_a_region_the_caller_does_not_read_is_restricted_and_the_rest_is_sho
         assert_eq!((restricted.added, restricted.removed), (0, 0));
     });
 }
+
+#[test]
+fn a_page_marks_the_paths_conflicts_hold_and_skips_none() {
+    use urd_store::ObjectBackendExt as _;
+    use urd_types::conflict::{Conflict, Kind as Clash};
+    use urd_types::object::Object as _;
+    use urd_types::shard::Change;
+    use urd_types::tree::{File, Leaf};
+    run(async {
+        let repo = Repo::new().await;
+        let regular = |bytes: &[u8]| File {
+            content: ContentId::of(bytes),
+            size: bytes.len() as u64,
+            kind: FileKind::Regular,
+        };
+        let base: Files = [
+            (path("f"), (b"1\n2\n3\n".to_vec(), FileKind::Regular)),
+            (path("g"), (b"g\n".to_vec(), FileKind::Regular)),
+        ]
+        .into();
+        let a = make(&repo.engine, &[], &BTreeMap::new(), &base).await;
+        let (ours, theirs) = (b"1\nours\n3\n".to_vec(), b"1\ntheirs\n3\n".to_vec());
+        let sides: Files = [
+            (path("ours"), (ours.clone(), FileKind::Regular)),
+            (path("theirs"), (theirs.clone(), FileKind::Regular)),
+            (path("g"), (b"g2\n".to_vec(), FileKind::Regular)),
+        ]
+        .into();
+        common::put(&repo.engine, &sides).await;
+        let conflict = Conflict::new(
+            Clash::BothChanged,
+            Some(regular(b"1\n2\n3\n")),
+            Some(regular(&ours)),
+            Some(regular(&theirs)),
+        );
+        repo.objects.put_object(&conflict).await.unwrap();
+        let held = FileChange::Conflict {
+            conflict: conflict.id(),
+        };
+        let b = common::make_with(
+            &repo.engine,
+            &[a],
+            vec![
+                (path("f"), held),
+                (path("g"), file(b"g2\n", FileKind::Regular, None)),
+            ],
+        )
+        .await;
+        let asked = Asked {
+            old: Old::FirstParent,
+            new: b,
+            after: None,
+            limit: 10,
+            context: 3,
+            limits: diff::LIMITS,
+        };
+        let page = diff::page(&*repo.engine, &asked).await.unwrap();
+        // The file a conflict took the place of is named removed, the conflict beside it.
+        let files: Vec<_> = page
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.kind))
+            .collect();
+        assert_eq!(files, [("f", Kind::Removed), ("g", Kind::Modified)]);
+        assert_eq!(
+            page.conflicted,
+            [(
+                path("f"),
+                Change::Changed {
+                    before: Leaf::File(regular(b"1\n2\n3\n")),
+                    after: Leaf::Conflict(conflict.id()),
+                }
+            )]
+        );
+    });
+}

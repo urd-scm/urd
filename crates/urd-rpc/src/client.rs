@@ -515,6 +515,18 @@ impl RemoteClient {
     }
 }
 
+/// The conflict object `id` from the bytes of an answer: they decode, and are that object's.
+fn conflict_of(bytes: &[u8], id: urd_types::id::ConflictId) -> Read<urd_types::conflict::Conflict> {
+    use urd_types::object::Object as _;
+    let conflict = urd_types::conflict::Conflict::from_bytes(bytes)
+        .map_err(|error| wire::Bad::new("conflict", error))?;
+    if conflict.id() == id {
+        Ok(conflict)
+    } else {
+        Err(wire::Bad::new("conflict", "the bytes of another object"))
+    }
+}
+
 /// What reading an answer gives: an answer that does not read is a failure of transport.
 fn answer<T>(read: Read<T>) -> Result<T, Error> {
     read.map_err(|bad| malformed(&bad))
@@ -1625,6 +1637,50 @@ impl RepoApi for RemoteClient {
             .await?
             .into_owned();
         self::answer(crate::syncing::synced(&answer))
+    }
+
+    async fn read_conflict_in(
+        &self,
+        ns: &Namespace,
+        id: urd_types::id::ConflictId,
+    ) -> Result<Option<urd_types::conflict::Conflict>, Error> {
+        let request = pb::ReadConflictRequest {
+            id: id_bytes(id),
+            region: wire::region_of(ns),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .read_conflict_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        answer
+            .conflict
+            .map(|bytes| self::answer(conflict_of(&bytes, id)))
+            .transpose()
+    }
+
+    async fn conflicts(
+        &self,
+        at: ChangesetId,
+    ) -> Result<Vec<(RepoPath, urd_types::id::ConflictId)>, Error> {
+        let request = pb::ConflictsRequest {
+            changeset: id_bytes(at),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.conflicts_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(
+            answer
+                .conflicts
+                .iter()
+                .map(|at| Ok((wire::path(&at.path, "path")?, id(&at.conflict, "conflict")?)))
+                .collect(),
+        )
     }
 
     async fn change_versions(
