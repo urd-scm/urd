@@ -600,21 +600,14 @@ fn a_land_the_server_merged_names_the_files_and_a_clash_it_left_the_steps_tried(
 }
 
 /// What a command that runs until it is stopped writes, as it writes it.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Written {
     bytes: Arc<Mutex<Vec<u8>>>,
-    /// How many lines it holds.
-    lines: Arc<tokio::sync::watch::Sender<usize>>,
+    /// Told at each write.
+    wrote: Arc<tokio::sync::Notify>,
 }
 
 impl Written {
-    fn new() -> Self {
-        Self {
-            bytes: Arc::default(),
-            lines: Arc::new(tokio::sync::watch::Sender::new(0)),
-        }
-    }
-
     /// What it holds.
     fn text(&self) -> String {
         String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
@@ -622,21 +615,27 @@ impl Written {
 
     /// Its first `count` lines, once it holds them.
     async fn lines(&self, count: usize) -> Vec<String> {
-        let mut lines = self.lines.subscribe();
-        tokio::time::timeout(Duration::from_secs(30), lines.wait_for(|n| *n >= count))
+        let enough = async {
+            loop {
+                // Made before the look, it is woken by a write after it.
+                let wrote = self.wrote.notified();
+                if self.text().matches('\n').count() >= count {
+                    return;
+                }
+                wrote.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), enough)
             .await
-            .unwrap_or_else(|_| panic!("not {count} lines in 30 s: {:?}", self.text()))
-            .unwrap();
+            .unwrap_or_else(|_| panic!("not {count} lines in 30 s: {:?}", self.text()));
         self.text().lines().take(count).map(str::to_owned).collect()
     }
 }
 
 impl io::Write for Written {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut bytes = self.bytes.lock().unwrap();
-        bytes.extend_from_slice(buf);
-        let count = bytes.iter().filter(|byte| **byte == b'\n').count();
-        self.lines.send_replace(count);
+        self.bytes.lock().unwrap().extend_from_slice(buf);
+        self.wrote.notify_waiters();
         Ok(buf.len())
     }
 
@@ -654,7 +653,7 @@ async fn watching<E: Env, T, F: Future<Output = T>>(
     args: &[&str],
     meanwhile: impl FnOnce(Written) -> F,
 ) -> T {
-    let (written, errors) = (Written::new(), Written::new());
+    let (written, errors) = (Written::default(), Written::default());
     let (mut out, mut err) = (written.clone(), errors.clone());
     let run = urd_cli::run(
         env.clone(),
