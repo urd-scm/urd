@@ -505,6 +505,8 @@ async fn listed<A: RepoApi>(
                     ..
                 } => files.push((name, content, kind, size)),
                 Entry::Dir { tree, .. } => dirs.push((name, tree)),
+                // Refused before, with the changeset's git tree.
+                Entry::Conflict { .. } => {}
             }
         }
         if !listing.more {

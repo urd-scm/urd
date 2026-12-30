@@ -141,7 +141,9 @@ fn same_size(entry: &Entry) -> Entry {
             size,
             kind,
         },
-        Entry::Dir { .. } => panic!("the generated directories hold files"),
+        Entry::Dir { .. } | Entry::Conflict { .. } => {
+            panic!("the generated directories hold files")
+        }
     }
 }
 

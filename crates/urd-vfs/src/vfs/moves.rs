@@ -71,7 +71,7 @@ impl Side {
                 content,
                 size,
             }),
-            BaseEntry::Dir { .. } => None,
+            BaseEntry::Dir { .. } | BaseEntry::Conflict { .. } => None,
         }
     }
 
@@ -92,13 +92,27 @@ impl Side {
 fn tree_of(entry: Option<BaseEntry>) -> Option<TreeId> {
     match entry? {
         BaseEntry::Dir { tree, .. } => Some(tree),
-        BaseEntry::File { .. } => None,
+        BaseEntry::File { .. } | BaseEntry::Conflict { .. } => None,
     }
 }
 
 /// Whether `entry` is a directory with nothing in it.
 fn is_empty_dir(entry: Option<BaseEntry>) -> bool {
     matches!(entry, Some(BaseEntry::Dir { rollup, .. }) if rollup.files == 0 && rollup.dirs == 0)
+}
+
+/// `change` as a working copy sees it, which shows no conflict, as the listings leave them out
+/// (`tree_listing`): a conflict replaced is an entry added, an entry replaced by one is an
+/// entry removed; `None` if nothing is left.
+fn without_conflict(change: &Change<BaseEntry>) -> Option<Change<BaseEntry>> {
+    let shown = |entry: BaseEntry| (!matches!(entry, BaseEntry::Conflict { .. })).then_some(entry);
+    let (before, after) = sides(change);
+    match (before.and_then(shown), after.and_then(shown)) {
+        (None, None) => None,
+        (None, Some(after)) => Some(Change::Added(after)),
+        (Some(before), None) => Some(Change::Removed(before)),
+        (Some(before), Some(after)) => Some(Change::Changed { before, after }),
+    }
 }
 
 /// What each tree holds at a name that differs.
@@ -863,6 +877,8 @@ impl<E: Env, O: Overlay<File = FileOf<E>>> Walk<'_, E, O> {
                         let side = Side::of(Some(entry)).ok_or(Stop::Fail(Errno::Io))?;
                         Ok(Some((Some((side, Bytes::Base(content))), None, number)))
                     }
+                    // A listing leaves conflicts out (`tree_listing`): never met.
+                    BaseEntry::Conflict { .. } => Ok(Some((None, None, number))),
                     BaseEntry::Dir { .. } => match self.state.child(dir, name.as_str()) {
                         Ok(Some(child)) => Ok(Some((None, Some(child), number))),
                         Ok(None) => Err(Stop::Fail(Errno::Stale)),
@@ -1798,7 +1814,8 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             let mut diff = tree::diff_async(a, b, self.nodes());
             let mut changes = Vec::new();
             while let Some(item) = diff.next().await {
-                changes.push(item.map_err(|error| source(&error))?);
+                let (name, change) = item.map_err(|error| source(&error))?;
+                changes.extend(without_conflict(&change).map(|change| (name, change)));
             }
             Ok::<_, VfsError>(((a, b), Arc::new(changes)))
         }));

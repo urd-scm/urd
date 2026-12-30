@@ -255,6 +255,8 @@ pub(crate) async fn refused_in<A: RepoApi>(
                 let kind = match entry {
                     Entry::File { kind, .. } => entry_kind(*kind),
                     Entry::Dir { .. } => EntryKind::Directory,
+                    // Refused with the changeset's git tree.
+                    Entry::Conflict { .. } => continue,
                 };
                 if refused_name(name.as_str().as_bytes(), kind, Oid::from_sha1([1; 20])) {
                     refused.insert(child);
@@ -432,6 +434,8 @@ async fn listed<A: RepoApi>(
             match entry {
                 Entry::File { content, kind, .. } => files.push((name.clone(), *content, *kind)),
                 Entry::Dir { tree, .. } => dirs.push((name.clone(), *tree)),
+                // Refused before, with the changeset's git tree.
+                Entry::Conflict { .. } => {}
             }
         }
         after = listing.entries.last().map(|(name, _)| name.clone());

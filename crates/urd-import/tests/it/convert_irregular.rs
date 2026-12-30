@@ -610,6 +610,7 @@ fn a_mode_git_does_not_write_is_kept_and_its_return_said() {
         .map(|change| match change {
             FileChange::Change { kind, .. } => *kind,
             FileChange::Delete => panic!("a file removed"),
+            FileChange::Conflict { .. } => panic!("a conflict"),
         })
         .collect();
     assert_eq!(kinds, [FileKind::Regular, FileKind::Executable]);

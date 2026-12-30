@@ -64,6 +64,9 @@ pub enum ObjectType {
     /// A [`FileChangeList`](crate::changeset::FileChangeList): a node of a long list of file
     /// changes.
     FileChangeList,
+    /// A [`Conflict`](crate::conflict::Conflict): what the sides of a merge hold at a path
+    /// where they disagree.
+    Conflict,
 }
 
 impl ObjectType {
@@ -76,6 +79,7 @@ impl ObjectType {
             Self::Chunk => 0x03,
             Self::Changeset => 0x10,
             Self::FileChangeList => 0x11,
+            Self::Conflict => 0x12,
             Self::Tree => 0x20,
             Self::TreeShard => 0x21,
         }
@@ -88,6 +92,7 @@ impl ObjectType {
             0x03 => Some(Self::Chunk),
             0x10 => Some(Self::Changeset),
             0x11 => Some(Self::FileChangeList),
+            0x12 => Some(Self::Conflict),
             0x20 => Some(Self::Tree),
             0x21 => Some(Self::TreeShard),
             _ => None,
@@ -103,6 +108,7 @@ impl ObjectType {
             Self::Tree => Domain::Tree,
             Self::TreeShard => Domain::TreeShard,
             Self::FileChangeList => Domain::FileChangeList,
+            Self::Conflict => Domain::Conflict,
         }
     }
 
@@ -110,7 +116,11 @@ impl ObjectType {
     pub const fn has_envelope(self) -> bool {
         match self {
             Self::Content | Self::Chunk => false,
-            Self::Changeset | Self::FileChangeList | Self::Tree | Self::TreeShard => true,
+            Self::Changeset
+            | Self::FileChangeList
+            | Self::Conflict
+            | Self::Tree
+            | Self::TreeShard => true,
         }
     }
 

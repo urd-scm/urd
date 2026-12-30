@@ -392,6 +392,10 @@ async fn changes_of<E: Env, O: ObjectBackend, M: MetaBackend>(
                     },
                 );
             }
+            // Edits write and delete files: never met.
+            conflict @ FileChange::Conflict { .. } => {
+                changes.insert(path, conflict);
+            }
         }
     }
     Ok(changes)

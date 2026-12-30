@@ -7885,6 +7885,9 @@ impl ::buffa::Message for ChangesetRefusal {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::changeset_refusal::Why::Conflicted(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -7971,6 +7974,9 @@ impl ::buffa::Message for ChangesetRefusal {
                         buf,
                     );
                     x.write_to(__cache, buf);
+                }
+                __buffa::oneof::changeset_refusal::Why::Conflicted(x) => {
+                    ::buffa::types::put_string_field(12u32, x, buf);
                 }
             }
         }
@@ -8181,6 +8187,17 @@ impl ::buffa::Message for ChangesetRefusal {
                         ),
                     );
                 }
+            }
+            12u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::changeset_refusal::Why::Conflicted(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -20600,6 +20617,7 @@ pub mod __buffa {
                 CopySource(::buffa::alloc::boxed::Box<super::super::super::CopySource>),
                 Tree(::buffa::alloc::boxed::Box<super::super::super::TreeRefusal>),
                 NotWriter(::buffa::alloc::boxed::Box<super::super::super::NotWriter>),
+                Conflicted(::buffa::alloc::string::String),
             }
             impl ::buffa::Oneof for Why {}
             impl From<super::super::super::ObjectError> for Why {

@@ -1355,7 +1355,9 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
             None => root,
             Some(dir) => match self.lookup(root, dir).await? {
                 Some(Entry::Dir { tree, .. }) => tree,
-                Some(Entry::File { .. }) | None => return Ok(Listing::default()),
+                Some(Entry::File { .. } | Entry::Conflict { .. }) | None => {
+                    return Ok(Listing::default());
+                }
             },
         };
         self.listing(tree, after, limit).await

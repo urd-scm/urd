@@ -788,6 +788,7 @@ dependencies = [
  "urd-graph",
  "urd-meta",
  "urd-store",
+ "urd-text",
  "urd-types",
 ]
 

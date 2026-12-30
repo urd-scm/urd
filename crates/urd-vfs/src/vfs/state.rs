@@ -303,7 +303,8 @@ pub(crate) fn base_kind(entry: &BaseEntry) -> Kind {
             kind: FileKind::Symlink,
             ..
         } => Kind::Symlink,
-        BaseEntry::File { .. } => Kind::File,
+        // A listing leaves conflicts out (`tree_listing`): never met.
+        BaseEntry::File { .. } | BaseEntry::Conflict { .. } => Kind::File,
         BaseEntry::Dir { .. } => Kind::Dir,
     }
 }
@@ -319,6 +320,16 @@ impl<F: urd_env::File> Node<F> {
         stamp: Option<SystemTime>,
     ) -> Self {
         let (perm, body) = match *entry {
+            // A listing leaves conflicts out (`tree_listing`): never met, and an empty file if
+            // it were.
+            BaseEntry::Conflict { .. } => {
+                let empty = BaseEntry::File {
+                    content: ContentId::of(&[]),
+                    size: 0,
+                    kind: FileKind::Regular,
+                };
+                return Self::of_base(parent, name, &empty, time, stamp);
+            }
             BaseEntry::File {
                 content,
                 size,

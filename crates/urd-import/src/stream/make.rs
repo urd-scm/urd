@@ -1276,6 +1276,8 @@ fn load_dir<A: RepoApi>(api: &A, tree: TreeId) -> Loading<'_> {
                         kind: *kind,
                     })),
                     TreeEntry::Dir { tree, .. } => Node::Dir(load_dir(api, *tree).await?),
+                    // A ref's tree holds none.
+                    TreeEntry::Conflict { .. } => continue,
                 };
                 dir.insert(Arc::from(name.as_str()), node);
             }

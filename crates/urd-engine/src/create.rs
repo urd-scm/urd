@@ -447,14 +447,21 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
                 },
             ));
         }
-        let FileChange::Change {
-            content,
-            size,
-            copy_from,
-            ..
-        } = change
-        else {
-            return Ok(());
+        let (content, size, copy_from) = match change {
+            FileChange::Change {
+                content,
+                size,
+                copy_from,
+                ..
+            } => (content, size, copy_from),
+            FileChange::Delete => return Ok(()),
+            FileChange::Conflict { .. } => {
+                return Err(refusal(
+                    index,
+                    id,
+                    ChangesetRefusal::Conflicted { path: path.clone() },
+                ));
+            }
         };
         let engine = self.engine;
         // The contents of a path in a region are there, and only there.
@@ -564,7 +571,7 @@ pub(crate) async fn contents_in_regions<E: Env, O: ObjectBackend, M: MetaBackend
     };
     let held = |path: &RepoPath, change: &FileChange| match change {
         FileChange::Change { content, .. } => Some((regions.namespace_of(path), *content)),
-        FileChange::Delete => None,
+        FileChange::Delete | FileChange::Conflict { .. } => None,
     };
     let mut wanted = Vec::new();
     match &changeset.file_changes {

@@ -179,6 +179,9 @@ pub enum Domain {
     TreeShard,
     /// A node of a long list of file changes (see [`shard`](crate::shard)).
     FileChangeList,
+    /// A conflict: what two sides hold at a path where they disagree (see
+    /// [`conflict`](crate::conflict)).
+    Conflict,
 }
 
 impl Domain {
@@ -196,6 +199,7 @@ impl Domain {
             Self::Patch => Some("urd v1 patch"),
             Self::TreeShard => Some("urd v1 tree shard"),
             Self::FileChangeList => Some("urd v1 file changes"),
+            Self::Conflict => Some("urd v1 conflict"),
         }
     }
 
@@ -213,6 +217,7 @@ impl Domain {
             Self::Patch => "Patch",
             Self::TreeShard => "TreeShard",
             Self::FileChangeList => "FileChangeList",
+            Self::Conflict => "Conflict",
         }
     }
 }

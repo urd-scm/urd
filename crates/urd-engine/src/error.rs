@@ -641,6 +641,12 @@ pub enum ChangesetRefusal {
         /// A region the maker does not write: the outermost, if there are several.
         region: RegionId,
     },
+    /// It holds a conflict at `path`, which only a changeset of a workspace may: one made
+    /// for a ref, or for no workspace, is refused.
+    Conflicted {
+        /// The path of the conflict.
+        path: RepoPath,
+    },
 }
 
 /// A store that failed or is busy. The call may or may not have happened in part (see
@@ -1157,6 +1163,10 @@ impl fmt::Display for ChangesetRefusal {
             Self::NotWriter { path, region } => write!(
                 f,
                 "`{path}` is written only by the writers of region {region}, and you are not one"
+            ),
+            Self::Conflicted { path } => write!(
+                f,
+                "`{path}` holds a conflict, which only a changeset of a workspace may hold"
             ),
             Self::MissingContent { path, content } => {
                 write!(f, "`{path}` names contents {content}, which are missing")

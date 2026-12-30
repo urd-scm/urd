@@ -72,7 +72,8 @@
 //! | 12  | `file_changes` | the id of the top node of a sharded list         |
 //!
 //! A file change is a map {0: content id, 1: size, 2: kind, 3: `[path, changeset id]` of a
-//! copy's source}, or the empty map for a deletion. Kinds: 0 regular, 1 executable,
+//! copy's source}, the empty map for a deletion, or {4: conflict id} for a conflict (see
+//! [`conflict`](crate::conflict)), that key alone. Kinds: 0 regular, 1 executable,
 //! 2 symlink.
 //!
 //! [`object`]: crate::object
@@ -85,7 +86,9 @@ use std::fmt;
 
 use crate::Hash;
 use crate::cbor::{self, Reader, Value};
-use crate::id::{ChangeId, ChangesetId, ChangesetKind, ContentId, FileChangeListId, PatchId};
+use crate::id::{
+    ChangeId, ChangesetId, ChangesetKind, ConflictId, ContentId, FileChangeListId, PatchId,
+};
 use crate::object::{self, Object, ObjectError, ObjectType};
 use crate::path::RepoPath;
 use crate::schema::{self, MapBuilder, MapReader};
@@ -165,6 +168,13 @@ pub enum FileChange {
     },
     /// The path no longer holds a file.
     Delete,
+    /// The path holds a conflict: the sides of a merge disagree there, and the conflict
+    /// names what each holds. A changeset with one lives in a workspace alone, until it is
+    /// resolved; no ref takes it.
+    Conflict {
+        /// The conflict.
+        conflict: ConflictId,
+    },
 }
 
 /// The kind of a file.
@@ -319,6 +329,12 @@ const SNAPSHOT: u64 = 9;
 const EXTRA: u64 = 10;
 const SIGNATURE: u64 = 11;
 const FILE_CHANGE_LIST: u64 = 12;
+
+/// The key of a file change that names a conflict: the only one it has.
+const CONFLICT: u64 = 4;
+
+/// What a file change with a conflict's id and other fields is.
+const CONFLICT_ALONE: &str = "file change: a conflict's id goes alone";
 
 impl Changeset {
     /// A changeset by `author` at `author_time`, with no parents, no changes, and every
@@ -604,6 +620,9 @@ impl FileChange {
     fn value(&self) -> Value {
         match self {
             Self::Delete => Value::Map(Vec::new()),
+            Self::Conflict { conflict } => MapBuilder::new()
+                .field(CONFLICT, schema::hash_value(conflict.hash()))
+                .build(),
             Self::Change {
                 content,
                 size,
@@ -624,7 +643,8 @@ impl FileChange {
     }
 
     /// Writes the change straight to bytes, as [`value`](Self::value) encodes: the empty
-    /// map for a deletion, else the fields 0 to 2, and 3 for a copy.
+    /// map for a deletion, field 4 alone for a conflict, else the fields 0 to 2, and 3 for a
+    /// copy.
     fn write(&self, out: &mut Vec<u8>) {
         self.write_with(out, |out, source| schema::write_hash(out, &source.hash()));
     }
@@ -634,6 +654,11 @@ impl FileChange {
     fn write_with(&self, out: &mut Vec<u8>, source: impl FnOnce(&mut Vec<u8>, &ChangesetId)) {
         match self {
             Self::Delete => cbor::write_map(out, 0),
+            Self::Conflict { conflict } => {
+                cbor::write_map(out, 1);
+                cbor::write_unsigned(out, CONFLICT);
+                schema::write_hash(out, &conflict.hash());
+            }
             Self::Change {
                 content,
                 size,
@@ -661,6 +686,9 @@ impl FileChange {
     fn written_len(&self) -> usize {
         match self {
             Self::Delete => cbor::head_len(0),
+            Self::Conflict { .. } => {
+                cbor::head_len(1) + cbor::unsigned_len(CONFLICT) + schema::HASH_LEN
+            }
             Self::Change {
                 size,
                 kind,
@@ -690,6 +718,14 @@ impl FileChange {
         if value == Value::Map(Vec::new()) {
             return Ok(Self::Delete);
         }
+        if let Value::Map(fields) = &value
+            && let [(CONFLICT, id)] = fields.as_slice()
+        {
+            let id = schema::hash(id.clone(), "file change conflict id")?;
+            return Ok(Self::Conflict {
+                conflict: ConflictId::from_hash(id),
+            });
+        }
         let mut map = MapReader::new(value, "file change")?;
         let content = schema::hash(map.required(0)?, "file content id")?;
         let size = schema::unsigned(&map.required(1)?, "file size")?;
@@ -705,6 +741,10 @@ impl FileChange {
                 ))
             })
             .transpose()?;
+        // A conflict's id goes alone.
+        if map.optional(CONFLICT)?.is_some() {
+            return Err(ObjectError::Malformed(CONFLICT_ALONE));
+        }
         map.finish()?;
         Ok(Self::Change {
             content: ContentId::from_hash(content),
@@ -715,8 +755,8 @@ impl FileChange {
     }
 
     /// Reads a change straight from its bytes, as [`from_value`](Self::from_value) reads it
-    /// from a value: the empty map, or the fields 0 to 2 and maybe 3, in order, each once,
-    /// each of its type.
+    /// from a value: the empty map, field 4 alone, or the fields 0 to 2 and maybe 3, in
+    /// order, each once, each of its type.
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, ObjectError> {
         const WHAT: &str = "file change";
         let fields = schema::read_map(reader, WHAT)?;
@@ -724,6 +764,7 @@ impl FileChange {
             return Ok(Self::Delete);
         }
         let (mut content, mut size, mut kind, mut copy_from) = (None, None, None, None);
+        let mut conflict = None;
         let mut previous = None;
         for _ in 0..fields {
             let key = schema::read_key(reader, previous)?;
@@ -745,8 +786,19 @@ impl FileChange {
                     let source = schema::read_hash(reader, "copy source changeset")?;
                     copy_from = Some((path, ChangesetId::from_hash(source)));
                 }
+                CONFLICT => {
+                    let id = schema::read_hash(reader, "file change conflict id")?;
+                    conflict = Some(ConflictId::from_hash(id));
+                }
                 _ => return Err(ObjectError::UnknownField { what: WHAT, key }),
             }
+        }
+        if let Some(conflict) = conflict {
+            // Its key alone: the only field, as the map of one field the value form takes.
+            if fields != 1 {
+                return Err(ObjectError::Malformed(CONFLICT_ALONE));
+            }
+            return Ok(Self::Conflict { conflict });
         }
         let missing = |key| ObjectError::MissingField { what: WHAT, key };
         Ok(Self::Change {

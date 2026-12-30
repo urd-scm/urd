@@ -440,6 +440,7 @@
 //! | [`NoGitTree::Clash`] | `{0: 1, 1: the path kept outside (bytes), 2: the path in Urd's tree (text)}` |
 //! | [`NoGitTree::Damaged`] | `{0: 2, 1: the 32 bytes of the changeset's id, 2: the key (0 outside, 1 modes), 3: the problem, 4: the index of the item}`, the problem 0 for a value not laid out as an array of changes (with no index), 1 an item not laid out as it must be, 2 an item out of order, 3 a removal of a path not kept, 4 an entry nested in another |
 //! | [`NoGitTree::Collision`] | `{0: 3, 1: the directory's path (bytes, empty for the root)}` |
+//! | [`NoGitTree::Conflict`] | `{0: 4, 1: the path of the conflict (text)}` |
 //!
 //! Decoding is strict: what [`Derived::to_bytes`] does not write is refused.
 //!

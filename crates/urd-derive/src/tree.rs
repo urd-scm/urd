@@ -307,7 +307,10 @@ impl<'a, B: ObjectBackend> Pass<'a, B> {
         };
         match change {
             FileChange::Delete => match self.lookup(&name).await? {
-                Some(Entry::File { .. }) => self.top().edits.push((name, None)),
+                // A conflict is taken out as a file is.
+                Some(Entry::File { .. } | Entry::Conflict { .. }) => {
+                    self.top().edits.push((name, None));
+                }
                 Some(Entry::Dir { .. }) => {
                     let path = path.clone();
                     return Err(DeriveError::Refused(Refusal::DeleteDirectory { path }));
@@ -327,6 +330,12 @@ impl<'a, B: ObjectBackend> Pass<'a, B> {
                     content: *content,
                     size: *size,
                     kind: *kind,
+                };
+                self.top().edits.push((name, Some(entry)));
+            }
+            FileChange::Conflict { conflict } => {
+                let entry = Entry::Conflict {
+                    conflict: *conflict,
                 };
                 self.top().edits.push((name, Some(entry)));
             }
@@ -359,9 +368,10 @@ impl<'a, B: ObjectBackend> Pass<'a, B> {
     async fn enter(&mut self, name: Name) -> Result<bool, DeriveError> {
         let old = match self.lookup(&name).await? {
             Some(Entry::Dir { tree, .. }) => Some(tree),
-            // A file deleted just before: the directory is new.
-            Some(Entry::File { .. }) if self.top().deletes(&name) => None,
-            Some(Entry::File { .. }) => return Ok(false),
+            // A file deleted just before: the directory is new. A conflict stands where a
+            // file would, and is no directory either.
+            Some(Entry::File { .. } | Entry::Conflict { .. }) if self.top().deletes(&name) => None,
+            Some(Entry::File { .. } | Entry::Conflict { .. }) => return Ok(false),
             None => None,
         };
         self.stack.push(Dir::new(Some(name), old));

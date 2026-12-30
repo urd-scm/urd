@@ -16,7 +16,7 @@ use crate::cbor::Value;
 use crate::changeset::{
     FileChange, FileChangeList, FileChangeMap, FileChangePointer, check_nesting, file_change_entry,
 };
-use crate::id::{ContentId, FileChangeListId, TreeId, TreeShardId};
+use crate::id::{ConflictId, ContentId, FileChangeListId, TreeId, TreeShardId};
 use crate::object::{self, ObjectError};
 use crate::path::{Name, RepoPath};
 use crate::schema::{self, MapReader};
@@ -186,6 +186,9 @@ const DIR: u64 = 3;
 /// The entry type of a pointer to a shard.
 const POINTER: u64 = 4;
 
+/// The entry type of a conflict.
+const CONFLICT: u64 = 5;
+
 impl FromValue for TreeMap {
     fn entry_from_value(value: Value) -> Result<(Name, Entry), ObjectError> {
         const WHAT: &str = "tree entry";
@@ -197,7 +200,12 @@ impl FromValue for TreeMap {
         let code = schema::unsigned(&code, "tree entry type")?;
         let rest: Vec<Value> = items.collect();
 
-        let entry = if code == DIR {
+        let entry = if code == CONFLICT {
+            let [conflict] = rest.try_into().map_err(|_| ObjectError::Malformed(WHAT))?;
+            Entry::Conflict {
+                conflict: ConflictId::from_hash(schema::hash(conflict, "tree entry id")?),
+            }
+        } else if code == DIR {
             let [tree, files, dirs, bytes] =
                 rest.try_into().map_err(|_| ObjectError::Malformed(WHAT))?;
             Entry::Dir {

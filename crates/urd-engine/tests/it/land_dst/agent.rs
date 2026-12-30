@@ -1372,6 +1372,7 @@ async fn settle<M: MetaBackend>(
             let content = match change {
                 FileChange::Change { content, .. } => Some(*content),
                 FileChange::Delete => None,
+                FileChange::Conflict { .. } => panic!("an agent writes no conflict"),
             };
             (path.clone(), content)
         })

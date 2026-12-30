@@ -143,7 +143,7 @@ async fn written_over<E: Env>(
     let path = change.path();
     match remote.entry(base, path).await.map_err(failed)? {
         None => {}
-        Some(Entry::Dir { .. }) => return Ok(true),
+        Some(Entry::Dir { .. } | Entry::Conflict { .. }) => return Ok(true),
         Some(Entry::File {
             content,
             size,

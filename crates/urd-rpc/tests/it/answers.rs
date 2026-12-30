@@ -257,6 +257,7 @@ fn every_reason_a_tree_has_no_git_id_comes_back_as_itself() {
         damaged(KeptKey::Modes, KeptProblem::Order(2)),
         damaged(KeptKey::Outside, KeptProblem::NotKept(3)),
         damaged(KeptKey::Modes, KeptProblem::Nested(4)),
+        NoGitTree::Conflict { path: path("d/x") },
     ];
     run(async {
         let env = RealEnv::new();

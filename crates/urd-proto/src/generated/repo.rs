@@ -2273,6 +2273,9 @@ pub enum EntryKind {
     ENTRY_KIND_SYMLINK = 2i32,
     /// A directory.
     ENTRY_KIND_DIR = 3i32,
+    /// A conflict: the sides of a merge disagree at its path. Its id is the conflict
+    /// object's; it has no size.
+    ENTRY_KIND_CONFLICT = 4i32,
 }
 impl EntryKind {
     ///Idiomatic alias for [`Self::ENTRY_KIND_REGULAR`]; `Debug` prints the variant name.
@@ -2287,6 +2290,9 @@ impl EntryKind {
     ///Idiomatic alias for [`Self::ENTRY_KIND_DIR`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const Dir: Self = Self::ENTRY_KIND_DIR;
+    ///Idiomatic alias for [`Self::ENTRY_KIND_CONFLICT`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Conflict: Self = Self::ENTRY_KIND_CONFLICT;
 }
 impl ::core::default::Default for EntryKind {
     fn default() -> Self {
@@ -2386,6 +2392,7 @@ impl ::buffa::Enumeration for EntryKind {
             1i32 => ::core::option::Option::Some(Self::ENTRY_KIND_EXECUTABLE),
             2i32 => ::core::option::Option::Some(Self::ENTRY_KIND_SYMLINK),
             3i32 => ::core::option::Option::Some(Self::ENTRY_KIND_DIR),
+            4i32 => ::core::option::Option::Some(Self::ENTRY_KIND_CONFLICT),
             _ => ::core::option::Option::None,
         }
     }
@@ -2398,6 +2405,7 @@ impl ::buffa::Enumeration for EntryKind {
             Self::ENTRY_KIND_EXECUTABLE => "ENTRY_KIND_EXECUTABLE",
             Self::ENTRY_KIND_SYMLINK => "ENTRY_KIND_SYMLINK",
             Self::ENTRY_KIND_DIR => "ENTRY_KIND_DIR",
+            Self::ENTRY_KIND_CONFLICT => "ENTRY_KIND_CONFLICT",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -2412,6 +2420,9 @@ impl ::buffa::Enumeration for EntryKind {
                 ::core::option::Option::Some(Self::ENTRY_KIND_SYMLINK)
             }
             "ENTRY_KIND_DIR" => ::core::option::Option::Some(Self::ENTRY_KIND_DIR),
+            "ENTRY_KIND_CONFLICT" => {
+                ::core::option::Option::Some(Self::ENTRY_KIND_CONFLICT)
+            }
             _ => ::core::option::Option::None,
         }
     }
@@ -2421,6 +2432,7 @@ impl ::buffa::Enumeration for EntryKind {
             Self::ENTRY_KIND_EXECUTABLE,
             Self::ENTRY_KIND_SYMLINK,
             Self::ENTRY_KIND_DIR,
+            Self::ENTRY_KIND_CONFLICT,
         ]
     }
 }
@@ -4986,6 +4998,9 @@ impl ::buffa::Message for FileChange {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::file_change::Change::Conflict(x) => {
+                    size += 1u64 + ::buffa::types::bytes_encoded_len(x) as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -5015,6 +5030,9 @@ impl ::buffa::Message for FileChange {
                         buf,
                     );
                     x.write_to(__cache, buf);
+                }
+                __buffa::oneof::file_change::Change::Conflict(x) => {
+                    ::buffa::types::put_shared_bytes_field(3u32, x, buf);
                 }
             }
         }
@@ -5070,6 +5088,17 @@ impl ::buffa::Message for FileChange {
                         ),
                     );
                 }
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.change = ::core::option::Option::Some(
+                    __buffa::oneof::file_change::Change::Conflict(
+                        ::buffa::types::decode_bytes(buf)?,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -5160,6 +5189,39 @@ impl<'de> ::serde::Deserialize<'de> for FileChange {
                                     __buffa::oneof::file_change::Change::Delete(
                                         ::buffa::alloc::boxed::Box::new(v),
                                     ),
+                                );
+                            }
+                        }
+                        "conflict" => {
+                            struct _DeserSeed;
+                            impl<'de> ::serde::de::DeserializeSeed<'de> for _DeserSeed {
+                                type Value = ::buffa::alloc::vec::Vec<u8>;
+                                fn deserialize<D: ::serde::Deserializer<'de>>(
+                                    self,
+                                    d: D,
+                                ) -> ::core::result::Result<
+                                    ::buffa::alloc::vec::Vec<u8>,
+                                    D::Error,
+                                > {
+                                    ::buffa::json_helpers::bytes::deserialize(d)
+                                }
+                            }
+                            let v: ::core::option::Option<
+                                ::buffa::alloc::vec::Vec<u8>,
+                            > = map
+                                .next_value_seed(
+                                    ::buffa::json_helpers::NullableDeserializeSeed(_DeserSeed),
+                                )?;
+                            if let Some(v) = v {
+                                if __oneof_change.is_some() {
+                                    return Err(
+                                        ::serde::de::Error::custom(
+                                            "multiple oneof fields set for 'change'",
+                                        ),
+                                    );
+                                }
+                                __oneof_change = Some(
+                                    __buffa::oneof::file_change::Change::Conflict(v),
                                 );
                             }
                         }
@@ -6168,6 +6230,9 @@ impl ::buffa::Message for NoGitTree {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::no_git_tree::Why::Conflict(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -6208,6 +6273,9 @@ impl ::buffa::Message for NoGitTree {
                         buf,
                     );
                     x.write_to(__cache, buf);
+                }
+                __buffa::oneof::no_git_tree::Why::Conflict(x) => {
+                    ::buffa::types::put_string_field(5u32, x, buf);
                 }
             }
         }
@@ -6294,6 +6362,17 @@ impl ::buffa::Message for NoGitTree {
                         ),
                     );
                 }
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::no_git_tree::Why::Conflict(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -6441,6 +6520,30 @@ impl<'de> ::serde::Deserialize<'de> for NoGitTree {
                                     __buffa::oneof::no_git_tree::Why::Damaged(
                                         ::buffa::alloc::boxed::Box::new(v),
                                     ),
+                                );
+                            }
+                        }
+                        "conflict" => {
+                            let v: ::core::option::Option<
+                                ::buffa::alloc::string::String,
+                            > = map
+                                .next_value_seed(
+                                    ::buffa::json_helpers::NullableDeserializeSeed(
+                                        ::buffa::json_helpers::DefaultDeserializeSeed::<
+                                            ::buffa::alloc::string::String,
+                                        >::new(),
+                                    ),
+                                )?;
+                            if let Some(v) = v {
+                                if __oneof_why.is_some() {
+                                    return Err(
+                                        ::serde::de::Error::custom(
+                                            "multiple oneof fields set for 'why'",
+                                        ),
+                                    );
+                                }
+                                __oneof_why = Some(
+                                    __buffa::oneof::no_git_tree::Why::Conflict(v),
                                 );
                             }
                         }
@@ -34024,6 +34127,17 @@ pub mod __buffa {
                             );
                         }
                     }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.change = Some(
+                            super::super::__buffa::view::oneof::file_change::Change::Conflict(
+                                ::buffa::types::borrow_bytes(&mut cur)?,
+                            ),
+                        );
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -34069,6 +34183,13 @@ pub mod __buffa {
                                             ),
                                         )
                                     }
+                                    super::super::__buffa::view::oneof::file_change::Change::Conflict(
+                                        v,
+                                    ) => {
+                                        super::super::__buffa::oneof::file_change::Change::Conflict(
+                                            (v).to_vec(),
+                                        )
+                                    }
                                 },
                             )
                         }
@@ -34110,6 +34231,11 @@ pub mod __buffa {
                                 += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                                     + inner as u64;
                         }
+                        super::super::__buffa::view::oneof::file_change::Change::Conflict(
+                            x,
+                        ) => {
+                            size += 1u64 + ::buffa::types::bytes_encoded_len(x) as u64;
+                        }
                     }
                 }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -34145,6 +34271,11 @@ pub mod __buffa {
                             );
                             x.write_to(__cache, buf);
                         }
+                        super::super::__buffa::view::oneof::file_change::Change::Conflict(
+                            x,
+                        ) => {
+                            ::buffa::types::put_shared_bytes_field(3u32, x, buf);
+                        }
                     }
                 }
                 self.__buffa_unknown_fields.write_to(buf);
@@ -34179,6 +34310,15 @@ pub mod __buffa {
                             v,
                         ) => {
                             __map.serialize_entry("delete", v)?;
+                        }
+                        super::super::__buffa::view::oneof::file_change::Change::Conflict(
+                            v,
+                        ) => {
+                            __map
+                                .serialize_entry(
+                                    "conflict",
+                                    &::buffa::json_helpers::BytesJson(v),
+                                )?;
                         }
                     }
                 }
@@ -35980,6 +36120,17 @@ pub mod __buffa {
                             );
                         }
                     }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.why = Some(
+                            super::super::__buffa::view::oneof::no_git_tree::Why::Conflict(
+                                ::buffa::types::borrow_str(&mut cur)?,
+                            ),
+                        );
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -36041,6 +36192,13 @@ pub mod __buffa {
                                             ),
                                         )
                                     }
+                                    super::super::__buffa::view::oneof::no_git_tree::Why::Conflict(
+                                        v,
+                                    ) => {
+                                        super::super::__buffa::oneof::no_git_tree::Why::Conflict(
+                                            v.to_string(),
+                                        )
+                                    }
                                 },
                             )
                         }
@@ -36097,6 +36255,11 @@ pub mod __buffa {
                                 += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                                     + inner as u64;
                         }
+                        super::super::__buffa::view::oneof::no_git_tree::Why::Conflict(
+                            x,
+                        ) => {
+                            size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                        }
                     }
                 }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -36147,6 +36310,11 @@ pub mod __buffa {
                             );
                             x.write_to(__cache, buf);
                         }
+                        super::super::__buffa::view::oneof::no_git_tree::Why::Conflict(
+                            x,
+                        ) => {
+                            ::buffa::types::put_string_field(5u32, x, buf);
+                        }
                     }
                 }
                 self.__buffa_unknown_fields.write_to(buf);
@@ -36195,6 +36363,11 @@ pub mod __buffa {
                             v,
                         ) => {
                             __map.serialize_entry("damaged", v)?;
+                        }
+                        super::super::__buffa::view::oneof::no_git_tree::Why::Conflict(
+                            v,
+                        ) => {
+                            __map.serialize_entry("conflict", v)?;
                         }
                     }
                 }
@@ -74633,6 +74806,7 @@ pub mod __buffa {
                             super::super::super::super::__buffa::view::EmptyView<'a>,
                         >,
                     ),
+                    Conflict(&'a [u8]),
                 }
             }
             pub mod file_diff {
@@ -74682,6 +74856,7 @@ pub mod __buffa {
                             >,
                         >,
                     ),
+                    Conflict(&'a str),
                 }
             }
             pub mod kept_problem {
@@ -74806,6 +74981,7 @@ pub mod __buffa {
             pub enum Change {
                 Write(::buffa::alloc::boxed::Box<super::super::super::FileWrite>),
                 Delete(::buffa::alloc::boxed::Box<super::super::super::Empty>),
+                Conflict(::buffa::alloc::vec::Vec<u8>),
             }
             impl ::buffa::Oneof for Change {}
             impl From<super::super::super::FileWrite> for Change {
@@ -74842,6 +75018,12 @@ pub mod __buffa {
                         }
                         Self::Delete(v) => {
                             map.serialize_entry("delete", &**v)?;
+                        }
+                        Self::Conflict(v) => {
+                            map.serialize_entry(
+                                "conflict",
+                                &::buffa::json_helpers::ProtoJson(v),
+                            )?;
                         }
                     }
                     map.end()
@@ -74902,6 +75084,7 @@ pub mod __buffa {
                 Collision(::buffa::alloc::vec::Vec<u8>),
                 Clash(::buffa::alloc::boxed::Box<super::super::super::GitClash>),
                 Damaged(::buffa::alloc::boxed::Box<super::super::super::KeptDamaged>),
+                Conflict(::buffa::alloc::string::String),
             }
             impl ::buffa::Oneof for Why {}
             impl From<super::super::super::NoBlobId> for Why {
@@ -74956,6 +75139,9 @@ pub mod __buffa {
                         }
                         Self::Damaged(v) => {
                             map.serialize_entry("damaged", &**v)?;
+                        }
+                        Self::Conflict(v) => {
+                            map.serialize_entry("conflict", v)?;
                         }
                     }
                     map.end()

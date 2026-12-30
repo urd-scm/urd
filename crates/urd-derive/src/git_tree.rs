@@ -96,6 +96,12 @@ pub enum NoGitTree {
         /// The path of the entry of Urd's tree.
         path: RepoPath,
     },
+    /// The tree holds a conflict at `path`: the sides of a merge disagree there, which no
+    /// git tree can hold. Only the tree of a changeset of a workspace holds one.
+    Conflict {
+        /// The path of the conflict.
+        path: RepoPath,
+    },
     /// What changeset `changeset` keeps outside Urd's tree is not known: a key of its
     /// `extra` does not decode, or does not apply to what its first parent keeps. Every
     /// descendant on its line of first parents says the same.
@@ -285,6 +291,10 @@ impl NoGitTree {
                 (0, Value::Unsigned(3)),
                 (1, Value::Bytes(path.clone())),
             ]),
+            Self::Conflict { path } => Value::Map(vec![
+                (0, Value::Unsigned(4)),
+                (1, Value::Text(path.as_str().to_owned())),
+            ]),
         }
     }
 
@@ -340,6 +350,9 @@ impl NoGitTree {
             {
                 Self::Collision { path: path.clone() }
             }
+            [(0, Value::Unsigned(4)), (1, Value::Text(path))] => Self::Conflict {
+                path: RepoPath::new(path.as_str()).ok()?,
+            },
             _ => return None,
         })
     }
@@ -629,6 +642,19 @@ fn urd_path(dir: Option<&RepoPath>, name: &Name, tree: TreeId) -> Result<RepoPat
     }
 }
 
+/// The path of the entry `name` of the directory of Urd's tree at `dir` (`None` for the
+/// root), whose tree is `tree`.
+fn entry_path(
+    dir: Option<&RepoPath>,
+    tree: Option<TreeId>,
+    name: Name,
+) -> Result<RepoPath, DeriveError> {
+    match (dir, tree) {
+        (Some(dir), Some(tree)) => urd_path(Some(dir), &name, tree),
+        _ => Ok(RepoPath::from(name)),
+    }
+}
+
 /// The paths below the directory at `dir`, as bounds of Urd's order of paths.
 fn below(dir: &[u8]) -> (Bound<PathKey>, Bound<PathKey>) {
     if dir.is_empty() {
@@ -727,6 +753,11 @@ async fn frame<'k, B: ObjectBackend>(
                     recorded: None,
                 }
             }
+            // A conflict, which git can't hold.
+            (Some((name, Entry::Conflict { .. })), None) => {
+                let path = entry_path(urd.as_ref(), tree, name)?;
+                return Ok(Err(NoGitTree::Conflict { path }));
+            }
             (None, Some((name, Below::Leaf(outside)))) => Item::Leaf {
                 name: name.to_vec(),
                 outside: outside.clone(),
@@ -747,10 +778,7 @@ async fn frame<'k, B: ObjectBackend>(
                     Below::Leaf(_) => child(&path, first),
                     Below::Dir(first_below) => first_below.to_vec(),
                 };
-                let path = match (urd.as_ref(), tree) {
-                    (Some(dir), Some(tree)) => urd_path(Some(dir), &name, tree)?,
-                    _ => RepoPath::from(name),
-                };
+                let path = entry_path(urd.as_ref(), tree, name)?;
                 return Ok(Err(NoGitTree::Clash { outside, path }));
             }
             (None, None) => break,
@@ -1115,6 +1143,11 @@ impl fmt::Display for NoGitTree {
             Self::Damaged { changeset, damage } => write!(
                 f,
                 "what changeset {changeset} keeps outside Urd's tree is not known: {damage}"
+            ),
+            Self::Conflict { path } => write!(
+                f,
+                "the tree holds a conflict at `{path}`, which a git tree can't hold: resolve it \
+                 first"
             ),
         }
     }

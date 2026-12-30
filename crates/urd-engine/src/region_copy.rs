@@ -645,13 +645,14 @@ impl FolderWalk {
             match next {
                 Some(next) if depth + 1 == names.len() => entry = Some(next),
                 Some(Entry::Dir { tree, .. }) => dir = tree,
-                None | Some(Entry::File { .. }) => return Ok(()),
+                None | Some(Entry::File { .. } | Entry::Conflict { .. }) => return Ok(()),
             }
         }
         match entry {
             Some(Entry::File { content, .. }) => found.push(content),
             Some(Entry::Dir { tree, .. }) => self.walk(engine, tree, found).await?,
-            None => {}
+            // A conflict holds no contents of its own.
+            None | Some(Entry::Conflict { .. }) => {}
         }
         Ok(())
     }
@@ -687,6 +688,7 @@ impl FolderWalk {
                 match entry {
                     Entry::Dir { tree, .. } => dirs.push((tree, inner)),
                     Entry::File { content, .. } => found.push(content),
+                    Entry::Conflict { .. } => {}
                 }
             }
         }
@@ -759,6 +761,7 @@ impl PublicWalk {
                             dirs.push((tree, None));
                         }
                     }
+                    (Entry::Conflict { .. }, _) => {}
                     (Entry::File { content, .. }, inner) => {
                         let public = match inner {
                             None => true,

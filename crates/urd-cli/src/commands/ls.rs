@@ -260,7 +260,7 @@ pub async fn listed<A: RepoApi>(
         {
             None => return Err(no_such_path(changeset, path)),
             Some(Entry::Dir { rollup, .. }) => (None, Some(rollup.files)),
-            Some(file @ Entry::File { .. }) => (Some(file), None),
+            Some(file @ (Entry::File { .. } | Entry::Conflict { .. })) => (Some(file), None),
         },
     };
     let listed = Listed {
@@ -409,6 +409,7 @@ fn ls_entry(path: &RepoPath, entry: &Entry) -> LsEntry {
             kind,
         } => (kind_word(kind), Some(content.to_string()), Some(size), None),
         Entry::Dir { tree, .. } => ("directory", None, None, Some(tree.to_string())),
+        Entry::Conflict { .. } => ("conflict", None, None, None),
     };
     LsEntry {
         name: path.name().to_owned(),

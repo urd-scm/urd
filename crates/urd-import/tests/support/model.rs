@@ -153,6 +153,7 @@ impl Model {
                     next.files.retain(|p, _| !path.is_ancestor_of(p));
                     next.files.insert(path, (kind, blobs[&content]));
                 }
+                FileChange::Conflict { .. } => panic!("a conflict at {path}"),
             }
         }
         for (path, put) in puts(changeset, OUTSIDE) {

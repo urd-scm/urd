@@ -43,6 +43,8 @@ pub(crate) enum Place {
     Dir(u64),
     /// Nothing, below this file.
     UnderFile(RepoPath),
+    /// A conflict, which a change of the other side can't merge into until it is resolved.
+    Conflict,
 }
 
 /// What a merge does at one path.
@@ -69,6 +71,7 @@ pub(crate) enum Decision {
 pub(crate) fn decide(base: Option<File>, ours: &Place, theirs: Option<File>) -> Decision {
     let ours_file = match ours {
         Place::File(file) => Some(*file),
+        Place::Conflict => return Decision::Conflict(MergeConflictKind::Content),
         Place::Absent | Place::Dir(_) | Place::UnderFile(_) => None,
     };
     if ours_file == theirs {

@@ -760,7 +760,7 @@ impl<A: RepoApi> BaseTree for ApiBase<'_, A> {
                 listing
                     .entries
                     .into_iter()
-                    .map(|(name, entry)| (name, base_entry(entry))),
+                    .filter_map(|(name, entry)| Some((name, base_entry(entry)?))),
             );
             if !more {
                 return Ok(entries);
@@ -867,9 +867,9 @@ impl<B: BaseTree> BaseTree for Hiding<B> {
 }
 
 /// The entry of a base for the entry `entry` of a tree: a directory has the id of the
-/// stored directory as its token.
-fn base_entry(entry: Entry) -> BaseEntry {
-    match entry {
+/// stored directory as its token. `None` for a conflict, which a working copy doesn't show.
+fn base_entry(entry: Entry) -> Option<BaseEntry> {
+    Some(match entry {
         Entry::File {
             content,
             size,
@@ -880,7 +880,8 @@ fn base_entry(entry: Entry) -> BaseEntry {
             kind,
         }),
         Entry::Dir { tree, .. } => BaseEntry::Dir(Some(Token::from_bytes(*tree.hash().as_bytes()))),
-    }
+        Entry::Conflict { .. } => return None,
+    })
 }
 
 /// What a failure of a call of the engine on the repository at `location` is, but a lost

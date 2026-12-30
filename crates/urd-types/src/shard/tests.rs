@@ -21,7 +21,7 @@ use crate::cbor::Value;
 use crate::changeset::{
     FileChange, FileChangeMap, FileChanges, FileChangesBuilder, FileKind, check_file_changes_with,
 };
-use crate::id::{ContentId, TreeId};
+use crate::id::{ConflictId, ContentId, TreeId};
 use crate::object::{self, ObjectType};
 use crate::path::{MAX_NAME_LEN, Name, RepoPath};
 use crate::tree::{self, Entry, Rollup, Tree, TreeBuilder, TreeMap};
@@ -147,6 +147,9 @@ impl Subject for TreeMap {
                 tree: TreeId::of(tree.hash().as_bytes()),
                 rollup,
             },
+            Entry::Conflict { conflict } => Entry::Conflict {
+                conflict: ConflictId::of(conflict.hash().as_bytes()),
+            },
         }
     }
 }
@@ -188,6 +191,9 @@ impl Subject for FileChangeMap {
                 copy_from: copy_from.clone(),
             },
             FileChange::Delete => FileChange::Delete,
+            FileChange::Conflict { conflict } => FileChange::Conflict {
+                conflict: ConflictId::of(conflict.hash().as_bytes()),
+            },
         }
     }
 }
@@ -652,6 +658,9 @@ fn tree_entry() -> impl Strategy<Value = Entry> {
             tree: TreeId::from_hash(h),
             rollup: Rollup { files, dirs, bytes },
         }),
+        1 => hash().prop_map(|h| Entry::Conflict {
+            conflict: ConflictId::from_hash(h),
+        }),
     ]
 }
 
@@ -669,6 +678,9 @@ fn file_change() -> impl Strategy<Value = FileChange> {
             copy_from: None,
         }),
         1 => Just(FileChange::Delete),
+        1 => hash().prop_map(|h| FileChange::Conflict {
+            conflict: ConflictId::from_hash(h),
+        }),
     ]
 }
 

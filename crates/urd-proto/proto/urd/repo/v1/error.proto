@@ -567,6 +567,8 @@ message ChangesetRefusal {
     // It changes a path, and its maker does not write a region that holds the path, or
     // whose folder the path holds. Its code is `permission_denied`.
     NotWriter not_writer = 11;
+    // It holds a conflict at this path, which only a changeset of a workspace may.
+    string conflicted = 12;
   }
 }
 
