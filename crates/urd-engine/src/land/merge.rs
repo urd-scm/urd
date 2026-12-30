@@ -19,8 +19,10 @@
 //! merge outside again.
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, SystemTime};
 
 use urd_env::Env;
 use urd_meta::MetaBackend;
@@ -97,7 +99,9 @@ impl RoundMerge {
     /// there, from the file at the stack's `base`, `on_tip` and `on_stack`, with the steps
     /// that run no command and parse nothing. `None` when that leaves it in conflict, the
     /// round's time to merge again is spent ([`LandLimits::round_merge`]), or the file took
-    /// longer than one may ([`LandLimits::round_merge_file`]): the member goes back.
+    /// longer than one may ([`LandLimits::round_merge_file`]): the member goes back. The
+    /// time is that of the merge's own work: what it waits on, the store or the other tasks
+    /// of a busy server, would make a merge outside wait as long.
     pub(super) async fn file<E: Env, O: ObjectBackend, M: MetaBackend>(
         &mut self,
         context: &Context<'_, E, O, M>,
@@ -114,17 +118,11 @@ impl RoundMerge {
         if self.spent >= round_merge {
             return Ok(None);
         }
-        let start = context.engine.env().now();
-        let merged = again(context, nodes, base, path, sides).await?;
-        // A clock that went back took no time.
-        let took = context
-            .engine
-            .env()
-            .now()
-            .duration_since(start)
-            .unwrap_or_default();
+        let env = context.engine.env();
+        let merging = again(context, nodes, base, path, sides);
+        let (merged, took) = Polled::new(|| env.now(), merging).await;
         self.spent = self.spent.saturating_add(took);
-        Ok(merged.filter(|_| took <= round_merge_file))
+        Ok(merged?.filter(|_| took <= round_merge_file))
     }
 }
 
@@ -394,5 +392,78 @@ fn kind_of(kind: MergeConflictKind, command: bool) -> ConflictKind {
         MergeConflictKind::Kind => ConflictKind::Kind,
         MergeConflictKind::Directory => ConflictKind::Nested,
         _ => ConflictKind::BothChanged,
+    }
+}
+
+/// A future, and the time it spends in its polls, read on `clock`: its own work, without
+/// the time it waits between them, on the store or for other tasks.
+struct Polled<C, F> {
+    clock: C,
+    future: Pin<Box<F>>,
+    took: Duration,
+}
+
+// The future is pinned in its box, and the clock is never pinned.
+impl<C, F> Unpin for Polled<C, F> {}
+
+impl<C: Fn() -> SystemTime, F: Future> Polled<C, F> {
+    fn new(clock: C, future: F) -> Self {
+        Self {
+            clock,
+            future: Box::pin(future),
+            took: Duration::ZERO,
+        }
+    }
+}
+
+impl<C: Fn() -> SystemTime, F: Future> Future for Polled<C, F> {
+    type Output = (F::Output, Duration);
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let start = (self.clock)();
+        let polled = self.future.as_mut().poll(cx);
+        // A clock that went back took no time.
+        let took = (self.clock)().duration_since(start).unwrap_or_default();
+        self.took = self.took.saturating_add(took);
+        polled.map(|value| (value, self.took))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{Future, poll_fn};
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, SystemTime};
+
+    use super::Polled;
+
+    #[test]
+    fn a_future_takes_the_time_of_its_polls_not_the_time_it_waits_between_them() {
+        let now = Arc::new(Mutex::new(SystemTime::UNIX_EPOCH));
+        let advance = |by: Duration| *now.lock().unwrap() += by;
+        let clock = || *now.lock().unwrap();
+        let mut polls = 0;
+        // Each poll works a millisecond; the first waits.
+        let future = poll_fn(|cx| {
+            advance(Duration::from_millis(1));
+            polls += 1;
+            if polls == 1 {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(7)
+            }
+        });
+        let mut polled = Polled::new(clock, future);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut polled).poll(&mut cx).is_pending());
+        // Waiting, on the store or for the other tasks of a busy server.
+        advance(Duration::from_secs(10));
+        assert_eq!(
+            Pin::new(&mut polled).poll(&mut cx),
+            Poll::Ready((7, Duration::from_millis(2)))
+        );
     }
 }
