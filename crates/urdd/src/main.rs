@@ -12,7 +12,7 @@
 //! urdd user show <NAME> [--dir DIR]
 //! urdd user list [--dir DIR]
 //! urdd user grant <NAME> --repo <NAME|*> --op <read|write|admin|users|none> [--dir DIR]
-//! urdd user key add <NAME> <FILE> [--scope <NAME|*>]... [--dir DIR]
+//! urdd user key add <NAME> <FILE> [--scope <NAME|*>]... [--max-op <read|write|admin>] [--dir DIR]
 //! urdd user key remove <NAME> <FINGERPRINT> [--dir DIR]
 //! ```
 //!
@@ -148,6 +148,10 @@ enum UserKeyCommand {
         /// A repository a sign-in with the key reaches, or `*` for every one, the default.
         #[arg(long = "scope")]
         scope: Vec<String>,
+        /// The most a sign-in with the key does, `read` or `write`, whatever the user is
+        /// granted: no cap if it is not given.
+        #[arg(long = "max-op", value_name = "OP")]
+        max_op: Option<Op>,
         /// The data folder.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
@@ -371,6 +375,7 @@ async fn user(env: &RealEnv, command: UserCommand, cwd: &Path) -> Result<(), Str
                     name,
                     file,
                     scope,
+                    max_op,
                     dir,
                 },
         } => {
@@ -382,7 +387,7 @@ async fn user(env: &RealEnv, command: UserCommand, cwd: &Path) -> Result<(), Str
             } else {
                 scope.into_iter().collect()
             };
-            let key = users::add_key(env, &cwd.join(dir), &name, &line, scope, by)
+            let key = users::add_key(env, &cwd.join(dir), &name, &line, scope, max_op, by)
                 .await
                 .map_err(said)?;
             println!("added the key {} to {name}", key.line.key.fingerprint());

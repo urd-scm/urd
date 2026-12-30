@@ -5,17 +5,18 @@
 //! with its `.pub` beside it, to the user of the last sign-in at the server, with the proof
 //! that the user holds one of its keys already: a challenge of the server signed by the key
 //! of `--key`, or else by the key of the last sign-in. The new key reaches what the key of
-//! the proof reaches. With `--user NAME`, it adds the key to that user, for a token with the
-//! right to manage the user, with no proof. Only Ed25519 and ECDSA P-256 keys are added, and
-//! another type is refused before any call.
+//! the proof reaches, with its cap. With `--user NAME`, it adds the key to that user, for a
+//! token with the right to manage the user, with no proof. Only Ed25519 and ECDSA P-256 keys
+//! are added, and another type is refused before any call.
 //!
 //! `urd key list REMOTE|URL` lists the keys of the user of the token, or of `--user NAME`
 //! for a token with the right to see them.
 //!
 //! The answers are the documents `urd.key-add.v1`, the key as the server keeps it, and
 //! `urd.key-list.v1`, the user and its keys: for each, its line of `authorized_keys`, its
-//! fingerprint, the repositories a sign-in with it reaches (`*` for every one), who added
-//! it and when, in seconds since 1970.
+//! fingerprint, the repositories a sign-in with it reaches (`*` for every one), the most
+//! such a sign-in does (`null` if nothing caps it), who added it and when, in seconds since
+//! 1970.
 
 use std::io;
 use std::path::Path;
@@ -44,6 +45,9 @@ pub struct KeyEntry {
     pub fingerprint: String,
     /// The repositories a sign-in with it reaches, `*` for every one.
     pub scope: Vec<String>,
+    /// The most a sign-in with it does, `read`, `write` or `admin`; none if nothing caps
+    /// it.
+    pub max_op: Option<String>,
     /// Who added it: a user, or `urdd` for the commands of the server's program.
     pub added_by: String,
     /// When, in seconds since 1970, by the server's clock.
@@ -57,13 +61,14 @@ impl KeyEntry {
             public_key: key.public_key.clone(),
             fingerprint: key.fingerprint.clone(),
             scope: key.scope.clone(),
+            max_op: (!key.max_op.is_empty()).then(|| key.max_op.clone()),
             added_by: key.added_by.clone(),
             added: u64::try_from(key.added / 1000).unwrap_or(0),
         }
     }
 
-    /// Writes it on one line: its fingerprint, its type and its comment, then its scope and
-    /// who added it.
+    /// Writes it on one line: its fingerprint, its type and its comment, then its scope, its
+    /// cap and who added it.
     fn write_line(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let (kind, comment) = match self.public_key.parse::<KeyLine>() {
             Ok(line) => (line.key.key_type().name().to_owned(), line.comment),
@@ -73,9 +78,13 @@ impl KeyEntry {
         if !comment.is_empty() {
             write!(out, " {comment}")?;
         }
+        let cap = self
+            .max_op
+            .as_ref()
+            .map_or_else(String::new, |cap| format!(", at most {cap}"));
         writeln!(
             out,
-            " (reaches {}, added by {})",
+            " (reaches {}{cap}, added by {})",
             self.scope.join(", "),
             self.added_by
         )

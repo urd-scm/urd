@@ -125,6 +125,7 @@ fn a_whole_sign_in_on_the_loopback() {
             "ada",
             &key.line(),
             ["*".to_owned()].into(),
+            None,
             "urdd",
         )
         .await

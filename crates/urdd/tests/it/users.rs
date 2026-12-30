@@ -68,6 +68,7 @@ fn a_user_file_reads_as_it_is_written() {
     user.add_key(users::UserKey {
         line: ada.line().parse().unwrap(),
         scope: scope(&["*"]),
+        max_op: None,
         added_by: "urdd".to_owned(),
         added: 1_798_650_000,
     })
@@ -75,12 +76,20 @@ fn a_user_file_reads_as_it_is_written() {
     user.add_key(users::UserKey {
         line: ci.line().parse().unwrap(),
         scope: scope(&["mono", "team/web"]),
+        max_op: Some(Op::Write),
         added_by: "bob \"the\" admin".to_owned(),
         added: 1_798_650_001,
     })
     .unwrap();
     let text = user.to_toml();
+    assert!(text.contains("max_op = \"write\""), "{text}");
     assert_eq!(User::parse(&name("ada"), &text).unwrap(), user);
+    let shown = users::shown(&user);
+    assert!(
+        shown.contains("(scope mono team/web, at most write, added by bob"),
+        "{shown}"
+    );
+    assert!(shown.contains("(scope *, added by urdd"), "{shown}");
     // What an admin writes by hand reads too: a key without its scope reaches every
     // repository.
     let by_hand = format!(
@@ -90,6 +99,7 @@ fn a_user_file_reads_as_it_is_written() {
     let read = User::parse(&name("ada"), &by_hand).unwrap();
     assert_eq!(read.keys.len(), 1);
     assert_eq!(read.keys[0].scope, scope(&["*"]));
+    assert_eq!(read.keys[0].max_op, None);
     assert_eq!(read.keys[0].line.comment, "ada@laptop");
     assert_eq!(read.grants.get("*"), Some(&Op::Read));
     assert_eq!(read.users, scope(&["mono"]));
@@ -147,6 +157,16 @@ fn a_user_file_that_breaks_the_format_is_refused_with_why() {
             "a scope of a bad name",
             &format!("[[keys]]\nkey = \"{key}\"\nscope = [\"A\"]\n"),
             "A",
+        ),
+        (
+            "a cap that is no operation",
+            &format!("[[keys]]\nkey = \"{key}\"\nmax_op = \"users\"\n"),
+            "max_op",
+        ),
+        (
+            "a cap that is no string",
+            &format!("[[keys]]\nkey = \"{key}\"\nmax_op = 2\n"),
+            "max_op",
         ),
         (
             "a negative time",
@@ -232,6 +252,38 @@ fn a_key_signs_in_with_the_users_grants_within_its_scope() {
 }
 
 #[test]
+fn a_key_with_a_cap_signs_in_with_no_more_and_without_the_users_right() {
+    let mut user = User::new(name("ada"));
+    user.set("*", Access::Op(Op::Admin)).unwrap();
+    user.set("mono", Access::Op(Op::Read)).unwrap();
+    user.set("*", Access::Users).unwrap();
+    let key = |repos: &[&str], max_op| users::UserKey {
+        line: TestKey::new(1, "k").line().parse().unwrap(),
+        scope: scope(repos),
+        max_op,
+        added_by: "lead".to_owned(),
+        added: 0,
+    };
+    // No cap: the user's rights within the scope, as they are.
+    assert_eq!(
+        user.rights_with(&key(&["*"], None)),
+        user.rights(&scope(&["*"]))
+    );
+    // Capped at write: no grant above it, and no users right, which is an admin's to give.
+    let (grants, managed) = user.rights_with(&key(&["*"], Some(Op::Write)));
+    assert_eq!(grants, [(Repos::All, Op::Write), (one("mono"), Op::Read)]);
+    assert_eq!(managed, []);
+    let (grants, managed) = user.rights_with(&key(&["mono"], Some(Op::Read)));
+    assert_eq!(grants, [(one("mono"), Op::Read)]);
+    assert_eq!(managed, []);
+    // A cap of admin caps nothing.
+    assert_eq!(
+        user.rights_with(&key(&["mono"], Some(Op::Admin))),
+        user.rights(&scope(&["mono"]))
+    );
+}
+
+#[test]
 fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
     run(async {
         let env = RealEnv::new();
@@ -256,9 +308,17 @@ fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
         assert_eq!(users::list(&env, &dir).await.unwrap(), ["ada", "bob"]);
 
         let laptop = TestKey::new(1, "ada@laptop");
-        let added = users::add_key(&env, &dir, "ada", &laptop.line(), scope(&["*"]), "urdd")
-            .await
-            .unwrap();
+        let added = users::add_key(
+            &env,
+            &dir,
+            "ada",
+            &laptop.line(),
+            scope(&["*"]),
+            None,
+            "urdd",
+        )
+        .await
+        .unwrap();
         assert_eq!(added.line.key, laptop.key());
         assert_eq!(added.added_by, "urdd");
         let now = env
@@ -268,19 +328,52 @@ fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
             .as_secs();
         assert!(added.added.abs_diff(now) < 60, "{} {now}", added.added);
         assert!(matches!(
-            users::add_key(&env, &dir, "ada", &laptop.line(), scope(&["*"]), "urdd").await,
+            users::add_key(
+                &env,
+                &dir,
+                "ada",
+                &laptop.line(),
+                scope(&["*"]),
+                None,
+                "urdd"
+            )
+            .await,
             Err(UsersError::Exists(_))
         ));
         // Another user may hold the same key: it signs in as whoever it names.
-        users::add_key(&env, &dir, "bob", &laptop.line(), scope(&["mono"]), "urdd")
+        // With its cap, which the file keeps.
+        let capped = users::add_key(
+            &env,
+            &dir,
+            "bob",
+            &laptop.line(),
+            scope(&["mono"]),
+            Some(Op::Write),
+            "urdd",
+        )
+        .await
+        .unwrap();
+        assert_eq!(capped.max_op, Some(Op::Write));
+        let bob = users::read(&env, &dir, &name("bob"))
             .await
+            .unwrap()
             .unwrap();
+        assert_eq!(bob.keys, [capped]);
         assert!(matches!(
-            users::add_key(&env, &dir, "carol", &laptop.line(), scope(&["*"]), "urdd").await,
+            users::add_key(
+                &env,
+                &dir,
+                "carol",
+                &laptop.line(),
+                scope(&["*"]),
+                None,
+                "urdd"
+            )
+            .await,
             Err(UsersError::NoUser(_))
         ));
         let rsa = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 x";
-        match users::add_key(&env, &dir, "ada", rsa, scope(&["*"]), "urdd").await {
+        match users::add_key(&env, &dir, "ada", rsa, scope(&["*"]), None, "urdd").await {
             Err(UsersError::Invalid(why)) => assert!(why.contains("unsupported-key"), "{why}"),
             other => panic!("{other:?}"),
         }
@@ -370,7 +463,7 @@ fn writers_of_one_user_wait_for_each_other() {
             let (env, dir) = (env.clone(), dir.clone());
             tasks.spawn(async move {
                 let key = TestKey::new(seed, &format!("key {seed}"));
-                users::add_key(&env, &dir, "ada", &key.line(), scope(&["*"]), "urdd")
+                users::add_key(&env, &dir, "ada", &key.line(), scope(&["*"]), None, "urdd")
                     .await
                     .unwrap();
             });

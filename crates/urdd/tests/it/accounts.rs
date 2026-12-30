@@ -1,7 +1,8 @@
 //! The service of users: an admin does everything; a holder of the users right of some
 //! repositories manages, within them, the users who hold no more than it may grant, and
-//! sees no more of them; a user shows itself and adds its own keys with a proof; a token
-//! narrowed for a program reaches none of it.
+//! sees no more of them, and the keys it adds sign in at most to write; a user shows
+//! itself and adds its own keys with a proof; a token narrowed for a program reaches none
+//! of it.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,12 +19,12 @@ use std::time::Duration;
 use common::keys::{TestKey, login_message};
 use common::signin::{add, add_key, challenge, failure, grant, list, remove_key, show, sign_in};
 use common::{Running, folder_with, run};
-use urd_auth::{Narrowing, Op, Repos, Rights, Token};
+use urd_auth::{Call, Narrowing, Op, Repos, Rights, Target, Token, Verifier};
 use urd_engine::TransportKind;
 use urd_env::{Env as _, RealEnv};
 use urd_rpc::RemoteClient;
 use urdd::users::{self, Access};
-use urdd::{Config, folder};
+use urdd::{Config, folder, tokens};
 
 fn scope(repos: &[&str]) -> BTreeSet<String> {
     repos.iter().map(|repo| (*repo).to_owned()).collect()
@@ -65,6 +66,35 @@ fn kind<T: std::fmt::Debug>(result: Result<T, urd_engine::Error>) -> TransportKi
     failure(result).0
 }
 
+/// The proof that `user` holds `key`: a challenge of the server, signed by it.
+async fn proof(running: &Running, user: &str, key: &TestKey) -> (Vec<u8>, String) {
+    let given = challenge(&running.bare_client("mono"), user, &key.line())
+        .await
+        .unwrap();
+    let signature = key.sign(
+        "urd-login",
+        &login_message(&given.address, user, &given.challenge),
+    );
+    (given.challenge, signature)
+}
+
+/// Whether the token `token` of the server of `dir` allows `op` on `target`, and the
+/// repositories of its users right.
+async fn allowed(
+    dir: &std::path::Path,
+    token: &str,
+    target: Target<'_>,
+    op: Op,
+) -> (bool, Vec<Repos>) {
+    let env = RealEnv::new();
+    let verifier = Verifier::new(tokens::public_key(&env, dir).await.unwrap());
+    let allows = verifier
+        .check(token, &Call { target, op }, env.now())
+        .is_ok();
+    let (_, managed) = verifier.users_of(token, env.now()).unwrap();
+    (allows, managed)
+}
+
 /// A served folder with the repositories `mono` and `docs`.
 async fn served() -> (common::Scratch, std::path::PathBuf, Running) {
     let (scratch, dir) = folder_with(&Config::default(), &["mono", "docs"]).await;
@@ -85,6 +115,7 @@ fn an_admin_makes_users_adds_and_removes_keys_and_grants() {
         let added = add_key(&admin, "ada", &key.line(), None).await.unwrap();
         assert_eq!(added.fingerprint, key.fingerprint());
         assert_eq!(added.scope, ["*"]);
+        assert_eq!(added.max_op, "");
         assert_eq!(added.added_by, "test");
         assert_eq!(added.public_key, key.line());
         grant(&admin, "ada", "mono", "admin").await.unwrap();
@@ -163,6 +194,7 @@ fn the_users_right_manages_within_its_repositories_and_never_more_than_writing()
             .await
             .unwrap();
         assert_eq!(added.scope, ["mono"]);
+        assert_eq!(added.max_op, "write");
         assert_eq!(added.added_by, "lead");
         let carol = users::read(&env, &dir, &users::UserName::new("carol").unwrap())
             .await
@@ -227,9 +259,17 @@ fn a_user_shows_itself_and_adds_its_own_keys_with_a_proof() {
         grant(&admin, "ada", "mono", "write").await.unwrap();
         add(&admin, "bob").await.unwrap();
         let laptop = TestKey::new(1, "ada@laptop");
-        users::add_key(&env, &dir, "ada", &laptop.line(), scope(&["mono"]), "urdd")
-            .await
-            .unwrap();
+        users::add_key(
+            &env,
+            &dir,
+            "ada",
+            &laptop.line(),
+            scope(&["mono"]),
+            None,
+            "urdd",
+        )
+        .await
+        .unwrap();
         let bob_key = TestKey::new(2, "bob");
         add_key(&admin, "bob", &bob_key.line(), None).await.unwrap();
         let signed = sign_in(&running.bare_client("mono"), "ada", &laptop)
@@ -313,5 +353,97 @@ fn a_user_shows_itself_and_adds_its_own_keys_with_a_proof() {
                 TransportKind::Denied
             );
         }
+    });
+}
+
+#[test]
+fn a_key_the_users_right_adds_never_signs_in_above_writing() {
+    run(async {
+        let (_scratch, dir, running) = served().await;
+        let env = RealEnv::new();
+        let admin = running.client("mono");
+        add(&admin, "carol").await.unwrap();
+        grant(&admin, "carol", "mono", "write").await.unwrap();
+        // A holder of the users right of mono adds a key to carol: it reaches mono, and
+        // writes at most.
+        let lead = with(&running, &token(&dir, "lead", &[], &[one("mono")]).await);
+        let leads = TestKey::new(3, "added by lead");
+        let added = add_key(&lead, "carol", &leads.line(), None).await.unwrap();
+        assert_eq!(
+            (added.scope, added.max_op),
+            (vec!["mono".to_owned()], "write".to_owned())
+        );
+        let carol = users::read(&env, &dir, &users::UserName::new("carol").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(carol.keys[0].max_op, Some(Op::Write));
+        // An admin's key has no cap.
+        let admins = TestKey::new(4, "added by an admin");
+        let added = add_key(&admin, "carol", &admins.line(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (added.scope, added.max_op),
+            (vec!["*".to_owned()], String::new())
+        );
+
+        // carol becomes an admin of every repository, with the users right of every one.
+        grant(&admin, "carol", "*", "admin").await.unwrap();
+        grant(&admin, "carol", "*", "users").await.unwrap();
+        let client = running.bare_client("mono");
+        // The key of the users right still writes mono at most, and manages no one.
+        let capped = sign_in(&client, "carol", &leads).await.unwrap().token;
+        assert_eq!(
+            allowed(&dir, &capped, Target::Repo("mono"), Op::Write).await,
+            (true, vec![])
+        );
+        assert!(
+            !allowed(&dir, &capped, Target::Repo("mono"), Op::Admin)
+                .await
+                .0
+        );
+        assert!(!allowed(&dir, &capped, Target::Server, Op::Admin).await.0);
+        let carol_capped = with(&running, &capped.parse().unwrap());
+        assert_eq!(kind(list(&carol_capped).await), TransportKind::Denied);
+        // The admin's key signs in as the admin she is now.
+        let full = sign_in(&client, "carol", &admins).await.unwrap().token;
+        assert_eq!(
+            allowed(&dir, &full, Target::Server, Op::Admin).await,
+            (true, vec![Repos::All])
+        );
+
+        // A key added with the proof of the capped key is capped as it is, with its scope.
+        let phone = TestKey::new(5, "carol@phone");
+        let shown = proof(&running, "carol", &leads).await;
+        let added = add_key(&carol_capped, "", &phone.line(), Some(shown))
+            .await
+            .unwrap();
+        assert_eq!(
+            (added.scope, added.max_op),
+            (vec!["mono".to_owned()], "write".to_owned())
+        );
+        let token = sign_in(&client, "carol", &phone).await.unwrap().token;
+        assert_eq!(
+            allowed(&dir, &token, Target::Repo("mono"), Op::Write).await,
+            (true, vec![])
+        );
+        assert!(
+            !allowed(&dir, &token, Target::Repo("mono"), Op::Admin)
+                .await
+                .0
+        );
+        // One added with the proof of the admin's key has no cap.
+        let desk = TestKey::new(6, "carol@desk");
+        let shown = proof(&running, "carol", &admins).await;
+        let added = add_key(&carol_capped, "", &desk.line(), Some(shown))
+            .await
+            .unwrap();
+        assert_eq!(
+            (added.scope, added.max_op),
+            (vec!["*".to_owned()], String::new())
+        );
+        let token = sign_in(&client, "carol", &desk).await.unwrap().token;
+        assert!(allowed(&dir, &token, Target::Server, Op::Admin).await.0);
     });
 }

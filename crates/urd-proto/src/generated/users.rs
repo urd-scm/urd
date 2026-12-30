@@ -54,6 +54,16 @@ pub struct Key {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_i64"
     )]
     pub added: i64,
+    /// The most a sign-in with it does: `read`, `write` or `admin`; empty for no cap.
+    ///
+    /// Field 6: `max_op`
+    #[serde(
+        rename = "maxOp",
+        alias = "max_op",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub max_op: ::buffa::alloc::string::String,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -66,6 +76,7 @@ impl ::core::fmt::Debug for Key {
             .field("scope", &self.scope)
             .field("added_by", &self.added_by)
             .field("added", &self.added)
+            .field("max_op", &self.max_op)
             .finish()
     }
 }
@@ -111,6 +122,9 @@ impl ::buffa::Message for Key {
         if self.added != 0i64 {
             size += 1u64 + ::buffa::types::int64_encoded_len(self.added) as u64;
         }
+        if !self.max_op.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.max_op) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -135,6 +149,9 @@ impl ::buffa::Message for Key {
         }
         if self.added != 0i64 {
             ::buffa::types::put_int64_field(5u32, self.added, buf);
+        }
+        if !self.max_op.is_empty() {
+            ::buffa::types::put_string_field(6u32, &self.max_op, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -188,6 +205,13 @@ impl ::buffa::Message for Key {
                 )?;
                 self.added = ::buffa::types::decode_int64(buf)?;
             }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.max_op, buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -201,6 +225,7 @@ impl ::buffa::Message for Key {
         self.scope.clear();
         self.added_by.clear();
         self.added = 0i64;
+        self.max_op.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -2475,6 +2500,10 @@ pub mod __buffa {
             ///
             /// Field 5: `added`
             pub added: i64,
+            /// The most a sign-in with it does: `read`, `write` or `admin`; empty for no cap.
+            ///
+            /// Field 6: `max_op`
+            pub max_op: &'a str,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for KeyView<'a> {
@@ -2541,6 +2570,13 @@ pub mod __buffa {
                         )?;
                         view.added = ::buffa::types::decode_int64(&mut cur)?;
                     }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.max_op = ::buffa::types::borrow_str(&mut cur)?;
+                    }
                     3u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -2580,6 +2616,7 @@ pub mod __buffa {
                     scope: self.scope.iter().map(|s| s.to_string()).collect(),
                     added_by: self.added_by.to_string(),
                     added: self.added,
+                    max_op: self.max_op.to_string(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -2617,6 +2654,11 @@ pub mod __buffa {
                 if self.added != 0i64 {
                     size += 1u64 + ::buffa::types::int64_encoded_len(self.added) as u64;
                 }
+                if !self.max_op.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.max_op) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -2642,6 +2684,9 @@ pub mod __buffa {
                 }
                 if self.added != 0i64 {
                     ::buffa::types::put_int64_field(5u32, self.added, buf);
+                }
+                if !self.max_op.is_empty() {
+                    ::buffa::types::put_string_field(6u32, &self.max_op, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -2682,6 +2727,9 @@ pub mod __buffa {
                             "added",
                             &::buffa::json_helpers::ProtoJson(&self.added),
                         )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.max_op) {
+                    __map.serialize_entry("maxOp", self.max_op)?;
                 }
                 __map.end()
             }
@@ -2810,6 +2858,13 @@ pub mod __buffa {
             #[must_use]
             pub fn added(&self) -> i64 {
                 self.0.reborrow().added
+            }
+            /// The most a sign-in with it does: `read`, `write` or `admin`; empty for no cap.
+            ///
+            /// Field 6: `max_op`
+            #[must_use]
+            pub fn max_op(&self) -> &'_ str {
+                self.0.reborrow().max_op
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<KeyView<'static>>>
