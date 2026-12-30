@@ -2,7 +2,7 @@
 //! idle, and reads of several repositories at once. Run by hand, built for release:
 //!
 //! ```text
-//! cargo test --release -p urdd --test speed -- --ignored --nocapture
+//! cargo test --release -p urdd --test it -- --ignored --nocapture speed:: --skip _speed::
 //! ```
 //!
 //! It prints each measure against its budget: from the start of the program serving ten
@@ -39,7 +39,7 @@
     reason = "these tests run the program, and signal it by the id of the process they started"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

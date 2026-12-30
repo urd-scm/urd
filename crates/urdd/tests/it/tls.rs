@@ -2,7 +2,7 @@
 //! over TLS only, offers HTTP/2 and HTTP/1.1, and refuses at its start a certificate or a key
 //! it can't use.
 //!
-//! The certificates in `fixtures/` are for these tests only: an authority, and a
+//! The certificates in `tests/fixtures/` are for these tests only: an authority, and a
 //! certificate it signed for `localhost` and `127.0.0.1`, with its key, valid until 2126.
 
 #![allow(
@@ -16,7 +16,7 @@
     reason = "the fixtures are files of the source tree"
 )]
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

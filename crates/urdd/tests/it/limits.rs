@@ -18,7 +18,7 @@
     reason = "the streams of the real network are tokio's, which these requests write to"
 )]
 
-mod common;
+use crate::common;
 
 use std::future::Future;
 use std::time::Duration;

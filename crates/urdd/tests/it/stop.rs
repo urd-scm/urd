@@ -17,7 +17,7 @@
     reason = "tests"
 )]
 
-mod common;
+use crate::common;
 
 use std::io;
 use std::path::PathBuf;
