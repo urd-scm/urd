@@ -29,3 +29,4 @@ mod transport;
 mod view;
 mod view_speed;
 mod watch;
+mod watch_workspaces;

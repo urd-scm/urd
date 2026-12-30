@@ -48,7 +48,7 @@ use crate::MAX_MESSAGE_BYTES;
 use crate::auth::Administers;
 use crate::errors::to_connect;
 use crate::objects::ObjectStore;
-use crate::watch::RefFeed;
+use crate::watch::{RefFeed, WorkspaceFeed};
 use crate::wire::{self, Bad, id, id_bytes, ids, ids_bytes, size};
 
 /// What finds the repositories a server serves, by the names their URLs give.
@@ -93,6 +93,19 @@ pub trait Resolve: Send + Sync + 'static {
     /// [`resolve`](Self::resolve)'s repository, before it answers the call that did; so it
     /// must be the only way the repository's refs move while it is served.
     fn ref_feed(&self, name: &str) -> Option<RefFeed> {
+        let _ = name;
+        None
+    }
+
+    /// The feed of the moves of the workspaces of the repository named `name`, for the
+    /// watch of workspaces (`urd.watch.v1.Watch/WatchWorkspaces`); by default none, and the
+    /// watch answers `unimplemented`.
+    ///
+    /// [`resolve`](Self::resolve)'s repository must tell it of each move of a workspace once
+    /// the move committed, by whatever way it moves, as an engine does with
+    /// [`on_workspace_move`](urd_engine::Engine::on_workspace_move): a move it is not told
+    /// of reaches a watcher only with a later one, from the log.
+    fn workspace_feed(&self, name: &str) -> Option<WorkspaceFeed> {
         let _ = name;
         None
     }
@@ -385,6 +398,20 @@ impl<R: Resolve> Handlers<R> {
         self.resolver.ref_feed(name).ok_or_else(|| {
             ConnectError::unimplemented(format!(
                 "the refs of the repository {name:?} are not watched here"
+            ))
+        })
+    }
+
+    /// The feed of the moves of the workspaces of the repository a call is for.
+    pub(crate) fn workspace_feed(
+        &self,
+        ctx: &RequestContext,
+    ) -> Result<WorkspaceFeed, ConnectError> {
+        self.repo(ctx)?;
+        let name = Self::name(ctx)?;
+        self.resolver.workspace_feed(name).ok_or_else(|| {
+            ConnectError::unimplemented(format!(
+                "the workspaces of the repository {name:?} are not watched here"
             ))
         })
     }

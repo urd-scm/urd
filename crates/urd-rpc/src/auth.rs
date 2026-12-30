@@ -51,7 +51,8 @@ const VIEW: &str = urd_proto::VIEW_SERVICE;
 /// The service of objects, by their ids.
 const OBJECTS: &str = urd_proto::OBJECTS_SERVICE;
 
-/// The watch of refs, which reads alone.
+/// The watch of refs and of workspaces, which reads alone: any reader reads every
+/// workspace.
 const WATCH: &str = urd_proto::WATCH_SERVICE;
 
 /// The service of regions: their map is read by any reader, and changed and logged by an
@@ -136,6 +137,7 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (OBJECTS, "Has", Op::Read),
     (OBJECTS, "Put", Op::Write),
     (WATCH, "WatchRefs", Op::Read),
+    (WATCH, "WatchWorkspaces", Op::Read),
     (REGIONS, "List", Op::Read),
     (REGIONS, "Show", Op::Read),
     (REGIONS, "Set", Op::Admin),

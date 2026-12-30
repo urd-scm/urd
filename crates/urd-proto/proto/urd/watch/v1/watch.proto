@@ -1,5 +1,7 @@
-// The refs of a repository as they move: their heads as they are, then each move, pushed by
-// the server as it makes it, so that a reader of refs keeps them without asking again.
+// The refs and the workspaces of a repository as they move: their heads as they are, then
+// each move, pushed by the server as it makes it, so that a reader of refs keeps them without
+// asking again, and a reader of workspaces (a review tool, what runs agents) sees each version
+// of the ones it follows.
 //
 // A repository is named by the path of the URL before the service, as for
 // `urd.repo.v1.Repo`: a watch of the repository `mono` of `https://host` is
@@ -14,7 +16,7 @@ syntax = "proto3";
 
 package urd.watch.v1;
 
-// The refs of a repository, as they move.
+// The refs and the workspaces of a repository, as they move.
 service Watch {
   // The refs `names` names, or every ref of the repository if it names none: first their
   // heads as they are, in parts, the last of which is marked `current`; then each move,
@@ -27,6 +29,23 @@ service Watch {
   // take the moves as they come has its stream ended with `resource_exhausted`: it opens
   // another, which starts again from the heads as they are.
   rpc WatchRefs(WatchRefsRequest) returns (stream RefEvents);
+
+  // The workspaces `workspaces` names: for each, first the moves of its head after the
+  // version `since` says, read from its log, or the workspace as it is if it names none;
+  // then each move, as the server makes it. Each workspace's versions come in order, each
+  // once, none left out: from its log what the watch missed, so that a watcher that held a
+  // workspace at a version holds every later one. A `since` its log does not hold gives the
+  // workspace as it is, marked `reset`. The part that ends what came before the live moves
+  // is marked `current`.
+  //
+  // A move is sent once the server made it durable: a watcher never sees a version a crash
+  // takes back. A workspace deleted and made again is two moves, as its log keeps them.
+  //
+  // As for `WatchRefs`: an empty part every 15 seconds while nothing moves, and a watcher
+  // too slow to take the moves has its stream ended with `resource_exhausted`. It opens
+  // another, with the last version it holds of each workspace as `since`, and misses
+  // nothing. Needs `read`, as reading a workspace does.
+  rpc WatchWorkspaces(WatchWorkspacesRequest) returns (stream WorkspaceEvents);
 }
 
 // The refs to watch.
@@ -90,4 +109,95 @@ message ApprovalRule {
   repeated string paths = 3;
   // The users whose approvals count, at most 64: none for any writer.
   repeated string approvers = 4;
+}
+
+// The workspaces to watch.
+message WatchWorkspacesRequest {
+  // 1 to 64 of them, each named once.
+  repeated WatchedWorkspace workspaces = 1;
+}
+
+// A workspace to watch, and from where.
+message WatchedWorkspace {
+  // Its name.
+  string name = 1;
+  // The version the watcher holds it at: the moves after it come first. 0 for none, the
+  // version before any: every move of its log comes first. Absent to start from the
+  // workspace as it is.
+  optional uint64 since = 2;
+}
+
+// A part of a watch of workspaces: workspaces as they are, or moves of them.
+message WorkspaceEvents {
+  // The events, each workspace's in the order of its versions.
+  repeated WorkspaceEvent events = 1;
+  // Set on the last part of what came before the watch started: the workspaces as they
+  // were, and the moves of their logs after each `since`. Every part after it is of moves
+  // the server made since.
+  bool current = 2;
+}
+
+// A workspace as it is, or one move of its head.
+message WorkspaceEvent {
+  // The name of the workspace.
+  string name = 1;
+  // Which.
+  oneof event {
+    // The workspace as it is.
+    WorkspaceNow now = 2;
+    // A move of its head.
+    WorkspaceMove moved = 3;
+  }
+}
+
+// A workspace as it is.
+message WorkspaceNow {
+  // Whether there is a workspace of the name.
+  bool exists = 1;
+  // Its version. For none, that of the move that deleted the last workspace of the name,
+  // or 0 if its log holds none: what a later watch gives as `since`.
+  uint64 version = 2;
+  // The changeset it is at; absent for none, or for a workspace with no head.
+  optional bytes head = 3;
+  // Set when it comes in place of the moves after a `since` that the log does not hold:
+  // what the watcher held of the workspace is to be forgotten.
+  bool reset = 4;
+}
+
+// Why the head of a workspace moved, as `urd.repo.v1.Cause` says.
+enum Cause {
+  // Not given: never sent.
+  CAUSE_UNSPECIFIED = 0;
+  // The workspace was made.
+  CAUSE_MADE = 1;
+  // Changesets were created on it: a commit, an amend, a sync.
+  CAUSE_CREATED = 2;
+  // Its head was put back to that of a version of its log: an undo, a restore.
+  CAUSE_RESTORED = 3;
+  // The workspace was deleted.
+  CAUSE_DELETED = 4;
+  // Its stack landed on a ref: its head and base are the last changeset landed.
+  CAUSE_LANDED = 5;
+}
+
+// One move of the head of a workspace, as its log keeps it, and as `urd.repo.v1.WorkspaceMove`
+// holds it.
+message WorkspaceMove {
+  // The version it made.
+  uint64 version = 1;
+  // The head before the move; absent when there was none.
+  optional bytes before = 2;
+  // The head after the move; absent when there is none.
+  optional bytes after = 3;
+  // When it moved, in milliseconds since the Unix epoch, by the server's clock.
+  int64 millis = 4;
+  // Why it moved.
+  Cause cause = 5;
+  // Who moved it; absent when no one is known.
+  optional string by = 6;
+  // The version before the move; absent for the first move of a workspace, or one that
+  // does not say.
+  optional uint64 previous = 7;
+  // For a restore, the version whose head it put back.
+  optional uint64 restored = 8;
 }

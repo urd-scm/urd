@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use urd_engine::{Engine, Initialised, RepoApi};
 use urd_env::{EntryKind, Env, Fs, Listener, Net, RealEnv};
 use urd_meta::{KeyRange, MemMeta, MetaBackend};
-use urd_rpc::{ObjectStore, RefFeed, RemoteClient, Resolve};
+use urd_rpc::{ObjectStore, RefFeed, RemoteClient, Resolve, WorkspaceFeed};
 use urd_store::{MemObjects, ObjectBackend};
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
 use urd_types::id::{ChangesetId, ContentId};
@@ -179,10 +179,12 @@ impl Server {
     }
 }
 
-/// Repositories by name, each with its store of objects, for the service of objects, and
-/// the feed of its refs, for the watch of refs.
+/// Repositories by name, each with its store of objects, for the service of objects, the
+/// feed of its refs, for the watch of refs, and the feed of its workspaces if it was given
+/// one, for the watch of workspaces.
 pub struct Stores<A> {
     repos: BTreeMap<String, (Arc<A>, ObjectStore, RefFeed)>,
+    workspaces: BTreeMap<String, WorkspaceFeed>,
 }
 
 impl<A> Stores<A> {
@@ -197,7 +199,16 @@ impl<A> Stores<A> {
                     )
                 })
                 .collect(),
+            workspaces: BTreeMap::new(),
         }
+    }
+
+    /// The same, with `feed` the feed of the workspaces of the repository `name`: its
+    /// engine must tell it of each move.
+    #[must_use]
+    pub fn with_workspace_feed(mut self, name: &str, feed: WorkspaceFeed) -> Self {
+        self.workspaces.insert(name.to_owned(), feed);
+        self
     }
 
     /// The feed of the refs of the repository `name`.
@@ -219,6 +230,10 @@ impl<A: RepoApi + 'static> Resolve for Stores<A> {
 
     fn ref_feed(&self, name: &str) -> Option<RefFeed> {
         self.repos.get(name).map(|(_, _, feed)| feed.clone())
+    }
+
+    fn workspace_feed(&self, name: &str) -> Option<WorkspaceFeed> {
+        self.workspaces.get(name).cloned()
     }
 }
 

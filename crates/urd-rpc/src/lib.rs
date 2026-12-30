@@ -49,6 +49,16 @@
 //! such as the daemon of a machine that keeps refs for its commands
 //! ([`RemoteClient::watch_refs`]), hears of a move about when the mover does.
 //!
+//! # Workspaces as they move
+//!
+//! For the repositories whose feed of workspaces its [`Resolve`] gives
+//! ([`Resolve::workspace_feed`]), the watch serves workspaces too
+//! (`/mono/urd.watch.v1.Watch/WatchWorkspaces`): for each workspace named, the moves of its
+//! log after the version the watcher holds it at, or the workspace as it is, then each move.
+//! The repository tells the feed of each move once it committed, and the log gives what a
+//! watcher would miss, so a watcher ([`RemoteClient::watch_workspaces`]) sees every version
+//! of each workspace, in order and once, across a cut stream and a watch opened again.
+//!
 //! # Attestations
 //!
 //! The same server offers `urd.attest.v1.Attestations` too
@@ -115,7 +125,10 @@ pub use server::{
     Resolve, ServiceOptions, called_repo, router, router_with, router_with_objects, serve,
 };
 pub use view::DEFAULT_PAGE;
-pub use watch::{MOVES_BEHIND, RefFeed, RefPart, RefWatch, WATCH_BEAT, WATCH_SILENCE};
+pub use watch::{
+    MAX_WATCHED, MOVES_BEHIND, RefFeed, RefPart, RefWatch, WATCH_BEAT, WATCH_SILENCE,
+    WorkspaceEvent, WorkspaceFeed, WorkspacePart, WorkspaceWatch,
+};
 
 /// The most bytes a server reads of a request, and a client of an answer: twice the most
 /// bytes of a call of a repository ([`MAX_CALL_BYTES`](urd_engine::MAX_CALL_BYTES)), and
