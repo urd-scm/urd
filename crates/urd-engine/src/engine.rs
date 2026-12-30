@@ -420,9 +420,10 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// records. Gives each member its own answer, in their order: a member refused, or whose
     /// workspace moved, is answered so, and the others land without it; a member whose
     /// stack and the ref both changed a file, with an engine that merges, goes back to its
-    /// caller to merge it outside the batch. What a [`Lander`] calls, with the members it
-    /// took from its queue; this engine commits and bounds the lands, each member's engine
-    /// checks its caller's rights.
+    /// caller to merge it outside the batch. A member back from that merge lands before the
+    /// others ([`LandMember::came_back`]). What a [`Lander`] calls, with the members it took
+    /// from its queue; this engine commits and bounds the lands, each member's engine checks
+    /// its caller's rights.
     ///
     /// A member that lands onto another ref than `onto` is refused as one whose ref is
     /// not there.

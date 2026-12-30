@@ -10,9 +10,17 @@
 //! to merge has run out. The conflicts the steps before leave are looked up among the
 //! resolutions the ref keeps, at step 5 ([`known`](super::known)); a file left in conflict
 //! still is named in the refusal, for its workspace to remember.
+//!
+//! What lands while the land merges may change a file it merged: the round merges that file
+//! again, against its tip, from the stack's base, the stack and the tip, as this merge
+//! would there, if that is cheap ([`RoundMerge`]): with the steps that run no command and
+//! parse nothing, each file within [`LandLimits::round_merge_file`] and the round's within
+//! [`LandLimits::round_merge`]. Past them, or left in conflict, the member goes back to
+//! merge outside again.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use urd_env::Env;
 use urd_meta::MetaBackend;
@@ -24,8 +32,8 @@ use urd_types::path::RepoPath;
 use urd_types::tree::File;
 
 use super::{
-    Checks, ConflictKind, Context, Found, LandMergedFile, LandRefusal, LandRequest,
-    MAX_MERGE_BYTES, MAX_OPS, Mode, Nodes, check, stack_of,
+    Checks, ConflictKind, Context, Found, Judged, LandLimits, LandMergedFile, LandRefusal,
+    LandRequest, MAX_MERGE_BYTES, MAX_OPS, Mode, Nodes, Walked, check, judged, stack_of, walk,
 };
 use crate::merge::{Decision, FileMerge, How, Place, Unsettled, both, decide, read_attributes};
 use crate::state::RefusedFile;
@@ -42,6 +50,113 @@ pub(crate) struct Premerged {
     pub(super) files: BTreeMap<RepoPath, FileChange>,
     /// The record of each file merged.
     pub(super) merged: Vec<LandMergedFile>,
+}
+
+impl Premerged {
+    /// What lands at `path`: the file the round merged again if it did (`redone`), else the
+    /// file merged here, if either.
+    pub(super) fn lands<'a>(
+        &'a self,
+        path: &RepoPath,
+        redone: &'a BTreeMap<RepoPath, MergedAgain>,
+    ) -> Option<&'a FileChange> {
+        match redone.get(path) {
+            Some((change, _)) => change.as_ref(),
+            None => self.files.get(path),
+        }
+    }
+
+    /// The record of each file merged, in the order of paths: those merged here, and in
+    /// place of theirs, those the round merged again (`redone`).
+    pub(super) fn records(&self, redone: &BTreeMap<RepoPath, MergedAgain>) -> Vec<LandMergedFile> {
+        let mut records: BTreeMap<&RepoPath, &LandMergedFile> = self
+            .merged
+            .iter()
+            .filter(|record| !redone.contains_key(&record.path))
+            .map(|record| (&record.path, record))
+            .collect();
+        let again = redone.values().filter_map(|(_, record)| record.as_ref());
+        records.extend(again.map(|record| (&record.path, record)));
+        records.into_values().cloned().collect()
+    }
+}
+
+/// A file a round merged again: what lands at its path (none: the stack's own file), and
+/// its record if a merge settled it.
+pub(super) type MergedAgain = (Option<FileChange>, Option<LandMergedFile>);
+
+/// What the merges again of a round share: the time they took so far.
+#[derive(Debug, Default)]
+pub(super) struct RoundMerge {
+    spent: Duration,
+}
+
+impl RoundMerge {
+    /// The file at `path` of a member merged outside against an older head, which what
+    /// landed since changed: merged again against the tip, as [`outside`] would merge it
+    /// there, from the file at the stack's `base`, `on_tip` and `on_stack`, with the steps
+    /// that run no command and parse nothing. `None` when that leaves it in conflict, the
+    /// round's time to merge again is spent ([`LandLimits::round_merge`]), or the file took
+    /// longer than one may ([`LandLimits::round_merge_file`]): the member goes back.
+    pub(super) async fn file<E: Env, O: ObjectBackend, M: MetaBackend>(
+        &mut self,
+        context: &Context<'_, E, O, M>,
+        nodes: &mut Nodes<'_, O>,
+        base: Option<ChangesetId>,
+        path: &RepoPath,
+        sides: [&Walked; 2],
+    ) -> Result<Option<MergedAgain>, Error> {
+        let LandLimits {
+            round_merge,
+            round_merge_file,
+            ..
+        } = context.engine.landing.limits;
+        if self.spent >= round_merge {
+            return Ok(None);
+        }
+        let start = context.engine.env().now();
+        let merged = again(context, nodes, base, path, sides).await?;
+        // A clock that went back took no time.
+        let took = context
+            .engine
+            .env()
+            .now()
+            .duration_since(start)
+            .unwrap_or_default();
+        self.spent = self.spent.saturating_add(took);
+        Ok(merged.filter(|_| took <= round_merge_file))
+    }
+}
+
+/// See [`RoundMerge::file`], whose bounds this does not check.
+async fn again<E: Env, O: ObjectBackend, M: MetaBackend>(
+    context: &Context<'_, E, O, M>,
+    nodes: &mut Nodes<'_, O>,
+    base: Option<ChangesetId>,
+    path: &RepoPath,
+    [on_tip, on_stack]: [&Walked; 2],
+) -> Result<Option<MergedAgain>, Error> {
+    let base_tree = match base {
+        Some(base) => Some(context.engine.tree_of(base).await?),
+        None => None,
+    };
+    let on_base = walk(nodes, base_tree, path).await?;
+    // The tip has it as the base had it: nothing to merge, the stack's file lands.
+    if on_base.state() == on_tip.state() {
+        return Ok(Some((None, None)));
+    }
+    let Judged::Both(sides) = judged(true, [&on_base, on_tip, on_stack]) else {
+        return Ok(None);
+    };
+    let tip = context.engine.tree_of(context.tip).await?;
+    let attributes = read_attributes(context.caller, context.regions, Some(tip)).await?;
+    let onto = Some(&context.request.onto);
+    let mut merging = Merging::new(attributes, None, i64::MAX, onto, tip);
+    Ok(merging
+        .file(context, path, sides)
+        .await?
+        .ok()
+        .map(|(change, record)| (Some(change), record)))
 }
 
 /// What a merge outside the round gives.

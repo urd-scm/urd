@@ -574,11 +574,11 @@ pub use error::{
 };
 pub use error::{MergeConflict, MergeConflictKind};
 pub use land::{
-    Conflict, ConflictKind, DEFAULT_MERGE_TIME, KnownLimits, LAND_ATTEMPTS, LEARN_TIME, LandAnswer,
-    LandLimits, LandMember, LandMergedFile, LandMerger, LandOutcome, LandRefusal, LandRequest,
-    Landed, Lander, Learnt, MAX_KNOWN, MAX_KNOWN_BYTES, MAX_KNOWN_RESOLUTION, MAX_LESSONS,
-    MAX_MERGE_BYTES, MAX_REFUSED_FILES, MAX_STACK, MERGE_ATTEMPTS, NoSyntax, SyntaxFuture,
-    Unapproved,
+    Conflict, ConflictKind, DEFAULT_MERGE_TIME, DEFAULT_ROUND_MERGE, DEFAULT_ROUND_MERGE_FILE,
+    KnownLimits, LAND_ATTEMPTS, LEARN_TIME, LandAnswer, LandLimits, LandMember, LandMergedFile,
+    LandMerger, LandOutcome, LandRefusal, LandRequest, Landed, Lander, Learnt, MAX_KNOWN,
+    MAX_KNOWN_BYTES, MAX_KNOWN_RESOLUTION, MAX_LESSONS, MAX_MERGE_BYTES, MAX_REFUSED_FILES,
+    MAX_STACK, MERGE_ATTEMPTS, NoSyntax, SyntaxFuture, Unapproved,
 };
 pub use name::{
     InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName,

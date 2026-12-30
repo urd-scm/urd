@@ -3,6 +3,7 @@
 //! batches, answers only what is durable, learns from its lands in a task of its own, and
 //! stops at a failed barrier until it opens the repository again.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -335,8 +336,8 @@ struct Waiting<M> {
 }
 
 /// The lander of the ref, as a server's: a task that takes what waits, up to [`BATCH`]
-/// lands, lands them in one call, waits for the barrier that makes them durable, checks the
-/// ref's log, and answers them.
+/// lands, those back from merging their files first, lands them in one call, waits for the
+/// barrier that makes them durable, checks the ref's log, and answers them.
 pub(crate) struct BatchLander<M> {
     queue: mpsc::UnboundedSender<Waiting<M>>,
     task: JoinHandle<()>,
@@ -379,14 +380,22 @@ async fn run<M: MetaBackend>(
     durable: Arc<Coalescer>,
     record: Shared,
 ) {
-    while let Some(first) = taken.recv().await {
-        let mut batch = vec![first];
-        while batch.len() < BATCH {
-            match taken.try_recv() {
-                Ok(waiting) => batch.push(waiting),
-                Err(_) => break,
-            }
+    let mut queued = VecDeque::new();
+    loop {
+        if queued.is_empty() {
+            let Some(first) = taken.recv().await else {
+                return;
+            };
+            queued.push_back(first);
         }
+        while let Ok(waiting) = taken.try_recv() {
+            queued.push_back(waiting);
+        }
+        let (back, new): (VecDeque<_>, VecDeque<_>) = queued
+            .drain(..)
+            .partition(|waiting: &Waiting<M>| waiting.member.came_back());
+        queued = back.into_iter().chain(new).collect();
+        let batch: Vec<Waiting<M>> = queued.drain(..queued.len().min(BATCH)).collect();
         *lock(&record).stats.batches.entry(batch.len()).or_default() += 1;
         let (members, answers): (Vec<_>, Vec<_>) = batch
             .into_iter()

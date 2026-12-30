@@ -18,8 +18,13 @@
 //! ref's lands, so that a slow one holds back no other land: the round sends a member that
 //! needs one back to its caller, which merges against the ref's head as it reads it, then
 //! lands again with its files merged; the round then checks only what landed since that
-//! head, and a file of the stack that changed since sends the member back to be merged
-//! again, at most [`MERGE_ATTEMPTS`] times ([`LandRefusal::Busy`] past them). A file of
+//! head. A file of the stack that changed since, as a file many lands change does, the
+//! round merges again itself, against its tip, when that is cheap: with the steps that run
+//! no command and parse nothing, within a time for each file and one for the round
+//! ([`LandLimits::round_merge`]); else it sends the member back to be merged again, at
+//! most [`MERGE_ATTEMPTS`] times ([`LandRefusal::Busy`] past them). A member back from its
+//! merge lands before the members of its round that are not ([`LandMember::came_back`]),
+//! never behind the lands that came while it merged. A file of
 //! more than 100,000 lines or [`MAX_MERGE_BYTES`] is not merged, and each land has a time
 //! to merge its files ([`LandLimits::merge_time`]): past it, the files left are
 //! conflicts. Each file merged lands, and is named in the answer and in the ref's log with
@@ -134,6 +139,14 @@ pub const MAX_MERGE_BYTES: u64 = 4 << 20;
 /// How long a land may take to merge its files unless its engine is told otherwise
 /// ([`LandLimits::merge_time`]): ten seconds.
 pub const DEFAULT_MERGE_TIME: Duration = Duration::from_secs(10);
+
+/// How long the files a round merges again may take together, unless its engine is told
+/// otherwise ([`LandLimits::round_merge`]): twenty milliseconds.
+pub const DEFAULT_ROUND_MERGE: Duration = Duration::from_millis(20);
+
+/// How long one file a round merges again may take, unless its engine is told otherwise
+/// ([`LandLimits::round_merge_file`]): two milliseconds.
+pub const DEFAULT_ROUND_MERGE_FILE: Duration = Duration::from_millis(2);
 
 /// A request to land the work of a workspace onto a ref.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -449,15 +462,25 @@ pub struct LandLimits {
     /// How long a land may take to merge its files, its attempts together: past it, the
     /// files left are conflicts ([`ConflictKind::TimeLimit`]).
     pub merge_time: Duration,
+    /// How long the files a round merges again, of its members that what landed since
+    /// their merge outside changed, may take together: once it is spent, the members left
+    /// go back to merge outside (see the [module documentation](self)).
+    pub round_merge: Duration,
+    /// How long one file a round merges again may take: a file that takes longer sends its
+    /// member back to merge outside.
+    pub round_merge_file: Duration,
 }
 
 impl Default for LandLimits {
-    /// Generous: files of 2 GiB, a million files; [`DEFAULT_MERGE_TIME`] to merge.
+    /// Generous: files of 2 GiB, a million files; [`DEFAULT_MERGE_TIME`] to merge; and
+    /// [`DEFAULT_ROUND_MERGE`] and [`DEFAULT_ROUND_MERGE_FILE`] to merge again in a round.
     fn default() -> Self {
         Self {
             max_file_bytes: 2 << 30,
             max_files: 1_000_000,
             merge_time: DEFAULT_MERGE_TIME,
+            round_merge: DEFAULT_ROUND_MERGE,
+            round_merge_file: DEFAULT_ROUND_MERGE_FILE,
         }
     }
 }
@@ -508,6 +531,13 @@ impl<E, O, M> LandMember<E, O, M> {
             request,
             merged: None,
         }
+    }
+
+    /// Whether it comes back from merging its files outside the round: it lands before the
+    /// members of its batch that do not, and a lander should take it before the lands
+    /// waiting, which would change its files again.
+    pub fn came_back(&self) -> bool {
+        self.merged.is_some()
     }
 }
 
@@ -713,8 +743,27 @@ pub(crate) async fn land<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
 }
 
-/// Lands `members` onto `onto`, one transaction per round. See [`Engine::land_batch`].
+/// Lands `members` onto `onto`, one transaction per round, those back from merging their
+/// files first: the lands that came while they merged would change their files again. See
+/// [`Engine::land_batch`].
 pub(crate) async fn land_batch<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    onto: &RefName,
+    members: Vec<LandMember<E, O, M>>,
+) -> Vec<LandOutcome> {
+    let (back, new): (Vec<_>, Vec<_>) = members
+        .into_iter()
+        .enumerate()
+        .partition(|(_, member)| member.came_back());
+    let (places, members): (Vec<usize>, Vec<_>) = back.into_iter().chain(new).unzip();
+    let landed = Box::pin(in_order(engine, onto, members)).await;
+    let mut answers: Vec<(usize, LandOutcome)> = places.into_iter().zip(landed).collect();
+    answers.sort_by_key(|(place, _)| *place);
+    answers.into_iter().map(|(_, answer)| answer).collect()
+}
+
+/// Lands `members` onto `onto` in their order, one transaction per round.
+async fn in_order<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     onto: &RefName,
     members: Vec<LandMember<E, O, M>>,
@@ -905,6 +954,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     let mut landing: Vec<(usize, Prepared)> = Vec::new();
     let mut taken = BTreeSet::new();
     let mut nodes = Nodes::new(&overlay);
+    let mut round_merge = merge::RoundMerge::default();
     let fresh = |id: ChangesetId| overlay.made(id);
     for (place, (&index, found)) in pending.iter().zip(found).enumerate() {
         let Some(member) = members.get(index) else {
@@ -929,7 +979,8 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             room: MAX_OPS.saturating_sub(ops),
         };
         let merged = member.merged.as_ref();
-        match Box::pin(prepare(context, &mut nodes, found, merged)).await {
+        let step = prepare(context, &mut nodes, found, merged, &mut round_merge);
+        match Box::pin(step).await {
             Ok(Step::Answer(answer)) => done.answered.push((index, LandOutcome::answered(answer))),
             Ok(Step::Merge) => done.answered.push((index, LandOutcome(Fate::Merge))),
             Ok(Step::Land(prepared)) => {
@@ -1443,12 +1494,14 @@ fn refusal(why: LandRefusal) -> Error {
 }
 
 /// Prepares a member whose round found `found`, its files merged outside the round if
-/// `merged`: checks its stack against the tip, and rebases it there.
+/// `merged`, those that changed since merged again as `round_merge` allows: checks its
+/// stack against the tip, and rebases it there.
 async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: Context<'_, E, O, M>,
     nodes: &mut Nodes<'_, O>,
     found: Ahead,
     merged: Option<&merge::Premerged>,
+    round_merge: &mut merge::RoundMerge,
 ) -> Result<Step, Error> {
     let Context { request, tip, .. } = context;
     let stack = match found {
@@ -1481,7 +1534,8 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
             }));
         }
     }
-    let checked = match check(&context, nodes, &stack, base, top, Mode::Round(merged)).await? {
+    let in_round = Mode::Round(merged, round_merge);
+    let checked = match check(&context, nodes, &stack, base, top, in_round).await? {
         Checks::Done(checked) => checked,
         Checks::Refused(why) => return Ok(refused(why)),
         Checks::Merge => return Ok(Step::Merge),
@@ -1633,10 +1687,22 @@ enum Checks {
 enum Mode<'a, 'b> {
     /// In the round of the ref's lands: the member goes back to its caller to merge it, if
     /// the engine merges and the ref allows it; and a member merged against a head checks
-    /// only what landed since that head, and goes back if a file of its stack changed.
-    Round(Option<&'a merge::Premerged>),
+    /// only what landed since that head: a file of its stack that changed since is merged
+    /// again here when that is cheap, as the round's merges again allow, else the member
+    /// goes back.
+    Round(Option<&'a merge::Premerged>, &'a mut merge::RoundMerge),
     /// Outside the round, against the head as read: each merged, here.
     Merge(&'a mut merge::Merging<'b>),
+}
+
+impl<'a> Mode<'a, '_> {
+    /// The files merged outside the round, against a head, if any.
+    fn premerged(&self) -> Option<&'a merge::Premerged> {
+        match self {
+            Self::Round(premerged, _) => *premerged,
+            Self::Merge(_) => None,
+        }
+    }
 }
 
 /// Whether the ref `head` lets a land merge a file that both its stack and the ref changed:
@@ -1877,12 +1943,9 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
         Err(why) => return Ok(Checks::Refused(why)),
     };
     let allowed = merge_allowed(context.head);
-    let premerged = match &mode {
-        // Merged while the ref allowed it, then its rules changed: checked as merged by no
-        // one, against the rules read with the head.
-        Mode::Round(premerged) => premerged.filter(|_| allowed),
-        Mode::Merge(_) => None,
-    };
+    // Merged while the ref allowed it, then its rules changed: checked as merged by no one,
+    // against the rules read with the head.
+    let premerged = mode.premerged().filter(|_| allowed);
     // Merged on another base (the ref moved back), the stack is not the one merged.
     if premerged.is_some_and(|premerged| premerged.base != base) {
         return Ok(Checks::Merge);
@@ -1899,6 +1962,8 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
     let mut resolved = BTreeMap::new();
     let mut merged = Vec::new();
     let mut again = false;
+    // The files of the stack merged again in the round.
+    let mut redone = BTreeMap::new();
     let mut walked_tip = BTreeMap::new();
     let mut walked_stack = BTreeMap::new();
     for path in last
@@ -1911,9 +1976,19 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
         if since != Some(context.tip) {
             let on_since = walk(nodes, since_tree, path).await?;
             if on_since.state() != on_tip.state() {
-                if premerged.is_some() && place.is_some() {
-                    // What landed since the merge changed a file of the stack.
-                    again = true;
+                if let (Some(_), Some(_), Mode::Round(_, round)) = (premerged, place, &mut mode) {
+                    // What landed since the merge changed a file of the stack: merged again
+                    // here if that is cheap, else back to merge outside.
+                    let sides = [&on_tip, &on_stack];
+                    let file = if again {
+                        None
+                    } else {
+                        round.file(context, nodes, base, path, sides).await?
+                    };
+                    match file {
+                        Some(file) => drop(redone.insert(path.clone(), file)),
+                        None => again = true,
+                    }
                 } else {
                     match judged(place.is_some(), [&on_since, &on_tip, &on_stack]) {
                         Judged::Fine => {}
@@ -1921,7 +1996,7 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
                             conflicts.insert(path.clone(), (kind, Vec::new()));
                         }
                         Judged::Both(sides) => match &mut mode {
-                            Mode::Round(_) if may_merge => again = true,
+                            Mode::Round(..) if may_merge => again = true,
                             Mode::Merge(merging) if allowed => {
                                 match merging.file(context, path, sides).await? {
                                     Ok((change, record)) => {
@@ -1943,7 +2018,7 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
             }
         }
         if let (Some(premerged), Some(place)) = (premerged, place)
-            && let Some(change) = premerged.files.get(path)
+            && let Some(change) = premerged.lands(path, &redone)
         {
             resolved.insert(path.clone(), (place, change.clone()));
         }
@@ -1956,7 +2031,7 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
             return Ok(Checks::Merge);
         }
         if let Some(premerged) = premerged {
-            merged.clone_from(&premerged.merged);
+            merged = premerged.records(&redone);
         }
         return Ok(Checks::Done(Checked { resolved, merged }));
     }
