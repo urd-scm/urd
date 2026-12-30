@@ -23,8 +23,9 @@
 //!
 //! Each repository held has a feed of the moves of its refs, for the watches of its refs:
 //! the server's calls are the only way its refs move while it is held, as its lock keeps
-//! every other program out. The feeds end at the start of the stop, so that the watches,
-//! which last until then, don't hold the stop up.
+//! every other program out. It has one of the moves of its workspaces too, for the watches
+//! of its workspaces, which its engine tells of each move. The feeds end at the start of
+//! the stop, so that the watches, which last until then, don't hold the stop up.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -37,7 +38,7 @@ use connectrpc::{ConnectError, Interceptor, RequestHead};
 use urd_engine::{OpenError as EngineOpenError, RepoApi};
 use urd_env::{Env, Fs, LockKind, LockOf};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
-use urd_rpc::{ObjectStore, RefFeed, Resolve};
+use urd_rpc::{ObjectStore, RefFeed, Resolve, WorkspaceFeed};
 
 use crate::durable::{Coalescer, Durability};
 use crate::folder::{self, CreateError, SERVED_FILE, STORE_DIR};
@@ -48,8 +49,10 @@ use crate::names::RepoName;
 pub(crate) type Opening<A> =
     Pin<Box<dyn Future<Output = Result<Opened<A>, EngineOpenError>> + Send>>;
 
-/// What opens the engine of a repository over the stores of its coalescer.
-pub(crate) type OpenEngine<E, A> = Box<dyn Fn(E, Arc<Coalescer<E>>) -> Opening<A> + Send + Sync>;
+/// What opens the engine of a repository over the stores of its coalescer, telling the feed
+/// of its workspaces of each move of one.
+pub(crate) type OpenEngine<E, A> =
+    Box<dyn Fn(E, Arc<Coalescer<E>>, WorkspaceFeed) -> Opening<A> + Send + Sync>;
 
 /// A repository opened: its engine, and the work it does in the background while it is
 /// held, if any.
@@ -87,6 +90,9 @@ struct Held<E: Env, A> {
     objects: ObjectStore,
     /// The moves of its refs, for the watches of its refs.
     feed: RefFeed,
+    /// The moves of its workspaces, which its engine tells, for the watches of its
+    /// workspaces.
+    workspaces: WorkspaceFeed,
     /// The task of its work in the background, if it has some: ended at the stop.
     background: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The lock of `served`, held as long as the repository is.
@@ -169,13 +175,23 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             .map(|held| held.feed.clone())
     }
 
-    /// Ends the watches of the refs of every repository, and every one that starts after:
-    /// at the start of the stop.
+    /// The feed of the moves of the workspaces of the repository `name`, if it is open.
+    pub(crate) fn workspace_feed(&self, name: &str) -> Option<WorkspaceFeed> {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .map(|held| held.workspaces.clone())
+    }
+
+    /// Ends the watches of the refs and of the workspaces of every repository, and every
+    /// one that starts after: at the start of the stop.
     pub(crate) fn end_watches(&self) {
         let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         self.watches_ended.store(true, Ordering::SeqCst);
         for held in open.values() {
             held.feed.close();
+            held.workspaces.close();
         }
     }
 
@@ -217,20 +233,24 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             Err(error) => return Err(OpenFailure::Failed(error.to_string())),
         };
         let coalescer = Coalescer::new(name.as_str(), local);
-        let opened = match (self.engine)(self.env.clone(), Arc::clone(&coalescer)).await {
-            Ok(opened) => opened,
-            Err(error) => {
-                // The failure to report is the first one.
-                let _ = coalescer.close().await;
-                return Err(OpenFailure::Failed(error.to_string()));
-            }
-        };
+        let workspaces = WorkspaceFeed::new();
+        let opened =
+            match (self.engine)(self.env.clone(), Arc::clone(&coalescer), workspaces.clone()).await
+            {
+                Ok(opened) => opened,
+                Err(error) => {
+                    // The failure to report is the first one.
+                    let _ = coalescer.close().await;
+                    return Err(OpenFailure::Failed(error.to_string()));
+                }
+            };
         tracing::info!(repo = name.as_str(), "opened");
         let background = opened.background.map(tokio::spawn);
         let feed = RefFeed::new();
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if self.watches_ended.load(Ordering::SeqCst) {
             feed.close();
+            workspaces.close();
         }
         open.insert(
             name.as_str().to_owned(),
@@ -238,6 +258,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
                 engine: Arc::new(opened.engine),
                 objects: ObjectStore::new(coalescer.objects()),
                 feed,
+                workspaces,
                 background: Mutex::new(background),
                 coalescer,
                 _served: held,
@@ -267,6 +288,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         let held = std::mem::take(&mut *self.open.lock().unwrap_or_else(PoisonError::into_inner));
         for (name, held) in held {
             held.feed.close();
+            held.workspaces.close();
             // The work in the background ends before the store closes: what it did is kept,
             // and it goes on at the next opening.
             let background = held
@@ -326,6 +348,10 @@ impl<E: Env, A: RepoApi + 'static> Resolve for Resolver<E, A> {
 
     fn ref_feed(&self, name: &str) -> Option<RefFeed> {
         self.0.ref_feed(name)
+    }
+
+    fn workspace_feed(&self, name: &str) -> Option<WorkspaceFeed> {
+        self.0.workspace_feed(name)
     }
 }
 

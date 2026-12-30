@@ -15,8 +15,11 @@
 //! syntax trees: at most 30 ms more than a land with nothing to merge, and the disjoint
 //! lands of a hundred clients at least 90% as fast beside ten of them as alone. And, one
 //! call at a time, a land of a changeset of 10 files onto a ref 1,000 changesets past its
-//! base, and a commit of 10 small files given whole. It measures, and fails only if a call
-//! fails: timings on a shared machine vary too much for a verdict.
+//! base, and a commit of 10 small files given whole. And the watch of a workspace: from the
+//! answer of a commit to its move at a watcher on the same machine, under 5 ms; and a
+//! commit's time with a thousand watchers of its workspace, at most 10% more than with none.
+//! It measures, and fails only if a call fails: timings on a shared machine vary too much
+//! for a verdict.
 //!
 //! The repositories are made under the system's temporary folder: run it with `TMPDIR` on a
 //! disk for durable writes to cost what they cost there.
@@ -57,10 +60,10 @@ use urd_engine::{
 use urd_env::{Env, Fs, Listener, Net, RealEnv};
 use urd_local::{Local, Options as LocalOptions};
 use urd_meta::MetaBackend as _;
-use urd_rpc::RemoteClient;
+use urd_rpc::{RemoteClient, WorkspaceEvent};
 use urd_types::changeset::{FileChanges, FileKind};
 use urd_types::id::ChangesetId;
-use urdd::Config;
+use urdd::{Config, Limits};
 
 /// The duration at `quantile` of sorted `durations`.
 fn at(durations: &[Duration], quantile: f64) -> Duration {
@@ -984,4 +987,230 @@ fn lands_that_merge_by_syntax_trees_beside_lands_that_do_not() {
     });
     servers.block_on(server.stop());
     drop(scratch);
+}
+
+/// The commits on the default workspace of each measure of its watch.
+const COMMITS: usize = 200;
+
+/// The watchers of the default workspace in the measure of many.
+const WATCHERS: usize = 1_000;
+
+/// The watchers that share one connection, in the measure of many.
+const WATCHERS_PER_CONNECTION: usize = 100;
+
+/// The default workspace's head and version, as the last commit left them.
+type At = (Option<ChangesetId>, u64);
+
+/// `count` commits in a row on the default workspace of `repo`, from `at`, each of one small
+/// file: for each, its version, when its answer came, and how long it took. The contents are
+/// put before each commit, out of its time.
+async fn commits(
+    repo: &RemoteClient,
+    at: &mut At,
+    count: usize,
+    tag: &str,
+) -> Vec<(u64, Instant, Duration)> {
+    let mut made = Vec::with_capacity(count);
+    for n in 0..count {
+        let bytes = format!("{tag} {n}\n").into_bytes();
+        repo.put_contents(vec![bytes.clone()]).await.unwrap();
+        let parents: Vec<ChangesetId> = at.0.into_iter().collect();
+        let (encoded, _) = common::encoded(&common::changeset(
+            &parents,
+            "watched.txt",
+            &bytes,
+            n as i64,
+        ));
+        let begun = Instant::now();
+        let created = repo
+            .create_changesets(&common::default_workspace(), vec![encoded], at.1)
+            .await
+            .unwrap();
+        let answer = Instant::now();
+        *at = (Some(created.head), created.version);
+        made.push((created.version, answer, answer - begun));
+    }
+    made
+}
+
+/// Watches the default workspace through `client` until `count` moves came, each sent on
+/// `moves` with when it came if it is given; adds a permit to `ready` once the watch is
+/// current. What came, and when.
+async fn watcher(
+    client: RemoteClient,
+    count: usize,
+    ready: Arc<tokio::sync::Semaphore>,
+    moves: Option<tokio::sync::mpsc::UnboundedSender<(u64, Instant)>>,
+) -> Vec<(u64, Instant)> {
+    let mut watch = client
+        .watch_workspaces(&[(common::default_workspace(), None)])
+        .await
+        .unwrap();
+    let mut came = Vec::with_capacity(count);
+    while came.len() < count {
+        let part = watch.next().await.unwrap().expect("the watch ended");
+        let now = Instant::now();
+        for event in &part.events {
+            if let WorkspaceEvent::Moved { entry, .. } = event {
+                came.push((entry.version, now));
+                if let Some(moves) = &moves {
+                    moves.send((entry.version, now)).unwrap();
+                }
+            }
+        }
+        if part.current {
+            ready.add_permits(1);
+        }
+    }
+    came
+}
+
+/// The median, the 99th percentile and the most of `durations`, in milliseconds, for a line.
+fn tail(mut durations: Vec<Duration>) -> String {
+    durations.sort();
+    format!(
+        "median {:>6.2} ms   p99 {:>6.2} ms   max {:>6.2} ms",
+        millis(at(&durations, 0.5)),
+        millis(at(&durations, 0.99)),
+        millis(*durations.last().unwrap())
+    )
+}
+
+/// Through the server on the loopback, commits one after the other on the default
+/// workspace: watched by none; by one watcher, each commit after the watcher got the move of
+/// the last, timing the move from the commit's answer to the watcher; then by a thousand
+/// watchers on ten connections, the commits in a row, the moves coming meanwhile.
+#[test]
+#[ignore = "a measure, run by hand in release"]
+fn a_move_reaches_its_watcher_at_once_and_a_thousand_watchers_slow_a_commit_little() {
+    let servers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    // Room for the watches, which are calls in flight as long as they last.
+    let config = Config {
+        limits: Limits {
+            calls: 4_096,
+            call_time: Duration::from_secs(3_600),
+            ..Limits::default()
+        },
+        ..Config::default()
+    };
+    let (scratch, dir) = servers.block_on(folder_with(&config, &["mono"]));
+    let server = servers.block_on(Running::start(&dir));
+    let (alone, one, reached, many, fanned, last) = run(async {
+        let repo = server.client("mono");
+        let now = repo
+            .workspace(&common::default_workspace())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut at: At = (now.head, now.version);
+        commits(&repo, &mut at, WARM, "warm").await;
+        let alone = commits(&repo, &mut at, COMMITS, "alone").await;
+        // One watcher, on a connection of its own.
+        let ready = Arc::new(tokio::sync::Semaphore::new(0));
+        let (moves, mut came) = tokio::sync::mpsc::unbounded_channel();
+        let one = tokio::spawn(watcher(
+            server.client("mono"),
+            COMMITS,
+            Arc::clone(&ready),
+            Some(moves),
+        ));
+        ready.acquire().await.unwrap().forget();
+        let mut reached = Vec::with_capacity(COMMITS);
+        let mut timed = Vec::with_capacity(COMMITS);
+        for n in 0..COMMITS {
+            let made = commits(&repo, &mut at, 1, &format!("one {n}")).await;
+            let (version, answer, took) = made[0];
+            let (moved, when) = came.recv().await.unwrap();
+            assert_eq!(moved, version);
+            reached.push(when.saturating_duration_since(answer));
+            timed.push((version, answer, took));
+        }
+        one.await.unwrap();
+        // A thousand watchers, a hundred on each connection.
+        let ready = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut watchers = Vec::with_capacity(WATCHERS);
+        for _ in 0..WATCHERS / WATCHERS_PER_CONNECTION {
+            let client = server.client("mono");
+            for _ in 0..WATCHERS_PER_CONNECTION {
+                watchers.push(tokio::spawn(watcher(
+                    client.clone(),
+                    COMMITS,
+                    Arc::clone(&ready),
+                    None,
+                )));
+            }
+        }
+        ready
+            .acquire_many(u32::try_from(WATCHERS).unwrap())
+            .await
+            .unwrap()
+            .forget();
+        let many = commits(&repo, &mut at, COMMITS, "many").await;
+        let answers: BTreeMap<u64, Instant> = many
+            .iter()
+            .map(|(version, answer, _)| (*version, *answer))
+            .collect();
+        let mut fanned = Vec::with_capacity(WATCHERS * COMMITS);
+        let mut last: BTreeMap<u64, Instant> = BTreeMap::new();
+        for watcher in watchers {
+            for (version, when) in watcher.await.unwrap() {
+                fanned.push(when.saturating_duration_since(answers[&version]));
+                let latest = last.entry(version).or_insert(when);
+                *latest = (*latest).max(when);
+            }
+        }
+        let last: Vec<Duration> = last
+            .iter()
+            .map(|(version, when)| when.saturating_duration_since(answers[version]))
+            .collect();
+        (alone, timed, reached, many, fanned, last)
+    });
+    servers.block_on(server.stop());
+    drop(scratch);
+    let took = |made: &[(u64, Instant, Duration)]| -> Vec<Duration> {
+        made.iter().map(|(_, _, took)| *took).collect()
+    };
+    let median = |made: &[(u64, Instant, Duration)]| {
+        let mut durations = took(made);
+        durations.sort();
+        at(&durations, 0.5)
+    };
+    let mut sorted = reached.clone();
+    sorted.sort();
+    let p99 = at(&sorted, 0.99);
+    println!(
+        "a move, from the commit's answer to its watcher         {}   (budget 5 ms: {})",
+        tail(reached),
+        verdict(p99 <= Duration::from_millis(5))
+    );
+    println!(
+        "a commit, its workspace unwatched                      {}",
+        tail(took(&alone))
+    );
+    println!(
+        "a commit, one watcher                                  {}",
+        tail(took(&one))
+    );
+    println!(
+        "a commit, {WATCHERS} watchers                              {}",
+        tail(took(&many))
+    );
+    let growth = median(&many).as_secs_f64() / median(&alone).as_secs_f64() - 1.0;
+    println!(
+        "the median commit with {WATCHERS} watchers, against none       {:+.1}%   (budget +10%: {})",
+        growth * 1e2,
+        verdict(growth <= 0.10)
+    );
+    println!(
+        "a move at each of {WATCHERS} watchers, from the answer       {}",
+        tail(fanned)
+    );
+    println!(
+        "a move at the last of {WATCHERS} watchers, from the answer   {}",
+        tail(last)
+    );
 }
