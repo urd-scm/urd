@@ -27,6 +27,9 @@
 //! A process is never left behind: one past its limit is killed and waited for, and the
 //! threads that feed it and read it end with it.
 //!
+//! The command line also runs the programs of OpenSSH here, to sign in to a server
+//! ([`run_with_vars`]): with the variables of its call alone, never the process's own.
+//!
 //! The rest of Urd reaches the world through `urd_env::Env`, so that a simulation can stand
 //! in for it; a command the user allows is a real process, which no simulation runs. So
 //! the calls that `clippy.toml` forbids elsewhere, starting a process and a thread, reading
@@ -38,6 +41,7 @@
               outside any simulation"
 )]
 
+use std::ffi::OsString;
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -193,8 +197,38 @@ pub fn run(
     limit: Duration,
 ) -> io::Result<Ran> {
     let mut command = Command::new(program);
+    command.args(args);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    spawned(command, input, limit)
+}
+
+/// Runs `program` with `args`, without input, killed past `limit`, as [`run`] does, with
+/// the variables `vars` alone: none of the process's own. For a program whose environment
+/// must be the caller's, not the process's, as OpenSSH's, which finds the user's agent and
+/// home there.
+///
+/// # Errors
+///
+/// If it can't be started or waited for.
+pub fn run_with_vars(
+    program: &Path,
+    args: &[OsString],
+    vars: &[(String, OsString)],
+    limit: Duration,
+) -> io::Result<Ran> {
+    let mut command = Command::new(program);
+    command.args(args).env_clear();
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    spawned(command, None, limit)
+}
+
+/// Runs `command`, `input` on its standard input (or none), killed past `limit`.
+fn spawned(mut command: Command, input: Option<&[u8]>, limit: Duration) -> io::Result<Ran> {
     command
-        .args(args)
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -202,9 +236,6 @@ pub fn run(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(dir) = dir {
-        command.current_dir(dir);
-    }
     let start = Instant::now();
     let mut child = command.spawn()?;
     let stdin = child.stdin.take();
@@ -372,5 +403,23 @@ mod tests {
         assert!(!ran.ok && !ran.timed_out, "{ran:?}");
         assert_eq!(ran.out, b"partial\n");
         assert_eq!(ran.why(), "why it failed");
+    }
+
+    #[test]
+    fn a_program_given_its_variables_sees_those_alone() {
+        let Some(sh) = found("sh") else {
+            return;
+        };
+        let vars = [("URD_GIVEN".to_owned(), OsString::from("given"))];
+        let script = "echo \"$URD_GIVEN:${HOME-none}:${SSH_AUTH_SOCK-none}\"; cat";
+        let args = ["-c".into(), script.into()];
+        let ran = run_with_vars(&sh, &args, &vars, FORMAT_LIMIT).unwrap();
+        // Neither the home nor the agent of the process, and nothing on standard input.
+        assert!(ran.ok, "{ran:?}");
+        assert_eq!(ran.out, b"given:none:none\n");
+        // Past its limit, it is killed: a loop of the shell itself, as there is no path.
+        let args = ["-c".into(), "while :; do :; done".into()];
+        let ran = run_with_vars(&sh, &args, &[], Duration::from_millis(50)).unwrap();
+        assert!(ran.timed_out && !ran.ok, "{ran:?}");
     }
 }
