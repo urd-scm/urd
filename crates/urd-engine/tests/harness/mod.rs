@@ -57,6 +57,7 @@
 //! closure, whole.
 
 #![allow(dead_code, reason = "each test crate uses a part of the harness")]
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
 mod refs;
 

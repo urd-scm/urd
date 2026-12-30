@@ -6,7 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
-mod common;
+use crate::common;
 
 use common::{EPOCH_MILLIS, Repo, put_all, refusal, run};
 use urd_engine::{

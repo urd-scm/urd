@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
-mod common;
+use crate::common;
 
 use common::{Clock, EPOCH_MILLIS, Repo, default_ws, dump, run};
 use urd_engine::state::{Cause, Move, encode_head};

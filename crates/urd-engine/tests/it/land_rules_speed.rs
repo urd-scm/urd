@@ -12,7 +12,7 @@
 //! A measurement, run by hand in release:
 //!
 //! ```text
-//! cargo test --release -p urd-engine --test land_rules_speed -- --ignored --nocapture
+//! cargo test --release -p urd-engine --test it -- --ignored --nocapture land_rules_speed::
 //! ```
 //!
 //! The repository is made under `URD_LAND_DIR` if it is set, else under the build's folder
@@ -29,7 +29,7 @@
     reason = "a measurement on the real disk, in a folder the environment may name"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

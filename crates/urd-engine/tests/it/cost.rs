@@ -10,7 +10,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

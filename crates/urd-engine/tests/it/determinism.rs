@@ -3,8 +3,7 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
-mod common;
-mod harness;
+use crate::harness;
 
 use harness::trial;
 use urd_env::sim::Trace;
