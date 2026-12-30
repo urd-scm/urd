@@ -760,10 +760,13 @@ async fn move_head<E: Env, O: ObjectBackend, M: MetaBackend>(
             .map_err(Error::meta)?
     };
     match outcome {
-        Outcome::Committed { revision } => Ok(Created {
-            head: last,
-            version: revision,
-        }),
+        Outcome::Committed { revision } => {
+            engine.tell_move(workspace, revision, &entry);
+            Ok(Created {
+                head: last,
+                version: revision,
+            })
+        }
         Outcome::Conflict { .. } => settled(engine.read_workspace(workspace).await?, last),
     }
 }

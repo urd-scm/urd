@@ -17,7 +17,7 @@ use crate::state::{
     encode_workspace, log_prefix, owner_key, owner_prefix, workspace_key,
 };
 use crate::{
-    Damage, Error, LogEntry, LogPage, Refusal, Workspace, WorkspaceInfo, WorkspaceName,
+    Damage, Error, LogEntry, LogPage, MovesPage, Refusal, Workspace, WorkspaceInfo, WorkspaceName,
     WorkspacesPage,
 };
 
@@ -109,7 +109,10 @@ pub(crate) async fn make<E: Env, O: ObjectBackend, M: MetaBackend>(
         });
         let txn = Txn::new(vec![Cond::Absent(key.clone())], writes);
         match engine.meta.txn(txn).await.map_err(Error::meta)? {
-            Outcome::Committed { revision } => return Ok(info(record, revision)),
+            Outcome::Committed { revision } => {
+                engine.tell_move(name, revision, &entry);
+                return Ok(info(record, revision));
+            }
             Outcome::Conflict { .. } => {
                 if let Some((there, _)) = engine.read_record(name).await? {
                     return Err(Error::Refused(Refusal::WorkspaceExists {
@@ -293,6 +296,40 @@ pub(crate) async fn log<E: Env, O: ObjectBackend, M: MetaBackend>(
     Ok(page)
 }
 
+/// A page of the moves of the name `name` after `after`, oldest first. See
+/// [`RepoApi::workspace_moves`](crate::RepoApi::workspace_moves).
+pub(crate) async fn moves<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    name: &WorkspaceName,
+    after: u64,
+    limit: usize,
+) -> Result<MovesPage, Error> {
+    let limit = page_limit(limit)?;
+    let prefix = log_prefix(name);
+    let range = KeyRange::prefix(&prefix).after(&append_key(&prefix, after));
+    let read = engine
+        .meta
+        .scan(range, limit + 1)
+        .await
+        .map_err(Error::meta)?;
+    let more = read.value.len() > limit;
+    let entries = read
+        .value
+        .into_iter()
+        .take(limit)
+        .map(|(key, entry)| {
+            let version = key
+                .strip_prefix(prefix.as_slice())
+                .and_then(|suffix| <[u8; 8]>::try_from(suffix).ok())
+                .map(u64::from_be_bytes)
+                .ok_or_else(|| Error::damaged(Damage::LogEntry { key: key.clone() }))?;
+            let moved = Move::decode(&key, &entry.value)?;
+            Ok(LogEntry { version, moved })
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok(MovesPage { entries, more })
+}
+
 /// The answer to a write of the workspace `name` that expected version `expected`, and
 /// found it not there or elsewhere: the lost race, with the workspace as it is now.
 async fn lost<E: Env, O: ObjectBackend, M: MetaBackend>(
@@ -365,7 +402,10 @@ pub(crate) async fn restore<E: Env, O: ObjectBackend, M: MetaBackend>(
         ],
     );
     match engine.meta.txn(txn).await.map_err(Error::meta)? {
-        Outcome::Committed { revision } => Ok(info(restored, revision)),
+        Outcome::Committed { revision } => {
+            engine.tell_move(name, revision, &moved);
+            Ok(info(restored, revision))
+        }
         Outcome::Conflict { .. } => Err(lost(engine, name).await),
     }
 }
@@ -410,6 +450,7 @@ pub(crate) async fn delete<E: Env, O: ObjectBackend, M: MetaBackend>(
             .map_err(Error::meta)?
         {
             Outcome::Committed { revision } => {
+                engine.tell_move(name, revision, &moved);
                 // The history of its attachments, hidden by the transaction, deleted now. A
                 // failure leaves it to the next deletion of the name: the workspace is
                 // deleted all the same.

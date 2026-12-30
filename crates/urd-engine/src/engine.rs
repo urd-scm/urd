@@ -33,10 +33,10 @@ use crate::state::{
 use crate::{Applied, CommitFiles, Graft, Revert};
 use crate::{
     ChangesPage, Created, Damage, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
-    LogPage, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Ref, RefName, RefRules,
-    RefsPage, Refusal, Region, RegionLogPage, RegionMap, RepoApi, SourceId, SourceIdPrefix,
-    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName,
-    WorkspacesPage,
+    LogEntry, LogPage, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, MovesPage, OpenError,
+    Ref, RefName, RefRules, RefsPage, Refusal, Region, RegionLogPage, RegionMap, RepoApi, SourceId,
+    SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo,
+    WorkspaceName, WorkspacesPage,
 };
 use crate::{LandLimits, LandMember, LandMerger, LandOutcome, LandRequest, Landed, Lander};
 use urd_types::Hash;
@@ -75,10 +75,16 @@ pub struct Engine<E, O, M> {
     /// What it calls once it declared a region whose folder's history is to be copied: what
     /// runs the copies ([`Engine::copy_regions`]) is told so.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// What it tells each move of a workspace, once its transaction committed: what feeds
+    /// the watches of workspaces.
+    told: Option<Told>,
     pub(crate) breaks: Breaks,
     /// Who commits what it lands, the bounds of a land, the merger and the lander.
     pub(crate) landing: Landing<E, O, M>,
 }
+
+/// What an engine tells each move of a workspace: see [`Engine::on_workspace_move`].
+type Told = Arc<dyn Fn(&WorkspaceName, &LogEntry) + Send + Sync>;
 
 /// What [`Engine::init`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -112,6 +118,7 @@ impl<E: Clone, O: Clone, M: Clone> Clone for Engine<E, O, M> {
             writes: self.writes,
             checked: self.checked,
             wake: self.wake.clone(),
+            told: self.told.clone(),
             breaks: self.breaks,
             landing: self.landing.clone(),
         }
@@ -135,6 +142,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             writes: true,
             checked: false,
             wake: None,
+            told: None,
             breaks: Breaks::default(),
             landing: Landing::default(),
         }
@@ -191,6 +199,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             writes: self.writes,
             checked: self.checked,
             wake: self.wake.clone(),
+            told: self.told.clone(),
             breaks: self.breaks,
             landing: Landing {
                 committer: self.landing.committer.clone(),
@@ -273,6 +282,42 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     pub fn on_region_copy(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
         self.wake = Some(Arc::new(wake));
         self
+    }
+
+    /// The same engine, telling `tell` of each move of a workspace it makes, once the
+    /// transaction of the move committed: the workspace's name and the entry of its log, as
+    /// [`RepoApi::workspace_moves`] reads it. Every way a workspace moves tells it: a making,
+    /// a creation of changesets, a restore, a deletion, a land. A move that lost its race
+    /// tells nothing. Clones of it tell too, as those acting for a caller.
+    ///
+    /// The moves of one workspace are told about in the order of their versions, but for
+    /// moves that commit at nearly the same time, which another task may tell first: a
+    /// reader of them that needs each version reads those it missed with
+    /// [`RepoApi::workspace_moves`]. Over a store that defers durability, a move is told
+    /// once applied, before a barrier makes it durable: what shows it waits for that.
+    ///
+    /// `tell` is called on the task that moved the workspace, and must not wait.
+    #[must_use]
+    pub fn on_workspace_move(
+        mut self,
+        tell: impl Fn(&WorkspaceName, &LogEntry) + Send + Sync + 'static,
+    ) -> Self {
+        self.told = Some(Arc::new(tell));
+        self
+    }
+
+    /// Tells what [`on_workspace_move`](Self::on_workspace_move) gave of the move `moved` of
+    /// the workspace `name`, which made version `version`.
+    pub(crate) fn tell_move(&self, name: &WorkspaceName, version: u64, moved: &Move) {
+        if let Some(told) = &self.told {
+            told(
+                name,
+                &LogEntry {
+                    version,
+                    moved: moved.clone(),
+                },
+            );
+        }
     }
 
     /// The same engine, committing what it lands as `committer`: a server's identity,
@@ -1125,6 +1170,17 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         limit: usize,
     ) -> Result<LogPage, Error> {
         crate::workspace::log(self, name, before, limit).await
+    }
+
+    async fn workspace_moves(
+        &self,
+        name: &WorkspaceName,
+        after: u64,
+        limit: usize,
+    ) -> Result<Option<MovesPage>, Error> {
+        crate::workspace::moves(self, name, after, limit)
+            .await
+            .map(Some)
     }
 
     async fn restore_workspace(
