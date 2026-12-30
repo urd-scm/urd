@@ -18,6 +18,8 @@
 //!   token mint` makes them with no server, and the server checks one on every call, before
 //!   the call's body is read, refusing a revoked one from its next call once the list is
 //!   read again;
+//! - **users** ([`users`]), each a file of the folder's `users/` with its SSH keys and
+//!   what it may do, which `urdd user` changes with no server;
 //! - **an admin service** ([`admin`]) that makes and lists repositories, on a loopback
 //!   address of its own, for admin tokens alone;
 //! - **TLS**, or plain HTTP on a loopback address only, unless told otherwise at the start;
@@ -52,6 +54,7 @@ mod server;
 pub mod syntax;
 mod tls;
 pub mod tokens;
+pub mod users;
 
 pub use admin::{AdminClient, AdminError, CommandError, Done};
 pub use config::{Config, ConfigError, Land, Limits, Tls};

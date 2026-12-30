@@ -155,7 +155,7 @@ impl std::error::Error for FolderError {
 }
 
 /// A closure that makes the [`FolderError::Io`] of `doing` to `path`.
-fn io_at(doing: &'static str, path: &Path) -> impl FnOnce(io::Error) -> FolderError {
+pub(crate) fn io_at(doing: &'static str, path: &Path) -> impl FnOnce(io::Error) -> FolderError {
     let path = path.to_path_buf();
     move |error| FolderError::Io { doing, path, error }
 }
@@ -299,7 +299,7 @@ async fn read_text<E: Env>(env: &E, file: &Path) -> Result<Option<String>, Folde
 }
 
 /// Makes `dir` and the parents it lacks, and makes each entry made durable in its parent.
-fn make_dirs<F: Fs>(fs: &F, dir: &Path) -> Result<(), FolderError> {
+pub(crate) fn make_dirs<F: Fs>(fs: &F, dir: &Path) -> Result<(), FolderError> {
     // The directories to sync: the parents of those made, from the nearest that was there.
     let mut synced = Vec::new();
     let mut here = Some(dir);
@@ -335,7 +335,12 @@ fn write_file<F: Fs>(fs: &F, path: &Path, bytes: &[u8]) -> Result<(), FolderErro
 
 /// As [`write_file`]; if `private`, the draft is made new, readable by its owner alone,
 /// before a byte is written in it, a draft left by a write cut short removed first.
-fn write_whole<F: Fs>(fs: &F, path: &Path, bytes: &[u8], private: bool) -> Result<(), FolderError> {
+pub(crate) fn write_whole<F: Fs>(
+    fs: &F,
+    path: &Path,
+    bytes: &[u8],
+    private: bool,
+) -> Result<(), FolderError> {
     let mut draft = path.as_os_str().to_owned();
     draft.push(".new");
     let draft = PathBuf::from(draft);
@@ -369,7 +374,7 @@ fn write_whole<F: Fs>(fs: &F, path: &Path, bytes: &[u8], private: bool) -> Resul
 }
 
 /// Reads the file `path`, of at most `max` bytes; `None` if it is missing.
-fn read_file<F: Fs>(fs: &F, path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_file<F: Fs>(fs: &F, path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> {
     let file = match fs.open(path, &OpenOptions::read_only()) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

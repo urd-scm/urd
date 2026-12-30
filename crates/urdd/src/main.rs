@@ -8,7 +8,16 @@
 //! urdd repo list [--dir DIR]
 //! urdd key public [--dir DIR]
 //! urdd token mint --user USER --repo <NAME|*> --op <read|write|admin> --ttl TTL [--dir DIR]
+//! urdd user add <NAME> [--dir DIR]
+//! urdd user show <NAME> [--dir DIR]
+//! urdd user list [--dir DIR]
+//! urdd user grant <NAME> --repo <NAME|*> --op <read|write|admin|users|none> [--dir DIR]
+//! urdd user key add <NAME> <FILE> [--scope <NAME|*>]... [--dir DIR]
+//! urdd user key remove <NAME> <FINGERPRINT> [--dir DIR]
 //! ```
+//!
+//! The commands of users change the folder's `users/` whether a server serves it or not:
+//! a server reads a user's file at each sign-in.
 //!
 //! `urdd serve` reads the folder's list of revoked tokens again on SIGHUP.
 //!
@@ -22,6 +31,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use urd_auth::{Op, Repos};
 use urd_env::{Env as _, Net as _, RealEnv};
+use urdd::users::{self, Access};
 use urdd::{Config, Done, Options, Revocations, Server, admin, folder, tokens};
 
 /// The server of Urd's repositories.
@@ -70,6 +80,87 @@ enum Command {
     Token {
         #[command(subcommand)]
         command: TokenCommand,
+    },
+    /// The users who sign in with an SSH key: made, shown, granted repositories, given and
+    /// taken keys, on the data folder, whether a server serves it or not.
+    User {
+        #[command(subcommand)]
+        command: UserCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserCommand {
+    /// Make a user, with no key and no grant.
+    Add {
+        /// Its name: 1 to 64 of `a-z`, `0-9`, `.`, `_`, `-`, starting with a letter or a digit.
+        name: String,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Show a user: its grants, its users right and its keys.
+    Show {
+        /// The user.
+        name: String,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// List the users, one name per line.
+    List {
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Set what a user may do on a repository.
+    Grant {
+        /// The user.
+        name: String,
+        /// The repository, or `*` for every one.
+        #[arg(long)]
+        repo: String,
+        /// `read`, `write` or `admin`, which replaces what the user may do there; `users`,
+        /// which adds the right to manage the users of the repository; `none`, which takes
+        /// both away.
+        #[arg(long)]
+        op: Access,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// A user's SSH keys.
+    Key {
+        #[command(subcommand)]
+        command: UserKeyCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserKeyCommand {
+    /// Add a key, from the file of its public key as `ssh-keygen` writes it: an Ed25519 or
+    /// ECDSA P-256 key, a hardware key's included.
+    Add {
+        /// The user.
+        name: String,
+        /// The file of the public key, such as `id_ed25519.pub`.
+        file: PathBuf,
+        /// A repository a sign-in with the key reaches, or `*` for every one, the default.
+        #[arg(long = "scope")]
+        scope: Vec<String>,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Remove a key.
+    Remove {
+        /// The user.
+        name: String,
+        /// The key's fingerprint, as `ssh-keygen -l` prints it: `SHA256:...`.
+        fingerprint: String,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
     },
 }
 
@@ -235,7 +326,82 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::User { command } => user(&env, command, cwd).await,
     }
+}
+
+/// Runs the command of users `command`, with relative paths from `cwd`.
+async fn user(env: &RealEnv, command: UserCommand, cwd: &Path) -> Result<(), String> {
+    let by = users::PROGRAM;
+    let said = |error: users::UsersError| error.to_string();
+    match command {
+        UserCommand::Add { name, dir } => {
+            users::add(env, &cwd.join(dir), &name, by)
+                .await
+                .map_err(said)?;
+            println!("made the user {name}");
+        }
+        UserCommand::Show { name, dir } => {
+            let named = users::UserName::new(&name).map_err(said)?;
+            let found = users::read(env, &cwd.join(dir), &named)
+                .await
+                .map_err(said)?
+                .ok_or_else(|| said(users::UsersError::NoUser(name)))?;
+            print!("{}", users::shown(&found));
+        }
+        UserCommand::List { dir } => {
+            for name in users::list(env, &cwd.join(dir)).await.map_err(said)? {
+                println!("{name}");
+            }
+        }
+        UserCommand::Grant {
+            name,
+            repo,
+            op,
+            dir,
+        } => {
+            users::grant(env, &cwd.join(dir), &name, &repo, op, by)
+                .await
+                .map_err(said)?;
+            println!("granted {op} on {repo} to {name}");
+        }
+        UserCommand::Key {
+            command:
+                UserKeyCommand::Add {
+                    name,
+                    file,
+                    scope,
+                    dir,
+                },
+        } => {
+            let line = users::read_public_key(env, &cwd.join(file))
+                .await
+                .map_err(said)?;
+            let scope = if scope.is_empty() {
+                std::iter::once("*".to_owned()).collect()
+            } else {
+                scope.into_iter().collect()
+            };
+            let key = users::add_key(env, &cwd.join(dir), &name, &line, scope, by)
+                .await
+                .map_err(said)?;
+            println!("added the key {} to {name}", key.line.key.fingerprint());
+        }
+        UserCommand::Key {
+            command:
+                UserKeyCommand::Remove {
+                    name,
+                    fingerprint,
+                    dir,
+                },
+        } => {
+            users::remove_key(env, &cwd.join(dir), &name, &fingerprint, by)
+                .await
+                .map_err(said)?;
+            println!("removed the key {fingerprint} from {name}");
+        }
+    }
+    Ok(())
 }
 
 /// `urdd serve`: serves the data folder `dir` until SIGTERM or Ctrl-C.
