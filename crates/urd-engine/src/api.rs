@@ -305,6 +305,17 @@ pub struct LogPage {
     pub more: bool,
 }
 
+/// A page of the moves of a workspace's name after a version, oldest first: those of the
+/// workspace of that name and of every one before it, deleted since, as their log keeps them
+/// ([`RepoApi::workspace_moves`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MovesPage {
+    /// The entries, each after the one before it.
+    pub entries: Vec<LogEntry>,
+    /// Whether later entries follow the last one: the next page starts after its version.
+    pub more: bool,
+}
+
 /// What a creation of changesets gives: the workspace after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Created {
@@ -1002,6 +1013,39 @@ pub trait RepoApi: Send + Sync {
         before: Option<u64>,
         limit: usize,
     ) -> impl Future<Output = Result<LogPage, Error>> + Send;
+
+    /// A page of the moves of the name `name` after the version `after`, oldest first: the
+    /// entries of the log of the workspace of that name whose versions come after `after`,
+    /// and of those of the same name before it, deleted since, each once, at most `limit`,
+    /// cut to [`MAX_PAGE`]; and whether more follow. `after` need not be a version of the
+    /// log: 0 reads it from its first entry. One scan of the metadata store, whatever the
+    /// versions between.
+    ///
+    /// What a watch of workspaces reads: the moves after a version a watcher held, and those
+    /// it would otherwise miss. Unlike [`workspace_log`](Self::workspace_log), it reads
+    /// through a deletion and a making again, and the name need not have a workspace now.
+    ///
+    /// The default reads nothing, and answers `None`: an implementation that keeps no log
+    /// by version, whose workspaces no server watches.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Error::Failed`] if the store fails, [`Error::Damaged`] if an entry does not
+    /// decode.
+    fn workspace_moves(
+        &self,
+        name: &WorkspaceName,
+        after: u64,
+        limit: usize,
+    ) -> impl Future<Output = Result<Option<MovesPage>, Error>> + Send {
+        let _ = (name, after);
+        std::future::ready(if limit == 0 {
+            Err(Error::Refused(Refusal::ZeroLimit))
+        } else {
+            Ok(None)
+        })
+    }
 
     /// Puts the head of the workspace `name` back to that of the entry of its log of
     /// version `version`, if the workspace is at version `expected`, as a new version: one

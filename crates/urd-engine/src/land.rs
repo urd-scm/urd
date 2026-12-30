@@ -927,9 +927,12 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     if landing.is_empty() {
         return Ok(done);
     }
-    let txn = transaction(onto, &head, regions_version, members, &landing, millis);
+    let (txn, told) = transaction(onto, &head, regions_version, members, &landing, millis);
     match engine.meta.txn(txn).await.map_err(Error::meta)? {
         Outcome::Committed { revision } => {
+            for (name, moved) in &told {
+                engine.tell_move(name, revision, moved);
+            }
             done.answered
                 .extend(committed(landing, head, tip, revision));
         }
@@ -1227,7 +1230,8 @@ async fn stack<E: Env, O: ObjectBackend, M: MetaBackend>(
     })))
 }
 
-/// The transaction that lands `landing` onto `onto` from `head`.
+/// The transaction that lands `landing` onto `onto` from `head`, and the move of each
+/// workspace it lands, to tell once it committed.
 fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
     onto: &RefName,
     head: &Ref,
@@ -1235,7 +1239,7 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
     members: &[LandMember<E, O, M>],
     landing: &[(usize, Prepared)],
     millis: i64,
-) -> Txn {
+) -> (Txn, Vec<(WorkspaceName, Move)>) {
     let key = ref_key(onto);
     let tip = landing
         .iter()
@@ -1250,6 +1254,7 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
     let mut lands = Vec::with_capacity(landing.len());
     let mut writes = vec![Write::Put(key, encode_ref(tip, &head.rules))];
     let mut moves = Vec::new();
+    let mut told = Vec::with_capacity(landing.len());
     for (index, prepared) in landing {
         let Some(member) = members.get(*index) else {
             continue;
@@ -1278,6 +1283,7 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
             prefix: log_prefix(name),
             value: entry.encode(),
         });
+        told.push((name.clone(), entry));
         for &(original, made) in &prepared.pairs {
             conditions.push(Cond::Absent(landed_key(original)));
             moves.push(Write::Put(landed_key(original), encode_landed(made)));
@@ -1313,7 +1319,7 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
         writes.push(Write::Put(KNOWN_KEY.to_vec(), Vec::new()));
     }
     writes.extend(moves);
-    Txn::new(conditions, writes)
+    (Txn::new(conditions, writes), told)
 }
 
 /// What a member is prepared against.

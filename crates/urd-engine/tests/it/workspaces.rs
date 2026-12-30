@@ -1,13 +1,17 @@
 //! Workspaces: made by a user at a changeset, listed (all, or one owner's, in pages), read
 //! with their logs, put back to a version of their logs, and deleted; each refusal with its
-//! exact error. Then random sequences of commits, undos and restores against a model: the
-//! head and the log always match it, and an undo of an undo gives the head back.
+//! exact error. The moves of a name read after a version, oldest first, across its deletions
+//! and makings again; each move told once, after its transaction, to what the engine was
+//! given to tell, by every way a workspace moves. Then random sequences of commits, undos and
+//! restores against a model: the head and the log always match it, an undo of an undo gives
+//! the head back, and the moves told are the log's.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 use crate::common;
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use common::rules::check_rules;
 use common::{EPOCH_MILLIS, MemEngine, Repo, changeset, default_ws, encoded, run, ws};
@@ -15,9 +19,50 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use urd_engine::state::{Cause, Move};
 use urd_engine::{
-    Error, LogEntry, MAX_PAGE, Refusal, RepoApi, Workspace, WorkspaceInfo, WorkspaceName,
+    Error, LandRequest, LogEntry, MAX_PAGE, MovesPage, RefName, RefRules, Refusal, RepoApi,
+    Workspace, WorkspaceInfo, WorkspaceName,
 };
 use urd_types::id::ChangesetId;
+
+/// The moves an engine told, in the order it told them, by workspace.
+type Told = Arc<Mutex<Vec<(WorkspaceName, LogEntry)>>>;
+
+/// `engine`, telling each move of a workspace to the list it gives back.
+fn telling(engine: MemEngine) -> (MemEngine, Told) {
+    let told = Told::default();
+    let kept = Arc::clone(&told);
+    let engine = engine.on_workspace_move(move |name: &WorkspaceName, entry: &LogEntry| {
+        kept.lock().unwrap().push((name.clone(), entry.clone()));
+    });
+    (engine, told)
+}
+
+/// Every move of the name `name` after `after`, oldest first, read in pages of `limit`.
+async fn moves_after(
+    engine: &MemEngine,
+    name: &WorkspaceName,
+    after: u64,
+    limit: usize,
+) -> Vec<LogEntry> {
+    let mut entries = Vec::new();
+    let mut after = after;
+    loop {
+        let page = engine
+            .workspace_moves(name, after, limit)
+            .await
+            .unwrap()
+            .expect("an engine reads its logs by version");
+        assert!(page.entries.len() <= limit);
+        entries.extend(page.entries.iter().cloned());
+        match page.entries.last() {
+            Some(last) if page.more => after = last.version,
+            _ => {
+                assert!(!page.more, "more, with no entry");
+                return entries;
+            }
+        }
+    }
+}
 
 /// A line of `count` changesets on `on`, made known; their ids, oldest first.
 async fn line(engine: &MemEngine, on: Option<ChangesetId>, count: usize) -> Vec<ChangesetId> {
@@ -389,6 +434,161 @@ fn a_deleted_workspace_keeps_its_changesets_and_its_name_starts_a_new_life() {
     });
 }
 
+#[test]
+fn the_moves_of_a_name_are_read_after_a_version_oldest_first_across_its_lives() {
+    run(async {
+        let repo = Repo::new().await;
+        let ada = repo.engine.clone().acting_for("ada");
+        let made = ada.make_workspace(&ws("w"), None).await.unwrap();
+        let (one, v1) = commit(&ada, &ws("w"), None, made.version).await;
+        let (_, v2) = commit(&ada, &ws("w"), Some(one), v1).await;
+        // Another workspace moves between: its moves are not those of `w`.
+        let other = ada.make_workspace(&ws("other"), None).await.unwrap();
+        let restored = ada.restore_workspace(&ws("w"), v1, v2).await.unwrap();
+        ada.delete_workspace(&ws("w"), restored.version)
+            .await
+            .unwrap();
+        let again = ada.make_workspace(&ws("w"), Some(one)).await.unwrap();
+        let all = moves_after(&ada, &ws("w"), 0, MAX_PAGE).await;
+        let versions: Vec<u64> = all.iter().map(|entry| entry.version).collect();
+        let deleted = versions[4];
+        assert_eq!(
+            versions,
+            [
+                made.version,
+                v1,
+                v2,
+                restored.version,
+                deleted,
+                again.version
+            ]
+        );
+        assert!(deleted > restored.version && deleted < again.version);
+        let causes: Vec<Cause> = all.iter().map(|entry| entry.moved.cause).collect();
+        assert_eq!(
+            causes,
+            [
+                Cause::Made,
+                Cause::Created,
+                Cause::Created,
+                Cause::Restored { version: v1 },
+                Cause::Deleted,
+                Cause::Made,
+            ]
+        );
+        // The log of the workspace as it is ends at its making again; what is read by
+        // version holds every life of the name, as its log keeps it.
+        let mut newest = whole_log(&ada, &ws("w")).await;
+        newest.reverse();
+        assert_eq!(newest, all[5..]);
+        // In pages, from any version, the same moves.
+        for limit in 1..=4 {
+            assert_eq!(moves_after(&ada, &ws("w"), 0, limit).await, all);
+        }
+        for (place, entry) in all.iter().enumerate() {
+            assert_eq!(
+                moves_after(&ada, &ws("w"), entry.version, 2).await,
+                all[place + 1..]
+            );
+        }
+        // After a version that is not of the log: what comes after it, all the same.
+        assert_eq!(moves_after(&ada, &ws("w"), v2 + 1, 10).await, all[3..]);
+        // After the last: none, and no more.
+        let page = ada
+            .workspace_moves(&ws("w"), again.version, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page, MovesPage::default());
+        // A name with no log; a page of 0; a page past the bound, cut to it.
+        assert!(moves_after(&ada, &ws("never"), 0, 10).await.is_empty());
+        assert_eq!(
+            refusal(ada.workspace_moves(&ws("w"), 0, 0).await),
+            Refusal::ZeroLimit
+        );
+        let page = ada
+            .workspace_moves(&ws("other"), 0, usize::MAX)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].version, other.version);
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
+fn each_move_of_a_workspace_is_told_once_after_its_transaction_by_every_way_it_moves() {
+    run(async {
+        let repo = Repo::new().await;
+        let (engine, told) = telling(repo.engine.clone());
+        // Clones tell too, as those acting for a caller do.
+        let ada = engine.clone().acting_for("ada");
+        let root = line(&engine, None, 1).await[0];
+        let main = RefName::new("main").unwrap();
+        engine
+            .make_ref(&main, root, RefRules::default())
+            .await
+            .unwrap();
+        assert!(told.lock().unwrap().is_empty(), "a ref is no workspace");
+        let made = ada.make_workspace(&ws("w"), Some(root)).await.unwrap();
+        let (one, v1) = commit(&ada, &ws("w"), Some(root), made.version).await;
+        let (_, v2) = commit(&ada, &ws("w"), Some(one), v1).await;
+        let restored = ada.restore_workspace(&ws("w"), v1, v2).await.unwrap();
+        // A move that loses its race tells nothing.
+        let _ = ada.restore_workspace(&ws("w"), made.version, v1).await;
+        let _ = ada.delete_workspace(&ws("w"), v2).await;
+        let _ = ada.make_workspace(&ws("w"), None).await;
+        let landed = ada
+            .land(LandRequest {
+                workspace: ws("w"),
+                expected: restored.version,
+                onto: main.clone(),
+                squash: false,
+                message: None,
+            })
+            .await
+            .unwrap();
+        ada.delete_workspace(&ws("w"), landed.workspace.version)
+            .await
+            .unwrap();
+        // A creation that makes its workspace.
+        let (_, created) = commit(&ada, &ws("new"), Some(root), 0).await;
+        let told = told.lock().unwrap().clone();
+        let mut logs: BTreeMap<WorkspaceName, Vec<LogEntry>> = BTreeMap::new();
+        for (name, entry) in &told {
+            logs.entry(name.clone()).or_default().push(entry.clone());
+        }
+        assert_eq!(logs.len(), 2, "{told:?}");
+        for (name, entries) in &logs {
+            assert_eq!(entries, &moves_after(&engine, name, 0, MAX_PAGE).await);
+        }
+        let causes: Vec<Cause> = logs[&ws("w")]
+            .iter()
+            .map(|entry| entry.moved.cause)
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                Cause::Made,
+                Cause::Created,
+                Cause::Created,
+                Cause::Restored { version: v1 },
+                Cause::Landed,
+                Cause::Deleted,
+            ]
+        );
+        assert_eq!(logs[&ws("w")][4].version, landed.workspace.version);
+        assert_eq!(logs[&ws("new")].len(), 1);
+        assert_eq!(logs[&ws("new")][0].version, created);
+        assert_eq!(logs[&ws("new")][0].moved.by.as_deref(), Some("ada"));
+        // An engine told nothing tells no one, and moves all the same.
+        let (_, quiet) = telling(repo.engine.clone());
+        repo.engine.make_workspace(&ws("q"), None).await.unwrap();
+        assert!(quiet.lock().unwrap().is_empty());
+    });
+}
+
 // ---------------------------------------------------------------------------------------
 // The model.
 
@@ -462,7 +662,8 @@ async fn same(engine: &MemEngine, name: &WorkspaceName, model: &Model) {
 #[allow(clippy::too_many_lines, reason = "one arm per operation, in order")]
 async fn check(ops: Vec<Op>) {
     let repo = Repo::new().await;
-    let engine = repo.engine.clone().acting_for("ada");
+    let (engine, told) = telling(repo.engine.clone());
+    let engine = engine.acting_for("ada");
     let name = ws("w");
     let mut model = Model::default();
     let made = engine.make_workspace(&name, None).await.unwrap();
@@ -569,6 +770,18 @@ async fn check(ops: Vec<Op>) {
         }
         same(&engine, &name, &model).await;
     }
+    // Each version of the log was told once, in order, and nothing else.
+    let told: Vec<(u64, Cause)> = told
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(told, entry)| {
+            assert_eq!(told, &name);
+            (entry.version, entry.moved.cause)
+        })
+        .collect();
+    let logged: Vec<(u64, Cause)> = model.log.iter().map(|entry| (entry.0, entry.3)).collect();
+    assert_eq!(told, logged);
     check_rules(&repo.objects, &repo.meta).await.unwrap();
 }
 
