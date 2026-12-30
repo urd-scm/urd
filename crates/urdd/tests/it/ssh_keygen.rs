@@ -86,9 +86,17 @@ fn keys_of_ssh_keygen_sign_in_with_its_signatures() {
             let key = make_key(&program, &keys, name, args);
             let public = keys.join(format!("{name}.pub"));
             let line = users::read_public_key(&env, &public).await.unwrap();
-            users::add_key(&env, &dir, "ada", &line, ["*".to_owned()].into(), "urdd")
-                .await
-                .unwrap();
+            users::add_key(
+                &env,
+                &dir,
+                "ada",
+                &line,
+                ["*".to_owned()].into(),
+                None,
+                "urdd",
+            )
+            .await
+            .unwrap();
             let given = challenge(&client, "ada", &line).await.unwrap();
             let message = keys.join(format!("{name}.message"));
             write_file(
@@ -121,7 +129,17 @@ fn keys_of_ssh_keygen_sign_in_with_its_signatures() {
         let line = users::read_public_key(&env, &keys.join("rsa.pub"))
             .await
             .unwrap();
-        match users::add_key(&env, &dir, "ada", &line, ["*".to_owned()].into(), "urdd").await {
+        match users::add_key(
+            &env,
+            &dir,
+            "ada",
+            &line,
+            ["*".to_owned()].into(),
+            None,
+            "urdd",
+        )
+        .await
+        {
             Err(UsersError::Invalid(why)) => {
                 assert!(
                     why.contains("unsupported-key") && why.contains("ssh-ed25519"),
@@ -170,6 +188,8 @@ fn the_commands_of_the_program_manage_the_users() {
         public.to_str().unwrap(),
         "--scope",
         "mono",
+        "--max-op",
+        "write",
         "--dir",
         folder,
     ]);
@@ -193,7 +213,7 @@ fn the_commands_of_the_program_manage_the_users() {
     assert!(out.starts_with("user ada\ngrant mono write\n"), "{out}");
     assert!(
         out.contains(&format!(
-            "key {fingerprint} ssh-ed25519 \"laptop\" (scope mono, added by urdd"
+            "key {fingerprint} ssh-ed25519 \"laptop\" (scope mono, at most write, added by urdd"
         )),
         "{out}"
     );

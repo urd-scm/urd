@@ -8,11 +8,14 @@
 //!   its repositories, administer one or hold the users right, so that the right never
 //!   gives more than writing. It sees of a user only the grants and the users right of its
 //!   repositories, and the keys whose scope is within them; the keys it adds have its
-//!   repositories as their scope, and it removes only such keys.
+//!   repositories as their scope and `write` as their cap, so that they never sign in above
+//!   writing, even once their user is made an admin; and it removes only keys within its
+//!   repositories.
 //! - **Any other user**, by the token of a sign-in, shows its own user and adds a key to it
 //!   with the proof that it holds one of its keys already: a challenge of
-//!   `urd.auth.v1.Auth` for that key, signed. The new key has the scope of the key of the
-//!   proof. A token narrowed to operations or to a repository reaches none of this.
+//!   `urd.auth.v1.Auth` for that key, signed. The new key has the scope and the cap of the
+//!   key of the proof. A token narrowed to operations or to a repository reaches none of
+//!   this.
 //!
 //! Every change is logged: who, what, of which user.
 //!
@@ -29,7 +32,7 @@ use urd_auth::{Call, Op, Refusal, Repos, Target, Verifier};
 use urd_env::Env;
 use urd_proto::users::v1 as pb;
 
-use crate::login::{Authority, Login};
+use crate::login::{Authority, Login, Proven};
 use crate::users::{self, Access, User, UserKey, UserName, UsersError};
 
 /// Who calls, as the token of the call says.
@@ -68,11 +71,16 @@ impl Caller {
         scope.iter().all(|repo| self.reaches(repo))
     }
 
-    /// The scope of the keys a holder of the users right adds.
-    fn scope(&self) -> BTreeSet<String> {
+    /// The scope and the cap of the keys a manager adds: those of every repository and no
+    /// cap for an admin; the repositories of its right and `write` for a holder of the
+    /// users right, which gives no more.
+    fn reach(&self) -> (BTreeSet<String>, Option<Op>) {
         match self {
-            Self::Users(_, scope) => scope.iter().map(|repo| repo.as_str().to_owned()).collect(),
-            Self::Admin(_) | Self::Own(_) => BTreeSet::from(["*".to_owned()]),
+            Self::Users(_, scope) => (
+                scope.iter().map(|repo| repo.as_str().to_owned()).collect(),
+                Some(Op::Write),
+            ),
+            Self::Admin(_) | Self::Own(_) => (BTreeSet::from(["*".to_owned()]), None),
         }
     }
 }
@@ -150,6 +158,7 @@ fn key_message(key: &UserKey) -> pb::Key {
         public_key: key.line.to_string(),
         fingerprint: key.line.key.fingerprint(),
         scope: key.scope.iter().cloned().collect(),
+        max_op: key.max_op.map(Op::as_str).unwrap_or_default().to_owned(),
         added_by: key.added_by.clone(),
         added: i64::try_from(key.added.saturating_mul(1000)).unwrap_or(i64::MAX),
         ..Default::default()
@@ -225,6 +234,24 @@ impl<E: Env> Service<E> {
             )),
             Caller::Admin(_) | Caller::Users(..) => Ok(()),
         }
+    }
+
+    /// What `proof`, sent by a caller signed in as `user`, proves: that it holds a key of
+    /// `user`.
+    async fn proven(
+        &self,
+        context: &RequestContext,
+        user: &str,
+        proof: &pb::Proof,
+    ) -> Result<Proven, ConnectError> {
+        let Some(Authority(address)) = context.extensions().get::<Authority>() else {
+            return Err(ConnectError::invalid_argument(
+                "the call names no address of the server",
+            ));
+        };
+        self.login
+            .prove(user, &proof.challenge, &proof.signature, address)
+            .await
     }
 
     /// Changes the user `name` with `change`, under the lock of the users.
@@ -321,7 +348,7 @@ impl<E: Env> pb::Users for Service<E> {
                     .map_err(|error: urd_auth::ssh::SshError| {
                         ConnectError::invalid_argument(format!("{}: {error}", error.code()))
                     })?;
-            let scope = match &caller {
+            let (scope, max_op) = match &caller {
                 Caller::Own(user) => {
                     if name.as_str() != user {
                         return Err(ConnectError::permission_denied(
@@ -334,22 +361,15 @@ impl<E: Env> pb::Users for Service<E> {
                              of its keys",
                         )
                     })?;
-                    let Some(Authority(address)) = context.extensions().get::<Authority>() else {
-                        return Err(ConnectError::invalid_argument(
-                            "the call names no address of the server",
-                        ));
-                    };
-                    let proven = self
-                        .login
-                        .prove(user, &proof.challenge, &proof.signature, address)
-                        .await?;
-                    proven.key.scope
+                    let proven = self.proven(&context, user, proof).await?;
+                    (proven.key.scope, proven.key.max_op)
                 }
-                Caller::Admin(_) | Caller::Users(..) => caller.scope(),
+                Caller::Admin(_) | Caller::Users(..) => caller.reach(),
             };
             let key = UserKey {
                 line,
                 scope,
+                max_op,
                 added_by: caller.user().to_owned(),
                 added: users::seconds(&self.env),
             };
@@ -372,6 +392,7 @@ impl<E: Env> pb::Users for Service<E> {
                 user = %name,
                 key = %fingerprint,
                 scope = ?added.scope,
+                max_op = added.max_op.map(Op::as_str),
                 "added a key"
             );
             Response::ok(pb::AddKeyResponse {

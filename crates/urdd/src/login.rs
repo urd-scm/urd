@@ -351,13 +351,13 @@ impl<E: Env> Login<E> {
         Ok(Proven { user: held, key })
     }
 
-    /// The token of a sign-in of `proven`: the user's rights within its key's scope, for
-    /// the configured time; and when it expires.
+    /// The token of a sign-in of `proven`: the user's rights within its key's scope and
+    /// under its cap ([`User::rights_with`]), for the configured time; and when it expires.
     fn mint(
         &self,
         proven: &Proven,
     ) -> Result<(urd_auth::Token, std::time::SystemTime), ConnectError> {
-        let (grants, users) = proven.user.rights(&proven.key.scope);
+        let (grants, users) = proven.user.rights_with(&proven.key);
         // To the second, as the token holds it.
         let now = self.env.now();
         let seconds = now

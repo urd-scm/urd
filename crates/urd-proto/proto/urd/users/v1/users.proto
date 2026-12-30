@@ -8,14 +8,19 @@
 // - a token with the users right of some repositories (`users`) makes users, adds and
 //   removes their keys, and grants them `read` or `write` on those repositories, never more:
 //   it sees of each user only the grants of those repositories and the keys whose scope is
-//   within them, and the keys it adds carry those repositories as their scope;
+//   within them, and the keys it adds carry those repositories as their scope and `write`
+//   as their cap;
 // - any other token of a user who signed in shows its own user and adds a key to it, with
 //   the proof that the user holds a key already on its list.
 //
-// A key has a scope: the repositories a token of a sign-in with it reaches, `*` for every
-// one. A sign-in's token holds the user's grants within its key's scope. A key an admin
-// adds has the scope `*`; one a holder of the users right adds, the repositories of that
-// right; one a user adds with a proof, the scope of the key of the proof.
+// A key has a scope, the repositories a token of a sign-in with it reaches (`*` for every
+// one), and may have a cap, the most such a token does there. A sign-in's token holds the
+// user's grants within its key's scope, lowered to its cap; and the users right only from
+// a key capped at `admin` or not at all, since that right is an admin's to give. A key an
+// admin adds has the scope `*` and no cap; one a holder of the users right adds, the
+// repositories of that right and the cap `write`, so that it never signs in above writing,
+// even once its user is made an admin; one a user adds with a proof, the scope and the cap
+// of the key of the proof.
 //
 // A user is named by 1 to 64 bytes of `a-z`, `0-9`, `.`, `_` and `-`, starting with a
 // letter or a digit. A repository is named as in the URL of its calls, `*` for every one.
@@ -56,6 +61,8 @@ message Key {
   string added_by = 4;
   // When, in milliseconds since the Unix epoch, by the server's clock.
   int64 added = 5;
+  // The most a sign-in with it does: `read`, `write` or `admin`; empty for no cap.
+  string max_op = 6;
 }
 
 // The most a user may do on a repository, or on every one.

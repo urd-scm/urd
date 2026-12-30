@@ -14,12 +14,20 @@
 //! mono = "write"
 //!
 //! # The keys, as lines of `authorized_keys`, each with the repositories a sign-in with it
-//! # reaches (`*` for every one, the default), who added it, and when, in seconds since 1970.
+//! # reaches (`*` for every one, the default), the most such a sign-in does there if
+//! # anything caps it, who added it, and when, in seconds since 1970.
 //! [[keys]]
 //! key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... ada@laptop"
 //! scope = ["*"]
 //! added_by = "urdd"
 //! added = 1798650000
+//!
+//! [[keys]]
+//! key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... ada@ci"
+//! scope = ["team/web"]
+//! max_op = "write"
+//! added_by = "lead"
+//! added = 1798650100
 //! ```
 //!
 //! | Key | What |
@@ -28,8 +36,16 @@
 //! | `grants.<repo>` | `read`, `write` or `admin`: the most the user may do on `<repo>`, or on every repository for `*`; of two that reach a repository, the larger holds |
 //! | `keys[].key` | an Ed25519 or ECDSA P-256 key, a hardware key's included (see [`urd_auth::ssh`]) |
 //! | `keys[].scope` | the repositories a sign-in with the key reaches; `["*"]` if absent |
+//! | `keys[].max_op` | `read`, `write` or `admin`: the most a sign-in with the key does; no cap if absent |
 //! | `keys[].added_by` | who added it: a user, or `urdd` for the commands of the program |
 //! | `keys[].added` | when, in seconds since 1970 |
+//!
+//! **A key's cap** keeps what it signs in to from growing with its user. A sign-in with a
+//! capped key gets none of the user's grants above the cap, and no users right unless the
+//! cap is `admin`, since that right is an admin's to give ([`User::rights_with`]). The service of
+//! users caps at `write` the keys a holder of the users right adds, so that such a key
+//! never signs in as an admin, even once its user is made one; a key added with the proof
+//! of another takes that key's scope and cap.
 //!
 //! A user's name is 1 to 64 bytes of `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter
 //! or a digit, and safe as the name of a file on every system ([`UserName`]). A key this
@@ -155,10 +171,20 @@ pub struct UserKey {
     /// The repositories a sign-in with it reaches: names of repositories, or `*` for every
     /// one; never empty.
     pub scope: BTreeSet<String>,
+    /// The most a sign-in with it does, if anything caps it: see the
+    /// [module documentation](self).
+    pub max_op: Option<Op>,
     /// Who added it: a user, or [`PROGRAM`].
     pub added_by: String,
     /// When, in seconds since 1970.
     pub added: u64,
+}
+
+impl UserKey {
+    /// The most a sign-in with it does: its cap, or `admin` if it has none.
+    pub fn cap(&self) -> Op {
+        self.max_op.unwrap_or(Op::Admin)
+    }
 }
 
 /// A user: see the [module documentation](self).
@@ -389,8 +415,26 @@ impl User {
         Ok(())
     }
 
-    /// What a sign-in with a key of the scope `scope` gives: the user's grants and users
-    /// right within it, each repository once, in the order of the names, `*` first.
+    /// What a sign-in with `key` gives: the user's rights within its scope
+    /// ([`User::rights`]), each grant lowered to its cap if it has one; and the users right
+    /// only for a cap of `admin` or none, since that right is an admin's to give and more
+    /// than writing.
+    pub fn rights_with(&self, key: &UserKey) -> (Vec<(Repos, Op)>, Vec<Repos>) {
+        let (grants, users) = self.rights(&key.scope);
+        let cap = key.cap();
+        if cap == Op::Admin {
+            return (grants, users);
+        }
+        let grants = grants
+            .into_iter()
+            .map(|(repo, op)| (repo, if cap.allows(op) { op } else { cap }))
+            .collect();
+        (grants, Vec::new())
+    }
+
+    /// What a sign-in with a key of the scope `scope` and no cap gives: the user's grants
+    /// and users right within it, each repository once, in the order of the names, `*`
+    /// first.
     ///
     /// For a scope of every repository, they are the user's own. Otherwise each repository
     /// of the scope gets the larger of the grant of its name and that of `*`, and the users
@@ -499,9 +543,16 @@ impl User {
         for key in &self.keys {
             let _ = write!(
                 out,
-                "\n[[keys]]\nkey = {}\nscope = [{}]\nadded_by = {}\nadded = {}\n",
+                "\n[[keys]]\nkey = {}\nscope = [{}]\n",
                 quoted(&key.line.to_string()),
                 list(&mut key.scope.iter()),
+            );
+            if let Some(cap) = key.max_op {
+                let _ = writeln!(out, "max_op = {}", quoted(cap.as_str()));
+            }
+            let _ = write!(
+                out,
+                "added_by = {}\nadded = {}\n",
                 quoted(&key.added_by),
                 key.added
             );
@@ -515,7 +566,8 @@ fn user_key(at: &str, value: &DeValue<'_>) -> Result<UserKey, String> {
     let DeValue::Table(table) = value else {
         return Err(format!("{at}: must be a table"));
     };
-    let (mut line, mut scope, mut added_by, mut added) = (None, None, String::new(), 0);
+    let (mut line, mut scope, mut max_op, mut added_by, mut added) =
+        (None, None, None, String::new(), 0);
     for (key, value) in table {
         let key: &str = key.get_ref();
         let full = format!("{at}.{key}");
@@ -535,6 +587,12 @@ fn user_key(at: &str, value: &DeValue<'_>) -> Result<UserKey, String> {
                 check_scope(&repos).map_err(|error| format!("{full}: {error}"))?;
                 scope = Some(repos);
             }
+            "max_op" => {
+                let text = string(&full, value.get_ref())?;
+                max_op = Some(text.parse::<Op>().map_err(|_| {
+                    format!("{full}: {text:?} is not an operation: read, write or admin")
+                })?);
+            }
             "added_by" => string(&full, value.get_ref())?.clone_into(&mut added_by),
             "added" => {
                 let DeValue::Integer(integer) = value.get_ref() else {
@@ -549,6 +607,7 @@ fn user_key(at: &str, value: &DeValue<'_>) -> Result<UserKey, String> {
     Ok(UserKey {
         line: line.ok_or_else(|| format!("{at}.key: missing"))?,
         scope: scope.unwrap_or_else(|| BTreeSet::from([ALL.to_owned()])),
+        max_op,
         added_by,
         added,
     })
@@ -765,7 +824,7 @@ pub async fn add<E: Env>(env: &E, dir: &Path, name: &str, by: &str) -> Result<Us
 }
 
 /// Adds the key of the line `line` of `authorized_keys` to the user `name`, with the scope
-/// `scope`, as `by`.
+/// `scope` and the cap `max_op`, as `by`.
 ///
 /// # Errors
 ///
@@ -777,6 +836,7 @@ pub async fn add_key<E: Env>(
     name: &str,
     line: &str,
     scope: BTreeSet<String>,
+    max_op: Option<Op>,
     by: &str,
 ) -> Result<UserKey, UsersError> {
     let name = UserName::new(name)?;
@@ -787,6 +847,7 @@ pub async fn add_key<E: Env>(
     let key = UserKey {
         line,
         scope,
+        max_op,
         added_by: by.to_owned(),
         added: seconds(env),
     };
@@ -806,6 +867,7 @@ pub async fn add_key<E: Env>(
         user = %name,
         key = %fingerprint,
         scope = ?added.scope,
+        max_op = added.max_op.map(Op::as_str),
         "added a key"
     );
     Ok(added)
@@ -905,9 +967,12 @@ pub fn shown(user: &User) -> String {
     }
     for key in &user.keys {
         let scope: Vec<&str> = key.scope.iter().map(String::as_str).collect();
+        let cap = key
+            .max_op
+            .map_or_else(String::new, |cap| format!(", at most {cap}"));
         let _ = writeln!(
             out,
-            "key {} {} {:?} (scope {}, added by {} at {})",
+            "key {} {} {:?} (scope {}{cap}, added by {} at {})",
             key.line.key.fingerprint(),
             key.line.key.key_type(),
             key.line.comment,

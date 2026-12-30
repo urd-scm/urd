@@ -188,6 +188,7 @@ async fn user_with(server: &Running, name: &str, keys: &[&KeyLine]) {
             name,
             &key.to_string(),
             ["*".to_owned()].into(),
+            None,
             "urdd",
         )
         .await
@@ -563,6 +564,7 @@ fn a_user_adds_a_key_with_the_proof_of_another_and_lists_them() {
             public_of(&second).key.fingerprint()
         );
         assert_eq!(added["key"]["scope"], serde_json::json!(["*"]));
+        assert_eq!(added["key"]["max_op"], Value::Null);
         assert_eq!(added["key"]["added_by"], "ada");
         let listed = doc(&urd(&env, &root, &vars, &["key", "list", &url, "--json"]).await);
         assert_eq!(listed["schema"], "urd.key-list.v1");

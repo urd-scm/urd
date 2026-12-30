@@ -39,9 +39,17 @@ async fn served_with(
     let env = RealEnv::new();
     let (scratch, dir) = folder_with(config, &["mono", "docs"]).await;
     users::add(&env, &dir, "ada", "urdd").await.unwrap();
-    users::add_key(&env, &dir, "ada", &key.line(), scope(key_scope), "urdd")
-        .await
-        .unwrap();
+    users::add_key(
+        &env,
+        &dir,
+        "ada",
+        &key.line(),
+        scope(key_scope),
+        None,
+        "urdd",
+    )
+    .await
+    .unwrap();
     users::grant(&env, &dir, "ada", "mono", Access::Op(Op::Write), "urdd")
         .await
         .unwrap();
