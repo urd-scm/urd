@@ -853,7 +853,7 @@ type Moves = fn(MemEngine, usize) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Lands a stack that changes the first line of `f` onto a ref that changed its last, with
 /// a merger that runs `moves` (given the engine and how many lands it served) before each
-/// merge: the answer, and how many merges there were.
+/// merge, and rounds that merge nothing again: the answer, and how many merges there were.
 async fn land_while_the_ref_moves(moves: Moves) -> (Result<Landed, Error>, usize, MemEngine) {
     let (repo, root) = repository(&[("f", &ten("1", "10")), ("other", b"o\n")]).await;
     let mut contents = vec![ten("one", "10"), ten("1", "ten-0"), b"o2\n".to_vec()];
@@ -868,7 +868,15 @@ async fn land_while_the_ref_moves(moves: Moves) -> (Result<Landed, Error>, usize
         Arc::new(InProcess),
         Box::new(move |served| moves(moving.clone(), served)),
     );
-    let engine = repo.engine.clone().with_merger(merger);
+    // A file the ref changed while it merged goes back to merge outside, every time.
+    let engine = repo
+        .engine
+        .clone()
+        .with_merger(merger)
+        .with_land_limits(LandLimits {
+            round_merge: Duration::ZERO,
+            ..LandLimits::default()
+        });
     let version = stack(
         &engine,
         "w",

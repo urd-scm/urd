@@ -43,6 +43,8 @@ pub const EPOCH_MILLIS: i64 = 1_767_225_600_000;
 pub struct Clock {
     real: RealEnv,
     now: Arc<Mutex<SystemTime>>,
+    /// How far the clock moves at each reading: nothing unless the test says.
+    tick: Arc<Mutex<Duration>>,
 }
 
 impl Clock {
@@ -53,7 +55,13 @@ impl Clock {
             now: Arc::new(Mutex::new(
                 UNIX_EPOCH + Duration::from_millis(EPOCH_MILLIS.unsigned_abs()),
             )),
+            tick: Arc::default(),
         }
+    }
+
+    /// Moves the clock `step` forward at each reading from now on; zero stops it again.
+    pub fn tick(&self, step: Duration) {
+        *self.tick.lock().unwrap() = step;
     }
 
     /// Sets the clock to `millis` since the Unix epoch (before it, if negative).
@@ -72,7 +80,10 @@ impl Env for Clock {
     type Net = <RealEnv as Env>::Net;
 
     fn now(&self) -> SystemTime {
-        *self.now.lock().unwrap()
+        let mut now = self.now.lock().unwrap();
+        let read = *now;
+        *now += *self.tick.lock().unwrap();
+        read
     }
 
     fn fill_random(&self, buf: &mut [u8]) -> io::Result<()> {
