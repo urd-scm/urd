@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# The integration tests are one program, `it`: a test file is a module of tests/it/main.rs,
+# as a file directly under tests/ would not be built.
+autotests = false
 
 [features]
 # The deterministic simulation: a whole cluster in one thread, with a fake network, fake
@@ -44,6 +47,11 @@ urd-types.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+# Apart: built only with the feature `sim`. The gate's trials run `trial` alone by name.
 [[test]]
 name = "sim_contract"
 required-features = ["sim"]

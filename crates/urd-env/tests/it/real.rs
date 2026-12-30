@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
-mod contract;
+use crate::contract;
 
 use std::fmt::Write as _;
 use std::io::Write as _;

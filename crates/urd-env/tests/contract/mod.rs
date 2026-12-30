@@ -7,6 +7,7 @@
     dead_code,
     reason = "each test binary runs the checks of its own implementation"
 )]
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
 use std::io;
 use std::path::Path;

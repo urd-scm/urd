@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
-mod toy;
+use crate::toy;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

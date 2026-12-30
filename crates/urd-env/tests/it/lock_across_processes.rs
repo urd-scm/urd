@@ -40,6 +40,15 @@ fn word(kind: LockKind) -> &'static str {
     }
 }
 
+/// The name the test harness knows the test `name` of this file by: its path in the test
+/// program, whose modules the files are.
+fn test_path(name: &str) -> String {
+    let module = module_path!()
+        .split_once("::")
+        .map_or("", |(_, module)| module);
+    format!("{module}::{name}")
+}
+
 /// Starts another process, this test binary running [`hold_a_lock`], and returns once it
 /// holds the lock of `path` as `kind`. It holds it until it is killed, or its input closes.
 #[allow(
@@ -48,7 +57,12 @@ fn word(kind: LockKind) -> &'static str {
 )]
 fn start_holder(path: &Path, kind: LockKind) -> Child {
     let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "hold_a_lock", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            &test_path("hold_a_lock"),
+            "--ignored",
+            "--nocapture",
+        ])
         .env("URD_ENV_LOCK_PATH", path)
         .env("URD_ENV_LOCK_KIND", word(kind))
         .stdin(Stdio::piped())

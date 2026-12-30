@@ -18,6 +18,7 @@
 //! check that the simulation catches both.
 
 #![allow(dead_code, reason = "each test crate uses a part of the toy")]
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
 #[cfg(feature = "sim")]
 pub(crate) mod sim;
