@@ -543,18 +543,22 @@ fn summarize(config: Config, outcome: &Outcome, wall: Duration) {
     let stats = &outcome.stats;
     let line = format!(
         "- seed {}, {} agents: {} landed, {} refused for clashes and {} as they had to be, {} \
-         merged, {} settled by a resolution learned ({} learned); {} power cuts, {} restarts, \
-         {} failed barriers; {} entries, {} lands and {} answers checked, {} merges replayed; \
-         {:.0} s simulated, {:.0} s real; broken rules: {}\n",
+         merged, {} answered busy (the lands that merged, by the busy answers each got first: \
+         {:?}), {} settled by a resolution learned ({} learned); {} power cuts ({} at a \
+         barrier), {} restarts, {} failed barriers; {} entries, {} lands and {} answers \
+         checked, {} merges replayed; {:.0} s simulated, {:.0} s real; broken rules: {}\n",
         config.seed,
         config.agents,
         stats.landed,
         stats.refused,
         stats.refused_planted,
         stats.merged_lands,
+        stats.busy,
+        stats.busy_before_merged,
         stats.known_lands,
         stats.learned,
         stats.power_cuts,
+        stats.aimed_cuts,
         stats.restarts,
         stats.failed_barriers,
         stats.entries,
