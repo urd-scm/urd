@@ -131,10 +131,14 @@ pub async fn write<E: Env>(
 
 /// Writes `bytes` as the file `path`, readable by its owner only: a new file beside it,
 /// made so, synced, renamed over it, and the directory synced.
-fn write_private<F: Fs>(fs: &F, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private<F: Fs>(fs: &F, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs.create_dir_all(dir)?;
-    let new = dir.join(format!("{TOKENS_FILE}.new"));
+    let mut name = path
+        .file_name()
+        .map_or_else(|| TOKENS_FILE.into(), ToOwned::to_owned);
+    name.push(".new");
+    let new = dir.join(name);
     // A file left by a crash may have been made by another hand: it is made anew.
     match fs.remove_file(&new) {
         Ok(()) => {}
@@ -152,4 +156,41 @@ fn write_private<F: Fs>(fs: &F, path: &Path, bytes: &[u8]) -> std::io::Result<()
     drop(file);
     fs.rename(&new, path)?;
     fs.sync_dir(dir)
+}
+
+/// The bytes of the file `path`, if it is there and holds at most `max` bytes; `None` if
+/// it is missing.
+///
+/// # Errors
+///
+/// [`std::io::ErrorKind::InvalidData`] if it is larger; the errors of reading it.
+pub(crate) fn read_bounded<F: Fs>(
+    fs: &F,
+    path: &Path,
+    max: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let opened = match fs.open(path, &OpenOptions::read_only()) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, "it is too large");
+    if opened.len()? > max {
+        return Err(too_large());
+    }
+    // Up to a byte past the bound, so that a file that grows while it is read is caught.
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        match opened.read_at(&mut chunk, bytes.len() as u64) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+        if bytes.len() as u64 > max {
+            return Err(too_large());
+        }
+    }
+    Ok(Some(bytes))
 }

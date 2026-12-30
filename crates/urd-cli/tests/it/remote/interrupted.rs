@@ -83,7 +83,7 @@ async fn publish_until_done(
         &env,
         &a,
         &vars,
-        &["login", "origin"],
+        &["login", "origin", "--token"],
         token.as_str().as_bytes(),
     )
     .await;

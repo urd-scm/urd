@@ -118,6 +118,8 @@ pub enum Code {
     RemoteExists,
     /// Standard input holds no token to keep.
     InvalidToken,
+    /// A sign-in found no SSH key that signs, or `ssh-keygen` could not sign.
+    CannotSign,
     /// The server could not be reached, or the connection broke, or no answer came in time.
     Unreachable,
     /// The server takes no call without a good token, and the call had none.
@@ -190,7 +192,7 @@ pub enum Code {
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 69] = [
+    pub const ALL: [Self; 70] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -227,6 +229,7 @@ impl Code {
         Self::UnknownRemote,
         Self::RemoteExists,
         Self::InvalidToken,
+        Self::CannotSign,
         Self::Unreachable,
         Self::Unauthenticated,
         Self::Denied,
@@ -301,6 +304,7 @@ impl Code {
             Self::UnknownRemote => "unknown-remote",
             Self::RemoteExists => "remote-exists",
             Self::InvalidToken => "invalid-token",
+            Self::CannotSign => "cannot-sign",
             Self::Unreachable => "unreachable",
             Self::Unauthenticated => "unauthenticated",
             Self::Denied => "denied",
@@ -371,6 +375,7 @@ impl Code {
             | Self::UnknownRemote
             | Self::RemoteExists
             | Self::InvalidToken
+            | Self::CannotSign
             | Self::Unauthenticated
             | Self::ServerFailed
             | Self::AlreadyRemote
@@ -765,6 +770,15 @@ pub enum Details {
         /// (text that does not read as a token).
         problem: &'static str,
     },
+    /// Of `cannot-sign`.
+    CannotSign {
+        /// What is wrong, as a word: `no-key` (no key to sign in with), `no-public-key` (a
+        /// key given has no public key beside it), `unsupported-key` (a key of a type that
+        /// does not sign in), `no-ssh-keygen` (no `ssh-keygen` to sign with) or
+        /// `signing-failed` (`ssh-keygen` failed: a passphrase, a key the agent does not
+        /// hold, a security key not touched).
+        problem: &'static str,
+    },
     /// Of `unreachable`.
     Unreachable {
         /// What failed, as a word: `unreachable` (no connection could be made: the call
@@ -1113,6 +1127,7 @@ impl Details {
             Self::UnknownRemote { .. } => Code::UnknownRemote,
             Self::RemoteExists { .. } => Code::RemoteExists,
             Self::InvalidToken { .. } => Code::InvalidToken,
+            Self::CannotSign { .. } => Code::CannotSign,
             Self::Unreachable { .. } => Code::Unreachable,
             Self::Unauthenticated { .. } => Code::Unauthenticated,
             Self::Denied { .. } => Code::Denied,

@@ -59,7 +59,7 @@ fn speed_of_clones_and_ref_reads_through_the_daemon() {
             &env,
             &a,
             &vars,
-            &["login", "origin"],
+            &["login", "origin", "--token"],
             server.write.as_str().as_bytes(),
         )
         .await;

@@ -28,7 +28,7 @@ async fn login<E: Env>(env: &E, dir: &Path, vars: &BTreeMap<String, OsString>, t
         env,
         dir,
         vars,
-        &["login", "origin"],
+        &["login", "origin", "--token"],
         token.as_str().as_bytes(),
     )
     .await;

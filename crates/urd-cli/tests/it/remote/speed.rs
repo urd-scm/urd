@@ -141,7 +141,7 @@ fn speed_of_publish_clone_and_status_beside_git() {
             &env,
             &a,
             &vars,
-            &["login", "origin"],
+            &["login", "origin", "--token"],
             server.write.as_str().as_bytes(),
         )
         .await;
@@ -234,7 +234,7 @@ fn speed_of_commit_switch_and_list_in_workspaces_on_a_server() {
             &env,
             &a,
             &vars,
-            &["login", "origin"],
+            &["login", "origin", "--token"],
             server.write.as_str().as_bytes(),
         )
         .await;
@@ -347,7 +347,7 @@ fn speed_of_land_beside_git_pull_rebase_and_push() {
             &env,
             &a,
             &vars,
-            &["login", "origin"],
+            &["login", "origin", "--token"],
             server.write.as_str().as_bytes(),
         )
         .await;

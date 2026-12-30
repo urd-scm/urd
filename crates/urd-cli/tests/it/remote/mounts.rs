@@ -491,7 +491,7 @@ async fn someone(env: &RealEnv, root: &Path, server: &Running, name: &str, op: O
     let home = root.join(format!("home-{name}"));
     let vars = person(&home, false);
     let token = token_of(env, &server.dir, name, op).await;
-    let login = ["login", &server.url()];
+    let login = ["login", &server.url(), "--token"];
     let ran = urd_in(env, root, &vars, &login, token.as_str().as_bytes()).await;
     assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
     with(
@@ -881,7 +881,14 @@ async fn read_through(path: PathBuf) -> Result<Vec<u8>, Option<i32>> {
 
 /// Keeps `token` for the server of `url` with `urd login`, in the home of `vars`.
 async fn login(env: &RealEnv, cwd: &Path, vars: &Vars, url: &str, token: &Token) {
-    let ran = urd_in(env, cwd, vars, &["login", url], token.as_str().as_bytes()).await;
+    let ran = urd_in(
+        env,
+        cwd,
+        vars,
+        &["login", url, "--token"],
+        token.as_str().as_bytes(),
+    )
+    .await;
     assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
 }
 
@@ -1074,7 +1081,7 @@ pub(crate) async fn speed_tree(env: &RealEnv, a: &Path, vars: &Vars, server: &Ru
     let (_, made) = timed(ok(env, a, vars, &["commit", "-m", "the files"])).await;
     ok(env, a, vars, &["remote", "add", "origin", &server.url()]).await;
     let token = server.write.as_str().as_bytes();
-    let ran = urd_in(env, a, vars, &["login", "origin"], token).await;
+    let ran = urd_in(env, a, vars, &["login", "origin", "--token"], token).await;
     assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
     let (_, sent) = timed(ok(env, a, vars, &["publish"])).await;
     println!("the tree: {SPEED_FILES} files, committed in {made:?}, published in {sent:?}");

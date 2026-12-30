@@ -3145,6 +3145,7 @@ dependencies = [
  "base64",
  "buffa",
  "clap",
+ "connectrpc",
  "jiff",
  "proptest",
  "serde",

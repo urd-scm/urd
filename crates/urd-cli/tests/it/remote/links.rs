@@ -47,7 +47,14 @@ async fn stored(env: &SimEnv, top: &Path, vars: &Vars, path: &str) -> (String, S
 
 /// Keeps `token` for the server of `url`, in the configuration `vars` names.
 async fn login(env: &SimEnv, cwd: &Path, vars: &Vars, url: &str, token: &Token) {
-    let ran = urd_in(env, cwd, vars, &["login", url], token.as_str().as_bytes()).await;
+    let ran = urd_in(
+        env,
+        cwd,
+        vars,
+        &["login", url, "--token"],
+        token.as_str().as_bytes(),
+    )
+    .await;
     assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
 }
 

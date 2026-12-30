@@ -418,7 +418,8 @@ pub async fn clients<E: Env>(
 }
 
 /// The client of the repository at `url`, with the token the user keeps for its server, and
-/// that token.
+/// that token: a new one if the token of a sign-in with an SSH key was about to expire and
+/// the key signs again asking nothing of anyone (see [`crate::commands::login`]).
 pub(crate) async fn with_token<E: Env>(
     context: &Context<E>,
     url: &RepoUrl,
@@ -426,7 +427,16 @@ pub(crate) async fn with_token<E: Env>(
     let env = context.env();
     url.check_reachable(context.vars())?;
     let file = tokens::file(context.vars(), context.cwd());
-    let token = tokens::token(env, context.vars(), file.as_deref(), url).await?;
+    let renewed = match &file {
+        Some(file) if tokens::from_var(context.vars())?.is_none() => {
+            Box::pin(crate::commands::login::renew(context, url, file)).await
+        }
+        _ => None,
+    };
+    let token = match renewed {
+        Some(token) => Some(token),
+        None => tokens::token(env, context.vars(), file.as_deref(), url).await?,
+    };
     let client = RemoteClient::new(env, &url.to_string())
         .map_err(|error| crate::url::invalid_url(&url.to_string(), &error.to_string()))?;
     let client = match &token {
@@ -1091,13 +1101,14 @@ pub(crate) fn transport_failure(transport: &Transport) -> Failure {
         }
         TransportKind::Unauthenticated => (
             format!("the server wants a token it takes: {detail}"),
-            "keep a token for the server with `urd login REMOTE`, the token on standard input",
+            "sign in to the server with `urd login REMOTE`, or keep a token with `urd login \
+             REMOTE --token`, the token on standard input",
             Details::Unauthenticated { detail },
         ),
         TransportKind::Denied => (
             format!("the server denied the call: {detail}"),
-            "the token does not allow it: ask the server's admin for one that does, and keep \
-             it with `urd login REMOTE`",
+            "the token does not allow it: ask the server's admin for the right, then sign in \
+             again with `urd login REMOTE`",
             Details::Denied { detail },
         ),
         TransportKind::NoRepository => (

@@ -24,6 +24,8 @@ path = "src/main.rs"
 # The messages of the daemon's virtual working copies, with `urd-proto`.
 buffa.workspace = true
 clap.workspace = true
+# The answers of the calls of signing in and of the service of users.
+connectrpc = { workspace = true, features = ["client"] }
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
