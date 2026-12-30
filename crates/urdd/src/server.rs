@@ -446,7 +446,7 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
 /// each removal of a region that stopped half way finished first, or left for the next
 /// opening if the store fails; and, in the background, the copies of the history of
 /// regions' folders, each time a region needs one and at the opening, for those a stop or a
-/// failure cut.
+/// failure cut, and the learning from lands, each time one leaves something to learn.
 fn open_engine<E: Env>(
     env: E,
     coalescer: &Arc<Coalescer<E>>,
@@ -467,6 +467,8 @@ fn open_engine<E: Env>(
     Box::pin(async move {
         let wake = Arc::new(Notify::new());
         let woken = Arc::clone(&wake);
+        let lessons = Arc::new(Notify::new());
+        let taught = Arc::clone(&lessons);
         let engine = Engine::open(env, objects, meta).await?;
         let engine = engine
             .on_region_copy(move || woken.notify_one())
@@ -481,6 +483,7 @@ fn open_engine<E: Env>(
                     }
                 });
             })
+            .on_learn(move || taught.notify_one())
             .with_committer(committer)
             .with_land_limits(limits)
             .with_merger(merger)
@@ -496,7 +499,10 @@ fn open_engine<E: Env>(
                  opening: {error}"
             ),
         }
-        let background = Box::pin(copies(engine.clone(), wake));
+        let (copying, learning) = (engine.clone(), engine.clone());
+        let background = Box::pin(async move {
+            tokio::join!(copies(copying, wake), learns(learning, lessons));
+        });
         Ok(Opened {
             engine,
             background: Some(background),
@@ -530,6 +536,38 @@ async fn copies<E: Env, O: ObjectBackend, M: MetaBackend>(
                 tokio::select! {
                     () = wake.notified() => {}
                     () = tokio::time::sleep(COPY_RETRY) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Learns from the lands of `engine` that leave something to learn, each time `wake` says
+/// one did, until the stop ends it: off the lands, which never wait for it. A failure loses
+/// what it was learning, and nothing else.
+async fn learns<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: Engine<E, O, M>,
+    wake: Arc<Notify>,
+) {
+    loop {
+        wake.notified().await;
+        loop {
+            match engine.learn().await {
+                Ok(learnt) => {
+                    if learnt.kept > 0 {
+                        tracing::debug!(
+                            lands = learnt.lands,
+                            kept = learnt.kept,
+                            "learned resolutions from lands"
+                        );
+                    }
+                    if learnt.left == 0 {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("learning from a land failed, and is lost: {error}");
+                    break;
                 }
             }
         }
