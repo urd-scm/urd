@@ -373,6 +373,18 @@ impl<M: MetaBackend> Lander<SimEnv, Local<SimEnv>, M> for BatchLander<M> {
     }
 }
 
+/// The output of `future`, and the real time it took, for a person: the simulation never
+/// reads it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the real time of a round, printed for a person"
+)]
+async fn timed<T>(future: impl Future<Output = T>) -> (T, Duration) {
+    let begun = std::time::Instant::now();
+    let output = future.await;
+    (output, begun.elapsed())
+}
+
 /// The task of the lander.
 async fn run<M: MetaBackend>(
     mut taken: mpsc::UnboundedReceiver<Waiting<M>>,
@@ -403,7 +415,17 @@ async fn run<M: MetaBackend>(
             .unzip();
         let engine = members[0].engine.clone();
         let onto = main_ref();
-        let outcomes = engine.land_batch(&onto, members).await;
+        let back = members.iter().any(LandMember::came_back);
+        let (outcomes, took) = timed(engine.land_batch(&onto, members)).await;
+        {
+            let rounds = &mut lock(&record).rounds;
+            let times = if back {
+                &mut rounds.back
+            } else {
+                &mut rounds.plain
+            };
+            times.push(took);
+        }
         let durable_now = durable.settle().await.is_ok();
         if durable_now {
             // A check that could not read is made by the next step, or the next opening.
