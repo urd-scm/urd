@@ -41,7 +41,7 @@
 //! The Rust in `src/generated` is generated from the definitions and kept in the source
 //! tree, so that a build needs no protobuf compiler. A test generates it again, with a
 //! compiler written in Rust, and fails if it differs: after a change to a definition, run
-//! `URD_PROTO_WRITE=1 cargo test -p urd-proto --test generated` and read the difference.
+//! `URD_PROTO_WRITE=1 cargo test -p urd-proto --test it generated` and read the difference.
 //!
 //! - `repo.rs`: the service (the trait a server implements, and the client behind the
 //!   feature `client`) and its messages, with their borrowed views, which the service
