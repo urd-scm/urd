@@ -7,10 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# The integration tests are one program, `it`: a test file is a module of tests/it/main.rs,
+# as a file directly under tests/ would not be built.
+autotests = false
 
 [features]
 # The generated client, which needs connectrpc's transports.
 client = ["connectrpc/client"]
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [dependencies]
 # The messages: their types, their binary and JSON encodings.
