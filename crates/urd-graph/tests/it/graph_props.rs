@@ -15,7 +15,7 @@ use proptest::prelude::*;
 use urd_graph::{Graph, Record};
 use urd_types::id::ChangesetId;
 
-mod histories;
+use crate::histories;
 
 use histories::{
     Case, Model, Shape, case, criss_cross, line, merge_heavy, octopus, several_roots, side_branches,

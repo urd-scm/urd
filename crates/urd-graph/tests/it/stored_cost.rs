@@ -20,7 +20,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod sources;
+use crate::sources;
 
 use std::sync::OnceLock;
 

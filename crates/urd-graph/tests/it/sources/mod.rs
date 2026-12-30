@@ -7,6 +7,11 @@
     dead_code,
     reason = "each test file uses its own part of the shared helpers"
 )]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;

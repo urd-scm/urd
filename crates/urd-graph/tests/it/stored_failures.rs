@@ -13,8 +13,8 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod histories;
-mod sources;
+use crate::histories;
+use crate::sources;
 
 use std::collections::BTreeMap;
 
