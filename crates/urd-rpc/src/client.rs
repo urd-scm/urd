@@ -437,7 +437,12 @@ impl RemoteClient {
 
     /// The configuration of the generated clients: the URL, the protocol and the encoding.
     pub(crate) fn config(&self) -> ClientConfig {
-        let config = ClientConfig::new(self.base.clone())
+        self.config_at(self.base.clone())
+    }
+
+    /// As [`RemoteClient::config`], at the URL `base`.
+    fn config_at(&self, base: Uri) -> ClientConfig {
+        let config = ClientConfig::new(base)
             .with_protocol(match self.protocol {
                 Protocol::Connect => ConnectProtocol::Connect,
                 Protocol::Grpc => ConnectProtocol::Grpc,
@@ -501,6 +506,34 @@ impl RemoteClient {
         F: Future<Output = Result<T, ConnectError>>,
     {
         self.call(call(self.connection(), self.config(), self.options()))
+            .await
+    }
+
+    /// As [`RemoteClient::call_with`], for a service of the server itself rather than of
+    /// the repository, such as signing in: the configuration `call` is given is at the
+    /// server's origin, the URL's scheme and authority alone.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the call, as the [`Error`] it carries.
+    pub async fn call_server_with<T, F>(
+        &self,
+        call: impl FnOnce(SharedHttp2Connection, ClientConfig, CallOptions) -> F,
+    ) -> Result<T, Error>
+    where
+        F: Future<Output = Result<T, ConnectError>>,
+    {
+        let scheme = self.base.scheme_str().unwrap_or("http");
+        let authority = self
+            .base
+            .authority()
+            .map_or("", http::uri::Authority::as_str);
+        // The base's scheme and authority were a URI's: together they make one.
+        let origin = format!("{scheme}://{authority}")
+            .parse::<Uri>()
+            .unwrap_or_else(|_| self.base.clone());
+        let config = self.config_at(origin);
+        self.call(call(self.connection(), config, self.options()))
             .await
     }
 
