@@ -1091,8 +1091,8 @@ message LandMergedFile {
   // Its path.
   string path = 1;
   // The highest step of the merge that settled it, by its word (`re-align`, `union`,
-  // `ours`, `theirs`, `syntax`); empty when the merge by lines settled it alone, or a
-  // side's whole file was taken.
+  // `ours`, `theirs`, `syntax`, `known`); empty when the merge by lines settled it alone,
+  // or a side's whole file was taken.
   string step = 2;
 }
 

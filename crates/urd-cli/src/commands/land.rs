@@ -12,8 +12,9 @@
 //!    path both changed is `conflict`, naming each path and the changesets that landed and
 //!    touched it, and nothing lands. A repository on a server merges such a file first,
 //!    with the steps that run no command (lines that align again, the rules of the
-//!    attributes file of the ref, the merge by syntax trees): the answer names each file it
-//!    merged and the step that settled it, and a conflict names the steps it tried; a land
+//!    attributes file of the ref, the merge by syntax trees, the resolutions the ref's own
+//!    landed history taught it): the answer names each file it merged and the step that
+//!    settled it, and a conflict names the steps it tried; a land
 //!    the ref moved under while it merged, each time, is sent once more. A stack the rules
 //!    of lands refuse (a merge or a
 //!    snapshot in it, a changeset landed already, a file or a stack too large) is
@@ -138,8 +139,8 @@ pub struct MergedOnServer {
     /// Its path.
     pub path: String,
     /// The highest step of the merge that settled it (`re-align`, `union`, `ours`,
-    /// `theirs`, `syntax`); `None` when the lines merged alone, or a side's whole file was
-    /// taken.
+    /// `theirs`, `syntax`, `known`); `None` when the lines merged alone, or a side's whole
+    /// file was taken.
     pub step: Option<&'static str>,
 }
 
