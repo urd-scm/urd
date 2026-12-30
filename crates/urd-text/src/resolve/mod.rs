@@ -329,6 +329,28 @@ impl Resolution {
         Self::new(files, pieces_of(merged))
     }
 
+    /// Step 5 alone, for a caller that looks known resolutions up only once the steps
+    /// before left conflicts, as a server reads them from its store for the conflicts left:
+    /// each conflict left that `known` settles, by the path of the file and the conflict's
+    /// sides, as [`Ladder::resolve`] settles it given `known`. Nothing once the rule
+    /// `regenerate` took the file.
+    pub fn settle_known(&mut self, path: &str, known: &dyn Known) {
+        if self.regenerate.is_some() {
+            return;
+        }
+        let mut settled = 0;
+        for piece in &mut self.pieces {
+            if let Piece::Conflict(hunk) = piece
+                && let Some(lines) = known.get(path, hunk.sides())
+            {
+                *piece = Piece::Clean(lines);
+                settled += 1;
+            }
+        }
+        self.pieces = joined(std::mem::take(&mut self.pieces));
+        self.note(Step::Known, settled);
+    }
+
     /// What a person or an agent settled, given the file they committed after this
     /// resolution: for each conflict left whose place in `committed` is certain, its sides
     /// and the lines that took its place. See [`Learned`].
@@ -545,20 +567,9 @@ impl<'a> Ladder<'a> {
 
     /// Step 5: each conflict left that a known resolution settles.
     fn known(&self, path: &str, resolution: &mut Resolution) {
-        let Some(known) = self.known else {
-            return;
-        };
-        let mut settled = 0;
-        for piece in &mut resolution.pieces {
-            if let Piece::Conflict(hunk) = piece
-                && let Some(lines) = known.get(path, hunk.sides())
-            {
-                *piece = Piece::Clean(lines);
-                settled += 1;
-            }
+        if let Some(known) = self.known {
+            resolution.settle_known(path, known);
         }
-        resolution.pieces = joined(std::mem::take(&mut resolution.pieces));
-        resolution.note(Step::Known, settled);
     }
 }
 
