@@ -24,11 +24,11 @@
 //! from the head that answers a question of ancestry reads the records the rounds before
 //! it read or made, so a round pays only for those of the history it never saw.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, ready};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use urd_derive::{GraphRecord, mapping_key};
+use urd_derive::{GraphRecord, RootTree, mapping_key};
 use urd_store::{
     Namespace, ObjectBackend, Put, REGION_RECORDS_PREFIX, RegionId, SetOnce, StoreError, Stored,
     check_key, check_keys, check_object, check_record, check_records,
@@ -164,6 +164,14 @@ impl<O: Clone> Clone for Overlay<O> {
     }
 }
 
+/// What an overlay knows of a record.
+enum Held {
+    /// Its value, or that it is taken as absent.
+    Known(Option<Vec<u8>>),
+    /// Nothing: the store below has to say.
+    Below,
+}
+
 /// What an overlay holds.
 #[derive(Default)]
 struct State {
@@ -175,6 +183,9 @@ struct State {
     unwritten: Vec<(Vec<u8>, Vec<u8>)>,
     /// The value of each record set, written or not, and of each found in the store below.
     values: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The keys of records taken as absent from the store below, unread: those of the
+    /// derived values of changesets the round makes.
+    absent: BTreeSet<Vec<u8>>,
     /// Objects read from the store below.
     read: BTreeMap<Hash, Stored>,
     /// Their bytes, together.
@@ -249,13 +260,35 @@ impl<O: ObjectBackend> Overlay<O> {
         }
     }
 
-    /// The value of the record `key` held for the round, or kept across rounds.
-    fn held(&self, state: &State, key: &[u8]) -> Option<Vec<u8>> {
-        state
+    /// What is known here of the record `key`: its value held for the round or kept
+    /// across rounds, or that it is taken as absent; or that the store below has to say.
+    fn held(&self, state: &State, key: &[u8]) -> Held {
+        match state
             .values
             .get(key)
             .cloned()
             .or_else(|| self.kept.get(key))
+        {
+            Some(value) => Held::Known(Some(value)),
+            None if state.absent.contains(key) => Held::Known(None),
+            None => Held::Below,
+        }
+    }
+
+    /// Takes the derived values of the changeset `id` as absent from the store below: its
+    /// tree and its graph record, which a member derives as it makes it (see
+    /// [`absent`](Self::absent)).
+    pub(crate) fn made(&self, id: ChangesetId) {
+        self.absent([mapping_key::<RootTree>(id), mapping_key::<GraphRecord>(id)]);
+    }
+
+    /// Takes the records under `keys` as absent from the store below, and reads them no
+    /// more: the derived values of a changeset the round made, whose bytes name a parent
+    /// made in the round or the ref's head, so that it is new unless the very same
+    /// changeset was made before. If it was, its values are derived again, the same, and
+    /// the store finds them there already when they are written.
+    pub(crate) fn absent(&self, keys: impl IntoIterator<Item = Vec<u8>>) {
+        self.lock().absent.extend(keys);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -369,8 +402,8 @@ impl<O: ObjectBackend> ObjectBackend for Overlay<O> {
 
     async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         check_key(key)?;
-        if let Some(value) = self.held(&self.lock(), key) {
-            return Ok(Some(value));
+        if let Held::Known(value) = self.held(&self.lock(), key) {
+            return Ok(value);
         }
         let found = self.inner.record(key).await?;
         if let Some(value) = &found
@@ -385,32 +418,38 @@ impl<O: ObjectBackend> ObjectBackend for Overlay<O> {
     /// Those it holds from memory, the others in one read of the store below.
     async fn records(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         check_keys(keys)?;
-        let mut values: Vec<Option<Vec<u8>>> = {
+        let held: Vec<Held> = {
             let state = self.lock();
             keys.iter().map(|key| self.held(&state, key)).collect()
         };
         let missing: Vec<Vec<u8>> = keys
             .iter()
-            .zip(&values)
-            .filter(|(_, value)| value.is_none())
+            .zip(&held)
+            .filter(|(_, held)| matches!(held, Held::Below))
             .map(|(key, _)| key.clone())
             .collect();
-        if missing.is_empty() {
-            return Ok(values);
+        let mut found = if missing.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.records(&missing).await?
         }
-        let mut found = self.inner.records(&missing).await?.into_iter();
+        .into_iter();
         let mut state = self.lock();
-        for (key, value) in keys.iter().zip(&mut values) {
-            if value.is_some() {
-                continue;
-            }
-            *value = found.next().flatten();
-            if let Some(value) = value
-                && keeps(key)
-            {
-                self.kept.keep(key, value);
-                state.values.insert(key.clone(), value.clone());
-            }
+        let mut values = Vec::with_capacity(keys.len());
+        for (key, held) in keys.iter().zip(held) {
+            let value = if let Held::Known(value) = held {
+                value
+            } else {
+                let value = found.next().flatten();
+                if let Some(value) = &value
+                    && keeps(key)
+                {
+                    self.kept.keep(key, value);
+                    state.values.insert(key.clone(), value.clone());
+                }
+                value
+            };
+            values.push(value);
         }
         Ok(values)
     }
@@ -621,6 +660,33 @@ mod tests {
             ));
             next.flush().await.unwrap();
             assert_eq!(empty.record(&key).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_record_taken_as_absent_is_unread_and_its_value_set_again_is_the_same_below() {
+        run(async {
+            let store = MemObjects::new();
+            store
+                .set_record(b"d/1".to_vec(), b"v".to_vec())
+                .await
+                .unwrap();
+            let round = Overlay::new(store.clone(), Kept::default());
+            round.absent([b"d/1".to_vec(), b"d/2".to_vec()]);
+            assert_eq!(round.record(b"d/1").await.unwrap(), None);
+            let keys = [b"d/2".to_vec(), b"d/1".to_vec()];
+            assert_eq!(round.records(&keys).await.unwrap(), [None, None]);
+            // Derived again, the same: set, then found there already when written.
+            assert_eq!(
+                round
+                    .set_record(b"d/1".to_vec(), b"v".to_vec())
+                    .await
+                    .unwrap(),
+                SetOnce::Stored
+            );
+            assert_eq!(round.record(b"d/1").await.unwrap(), Some(b"v".to_vec()));
+            round.flush().await.unwrap();
+            assert_eq!(store.record(b"d/1").await.unwrap(), Some(b"v".to_vec()));
         });
     }
 }

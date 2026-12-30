@@ -72,7 +72,7 @@ use urd_store::{MAX_RECORDS_READ, ObjectBackend, ObjectBackendExt, StoreError, S
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges, Timestamp, file_changes_async};
 use urd_types::id::{FileChangeListId, PatchId, TreeId};
-use urd_types::object::{Object, ObjectError};
+use urd_types::object::{Object, ObjectError, ObjectType};
 use urd_types::shard::{
     BuildError, Change, Checked as CheckedNode, CheckedNodes, Fetch, FetchError,
 };
@@ -871,6 +871,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     let mut landing: Vec<(usize, Prepared)> = Vec::new();
     let mut taken = BTreeSet::new();
     let mut nodes = Nodes::new(&overlay);
+    let fresh = |id: ChangesetId| overlay.made(id);
     for (place, (&index, found)) in pending.iter().zip(found).enumerate() {
         let Some(member) = members.get(index) else {
             continue;
@@ -885,6 +886,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             engine: &lands,
             caller: &caller,
             request: &member.request,
+            fresh: Some(&fresh),
             head: &head,
             tip,
             regions: &regions,
@@ -1324,6 +1326,9 @@ struct Context<'a, E, O, M> {
     caller: &'a Engine<E, O, M>,
     /// The request.
     request: &'a LandRequest,
+    /// What learns of each changeset the land makes, before it is checked and derived: in
+    /// a round, its store, which takes the changeset's derived values as absent.
+    fresh: Option<&'a (dyn Fn(ChangesetId) + Send + Sync)>,
     /// The ref as read.
     head: &'a Ref,
     /// The tip: the ref's head, or the last changeset a member before it made.
@@ -1342,6 +1347,17 @@ struct Stacked {
     id: ChangesetId,
     changeset: Changeset,
     changes: BTreeMap<RepoPath, FileChange>,
+}
+
+impl<E, O, M> Context<'_, E, O, M> {
+    /// Tells [`fresh`](Self::fresh), if any, of the changeset of `bytes` the land is about
+    /// to add, and gives the bytes back.
+    fn made(&self, bytes: Vec<u8>) -> Vec<u8> {
+        if let Some(fresh) = self.fresh {
+            fresh(ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes)));
+        }
+        bytes
+    }
 }
 
 /// The refusal of a land for `why`.
@@ -2219,7 +2235,7 @@ async fn rebase<E: Env, O: ObjectBackend, M: MetaBackend>(
             }
             made.file_changes = built(engine, parent, &changes, (index, stacked.id)).await?;
         }
-        match batch.add(index, made.to_bytes()).await {
+        match batch.add(index, context.made(made.to_bytes())).await {
             Ok(id) => {
                 pairs.push((stacked.id, id));
                 parent = id;
@@ -2294,7 +2310,7 @@ async fn squash<E: Env, O: ObjectBackend, M: MetaBackend>(
     .await?;
     batch.assume_known(context.tip);
     batch.made_now();
-    let id = match batch.add(0, made.to_bytes()).await {
+    let id = match batch.add(0, context.made(made.to_bytes())).await {
         Ok(id) => id,
         Err(Error::Refused(Refusal::Changeset { why, .. })) => {
             return Ok(Err(Error::Refused(Refusal::Changeset {
