@@ -84,6 +84,7 @@ pub(super) async fn outside<E: Env, O: ObjectBackend, M: MetaBackend>(
         engine,
         caller: engine,
         request,
+        fresh: None,
         head: &head,
         tip: head.head,
         regions: &regions,
