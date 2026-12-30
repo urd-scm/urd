@@ -465,11 +465,12 @@ pub struct LandLimits {
     /// files left are conflicts ([`ConflictKind::TimeLimit`]).
     pub merge_time: Duration,
     /// How long the files a round merges again, of its members that what landed since
-    /// their merge outside changed, may take together: once it is spent, the members left
-    /// go back to merge outside (see the [module documentation](self)).
+    /// their merge outside changed, may take together, in the merges' own work, not the
+    /// time they wait on the store: once it is spent, the members left go back to merge
+    /// outside (see the [module documentation](self)).
     pub round_merge: Duration,
-    /// How long one file a round merges again may take: a file that takes longer sends its
-    /// member back to merge outside.
+    /// How long one file a round merges again may take, in the same time: a file that
+    /// takes longer sends its member back to merge outside.
     pub round_merge_file: Duration,
 }
 
