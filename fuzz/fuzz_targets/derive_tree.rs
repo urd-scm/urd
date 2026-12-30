@@ -159,6 +159,7 @@ fn model(base: &Files, changes: &Changes) -> Result<Files, Refusal> {
                 };
                 files.insert(path.clone(), file);
             }
+            FileChange::Conflict { .. } => unreachable!("the input makes no conflict"),
         }
     }
     Ok(files)

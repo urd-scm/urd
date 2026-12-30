@@ -77,6 +77,8 @@ fn exact_rollup(tree: &Tree) -> Rollup {
                 dirs += 1 + u128::from(rollup.dirs);
                 bytes += u128::from(rollup.bytes);
             }
+            // A conflict counts as a file of no bytes.
+            Entry::Conflict { .. } => files += 1,
         }
     }
     let clamp = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
