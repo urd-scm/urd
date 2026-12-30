@@ -370,12 +370,30 @@ pub(crate) async fn restore<E: Env, O: ObjectBackend, M: MetaBackend>(
     expected: u64,
 ) -> Result<WorkspaceInfo, Error> {
     let record = at_expected(engine, name, expected).await?;
-    let Some(entry) = entry_of(engine, name, version).await? else {
+    // The entry restored, and the last one: a restore of the version the last entry moved
+    // from is an undo of it.
+    let prefix = log_prefix(name);
+    let keys = vec![append_key(&prefix, version), append_key(&prefix, expected)];
+    let read = engine
+        .meta
+        .get_many(keys.clone())
+        .await
+        .map_err(Error::meta)?;
+    let mut entries = keys.iter().zip(read.value).map(|(key, entry)| {
+        entry
+            .map(|entry| Move::decode(key, &entry.value).map_err(Error::from))
+            .transpose()
+    });
+    let (Some(entry), last) = (
+        entries.next().transpose()?.flatten(),
+        entries.next().transpose()?.flatten(),
+    ) else {
         return Err(Error::Refused(Refusal::NoSuchVersion {
             name: name.clone(),
             version,
         }));
     };
+    let undone = last.is_some_and(|last| last.previous == Some(version));
     let millis = engine.millis();
     let restored = WorkspaceRecord {
         head: entry.after,
@@ -386,7 +404,11 @@ pub(crate) async fn restore<E: Env, O: ObjectBackend, M: MetaBackend>(
         before: record.head,
         after: entry.after,
         millis,
-        cause: Cause::Restored { version },
+        cause: if undone {
+            Cause::Undone { version }
+        } else {
+            Cause::Restored { version }
+        },
         by: engine.actor().map(str::to_owned),
         previous: Some(expected),
     };

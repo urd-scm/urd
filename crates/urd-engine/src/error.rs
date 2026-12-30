@@ -308,7 +308,89 @@ pub enum Refusal {
     Attachment(AttachmentRefusal),
     /// Rules of a ref that break a bound, or a move of a ref its rules keep for lands.
     RefRules(RefRulesRefusal),
+    /// An amend that breaks a rule of amends: see [`AmendRefusal`]. Boxed, as it may name
+    /// many paths.
+    Amend(Box<AmendRefusal>),
 }
+
+/// Why an amend is refused ([`RepoApi::amend`](crate::RepoApi::amend)). Nothing moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AmendRefusal {
+    /// The changeset is not of the workspace's stack: in the ref already, whose history is
+    /// not amended, or not on the workspace's first-parent chain at all.
+    NotInStack {
+        /// The changeset.
+        changeset: ChangesetId,
+    },
+    /// Changesets above the one amended change paths that its new version changed too, and
+    /// the merge does not settle them.
+    Conflicts {
+        /// The first changeset above, in the order of the stack, that changes one of them.
+        above: ChangesetId,
+        /// The paths, each once, in their order; each names the changesets above that
+        /// change it, newest first, as [`Conflict::landed`](crate::Conflict::landed).
+        conflicts: Vec<crate::Conflict>,
+    },
+    /// A changeset of the stack has more than one parent: a stack is rebased one first
+    /// parent at a time.
+    StackHasMerge {
+        /// The changeset.
+        id: ChangesetId,
+    },
+    /// A changeset of the stack is a snapshot of a working copy.
+    Snapshot {
+        /// The changeset.
+        id: ChangesetId,
+    },
+    /// The changeset is further below the head than an amend reaches
+    /// ([`MAX_STACK`](crate::MAX_STACK) changesets, it with those above).
+    StackTooLong {
+        /// How many changesets the chain holds, at least.
+        len: usize,
+        /// The most an amend takes.
+        max: usize,
+    },
+    /// The repository does not amend: an implementation of the interface that keeps no
+    /// stacks of its own.
+    Unsupported,
+}
+
+impl fmt::Display for AmendRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInStack { changeset } => write!(
+                f,
+                "changeset {changeset} is not of the workspace's stack: what a ref holds is not \
+                 amended"
+            ),
+            Self::Conflicts { above, conflicts } => {
+                write!(f, "changeset {above} above it changes ")?;
+                for (n, conflict) in conflicts.iter().enumerate() {
+                    if n > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "`{}` ({})", conflict.path, conflict.kind)?;
+                }
+                f.write_str(" too, and the merge does not settle it")
+            }
+            Self::StackHasMerge { id } => write!(
+                f,
+                "changeset {id} of the stack has more than one parent: a stack is rebased one \
+                 first parent at a time"
+            ),
+            Self::Snapshot { id } => write!(f, "changeset {id} of the stack is a snapshot"),
+            Self::StackTooLong { len, max } => write!(
+                f,
+                "the changeset is {len} changesets or more below the head, with those above, \
+                 and an amend reaches at most {max}"
+            ),
+            Self::Unsupported => f.write_str("the repository does not amend"),
+        }
+    }
+}
+
+impl StdError for AmendRefusal {}
 
 /// Why rules of a ref, or a move of a ref, are refused
 /// ([`RepoApi::set_ref_rules`](crate::RepoApi::set_ref_rules),
@@ -939,6 +1021,7 @@ impl fmt::Display for Refusal {
             | Self::Conflicts { .. } => made_text(self, f),
             Self::Attachment(why) => write!(f, "attachment: {why}"),
             Self::RefRules(why) => write!(f, "{why}"),
+            Self::Amend(why) => write!(f, "amend: {why}"),
         }
     }
 }

@@ -481,6 +481,7 @@ fn a_watch_gives_the_workspace_as_it_is_then_each_move_with_its_cause() {
             ]
         );
         let (one, v1) = commit(client, &ws("w"), None, made.version, 1).await;
+        // Back to the version before the last move: an undo.
         let restored = client
             .restore_workspace(&ws("w"), made.version, v1)
             .await
@@ -521,7 +522,7 @@ fn a_watch_gives_the_workspace_as_it_is_then_each_move_with_its_cause() {
             causes,
             [
                 Cause::Created,
-                Cause::Restored {
+                Cause::Undone {
                     version: made.version
                 },
                 Cause::Deleted

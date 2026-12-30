@@ -1508,6 +1508,19 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         crate::ops::graft(self, call).await
     }
 
+    async fn amend(&self, call: crate::Amend) -> Result<crate::Amended, Error> {
+        Box::pin(crate::amend::amend(self, call)).await
+    }
+
+    async fn change_versions(
+        &self,
+        change: urd_types::id::ChangeId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<crate::VersionsPage, Error> {
+        crate::amend::change_versions(self, change, after, limit).await
+    }
+
     async fn set_attachment(
         &self,
         subject: &crate::AttachSubject,

@@ -68,14 +68,25 @@ pub(crate) async fn commit_files<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     call: CommitFiles,
 ) -> Result<Committed, Error> {
-    if call.edits.len() > MAX_ITEMS {
+    bounded(&call.edits)?;
+    let applied = apply(engine, Op::Commit(&call)).await?;
+    Ok(Committed {
+        head: applied.head,
+        version: applied.version,
+        landed: applied.landed,
+    })
+}
+
+/// Refuses more than [`MAX_ITEMS`] edits, or more than [`MAX_INLINE_BYTES`] of contents
+/// given inline.
+pub(crate) fn bounded(edits: &BTreeMap<RepoPath, Edit>) -> Result<(), Error> {
+    if edits.len() > MAX_ITEMS {
         return Err(Error::Refused(Refusal::TooManyItems {
-            count: call.edits.len(),
+            count: edits.len(),
             max: MAX_ITEMS,
         }));
     }
-    let inline = call
-        .edits
+    let inline = edits
         .values()
         .map(|edit| match edit {
             Edit::Put {
@@ -91,12 +102,7 @@ pub(crate) async fn commit_files<E: Env, O: ObjectBackend, M: MetaBackend>(
             max: MAX_INLINE_BYTES,
         }));
     }
-    let applied = apply(engine, Op::Commit(&call)).await?;
-    Ok(Committed {
-        head: applied.head,
-        version: applied.version,
-        landed: applied.landed,
-    })
+    Ok(())
 }
 
 /// Makes the changeset that undoes the one `call` names. See
@@ -431,7 +437,7 @@ async fn made<E: Env, O: ObjectBackend, M: MetaBackend>(
     let (regions, _) = engine.read_regions().await?;
     Ok(match op {
         Op::Commit(call) => {
-            let changes = edits(engine, &regions, call, parent, ours).await?;
+            let changes = edits(engine, &regions, &call.edits, parent, ours).await?;
             let author = call.author.clone().unwrap_or_else(|| caller(engine));
             let mut changeset = Changeset::new(author, time);
             changeset.message.clone_from(&call.message);
@@ -479,7 +485,7 @@ async fn made<E: Env, O: ObjectBackend, M: MetaBackend>(
 }
 
 /// The caller, as an author: the user the engine acts for, with no email.
-fn caller<E: Env, O: ObjectBackend, M: MetaBackend>(engine: &Engine<E, O, M>) -> Person {
+pub(crate) fn caller<E: Env, O: ObjectBackend, M: MetaBackend>(engine: &Engine<E, O, M>) -> Person {
     Person {
         name: engine.actor().unwrap_or_default().to_owned(),
         email: String::new(),
@@ -544,15 +550,15 @@ async fn picked<E: Env, O: ObjectBackend, M: MetaBackend>(
     Ok((changeset, from))
 }
 
-/// The changes of the edits of `call`, on `parent`, whose tree is `tree`.
+/// The changes of `edits`, on `parent`, whose tree is `tree`.
 ///
 /// Contents given inline are put in the namespace of their path, and contents named are
 /// looked for there, only where the caller writes the path: elsewhere the creation refuses
 /// the path, before it looks at any content.
-async fn edits<E: Env, O: ObjectBackend, M: MetaBackend>(
+pub(crate) async fn edits<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
-    call: &CommitFiles,
+    edits: &BTreeMap<RepoPath, Edit>,
     parent: Option<ChangesetId>,
     tree: Option<TreeId>,
 ) -> Result<BTreeMap<RepoPath, FileChange>, Error> {
@@ -563,7 +569,7 @@ async fn edits<E: Env, O: ObjectBackend, M: MetaBackend>(
     };
     // The contents to put, by namespace, put together.
     let mut to_put: BTreeMap<Namespace, Vec<&[u8]>> = BTreeMap::new();
-    for (path, edit) in &call.edits {
+    for (path, edit) in edits {
         if let Edit::Put {
             contents: Contents::Bytes(bytes),
             ..
@@ -588,7 +594,7 @@ async fn edits<E: Env, O: ObjectBackend, M: MetaBackend>(
             .await?;
     }
     let mut changes = BTreeMap::new();
-    for (path, edit) in &call.edits {
+    for (path, edit) in edits {
         let change = match edit {
             Edit::Delete => FileChange::Delete,
             Edit::Put {

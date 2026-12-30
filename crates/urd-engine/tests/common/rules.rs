@@ -13,15 +13,15 @@ use urd_engine::state::{
     KNOWN_PREFIX, KnownCount, KnownOrder, KnownResolution, LAND_CONFLICTS_PREFIX, LANDED_PREFIX,
     LOG_PREFIX, MAP_PREFIX, Move, NAME_END, OWNER_PREFIX, REF_DIR_PREFIX, REF_LOG_PREFIX,
     REF_PREFIX, RefCause, RefLogEntry, RefusedFile, SOURCE_PREFIX, TAG_DIR_PREFIX, TAG_PREFIX,
-    WORKSPACE_PREFIX, decode_declaration, decode_known_count, decode_land_conflicts, decode_landed,
-    decode_mapped, decode_ref, decode_tag, decode_workspace,
+    VERSIONS_PREFIX, VersionsEntry, WORKSPACE_PREFIX, decode_declaration, decode_known_count,
+    decode_land_conflicts, decode_landed, decode_mapped, decode_ref, decode_tag, decode_workspace,
 };
 use urd_engine::{Moves, Oid, RefName, RefRules, Tag};
 use urd_meta::{APPEND_SUFFIX_LEN, Entry, KeyRange, MetaBackend, MetaError};
 use urd_store::{ObjectBackend, ObjectBackendExt, StoreError};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
-use urd_types::id::{ChangesetId, ContentId};
+use urd_types::id::{ChangeId, ChangesetId, ContentId};
 use urd_types::shard::FetchError;
 
 use super::files::{Files, walk};
@@ -106,6 +106,9 @@ pub struct State {
     pub known_order: BTreeMap<String, BTreeMap<u64, KnownOrder>>,
     /// The count of the resolutions of each ref that has one.
     pub known_counts: BTreeMap<String, KnownCount>,
+    /// The versions of each change that has some recorded: the revision of each entry, and
+    /// the entry.
+    pub versions: BTreeMap<ChangeId, Vec<(u64, VersionsEntry)>>,
 }
 
 /// What a store of objects may keep in the metadata store, besides the engine: its records,
@@ -372,6 +375,25 @@ fn read_named(state: &mut State, key: &[u8], entry: &Entry) -> Result<bool, Prob
             .entry(name_of(name)?)
             .or_default()
             .push((revision, moved));
+    } else if let Some(rest) = key.strip_prefix(VERSIONS_PREFIX) {
+        if rest.len() != ChangeId::LEN + APPEND_SUFFIX_LEN {
+            return Err(broken(format!("{shown}: not a key of versions")));
+        }
+        let (change, revision) = rest.split_at(ChangeId::LEN);
+        let change = ChangeId::from_bytes(change.try_into().unwrap());
+        let revision = u64::from_be_bytes(revision.try_into().unwrap());
+        if revision != entry.version {
+            return Err(broken(format!(
+                "{shown}: appended at {revision}, of version {}",
+                entry.version
+            )));
+        }
+        let versions = VersionsEntry::decode(key, &entry.value).map_err(decoded)?;
+        state
+            .versions
+            .entry(change)
+            .or_default()
+            .push((revision, versions));
     } else if let Some(rest) = key.strip_prefix(LANDED_PREFIX) {
         let original = id(rest).ok_or_else(|| broken(format!("{shown}: not an id")))?;
         let landed = decode_landed(key, &entry.value).map_err(decoded)?;
@@ -417,6 +439,8 @@ pub fn check_logs(state: &State) -> Result<BTreeSet<ChangesetId>, String> {
     for (name, log) in &state.logs {
         let mut at = None;
         let mut last = None;
+        // The version the last entry came from.
+        let mut last_previous = None;
         for (revision, moved) in log {
             let first = moved.previous.is_none() && moved.before.is_none();
             if first && last.is_some() {
@@ -443,7 +467,15 @@ pub fn check_logs(state: &State) -> Result<BTreeSet<ChangesetId>, String> {
                     moved.previous
                 ));
             }
-            if let Cause::Restored { version } = moved.cause {
+            if let Cause::Undone { version } = moved.cause
+                && last_previous != Some(version)
+            {
+                return Err(format!(
+                    "the log of {name} at {revision} undoes back to {version}, and the last \
+                     move came from {last_previous:?}"
+                ));
+            }
+            if let Cause::Restored { version } | Cause::Undone { version } = moved.cause {
                 let restored = log
                     .iter()
                     .find(|(r, _)| *r == version)
@@ -457,9 +489,9 @@ pub fn check_logs(state: &State) -> Result<BTreeSet<ChangesetId>, String> {
             }
             named.extend(moved.after);
             if moved.cause == Cause::Deleted {
-                (at, last) = (None, None);
+                (at, last, last_previous) = (None, None, None);
             } else {
-                (at, last) = (moved.after, Some(*revision));
+                (at, last, last_previous) = (moved.after, Some(*revision), moved.previous);
             }
         }
         match (state.workspaces.get(name), last) {
@@ -684,6 +716,36 @@ pub async fn check_refs<O: ObjectBackend>(
     Ok(named)
 }
 
+/// Checks the versions of each change in `state`: each version made of a known changeset of
+/// the change, other than it. Gives the changesets they name.
+pub async fn check_versions<O: ObjectBackend>(
+    objects: &O,
+    state: &State,
+) -> Result<BTreeSet<ChangesetId>, String> {
+    let mut named = BTreeSet::new();
+    for (change, entries) in &state.versions {
+        for (revision, entry) in entries {
+            for version in &entry.versions {
+                for id in [version.changeset, version.from] {
+                    let changeset = objects
+                        .get_object::<Changeset>(id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("version {id} of {change} is not stored"))?;
+                    if changeset.change_id != Some(*change) {
+                        return Err(format!(
+                            "version {id} of {change}, at {revision}, is of change {:?}",
+                            changeset.change_id
+                        ));
+                    }
+                    named.insert(id);
+                }
+            }
+        }
+    }
+    Ok(named)
+}
+
 /// Whether changeset `id` is known: stored, with its tree and its graph record.
 pub async fn is_known<O: ObjectBackend>(objects: &O, id: ChangesetId) -> Result<bool, Problem> {
     let stored = objects.has(id.hash()).await.map_err(Problem::Objects)?;
@@ -888,6 +950,7 @@ pub async fn check_rules<O: ObjectBackend, M: MetaBackend>(
             .await
             .map_err(|e| e.to_string())?,
     );
+    named.extend(check_versions(objects, &state).await?);
     check_known(
         objects,
         &state,

@@ -336,7 +336,7 @@ fn undo_and_restore_put_the_workspace_back_with_the_files_and_an_undo_is_undone(
             .collect();
         assert_eq!(
             causes,
-            ["restored", "restored", "restored", "created", "made"],
+            ["restored", "undone", "undone", "created", "made"],
             "{log}"
         );
         server.stop().await;
@@ -711,7 +711,7 @@ fn a_watch_prints_the_workspace_then_each_move_as_it_comes_until_stopped() {
         assert_eq!(docs[1]["kind"], "move", "{docs:#?}");
         assert_eq!(docs[1]["cause"], "created");
         assert_eq!(docs[1]["before"], shown["head"]);
-        assert_eq!(docs[2]["cause"], "restored", "{docs:#?}");
+        assert_eq!(docs[2]["cause"], "undone", "{docs:#?}");
         assert_eq!(docs[2]["restored"], shown["version"]);
         assert_eq!(docs[2]["after"], shown["head"]);
         assert!(docs[1]["version"].as_u64() < docs[2]["version"].as_u64());

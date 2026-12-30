@@ -52,9 +52,12 @@
 //! What landed is kept: the entry of the ref's log names, for each land, who landed it, from
 //! which workspace, and each original changeset with the one it became; and each original
 //! changeset has a record of the changeset it became, set once, so that no changeset lands
-//! twice. A land whose answer was lost, sent again, finds its own transaction in the log of
-//! its workspace and answers the same.
+//! twice; the change of each records the version the land made of it
+//! ([`RepoApi::change_versions`](crate::RepoApi::change_versions)), in the same transaction.
+//! A land whose answer was lost, sent again, finds its own transaction in the log of its
+//! workspace and answers the same.
 
+pub(crate) mod above;
 pub(crate) mod known;
 mod merge;
 mod overlay;
@@ -80,7 +83,7 @@ use urd_meta::{Cond, Entry as MetaEntry, KeyRange, MetaBackend, Outcome, Txn, Wr
 use urd_store::{MAX_RECORDS_READ, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges, Timestamp, file_changes_async};
-use urd_types::id::{FileChangeListId, PatchId, TreeId};
+use urd_types::id::{ChangeId, FileChangeListId, PatchId, TreeId};
 use urd_types::object::{Object, ObjectError, ObjectType};
 use urd_types::shard::{
     BuildError, Change, Checked as CheckedNode, CheckedNodes, Fetch, FetchError,
@@ -92,14 +95,14 @@ use crate::engine::tree_error;
 use crate::join::join_all;
 use crate::query::is_ancestor;
 use crate::state::{
-    Cause, INDEX_VALUE, KNOWN_KEY, LandEntry, Move, REGIONS_KEY, RefLand, RefLogEntry, RefusedFile,
-    WorkspaceRecord, decode_land_conflicts, decode_landed, decode_regions, decode_workspace,
-    encode_landed, encode_ref, encode_workspace, index_key, land_conflicts_key, landed_key,
-    log_prefix, ref_key, ref_log_prefix, workspace_key,
+    Cause, INDEX_VALUE, KNOWN_KEY, LandEntry, Move, REGIONS_KEY, RecordedVersion, RefLand,
+    RefLogEntry, RefusedFile, WorkspaceRecord, decode_land_conflicts, decode_landed,
+    decode_regions, decode_workspace, encode_landed, encode_ref, encode_workspace, index_key,
+    land_conflicts_key, landed_key, log_prefix, ref_key, ref_log_prefix, workspace_key,
 };
 use crate::{
     AttestationKind, ChangesetRefusal, Damage, Engine, Error, MAX_PAGE, Ref, RefName, Refusal,
-    RegionMap, Workspace, WorkspaceName,
+    RegionMap, VersionCause, Workspace, WorkspaceName,
 };
 use overlay::{Kept, Overlay};
 
@@ -109,9 +112,9 @@ pub use known::{
 };
 
 /// The most changesets a stack may hold: each costs a condition and a write of its land
-/// record, and the index entry of the changeset it became, in the one transaction of a
-/// land, which holds at most 1,024 operations.
-pub const MAX_STACK: usize = 300;
+/// record, the index entry of the changeset it became and the record of that version of its
+/// change, in the one transaction of a land, which holds at most 1,024 operations.
+pub const MAX_STACK: usize = 250;
 
 /// How many times a land checks again and tries again while other lands move the ref
 /// first.
@@ -626,9 +629,10 @@ const BATCH_OPS: usize = 5;
 
 /// The operations a land of a stack of `len` changesets that makes `made` adds to its
 /// transaction: the condition on the workspace, its put and the entry of its log, the
-/// condition and the put of each land record, and the index entry of each changeset made.
+/// condition and the put of each land record, the index entry of each changeset made, and
+/// at most one entry of the versions of each changeset's change.
 const fn member_ops(len: usize, made: usize) -> usize {
-    3 + 2 * len + made
+    3 + 3 * len + made
 }
 
 /// The most bytes of nodes a round keeps read ([`Nodes`]).
@@ -786,6 +790,8 @@ struct Prepared {
     version: u64,
     /// Each changeset of the stack, and what it became.
     pairs: Vec<(ChangesetId, ChangesetId)>,
+    /// The change id of each changeset of the stack, in its order.
+    changes: Vec<Option<ChangeId>>,
     /// The changesets it made, which its transaction makes known: none when the stack
     /// lands as it is.
     made: Vec<ChangesetId>,
@@ -1297,6 +1303,8 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
     let mut writes = vec![Write::Put(key, encode_ref(tip, &head.rules))];
     let mut moves = Vec::new();
     let mut told = Vec::with_capacity(landing.len());
+    // The versions each land made, one entry per change for them all.
+    let mut versions = Vec::new();
     for (index, prepared) in landing {
         let Some(member) = members.get(*index) else {
             continue;
@@ -1326,9 +1334,21 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
             value: entry.encode(),
         });
         told.push((name.clone(), entry));
-        for &(original, made) in &prepared.pairs {
+        for (n, (&(original, made), &change)) in
+            prepared.pairs.iter().zip(&prepared.changes).enumerate()
+        {
             conditions.push(Cond::Absent(landed_key(original)));
             moves.push(Write::Put(landed_key(original), encode_landed(made)));
+            // A stack squashed lands as a version of its first change, whose id it keeps.
+            if !prepared.squashed || n == 0 {
+                let version = RecordedVersion {
+                    changeset: made,
+                    cause: VersionCause::Land,
+                    from: original,
+                    by: by.clone(),
+                };
+                versions.push((change, version));
+            }
         }
         for &made in &prepared.made {
             moves.push(Write::Put(index_key(made), INDEX_VALUE.to_vec()));
@@ -1364,6 +1384,7 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
         writes.push(Write::Put(KNOWN_KEY.to_vec(), Vec::new()));
     }
     writes.extend(moves);
+    writes.extend(crate::amend::version_writes(versions, millis));
     (Txn::new(conditions, writes), told)
 }
 
@@ -1503,6 +1524,10 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
                 record,
                 version,
                 pairs,
+                changes: stack
+                    .iter()
+                    .map(|stacked| stacked.changeset.change_id)
+                    .collect(),
                 made,
                 squashed: request.squash,
                 merged: checked.merged,

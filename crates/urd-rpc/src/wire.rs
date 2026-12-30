@@ -343,6 +343,8 @@ pub(crate) fn log_entry_message(entry: &LogEntry) -> pb::WorkspaceMove {
         Cause::Restored { version } => (pb::Cause::CAUSE_RESTORED, Some(version)),
         Cause::Deleted => (pb::Cause::CAUSE_DELETED, None),
         Cause::Landed => (pb::Cause::CAUSE_LANDED, None),
+        Cause::Amended => (pb::Cause::CAUSE_AMENDED, None),
+        Cause::Undone { version } => (pb::Cause::CAUSE_UNDONE, Some(version)),
     };
     pb::WorkspaceMove {
         version: entry.version,
@@ -367,6 +369,10 @@ pub(crate) fn log_entry(message: &pb::WorkspaceMove) -> Read<LogEntry> {
         }
         (buffa::EnumValue::Known(pb::Cause::CAUSE_DELETED), None) => Cause::Deleted,
         (buffa::EnumValue::Known(pb::Cause::CAUSE_LANDED), None) => Cause::Landed,
+        (buffa::EnumValue::Known(pb::Cause::CAUSE_AMENDED), None) => Cause::Amended,
+        (buffa::EnumValue::Known(pb::Cause::CAUSE_UNDONE), Some(version)) => {
+            Cause::Undone { version }
+        }
         (buffa::EnumValue::Known(pb::Cause::CAUSE_UNSPECIFIED), _) => {
             return Err(Bad::missing("cause"));
         }
@@ -376,7 +382,7 @@ pub(crate) fn log_entry(message: &pb::WorkspaceMove) -> Read<LogEntry> {
         (buffa::EnumValue::Known(_), _) => {
             return Err(Bad::new(
                 "restored",
-                "given with a cause other than a restore, or missing",
+                "given with a cause other than a restore or an undo, or missing",
             ));
         }
     };

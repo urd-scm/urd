@@ -96,14 +96,13 @@ pub(super) async fn outside<E: Env, O: ObjectBackend, M: MetaBackend>(
         millis: engine.millis(),
         room: MAX_OPS,
     };
-    let mut merging = Merging {
+    let mut merging = Merging::new(
         attributes,
-        syntax: syntax.as_ref(),
+        syntax.as_ref(),
         deadline,
-        onto: &request.onto,
+        Some(&request.onto),
         against,
-        refused: Vec::new(),
-    };
+    );
     let mut nodes = Nodes::new(&engine.objects);
     let checks = check(
         &context,
@@ -138,21 +137,57 @@ pub(crate) struct Merging<'a> {
     syntax: Option<&'a Arc<dyn SyntaxMerge>>,
     /// When the time to merge runs out, in milliseconds since the Unix epoch.
     deadline: i64,
-    /// The ref landed onto, whose resolutions step 5 looks up.
-    onto: &'a RefName,
+    /// The ref landed onto, whose resolutions step 5 looks up; none for the rebase of an
+    /// amend, which looks up none.
+    onto: Option<&'a RefName>,
     /// The tree of the head merged against.
     against: TreeId,
     /// The files the ladder merged by lines and left in conflict.
     refused: Vec<RefusedFile>,
 }
 
-impl Merging<'_> {
+impl<'a> Merging<'a> {
+    /// What the merges of one land, or of the rebase of one amend, use: the rules of the
+    /// attributes file of the tree `against` merged against, the syntax-tree merge, the time
+    /// they end, in milliseconds since the Unix epoch, and the ref whose resolutions step 5
+    /// looks up, if any.
+    pub(super) fn new(
+        attributes: Option<Arc<Attributes>>,
+        syntax: Option<&'a Arc<dyn SyntaxMerge>>,
+        deadline: i64,
+        onto: Option<&'a RefName>,
+        against: TreeId,
+    ) -> Self {
+        Self {
+            attributes,
+            syntax,
+            deadline,
+            onto,
+            against,
+            refused: Vec::new(),
+        }
+    }
+
     /// The merge of the file at `path`, whose versions `[base, landed, stack]` are those of
     /// the stack's base, of the head merged against and of the stack's head: what lands at
     /// the path, and its record if a merge settled it; or the conflict.
     pub(super) async fn file<E: Env, O: ObjectBackend, M: MetaBackend>(
         &mut self,
         context: &Context<'_, E, O, M>,
+        path: &RepoPath,
+        sides: [Option<File>; 3],
+    ) -> Result<Result<(FileChange, Option<LandMergedFile>), Found>, Error> {
+        // The caller's engine reads and stores the contents, as the caller may.
+        self.settle(context.caller, context.regions, path, sides)
+            .await
+    }
+
+    /// [`file`](Self::file), with the engine of the caller, `engine`, which reads and stores
+    /// the contents, and the regions that place them.
+    pub(super) async fn settle<E: Env, O: ObjectBackend, M: MetaBackend>(
+        &mut self,
+        engine: &Engine<E, O, M>,
+        regions: &crate::RegionMap,
         path: &RepoPath,
         [base, landed, stack]: [Option<File>; 3],
     ) -> Result<Result<(FileChange, Option<LandMergedFile>), Found>, Error> {
@@ -177,17 +212,15 @@ impl Merging<'_> {
         if large {
             return Ok(Err((ConflictKind::TooLarge, Vec::new())));
         }
-        if context.engine.millis() >= self.deadline {
+        if engine.millis() >= self.deadline {
             return Ok(Err((ConflictKind::TimeLimit, Vec::new())));
         }
         let how = How {
             attributes: self.attributes.as_ref(),
             syntax: self.syntax,
-            known: Some(self.onto),
+            known: self.onto,
         };
-        // The caller's engine reads and stores the contents, as the caller may.
-        let engine = context.caller;
-        let ns = context.regions.namespace_of(path);
+        let ns = regions.namespace_of(path);
         Ok(
             match both(engine, &ns, path, how, base, ours, theirs).await? {
                 FileMerge::Merged(file, settled) => {
@@ -199,10 +232,14 @@ impl Merging<'_> {
                     command,
                     tried,
                 }) => {
-                    if kind == MergeConflictKind::Content && !command && !tried.is_empty() {
+                    if let Some(onto) = self.onto
+                        && kind == MergeConflictKind::Content
+                        && !command
+                        && !tried.is_empty()
+                    {
                         self.refused.push(RefusedFile {
                             path: path.clone(),
-                            onto: self.onto.clone(),
+                            onto: onto.clone(),
                             against: self.against,
                             base: base.map(|file| file.content),
                             ours: ours.content,

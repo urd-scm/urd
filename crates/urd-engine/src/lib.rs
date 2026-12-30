@@ -51,10 +51,10 @@
 //!   changeset; a creation that expects version 0 makes one too, at the parent of its first
 //!   changeset. Either way its owner is the user the engine acts for, if any.
 //! - Every move of a workspace's head is a **version** of its log, kept: who moved it,
-//!   when, from where to where, and why (made, changesets created, restored, deleted).
-//!   [`RepoApi::restore_workspace`] puts the head back to the head of any version, as a
-//!   new version; [`RepoApi::delete_workspace`] deletes the workspace, whose changesets and
-//!   log stay.
+//!   when, from where to where, and why (made, changesets created, restored, undone,
+//!   deleted, landed, amended). [`RepoApi::restore_workspace`] puts the head back to the
+//!   head of any version, as a new version; [`RepoApi::delete_workspace`] deletes the
+//!   workspace, whose changesets and log stay.
 //!
 //! # The state
 //!
@@ -470,6 +470,35 @@
 //! each file merged so, with the steps that settled it. What does not settle is a
 //! [`MergeConflict`]: the call is refused with the first [`MAX_CONFLICTS`] of them, having made
 //! nothing. A version longer than [`MAX_MERGE_LINES`] lines is not merged.
+//!
+//! # Amending
+//!
+//! [`RepoApi::amend`] makes a new version of a changeset of a workspace's stack, the head
+//! or one below, keeping its change id: the changeset with the files the call edits ([`Edit`],
+//! of the changeset's own tree) or the message it gives, committed by the caller at the
+//! repository's time. The changesets above it are rebased onto it, one after the other,
+//! each keeping its change id: path by path, as a land rebases a stack onto what landed, the
+//! new version in the place of the ref's head and the old one in that of the stack's base. A
+//! path that the new version changed, and that a changeset above changes too, is merged as a
+//! land merges it, by the steps of the ladder that run no command (with the engine's merger
+//! for the syntax-tree step, if it has one); the merge lands in the last changeset above
+//! that changes the path. A file that does not settle refuses the whole amend
+//! ([`AmendRefusal::Conflicts`]), and nothing moves.
+//!
+//! Every changeset made is checked as a creation checks it, against the regions read once,
+//! and stored with its tree before the transaction; the transaction, on the conditions of
+//! the versions of the workspace and of the regions, makes them known, moves the workspace,
+//! appends the entry of its log ([`Cause::Amended`](state::Cause::Amended), so that an undo
+//! puts the old head back), and records each version under its change id. A lost race
+//! leaves the changesets unknown.
+//!
+//! The versions of a change ([`RepoApi::change_versions`]) are each changeset the
+//! repository made of it, in order: by an amend, by the rebase above an amend, by a land.
+//! Each says the version it came from, so the first version, the changeset its author made,
+//! is the one the first record names. An approval binds to the patch id of a changeset, so
+//! a new version with the same file changes (an amend of the message alone, a rebase that
+//! merged nothing and copies nothing) keeps the approvals of the old one; attachments of a
+//! change are kept under its change id.
 
 /// Whether the engine `$engine` has the deliberate bug `$bug`: always `false` without the
 /// feature `bugs`.
@@ -490,6 +519,7 @@ macro_rules! planted {
     }};
 }
 
+mod amend;
 mod api;
 mod attach;
 mod attest;
@@ -512,6 +542,7 @@ pub mod state;
 mod withdrawn;
 mod workspace;
 
+pub use api::{Amend, AmendMergedFile, Amended, ChangeVersion, VersionCause, VersionsPage};
 pub use api::{
     Annotation, Approvals, ChangesPage, Created, FilesPage, Found, FoundMapped, HistoryPage,
     HistoryRange, Listing, LogEntry, LogPage, MAX_APPROVAL_PATHS, MAX_APPROVALS, MAX_BATCH,
@@ -538,8 +569,8 @@ pub use attest::{
 pub use bug::Bug;
 pub use engine::{Engine, GIT_CACHE_BYTES, Initialised};
 pub use error::{
-    ChangesetRefusal, Damage, Error, Failure, OpenError, RefRulesRefusal, Refusal, RegionRefusal,
-    Transport, TransportKind,
+    AmendRefusal, ChangesetRefusal, Damage, Error, Failure, OpenError, RefRulesRefusal, Refusal,
+    RegionRefusal, Transport, TransportKind,
 };
 pub use error::{MergeConflict, MergeConflictKind};
 pub use land::{
