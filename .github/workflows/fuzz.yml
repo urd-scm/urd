@@ -16,6 +16,7 @@ on:
       - "crates/urd-nfs/**"
       - "crates/urd-syntax/**"
       - "crates/urd-privhelper/**"
+      - "crates/urd-auth/**"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
   workflow_dispatch:

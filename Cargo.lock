@@ -3112,7 +3112,11 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 name = "urd-auth"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "biscuit-auth",
+ "ed25519-dalek",
+ "p256",
+ "sha2",
  "toml",
  "urd-env",
 ]
