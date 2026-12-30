@@ -2,7 +2,8 @@
 //! same beside it. A measurement, run by hand in release:
 //!
 //! ```text
-//! cargo test --release -p urd-engine --test tree_id_speed -- --ignored --nocapture --test-threads 1
+//! cargo test --release -p urd-engine --test it -- --ignored --nocapture --test-threads 1 \
+//!   tree_id_speed::
 //! ```
 //!
 //! - **Ten files in five directories** of a tree of 10,000 files (100 directories of 100,
@@ -35,7 +36,7 @@
     reason = "a measurement on a real disk, beside git itself"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

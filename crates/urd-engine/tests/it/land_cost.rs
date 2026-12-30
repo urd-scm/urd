@@ -20,7 +20,7 @@
     reason = "counts of calls, divided for a person to read"
 )]
 
-mod common;
+use crate::common;
 
 use std::fmt;
 

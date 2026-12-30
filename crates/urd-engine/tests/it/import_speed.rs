@@ -4,7 +4,7 @@
 //! hand in release:
 //!
 //! ```text
-//! cargo test --release -p urd-engine --test import_speed -- --ignored --nocapture
+//! cargo test --release -p urd-engine --test it -- --ignored --nocapture import_speed::
 //! ```
 //!
 //! The repository is made under the build's folder for tests (`CARGO_TARGET_TMPDIR`), and
@@ -16,7 +16,7 @@
     reason = "a measurement, which may panic on a failure"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

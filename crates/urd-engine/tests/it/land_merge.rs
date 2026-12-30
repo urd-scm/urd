@@ -18,7 +18,7 @@
     reason = "a test reads the corpus of the syntax-tree merge from the disk"
 )]
 
-mod common;
+use crate::common;
 
 use std::fmt::Write as _;
 use std::future::Future;

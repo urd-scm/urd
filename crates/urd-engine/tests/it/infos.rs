@@ -6,7 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
-mod common;
+use crate::common;
 
 use common::stores::{Counting, InFlight, Ordered, Written};
 use common::{Clock, Repo, changes, changeset, content, default_ws, encoded, refusal, run, write};

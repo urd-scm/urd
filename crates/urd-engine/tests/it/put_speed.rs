@@ -6,7 +6,7 @@
 //! release:
 //!
 //! ```text
-//! cargo test --release -p urd-engine --test put_speed -- --ignored --nocapture
+//! cargo test --release -p urd-engine --test it -- --ignored --nocapture put_speed::
 //! ```
 //!
 //! The repository is made under `URD_PUT_DIR` if it is set, else under the build's folder for
@@ -24,7 +24,7 @@
     reason = "a measurement on the real disk, in a folder the environment may name"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

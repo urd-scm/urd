@@ -4,7 +4,7 @@
 //! the same contents, as files, in a new git repository.
 //!
 //! A measurement, run by hand in a release build:
-//! `cargo test --release -p urd-engine --test put_time -- --ignored --nocapture`. Each
+//! `cargo test --release -p urd-engine --test it -- --ignored --nocapture put_time::`. Each
 //! measure runs 13 times, each in a new repository under the temporary directory of the
 //! tests in `target/`; the first 3 warm up, and the median of the other 10 is given.
 //!
