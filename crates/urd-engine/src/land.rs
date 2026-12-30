@@ -60,9 +60,11 @@
 //! twice; the change of each records the version the land made of it
 //! ([`RepoApi::change_versions`](crate::RepoApi::change_versions)), in the same transaction.
 //! A land whose answer was lost, sent again, finds its own transaction in the log of its
-//! workspace and answers the same.
+//! workspace and answers the same; one sent again while the first is still on its way, in
+//! its round or merging, waits for the first's answer and answers it (see [`flights`]).
 
 pub(crate) mod above;
+mod flights;
 pub(crate) mod known;
 mod merge;
 mod overlay;
@@ -610,6 +612,8 @@ pub(crate) struct Landing<E, O, M> {
     pub(crate) kept: Kept,
     /// What its lands left to learn from, shared by its clones.
     pub(crate) learning: known::Learning,
+    /// The lands on their way, shared by its clones.
+    pub(crate) flights: flights::Flights,
 }
 
 impl<E, O, M> Clone for Landing<E, O, M> {
@@ -621,6 +625,7 @@ impl<E, O, M> Clone for Landing<E, O, M> {
             lander: self.lander.clone(),
             kept: self.kept.clone(),
             learning: self.learning.clone(),
+            flights: self.flights.clone(),
         }
     }
 }
@@ -634,6 +639,7 @@ impl<E, O, M> Default for Landing<E, O, M> {
             lander: None,
             kept: Kept::default(),
             learning: known::Learning::default(),
+            flights: flights::Flights::default(),
         }
     }
 }
@@ -684,11 +690,34 @@ const RESERVED: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-/// Lands `request`, for the caller `engine` acts for, through its lander if it has one:
-/// sent back to merge, merges the files its stack and the ref both changed against the
-/// ref's head, outside the round, and lands again, at most [`MERGE_ATTEMPTS`] times. See
+/// Lands `request`, for the caller `engine` acts for; a copy of a land of the same caller
+/// still on its way waits for its answer, and answers it. See
 /// [`RepoApi::land`](crate::RepoApi::land).
 pub(crate) async fn land<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    request: LandRequest,
+) -> Result<Landed, Error> {
+    loop {
+        match engine.landing.flights.join(engine.actor(), &request) {
+            flights::Joined::First(flight) => {
+                let answer = Box::pin(fly(engine, request)).await;
+                flight.answer(&answer);
+                return answer;
+            }
+            flights::Joined::Copy(first) => {
+                if let Some(answer) = first.await {
+                    return answer;
+                }
+                // The first went away unanswered: the copy lands itself.
+            }
+        }
+    }
+}
+
+/// Lands `request` as [`land`] does, through the engine's lander if it has one: sent back
+/// to merge, merges the files its stack and the ref both changed against the ref's head,
+/// outside the round, and lands again, at most [`MERGE_ATTEMPTS`] times.
+async fn fly<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     request: LandRequest,
 ) -> Result<Landed, Error> {

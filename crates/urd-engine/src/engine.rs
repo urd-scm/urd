@@ -211,6 +211,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
                 lander: None,
                 kept: self.landing.kept.clone(),
                 learning: self.landing.learning.clone(),
+                flights: self.landing.flights.clone(),
             },
         }
     }
