@@ -40,9 +40,9 @@ use urd_cli::Exit;
 use urd_env::{Env, Net, RealEnv};
 use urd_node::NodeOptions;
 
-use crate::common::{ok, person, urd, urd_in};
-use crate::node::{Daemon, published, with};
-use crate::server::{Running, data_folder, token_of};
+use super::common::{ok, person, urd, urd_in};
+use super::node::{Daemon, published, with};
+use super::server::{Running, data_folder, token_of};
 use crate::support::{Ran, mkdir, snapshot, write};
 
 /// A person's variables.
@@ -467,7 +467,7 @@ fn the_status_of_a_virtual_working_copy_is_a_materialized_clone_s_also_since_a_t
 
 #[test]
 fn a_virtual_clone_without_a_daemon_is_refused() {
-    crate::common::on_loopback(|env, root, server| async move {
+    super::common::on_loopback(|env, root, server| async move {
         let vars = person(&root.join("home"), false);
         published(&env, &root.join("a"), &vars, &server, 3).await;
         let node = root.join("no-node");
@@ -1156,7 +1156,7 @@ async fn speed_status(env: &RealEnv, vars: &Vars, tops: [(&str, PathBuf); 2]) {
 /// in a release build:
 ///
 /// ```sh
-/// cargo test --release -p urd-cli --test remote mount_speed -- --ignored --nocapture
+/// cargo test --release -p urd-cli --test it remote::mounts::mount_speed -- --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "a measurement: run it in a release build, with --nocapture"]

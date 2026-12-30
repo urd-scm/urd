@@ -12,7 +12,7 @@ use urd_auth::Token;
 use urd_cli::Exit;
 use urd_env::Env;
 
-use crate::common::{files, ok, on_loopback, person, urd, urd_in};
+use super::common::{files, ok, on_loopback, person, urd, urd_in};
 use crate::support::{mkdir, write};
 
 /// A person's variables.

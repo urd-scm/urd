@@ -18,8 +18,8 @@ use urd_types::id::ChangesetId;
 use urd_types::path::RepoPath;
 use urd_types::tree::Entry;
 
-use crate::common::{files, ok, on_loopback, person, urd, urd_in};
-use crate::server::{Running, token_of};
+use super::common::{files, ok, on_loopback, person, urd, urd_in};
+use super::server::{Running, token_of};
 use crate::support::{Ran, git, mkdir, remove, write};
 
 /// A person's variables.

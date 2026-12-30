@@ -34,13 +34,13 @@ use urd_cli::Exit;
 use urd_engine::{RefName, RepoApi as _, WorkspaceName};
 use urd_env::{Boot, Env, RealEnv};
 
-use crate::common::{ok, person, urd};
-use crate::mounts::{
+use super::common::{ok, person, urd};
+use super::mounts::{
     Process, SPEED_CHANGED, SPEED_FILES, SPEED_FOLDERS, Vars, blocking, change, changes, doc,
     failed, is_mounted, mounting, on_mounts, speed_tree, spread, timed, up, workspace_of,
 };
-use crate::node::{published, with};
-use crate::server::Running;
+use super::node::{published, with};
+use super::server::Running;
 
 /// The real world, with a clock stopped at one time and randomness that always draws the
 /// same bytes: two commits of the same changes on the same parent, by the same person,
@@ -1142,7 +1142,8 @@ async fn speed_sync(env: &RealEnv, root: &Path, vars: &Vars, url: &str) {
 /// as a shared machine gives times that vary. Run it in a release build:
 ///
 /// ```sh
-/// cargo test --release -p urd-cli --test remote mount_speed_of_writes -- --ignored --nocapture
+/// cargo test --release -p urd-cli --test it remote::mount_writes::mount_speed_of_writes \
+///   -- --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "a measurement: run it in a release build, with --nocapture"]

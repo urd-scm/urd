@@ -16,8 +16,8 @@ use urd_rpc::Trees;
 use urd_store::MemObjects;
 use urd_types::id::ChangesetId;
 
-use crate::common::{files, ok, on_loopback, person, urd_in};
-use crate::server::{REPO, Running};
+use super::common::{files, ok, on_loopback, person, urd_in};
+use super::server::{REPO, Running};
 use crate::support::{mkdir, write};
 
 /// A daemon in the test's process, serving on the loopback until it is stopped or dropped.
@@ -319,7 +319,7 @@ fn the_status_of_the_daemon_says_why_its_moves_go_without_the_syntax_step() {
         let vars = person(&root.join("home"), false);
         let node_dir = root.join("node");
         let through = with(&vars, &[("URD_NODE_DIR", &node_dir)]);
-        let status = || crate::common::urd(&env, &root, &through, &["node", "status", "--json"]);
+        let status = || super::common::urd(&env, &root, &through, &["node", "status", "--json"]);
 
         // `urd node` starts its workers from its own program: they run.
         let (mut process, _) = Process::start(&env, &node_dir).await;
@@ -419,7 +419,7 @@ fn a_second_daemon_on_a_folder_is_refused() {
             &[("URD_NODE_DIR", &node_dir)],
         );
         mkdir(&env, &root).await;
-        let ran = crate::common::urd(&env, &root, &vars, &["node", "--json"]).await;
+        let ran = super::common::urd(&env, &root, &vars, &["node", "--json"]).await;
         assert_eq!(ran.exit, urd_cli::Exit::Retry, "{ran:?}");
         assert!(ran.out.contains(r#""code":"in-use""#), "{ran:?}");
         // The daemon that serves is left alone.
@@ -441,7 +441,7 @@ fn the_status_of_the_daemon_shows_what_its_caches_take_and_their_bound() {
             let (env, root) = (env.clone(), root.clone());
             async move {
                 let ran =
-                    crate::common::urd(&env, &root, &vars, &["node", "status", "--json"]).await;
+                    super::common::urd(&env, &root, &vars, &["node", "status", "--json"]).await;
                 assert_eq!(ran.exit, urd_cli::Exit::Ok, "{ran:?}");
                 ran.out
             }
@@ -486,7 +486,7 @@ fn the_status_of_the_daemon_shows_what_its_caches_take_and_their_bound() {
 
         // A size that says nothing is refused.
         let wrong = with(&through, &[("URD_NODE_CACHE_LIMIT", Path::new("lots"))]);
-        let ran = crate::common::urd(&env, &root, &wrong, &["node", "status", "--json"]).await;
+        let ran = super::common::urd(&env, &root, &wrong, &["node", "status", "--json"]).await;
         assert_eq!(ran.exit, urd_cli::Exit::Error, "{ran:?}");
         assert!(ran.out.contains(r#""code":"usage""#), "{ran:?}");
         server.stop().await;
@@ -500,7 +500,7 @@ fn a_virtual_clone_is_refused_elsewhere_than_linux_with_a_hint_of_a_materialized
         let vars = person(&root.join("home"), false);
         published(&env, &root.join("a"), &vars, &server, 3).await;
         let ran =
-            crate::common::urd(&env, &root, &vars, &["clone", &server.url(), "v", "--json"]).await;
+            super::common::urd(&env, &root, &vars, &["clone", &server.url(), "v", "--json"]).await;
         assert_eq!(ran.exit, urd_cli::Exit::Error, "{ran:?}");
         assert!(ran.out.contains(r#""code":"usage""#), "{ran:?}");
         assert!(ran.out.contains("--materialized"), "{ran:?}");

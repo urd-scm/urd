@@ -7,7 +7,7 @@
 //!
 //! ```sh
 //! URD_IMPORT_BENCH_REPO=/path/to/the/repository \
-//!   cargo test --release -p urd-cli --test walk_speed -- --ignored --nocapture
+//!   cargo test --release -p urd-cli --test it -- --ignored --nocapture walk_speed::
 //! ```
 //!
 //! - `their_walk`: `git rev-list --all`, the commits of every reference;

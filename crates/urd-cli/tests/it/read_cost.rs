@@ -15,7 +15,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 
@@ -401,7 +401,7 @@ async fn files<E: Env>(env: &E, w: &Path, count: usize) {
 /// The times of `log --limit 10` on a history of 10,000 changesets, of `show @` of a
 /// changeset of 10 files, and of `diff` against an unchanged working copy of 10,000 files,
 /// on a real disk. Run it in a release build:
-/// `cargo test --release -p urd-cli --test read_cost -- --ignored --nocapture`.
+/// `cargo test --release -p urd-cli --test it -- --ignored --nocapture read_cost::`.
 #[test]
 #[ignore = "a measure, for a release build"]
 fn times_on_a_real_disk() {

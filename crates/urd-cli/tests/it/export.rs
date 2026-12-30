@@ -14,7 +14,7 @@
     reason = "the stream and the report are files of the real disk, which git reads"
 )]
 
-mod support;
+use crate::support;
 
 use std::ffi::OsString;
 use std::path::Path;

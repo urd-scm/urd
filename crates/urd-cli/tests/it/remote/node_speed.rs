@@ -5,7 +5,7 @@
 //! release build:
 //!
 //! ```sh
-//! cargo test --release -p urd-cli --test remote node_speed -- --ignored --nocapture
+//! cargo test --release -p urd-cli --test it remote::node_speed -- --ignored --nocapture
 //! ```
 
 #![allow(
@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use urd_engine::{RefName, RepoApi};
 
-use crate::common::{ok, on_loopback, person, urd_in};
-use crate::node::{Daemon, knows_main};
+use super::common::{ok, on_loopback, person, urd_in};
+use super::node::{Daemon, knows_main};
 use crate::support::write;
 
 /// The files of the repository.

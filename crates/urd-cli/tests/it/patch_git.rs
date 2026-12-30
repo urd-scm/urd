@@ -28,7 +28,7 @@
     reason = "runs git, which nothing else in this crate does"
 )]
 
-mod support;
+use crate::support;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

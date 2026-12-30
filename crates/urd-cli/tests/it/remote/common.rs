@@ -16,7 +16,7 @@ use urd_cli::{Exit, Stdin};
 use urd_env::sim::{SimBuilder, SimEnv};
 use urd_env::{EntryKind, Env, Fs, RealEnv};
 
-use crate::server::{HOST, Minted, Running, sim_server};
+use super::server::{HOST, Minted, Running, sim_server};
 use crate::support::{Ran, call, run_on, snapshot};
 
 /// The variables of a person on a machine whose configuration folder is `home`: who they
@@ -125,7 +125,7 @@ impl Drop for Scratch {
 }
 
 /// Runs `test` as the client `test` of a simulation of `seed`, beside the host
-/// [`HOST`](crate::server::HOST) that serves the repository `mono`, and returns what it
+/// [`HOST`](super::server::HOST) that serves the repository `mono`, and returns what it
 /// returned. The test is given the tokens the server minted.
 pub(crate) fn on_turmoil<T, F, Fut>(seed: u64, test: F) -> T
 where

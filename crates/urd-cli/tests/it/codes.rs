@@ -9,7 +9,7 @@ use urd_cli::{Code, Exit};
 
 /// The rows `| `code` | exit | ... |` of the crate documentation.
 fn table() -> Vec<(String, u8)> {
-    include_str!("../src/lib.rs")
+    include_str!("../../src/lib.rs")
         .lines()
         .filter_map(|line| line.strip_prefix("//! | `"))
         .map(|row| {
@@ -125,7 +125,7 @@ fn all_holds_every_code() {
 
 #[test]
 fn the_table_of_exit_codes_has_each_once() {
-    let listed: Vec<u8> = include_str!("../src/lib.rs")
+    let listed: Vec<u8> = include_str!("../../src/lib.rs")
         .lines()
         .filter_map(|line| line.strip_prefix("//! | "))
         .filter_map(|row| row.split(' ').next()?.parse().ok())

@@ -16,7 +16,7 @@ use urd_types::object::Object as _;
 use urd_types::path::RepoPath;
 use urd_types::tree::Entry;
 
-use crate::common::{ok, on_loopback, person, urd_in};
+use super::common::{ok, on_loopback, person, urd_in};
 use crate::support::{mkdir, write};
 
 /// A command's context in `top`, with `vars`.

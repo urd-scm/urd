@@ -13,8 +13,8 @@ use urd_cli::Exit;
 use urd_env::sim::SimEnv;
 use urd_env::{EntryKind, Env, Fs};
 
-use crate::common::{files, ok, on_turmoil, person, urd, urd_in};
-use crate::server::sim_url;
+use super::common::{files, ok, on_turmoil, person, urd, urd_in};
+use super::server::sim_url;
 use crate::support::{mkdir, snapshot, symlink, write};
 
 /// A person's variables.
