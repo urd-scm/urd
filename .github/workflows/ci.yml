@@ -46,8 +46,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # A package that declares its test programs builds no other: a test file none of them
-      # reaches would never run.
+      # Every package declares its test programs and builds no other: one that let cargo find
+      # its tests would link a program for each file under tests/, and a test file none of
+      # the declared programs reaches would never run.
       - name: Every test file is in a test program
         run: python3 .github/stray-tests.py
       - uses: dtolnay/rust-toolchain@stable
