@@ -117,10 +117,12 @@ fn all_holds_every_code() {
             | Code::Conflict
             | Code::MergeConflicts
             | Code::NoSuchParent
-            | Code::MergeNeedsParent => {}
+            | Code::MergeNeedsParent
+            | Code::NotInStack
+            | Code::RebaseConflict => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 65);
+    assert_eq!(Code::ALL.len(), 67);
 }
 
 #[test]

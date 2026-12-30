@@ -22,14 +22,25 @@
 //! change, by its change id, when it has any (see [`attach`]): for a person, one line each
 //! after the attestations; for a program, as `attachments`, as `urd attachments` writes
 //! them. A repository that keeps none, as a server of an earlier version, shows none.
+//!
+//! With `--versions`, the versions of the changeset's change instead, oldest first, as the
+//! repository records them: the commit that made the first, then each amend, each rebase
+//! under an amend below it, and the land, each with the version it came from, who made it
+//! and when. At most `--limit` (100 if absent, 1,000 at most); `more` says whether more
+//! follow. A changeset without a change id, or whose change has no version recorded (never
+//! amended, rebased or landed as another changeset, or kept by a server of an earlier
+//! version), is its only version, made by its commit. The answer is the document
+//! `urd.versions.v1`.
+
+use std::io;
 
 use serde::Serialize;
 use urd_engine::RepoApi;
 use urd_env::Env;
-use urd_types::changeset::Changeset;
+use urd_types::changeset::{Changeset, Timestamp};
 use urd_types::id::ChangesetId;
 
-use crate::changeset::{self, ChangesetEntry, Shown};
+use crate::changeset::{self, ChangesetEntry, Shown, time_text};
 use crate::cli::ShowArgs;
 use crate::commands::attach::{self, AttachmentEntry};
 use crate::commands::attest::{self, AttestationsEntry};
@@ -40,7 +51,7 @@ use crate::commands::status::ChangeEntry;
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::names::Names;
-use crate::output::{Document, Parts, Stop};
+use crate::output::{Answer, Document, Parts, Stop};
 use crate::repo::{self, engine_failure, store_dir};
 use crate::repository::Location;
 use crate::resolve::Resolver;
@@ -64,6 +75,154 @@ pub struct Show {
 
 impl Document for Show {
     const SCHEMA: &'static str = "urd.show.v1";
+}
+
+/// A version of a change, as `urd show --versions` writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VersionEntry {
+    /// The changeset of the version.
+    pub changeset: String,
+    /// What made it: `commit`, `amend`, `rebase` or `land`.
+    pub cause: &'static str,
+    /// The version it came from; `None` for the first.
+    pub from: Option<String>,
+    /// When it was made, in milliseconds since the Unix epoch: for the first, its
+    /// committer's time.
+    pub millis: i64,
+    /// Who made it, as the repository knew the caller; `None` where it is not known.
+    pub by: Option<String>,
+}
+
+/// The document of `urd show --versions`: the versions of the change of a changeset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Versions {
+    /// The changeset named.
+    pub changeset: String,
+    /// Its change id, if it has one.
+    pub change_id: Option<String>,
+    /// The versions, oldest first.
+    pub versions: Vec<VersionEntry>,
+    /// Whether more follow the last one.
+    pub more: bool,
+    /// The minutes from UTC the times are shown at, for a person.
+    #[serde(skip)]
+    pub offset: i16,
+}
+
+impl Document for Versions {
+    const SCHEMA: &'static str = "urd.versions.v1";
+}
+
+impl Answer for Versions {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        let short = |id: &str| -> String {
+            id.chars()
+                .take(crate::commands::commit::SHORT_ID_DIGITS)
+                .collect()
+        };
+        let Some(change) = &self.change_id else {
+            return writeln!(
+                out,
+                "{} has no change id: it is the only version of its change",
+                short(&self.changeset)
+            );
+        };
+        writeln!(out, "versions of the change {change}:")?;
+        for version in &self.versions {
+            let from = version
+                .from
+                .as_deref()
+                .map_or_else(String::new, |from| format!("from {}", short(from)));
+            let when = time_text(Timestamp {
+                millis: version.millis,
+                offset_minutes: self.offset,
+            });
+            let by = version.by.as_deref().unwrap_or("-");
+            let mark = if version.changeset == self.changeset {
+                "*"
+            } else {
+                " "
+            };
+            writeln!(
+                out,
+                "{mark} {}  {:<6}  {from:<17}  {by}  {when}",
+                short(&version.changeset),
+                version.cause
+            )?;
+        }
+        if self.more {
+            writeln!(out, "  … more follow: --limit shows more")?;
+        }
+        Ok(())
+    }
+}
+
+/// Runs `urd show --versions`: the versions of the change of the changeset `args` names.
+///
+/// # Errors
+///
+/// The failures of finding and opening the repository, of the revision and of the engine.
+pub async fn versions<E: Env>(
+    args: &ShowArgs,
+    context: &mut Context<E>,
+) -> Result<Versions, Failure> {
+    let location = context.repository().await?;
+    let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
+    let listed = versions_of(&repo.engine, &location, args).await;
+    repo.close(context).await;
+    let offset = context.utc_offset().unwrap_or(0);
+    listed.map(|listed| Versions { offset, ..listed })
+}
+
+/// The versions of the change of the changeset `args` names, read through `api`.
+///
+/// # Errors
+///
+/// As [`versions`].
+pub async fn versions_of<A: RepoApi>(
+    api: &A,
+    location: &Location,
+    args: &ShowArgs,
+) -> Result<Versions, Failure> {
+    let text = args.revision.as_deref().unwrap_or("@");
+    let (id, changeset) = changeset(api, location, text).await?;
+    let mut listed = Versions {
+        changeset: id.to_string(),
+        change_id: changeset.change_id.map(|change| change.to_string()),
+        versions: Vec::new(),
+        more: false,
+        offset: 0,
+    };
+    if let Some(change) = changeset.change_id {
+        let page = api
+            .change_versions(change, None, document_limit(args.limit))
+            .await
+            .map_err(|error| engine_failure(&error, location))?;
+        listed.versions = page
+            .versions
+            .iter()
+            .map(|version| VersionEntry {
+                changeset: version.changeset.to_string(),
+                cause: version.cause.word(),
+                from: version.from.map(|from| from.to_string()),
+                millis: version.millis,
+                by: version.by.clone(),
+            })
+            .collect();
+        listed.more = page.more;
+    }
+    if listed.versions.is_empty() {
+        listed.versions.push(VersionEntry {
+            changeset: id.to_string(),
+            cause: urd_engine::VersionCause::Commit.word(),
+            from: None,
+            millis: changeset
+                .commit_time
+                .map_or(changeset.author_time.millis, |time| time.millis),
+            by: None,
+        });
+    }
+    Ok(listed)
 }
 
 /// Runs `urd show` for a program: the changeset and one page of its changes.

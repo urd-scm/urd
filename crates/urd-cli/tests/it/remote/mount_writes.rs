@@ -8,7 +8,8 @@
 //! it knows, and what it learned from a person's commit in the same file; a switch moves to
 //! another workspace or a ref, keeping the changes; a diff is a materialized clone's,
 //! against the head, another changeset, or between two; and a crash of the daemon during a
-//! commit leaves the working copy on the base the server's head says.
+//! commit leaves the working copy on the base the server's head says; an amend folds the
+//! changes of some paths into the head or a changeset below it, the others left.
 //!
 //! They mount through the kernel, as the tests of `mounts` do, and are skipped or fail as
 //! those are without `/dev/fuse` and `fusermount3`.
@@ -388,6 +389,67 @@ fn a_commit_of_some_paths_leaves_the_others_and_a_refused_one_leaves_the_mount_a
             b"from the mount\n"
         );
         ok(&env, &root, &vars, &["unmount", "v"]).await;
+        daemon.stop().await;
+    });
+}
+
+#[test]
+fn an_amend_in_a_mount_folds_its_changes_into_the_head_or_lower_and_leaves_the_others() {
+    on_mounts("amend", |env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 30).await;
+        let node = root.join("node");
+        let daemon = mounting(&env, &node, &vars).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        let url = server.url();
+        ok(&env, &root, &vars, &["clone", &url, "v"]).await;
+        let v = root.join("v");
+        put(&v.join("one.txt"), b"one\n").await;
+        ok(&env, &v, &vars, &["commit", "-m", "one"]).await;
+        let one = status(&env, &v, &vars).await["head"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        put(&v.join("two.txt"), b"two\n").await;
+        ok(&env, &v, &vars, &["commit", "-m", "two"]).await;
+        let two = status(&env, &v, &vars).await["head"].clone();
+
+        // The head, of one path: the other change stays.
+        put(&v.join("two.txt"), b"two again\n").await;
+        put(&v.join("other.txt"), b"other\n").await;
+        let line = ["commit", "--amend", "two.txt", "--json"];
+        let amended = doc(&ok(&env, &v, &vars, &line).await);
+        assert_eq!(amended["mounted"], true, "{amended}");
+        assert_eq!(amended["old"], two, "{amended}");
+        assert_eq!(amended["modified"], 1, "{amended}");
+        let left = status(&env, &v, &vars).await;
+        assert_eq!(paths(&left), ["other.txt"], "{left}");
+        assert_eq!(left["head"], amended["new"], "{left}");
+
+        // Lower in the stack: the head rebased, the files as they were.
+        put(&v.join("one.txt"), b"one again\n").await;
+        let line = ["commit", "--amend", "--into", &one, "one.txt", "--json"];
+        let lower = doc(&ok(&env, &v, &vars, &line).await);
+        assert_eq!(lower["old"], one.as_str(), "{lower}");
+        let rebased = lower["rebased"].as_array().unwrap();
+        assert_eq!(rebased.len(), 1, "{lower}");
+        assert_eq!(rebased[0]["old"], amended["new"], "{lower}");
+        let left = status(&env, &v, &vars).await;
+        assert_eq!(paths(&left), ["other.txt"], "{left}");
+        assert_eq!(left["head"], lower["head"], "{left}");
+        assert_eq!(read(&v.join("one.txt")).await, b"one again\n");
+        assert_eq!(read(&v.join("two.txt")).await, b"two again\n");
+
+        // A file a changeset above changed: refused, and nothing moves.
+        put(&v.join("two.txt"), b"two thrice\n").await;
+        let into = lower["new"].as_str().unwrap();
+        let line = ["commit", "--amend", "--into", into, "two.txt", "--json"];
+        let refused = urd(&env, &v, &vars, &line).await;
+        failed(&refused, "rebase-conflict", Exit::Conflict);
+        let still = status(&env, &v, &vars).await;
+        assert_eq!(still["head"], lower["head"], "{still}");
+        assert_eq!(paths(&still), ["other.txt", "two.txt"], "{still}");
+        ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
         daemon.stop().await;
     });
 }

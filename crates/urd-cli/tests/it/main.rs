@@ -4,6 +4,7 @@
 
 mod support;
 
+mod amend;
 mod apply;
 mod attachments;
 mod attestations;

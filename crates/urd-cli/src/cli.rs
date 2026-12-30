@@ -65,15 +65,29 @@ pub enum Command {
     Status(StatusArgs),
     /// Record the changes of the working copy, or of some paths, as a changeset, the new head
     Commit {
-        /// The message: each -m is a paragraph
+        /// The message: each -m is a paragraph; with --amend, the new message, the old one
+        /// kept if none is given
         #[arg(
             short = 'm',
             long = "message",
             value_name = "MESSAGE",
-            required = true,
+            required_unless_present = "amend",
             action = ArgAction::Append
         )]
         messages: Vec<String>,
+        /// Fold the changes into the head instead, as a new version of it that keeps its
+        /// change id
+        #[arg(long)]
+        amend: bool,
+        /// With --amend, fold them into this changeset of the workspace's stack instead of
+        /// the head: a revision, or the start of a change id; the changesets above it are
+        /// rebased onto the new version
+        #[arg(long, value_name = "REVISION", requires = "amend")]
+        into: Option<String>,
+        /// With --amend, the ref the stack lands onto, whose changesets are never amended:
+        /// `main` if not given, when there is one
+        #[arg(long, value_name = "REF", value_parser = ref_name, requires = "amend")]
+        onto: Option<RefName>,
         /// Record the changes of these files and folders only, each from the working
         /// directory: every change if none is given
         #[arg(value_name = "PATH")]
@@ -279,6 +293,10 @@ pub struct ShowArgs {
     /// Show N unchanged lines around each change, instead of 3
     #[arg(long, value_name = "N")]
     pub context: Option<u32>,
+    /// Show the versions of its change instead, oldest first: the commit, each amend, each
+    /// rebase and the land, each with the version it came from
+    #[arg(long, conflicts_with_all = ["after", "context"])]
+    pub versions: bool,
 }
 
 /// The arguments of `urd diff`.

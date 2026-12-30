@@ -7,6 +7,7 @@
     reason = "tests may panic on bad fixtures"
 )]
 
+mod amend;
 mod apply;
 mod attachments;
 mod attestations;

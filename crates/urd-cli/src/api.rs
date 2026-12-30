@@ -661,6 +661,28 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 
+    async fn amend(&self, mut call: urd_engine::Amend) -> Result<urd_engine::Amended, Error> {
+        match self {
+            Self::Local(api, followed) => {
+                call.workspace = Self::local_name(&call.workspace, followed).clone();
+                Box::pin(api.amend(call)).await
+            }
+            Self::Remote(api) => Box::pin(api.amend(call)).await,
+        }
+    }
+
+    async fn change_versions(
+        &self,
+        change: urd_types::id::ChangeId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::VersionsPage, Error> {
+        match self {
+            Self::Local(api, _) => api.change_versions(change, after, limit).await,
+            Self::Remote(api) => Box::pin(api.change_versions(change, after, limit)).await,
+        }
+    }
+
     async fn set_attachment(
         &self,
         subject: &urd_engine::AttachSubject,

@@ -178,11 +178,15 @@ pub enum Code {
     NoSuchParent,
     /// A merge reverted or grafted without the parent its changes are taken against.
     MergeNeedsParent,
+    /// An amend of a changeset that is not in the workspace's stack.
+    NotInStack,
+    /// An amend lower in a stack whose rebase of the changesets above does not settle files.
+    RebaseConflict,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 67] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -248,6 +252,8 @@ impl Code {
         Self::MergeConflicts,
         Self::NoSuchParent,
         Self::MergeNeedsParent,
+        Self::NotInStack,
+        Self::RebaseConflict,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -318,6 +324,8 @@ impl Code {
             Self::MergeConflicts => "merge-conflicts",
             Self::NoSuchParent => "no-such-parent",
             Self::MergeNeedsParent => "merge-needs-parent",
+            Self::NotInStack => "not-in-stack",
+            Self::RebaseConflict => "rebase-conflict",
         }
     }
 
@@ -374,13 +382,15 @@ impl Code {
             | Self::Followed
             | Self::NoSuchRegion
             | Self::NoSuchParent
-            | Self::MergeNeedsParent => Exit::Error,
+            | Self::MergeNeedsParent
+            | Self::NotInStack => Exit::Error,
             Self::WorkspaceMoved
             | Self::Diverged
             | Self::RefMoved
             | Self::RegionsChanged
             | Self::Conflict
-            | Self::MergeConflicts => Exit::Conflict,
+            | Self::MergeConflicts
+            | Self::RebaseConflict => Exit::Conflict,
             Self::Rejected | Self::OtherConfiguration | Self::Denied | Self::NotForward => {
                 Exit::Rejected
             }
@@ -604,8 +614,10 @@ pub enum Details {
         /// (`stack-has-merge`, `snapshot`, `already-landed`, `file-too-large`,
         /// `too-many-files`, `stack-too-long`, `unsupported`), a rule a ref sets for its
         /// lands (`squash-required`, `unapproved` with the first changeset that lacks
-        /// approvals, `untested`), or rules of a ref refused (`approvals`, `too-many-paths`,
-        /// `no-testers`, `too-many-users`, `bad-user`, `lands-only`, `rules-not-kept`); `unknown-tree` for a tree named by an id the
+        /// approvals, `untested`), rules of a ref refused (`approvals`, `too-many-paths`,
+        /// `no-testers`, `too-many-users`, `bad-user`, `lands-only`, `rules-not-kept`), or a
+        /// rule of amends (`stack-has-merge`, `snapshot`, `stack-too-long`, `unsupported`,
+        /// with the changeset at fault); `unknown-tree` for a tree named by an id the
         /// repository does not hold.
         reason: &'static str,
         /// The id of the changeset refused, if the refusal is of one.
@@ -936,6 +948,29 @@ pub enum Details {
         /// How many parents it has.
         parents: u32,
     },
+    /// Of `not-in-stack`.
+    NotInStack {
+        /// The workspace.
+        workspace: String,
+        /// The changeset asked for.
+        changeset: String,
+        /// The ref whose changesets are not amended, if one was named.
+        reference: Option<String>,
+    },
+    /// Of `rebase-conflict`.
+    RebaseConflict {
+        /// The workspace.
+        workspace: String,
+        /// The changeset amended.
+        amended: String,
+        /// The changeset above it whose rebase does not settle, as the repository names it;
+        /// `None` where the command found, before asking, that changesets above changed
+        /// the files.
+        above: Option<String>,
+        /// The paths, in the order of paths, as a land names them: `landed` lists the
+        /// changesets above that changed each, newest first.
+        conflicts: Vec<LandConflictEntry>,
+    },
 }
 
 /// A path of a land's stack that clashes with the ref, as a document writes it.
@@ -1084,6 +1119,8 @@ impl Details {
             Self::MergeConflicts { .. } => Code::MergeConflicts,
             Self::NoSuchParent { .. } => Code::NoSuchParent,
             Self::MergeNeedsParent { .. } => Code::MergeNeedsParent,
+            Self::NotInStack { .. } => Code::NotInStack,
+            Self::RebaseConflict { .. } => Code::RebaseConflict,
         }
     }
 }

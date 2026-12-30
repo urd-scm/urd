@@ -574,10 +574,9 @@ fn rule_hint(why: &LandRefusal, onto: &RefName) -> String {
     }
 }
 
-/// The failure of a land of the workspace `name` onto `onto` whose stack clashes with the
-/// ref at `conflicts`: `conflict`.
-fn conflict(name: &WorkspaceName, onto: &RefName, conflicts: &[urd_engine::Conflict]) -> Failure {
-    let entries: Vec<LandConflictEntry> = conflicts
+/// The paths of `conflicts`, as a document writes them.
+pub(crate) fn conflict_entries(conflicts: &[urd_engine::Conflict]) -> Vec<LandConflictEntry> {
+    conflicts
         .iter()
         .map(|conflict| {
             let (kind, other) = match &conflict.kind {
@@ -602,7 +601,13 @@ fn conflict(name: &WorkspaceName, onto: &RefName, conflicts: &[urd_engine::Confl
                 tried: conflict.tried.iter().map(|step| step.word()).collect(),
             }
         })
-        .collect();
+        .collect()
+}
+
+/// The failure of a land of the workspace `name` onto `onto` whose stack clashes with the
+/// ref at `conflicts`: `conflict`.
+fn conflict(name: &WorkspaceName, onto: &RefName, conflicts: &[urd_engine::Conflict]) -> Failure {
+    let entries = conflict_entries(conflicts);
     // A file the repository merged but could not settle, or had no time or no command
     // for, may settle where the merge also runs the formatters, the commands of
     // `regenerate` and the resolutions known before, which no server runs.
