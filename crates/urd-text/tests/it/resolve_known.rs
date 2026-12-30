@@ -288,3 +288,42 @@ fn the_resolution_kept_for_the_sides_as_they_come_wins() {
     let resolution = ladder.resolve("f", b"a\n", b"a\ny\n", b"a\nx\n").unwrap();
     assert_eq!(resolution.content(), Some(b"a\ny\nx\n".to_vec()));
 }
+
+#[test]
+fn step_five_taken_alone_after_the_ladder_settles_what_the_ladder_given_them_settles() {
+    let mut memory = Memory::default();
+    memory.keep(&learned("b\n", "B1\n", "B2\n", "B1\nB2\n"));
+    // Step 1 settles the first conflict; step 5 the second, and the third stays.
+    let base = "use a;\nfn main() {}\n\na\nb\nc\n\nx\n";
+    let ours = "use a;\nuse b;\nfn main() {}\n\na\nB1\nc\n\nx1\n";
+    let theirs = "use a;\nuse b;\nuse c;\nfn main() {}\n\na\nB2\nc\n\nx2\n";
+    let given = Ladder {
+        known: Some(&memory),
+        ..Ladder::default()
+    }
+    .resolve("f", base.as_bytes(), ours.as_bytes(), theirs.as_bytes())
+    .unwrap();
+    let mut alone = Ladder::default()
+        .resolve("f", base.as_bytes(), ours.as_bytes(), theirs.as_bytes())
+        .unwrap();
+    assert_eq!(alone.conflicts(), 2);
+    alone.settle_known("f", &memory);
+    assert_eq!(alone, given);
+    assert_eq!(alone.conflicts(), 1);
+    assert_eq!(
+        alone.settled(),
+        [
+            Settled {
+                step: Step::Realign,
+                hunks: 1
+            },
+            Settled {
+                step: Step::Known,
+                hunks: 1
+            }
+        ]
+    );
+    // Taken again, it settles nothing more, and notes nothing.
+    alone.settle_known("f", &memory);
+    assert_eq!(alone, given);
+}
