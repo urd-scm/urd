@@ -49,7 +49,8 @@ jobs:
         env:
           # The repositories on the runner's disk, not a memory-backed folder.
           TMPDIR: ${{ runner.temp }}
-        run: cargo test --release -p urdd --test it land_load:: -- --ignored --nocapture
+        run: |
+          cargo test --release -p urdd --test it land_load:: -- --ignored --nocapture
 
   simulation:
     name: simulation (a thousand agents, many seeds)
