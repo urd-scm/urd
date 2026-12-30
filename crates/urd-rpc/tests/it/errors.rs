@@ -27,13 +27,13 @@ use urd_derive::{
     What,
 };
 use urd_engine::state::{StateError, StateProblem};
+use urd_engine::{AmendRefusal, MergeConflict, MergeConflictKind, Step};
 use urd_engine::{
     AttestationKind, AttestationRefusal, ChangesetRefusal, Conflict, ConflictKind, Damage, Error,
     Failure, LandRefusal, Moves, Oid, Ref, RefName, RefRules, RefRulesRefusal, Refusal,
     RegionRefusal, RepoApi, SourceId, SourceName, Subject, Tag, Transport, TransportKind,
     Unapproved, Workspace, WorkspaceName,
 };
-use urd_engine::{MergeConflict, MergeConflictKind, Step};
 use urd_env::RealEnv;
 use urd_meta::{InvalidTxn, MetaError, Part};
 use urd_rpc::RemoteCause;
@@ -593,7 +593,36 @@ fn refusals() -> Vec<Refusal> {
             .into_iter()
             .map(|why| Refusal::Land(Box::new(why))),
     );
+    refusals.extend(
+        amend_refusals()
+            .into_iter()
+            .map(|why| Refusal::Amend(Box::new(why))),
+    );
     refusals
+}
+
+fn amend_refusals() -> Vec<AmendRefusal> {
+    let conflicts = match land_refusals().into_iter().next() {
+        Some(LandRefusal::Conflicts(conflicts)) => conflicts,
+        _ => Vec::new(),
+    };
+    vec![
+        AmendRefusal::NotInStack {
+            changeset: changeset(40),
+        },
+        AmendRefusal::Conflicts {
+            above: changeset(41),
+            conflicts,
+        },
+        AmendRefusal::Conflicts {
+            above: changeset(42),
+            conflicts: Vec::new(),
+        },
+        AmendRefusal::StackHasMerge { id: changeset(43) },
+        AmendRefusal::Snapshot { id: changeset(44) },
+        AmendRefusal::StackTooLong { len: 251, max: 250 },
+        AmendRefusal::Unsupported,
+    ]
 }
 
 fn stores() -> Vec<StoreError> {
@@ -1077,6 +1106,17 @@ fn the_code_of_a_refusal_says_whether_the_caller_or_the_call_is_wrong() {
             ErrorCode::FailedPrecondition
         };
         let refusal = Refusal::Land(Box::new(why.clone()));
+        assert_eq!(code(refusal), expected, "{why:?}");
+    }
+    // An amend: what the repository holds says no, but for a stack too long, which no
+    // repository takes, and a repository that does not amend.
+    for why in amend_refusals() {
+        let expected = match why {
+            AmendRefusal::StackTooLong { .. } => ErrorCode::InvalidArgument,
+            AmendRefusal::Unsupported => ErrorCode::Unimplemented,
+            _ => ErrorCode::FailedPrecondition,
+        };
+        let refusal = Refusal::Amend(Box::new(why.clone()));
         assert_eq!(code(refusal), expected, "{why:?}");
     }
 }

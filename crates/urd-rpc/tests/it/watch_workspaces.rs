@@ -26,7 +26,9 @@ use proptest::test_runner::{Config, TestRunner};
 use tokio::sync::mpsc;
 use urd_auth::{Grant, Narrowing, Op, Repos, RootKey, Verifier};
 use urd_engine::state::Cause;
-use urd_engine::{Error, LogEntry, MAX_PAGE, RepoApi, Transport, TransportKind, WorkspaceName};
+use urd_engine::{
+    Amend, Error, LogEntry, MAX_PAGE, RepoApi, Transport, TransportKind, WorkspaceName,
+};
 use urd_env::{Env, RealEnv};
 use urd_rpc::{
     Guard, MAX_WATCHED, MOVES_BEHIND, RemoteClient, ServiceOptions, WorkspaceEvent, WorkspaceFeed,
@@ -481,15 +483,7 @@ fn a_watch_gives_the_workspace_as_it_is_then_each_move_with_its_cause() {
             ]
         );
         let (one, v1) = commit(client, &ws("w"), None, made.version, 1).await;
-        // Back to the version before the last move: an undo.
-        let restored = client
-            .restore_workspace(&ws("w"), made.version, v1)
-            .await
-            .unwrap();
-        client
-            .delete_workspace(&ws("w"), restored.version)
-            .await
-            .unwrap();
+        amend_undo_restore_delete(client, one, v1, made.version).await;
         let (_, again) = commit(client, &ws("gone"), None, 0, 2).await;
         let last = BTreeMap::from([
             (ws("w"), newest(&watched.log(&ws("w")).await)),
@@ -522,7 +516,9 @@ fn a_watch_gives_the_workspace_as_it_is_then_each_move_with_its_cause() {
             causes,
             [
                 Cause::Created,
-                Cause::Undone {
+                Cause::Amended,
+                Cause::Undone { version: v1 },
+                Cause::Restored {
                     version: made.version
                 },
                 Cause::Deleted
@@ -547,6 +543,40 @@ fn a_watch_gives_the_workspace_as_it_is_then_each_move_with_its_cause() {
         drop((watch, late));
         watched.server.stop().await;
     });
+}
+
+/// Moves the workspace `w`, its head `head` at version `version`, by an amend of its head,
+/// the undo of the amend, a restore of version `made`, and its deletion.
+async fn amend_undo_restore_delete(
+    client: &RemoteClient,
+    head: ChangesetId,
+    version: u64,
+    made: u64,
+) {
+    let amended = client
+        .amend(Amend {
+            workspace: ws("w"),
+            expected: version,
+            onto: None,
+            target: head,
+            edits: BTreeMap::new(),
+            message: Some("again".to_owned()),
+            committer: None,
+        })
+        .await
+        .unwrap();
+    let undone = client
+        .restore_workspace(&ws("w"), version, amended.workspace.version)
+        .await
+        .unwrap();
+    let restored = client
+        .restore_workspace(&ws("w"), made, undone.version)
+        .await
+        .unwrap();
+    client
+        .delete_workspace(&ws("w"), restored.version)
+        .await
+        .unwrap();
 }
 
 /// The versions of the moves of `part`.

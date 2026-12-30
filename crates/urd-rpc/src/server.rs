@@ -601,6 +601,7 @@ handlers! {
     first_parent_ancestor: FirstParentAncestorRequest => FirstParentAncestorResponse,
     file_changes: FileChangesRequest => FileChangesResponse,
     changed_files: ChangedFilesRequest => ChangedFilesResponse,
+    change_versions: ChangeVersionsRequest => ChangeVersionsResponse,
     ;
     caller: CallerRequest => CallerResponse,
     make_workspace: MakeWorkspaceRequest => MakeWorkspaceResponse,
@@ -611,6 +612,7 @@ handlers! {
     commit_files: CommitFilesRequest => CommitFilesResponse [made_landed: land],
     revert: RevertRequest => RevertResponse [made_landed: land],
     graft: GraftRequest => GraftResponse [made_landed: land],
+    amend: AmendRequest => AmendResponse,
 }
 
 /// The answer of a call that makes a changeset and may land it.
@@ -976,6 +978,29 @@ mod calls {
             landed: wire::maybe_landed_message(applied.landed.as_ref()),
             ..Default::default()
         })
+    }
+
+    pub(super) async fn amend<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        request: pb::AmendRequest,
+    ) -> Answer<pb::AmendResponse> {
+        let call = crate::amending::request(request)?;
+        owned(repo, who, &call.workspace).await?;
+        let amended = repo.amend(call).await.map_err(failed)?;
+        Ok(crate::amending::amended_message(&amended))
+    }
+
+    pub(super) async fn change_versions<A: RepoApi>(
+        repo: &A,
+        request: pb::ChangeVersionsRequest,
+    ) -> Answer<pb::ChangeVersionsResponse> {
+        let change = crate::amending::change_id(&request.change, "change")?;
+        let page = repo
+            .change_versions(change, request.after, size(request.limit))
+            .await
+            .map_err(failed)?;
+        Ok(crate::amending::versions_message(&page))
     }
 
     pub(super) async fn put_changesets<A: RepoApi>(

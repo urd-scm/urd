@@ -126,6 +126,11 @@ service Repo {
   // Makes one changeset that applies a changeset's changes, on a workspace at the version
   // expected.
   rpc Graft(GraftRequest) returns (GraftResponse);
+  // Makes a new version of a changeset of a workspace's stack, its change id kept, and
+  // rebases the changesets above onto it, on a workspace at the version expected.
+  rpc Amend(AmendRequest) returns (AmendResponse);
+  // A page of the versions of a change: each changeset the repository made of it.
+  rpc ChangeVersions(ChangeVersionsRequest) returns (ChangeVersionsResponse);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1245,4 +1250,105 @@ message GraftResponse {
   repeated MergedFile merged = 3;
   // What the land the call asked for did; absent if it asked for none.
   LandResponse landed = 4;
+}
+
+// What `Amend` is given.
+message AmendRequest {
+  // The workspace whose stack holds the changeset.
+  string workspace = 1;
+  // The version it must be at.
+  uint64 expected = 2;
+  // The name of the ref whose history is not amended; absent for none.
+  optional string onto = 3;
+  // The changeset to amend: one of the stack.
+  bytes target = 4;
+  // The edits of the changeset's files, in the order of paths, each path once; a copy is
+  // of a file of the changeset.
+  repeated FileEdit edits = 5;
+  // The new message; absent to keep the changeset's.
+  optional string message = 6;
+  // The committer of the versions made; absent for the caller.
+  Person committer = 7;
+}
+
+// A changeset above the one amended, and the changeset it became.
+message RebasedPair {
+  // The changeset as it was.
+  bytes original = 1;
+  // The changeset rebased onto the new version.
+  bytes rebased = 2;
+}
+
+// A file the rebase of an amend merged: changed by the new version and by a changeset
+// above.
+message AmendMergedFile {
+  // The changeset rebased that holds the merge.
+  bytes changeset = 1;
+  // Its path.
+  string path = 2;
+  // The highest step of the merge that settled it, by its word; empty when the merge by
+  // lines settled it alone, or a side's whole file was taken.
+  string step = 3;
+}
+
+// What `Amend` answers.
+message AmendResponse {
+  // The changeset amended, as it was.
+  bytes old = 1;
+  // Its new version: the same changeset when nothing changed.
+  bytes new = 2;
+  // Each changeset above, oldest first, and what it became.
+  repeated RebasedPair rebased = 3;
+  // The files the rebase merged, in the order of the stack, then of paths.
+  repeated AmendMergedFile merged = 4;
+  // The workspace after the amend.
+  Workspace workspace = 5;
+}
+
+// What `ChangeVersions` is given.
+message ChangeVersionsRequest {
+  // The change id, 16 bytes.
+  bytes change = 1;
+  // The revision the page starts after; absent to start with the first version.
+  optional uint64 after = 2;
+  // The most versions to answer.
+  uint64 limit = 3;
+}
+
+// Why a version of a change was made.
+enum VersionCause {
+  // Not sent.
+  VERSION_CAUSE_UNSPECIFIED = 0;
+  // Its author made it: the first version.
+  VERSION_CAUSE_COMMIT = 1;
+  // An amend made it, of the version before.
+  VERSION_CAUSE_AMEND = 2;
+  // An amend of a changeset below rebased it.
+  VERSION_CAUSE_REBASE = 3;
+  // A land made it, of the version that landed.
+  VERSION_CAUSE_LAND = 4;
+}
+
+// One version of a change.
+message ChangeVersion {
+  // The changeset.
+  bytes changeset = 1;
+  // Why it was made.
+  VersionCause cause = 2;
+  // The version it was made from; absent for the first.
+  optional bytes from = 3;
+  // When it was made, in milliseconds since the Unix epoch.
+  int64 millis = 4;
+  // Who made it; absent for the first, or when the repository acted for no one.
+  optional string by = 5;
+  // The revision of the transaction that recorded it; 0 for the first.
+  uint64 revision = 6;
+}
+
+// What `ChangeVersions` answers.
+message ChangeVersionsResponse {
+  // The versions, oldest first.
+  repeated ChangeVersion versions = 1;
+  // Whether later versions follow the last one.
+  bool more = 2;
 }

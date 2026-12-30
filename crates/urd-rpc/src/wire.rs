@@ -1248,14 +1248,14 @@ pub(crate) fn person(message: &pb::Person) -> Person {
 }
 
 /// The author a call names, from the wire: none if the field is absent.
-fn maybe_person<P: buffa::ProtoBox<pb::Person>>(
+pub(crate) fn maybe_person<P: buffa::ProtoBox<pb::Person>>(
     field: &buffa::MessageField<pb::Person, P>,
 ) -> Option<Person> {
     field.as_option().map(person)
 }
 
 /// The author a call names, for the wire.
-fn maybe_person_message<P: buffa::ProtoBox<pb::Person>>(
+pub(crate) fn maybe_person_message<P: buffa::ProtoBox<pb::Person>>(
     person: Option<&Person>,
 ) -> buffa::MessageField<pb::Person, P> {
     person.map_or_else(buffa::MessageField::none, |person| {
@@ -1263,12 +1263,11 @@ fn maybe_person_message<P: buffa::ProtoBox<pb::Person>>(
     })
 }
 
-/// The request of `call`, for the wire: its bytes moved, not copied.
-pub(crate) fn commit_files_message(call: CommitFiles) -> pb::CommitFilesRequest {
+/// Edits of files, for the wire, in the order of their paths: their bytes moved, not copied.
+pub(crate) fn edits_message(edits: BTreeMap<RepoPath, Edit>) -> Vec<pb::FileEdit> {
     use pb::file_edit::Edit as WireEdit;
     use pb::put_file::Contents as WireContents;
-    let edits = call
-        .edits
+    edits
         .into_iter()
         .map(|(path, edit)| pb::FileEdit {
             path: path.as_str().to_owned(),
@@ -1286,7 +1285,46 @@ pub(crate) fn commit_files_message(call: CommitFiles) -> pb::CommitFilesRequest 
             }),
             ..Default::default()
         })
-        .collect();
+        .collect()
+}
+
+/// Edits of files, from the wire: their bytes moved, not copied. They must come in the order
+/// of their paths, each path once.
+pub(crate) fn edits(items: Vec<pb::FileEdit>) -> Read<BTreeMap<RepoPath, Edit>> {
+    use pb::file_edit::Edit as WireEdit;
+    use pb::put_file::Contents as WireContents;
+    let mut edits = BTreeMap::new();
+    let mut last: Option<RepoPath> = None;
+    for item in items {
+        let at = path(&item.path, "path")?;
+        if last.as_ref().is_some_and(|last| *last >= at) {
+            return Err(Bad::new("edits", "paths out of order, or repeated"));
+        }
+        let edit = match item.edit.ok_or_else(|| Bad::missing("edit"))? {
+            WireEdit::Put(put) => {
+                let put = *put;
+                Edit::Put {
+                    kind: kind(put.kind)?,
+                    contents: match put.contents.ok_or_else(|| Bad::missing("contents"))? {
+                        WireContents::Bytes(bytes) => Contents::Bytes(bytes),
+                        WireContents::Id(id_of) => Contents::Id(id(&id_of, "id")?),
+                    },
+                }
+            }
+            WireEdit::Delete(_) => Edit::Delete,
+            WireEdit::Copy(from) => Edit::Copy {
+                from: path(&from, "copy")?,
+            },
+        };
+        last = Some(at.clone());
+        edits.insert(at, edit);
+    }
+    Ok(edits)
+}
+
+/// The request of `call`, for the wire: its bytes moved, not copied.
+pub(crate) fn commit_files_message(call: CommitFiles) -> pb::CommitFilesRequest {
+    let edits = edits_message(call.edits);
     pb::CommitFilesRequest {
         workspace: call.workspace.as_str().to_owned(),
         expected: call.expected,
@@ -1311,8 +1349,6 @@ pub(crate) fn commit_files_message(call: CommitFiles) -> pb::CommitFilesRequest 
 /// The call of a request of `CommitFiles`, from the wire: its bytes moved, not copied. Its
 /// edits must come in the order of their paths, each path once.
 pub(crate) fn commit_files(message: pb::CommitFilesRequest) -> Read<CommitFiles> {
-    use pb::file_edit::Edit as WireEdit;
-    use pb::put_file::Contents as WireContents;
     let base = match message.base.as_option() {
         None => None,
         Some(base) => Some(
@@ -1325,32 +1361,7 @@ pub(crate) fn commit_files(message: pb::CommitFilesRequest) -> Read<CommitFiles>
     let author = maybe_person(&message.author);
     let workspace = workspace_name(&message.workspace)?;
     let land = maybe_land(message.land.as_deref())?;
-    let mut edits = BTreeMap::new();
-    let mut last: Option<RepoPath> = None;
-    for item in message.edits {
-        let at = path(&item.path, "path")?;
-        if last.as_ref().is_some_and(|last| *last >= at) {
-            return Err(Bad::new("edits", "paths out of order, or repeated"));
-        }
-        let edit = match item.edit.ok_or_else(|| Bad::missing("edit"))? {
-            WireEdit::Put(put) => {
-                let put = *put;
-                Edit::Put {
-                    kind: kind(put.kind)?,
-                    contents: match put.contents.ok_or_else(|| Bad::missing("contents"))? {
-                        WireContents::Bytes(bytes) => Contents::Bytes(bytes),
-                        WireContents::Id(id_of) => Contents::Id(id(&id_of, "id")?),
-                    },
-                }
-            }
-            WireEdit::Delete(_) => Edit::Delete,
-            WireEdit::Copy(from) => Edit::Copy {
-                from: path(&from, "copy")?,
-            },
-        };
-        last = Some(at.clone());
-        edits.insert(at, edit);
-    }
+    let edits = edits(message.edits)?;
     Ok(CommitFiles {
         workspace,
         expected: message.expected,

@@ -108,6 +108,7 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             R::Attestation(refused) => attestation_code(refused)?,
             R::Attachment(refused) => attachment_code(refused)?,
             R::RefRules(refused) => ref_rules_code(refused)?,
+            R::Amend(refused) => crate::amending::code(refused)?,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
@@ -675,6 +676,7 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         | Refusal::Conflicts { .. } => made_refusal_message(refusal)?,
         Refusal::Attachment(why) => R::Attachment(Box::new(attachment_refused_message(why)?)),
         Refusal::RefRules(why) => R::RefRules(Box::new(ref_rules_refused_message(why)?)),
+        Refusal::Amend(why) => R::Amend(Box::new(crate::amending::refused_message(why)?)),
         _ => return None,
     };
     Some(pe::Refusal {
@@ -1161,6 +1163,7 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
         R::Land(refused) => Refusal::Land(Box::new(crate::landing::refused(refused)?)),
         R::Attachment(refused) => Refusal::Attachment(attachment_refused(refused)?),
         R::RefRules(refused) => Refusal::RefRules(ref_rules_refused(refused)?),
+        R::Amend(refused) => Refusal::Amend(Box::new(crate::amending::refused(refused)?)),
         refusal @ (R::NoSuchParent(_)
         | R::MergeNeedsParent(_)
         | R::CopyFromMissing(_)

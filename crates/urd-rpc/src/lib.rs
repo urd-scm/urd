@@ -101,6 +101,7 @@
 //! There are no retries here: a server adds its own layers to the [`router`], and a client
 //! adds its headers with [`RemoteClient::with_headers`].
 
+mod amending;
 mod attach;
 mod attest;
 mod auth;
