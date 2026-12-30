@@ -1419,8 +1419,8 @@ message Conflict {
   // The changesets that landed and touched it, newest first: their ids.
   repeated bytes landed = 4;
   // The steps of the merge the land tried on the file, in their order, each by its word
-  // (`re-align`, `union`, `ours`, `theirs`, `syntax`): none but where it merged lines. A
-  // number apart from the others, so that the fields added beside it keep theirs.
+  // (`re-align`, `union`, `ours`, `theirs`, `syntax`, `known`): none but where it merged
+  // lines. A number apart from the others, so that the fields added beside it keep theirs.
   repeated string tried = 70;
 }
 

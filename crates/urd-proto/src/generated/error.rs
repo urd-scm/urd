@@ -18928,8 +18928,8 @@ pub struct Conflict {
     /// Field 4: `landed`
     pub landed: ::buffa::alloc::vec::Vec<::buffa::alloc::vec::Vec<u8>>,
     /// The steps of the merge the land tried on the file, in their order, each by its word
-    /// (`re-align`, `union`, `ours`, `theirs`, `syntax`): none but where it merged lines. A
-    /// number apart from the others, so that the fields added beside it keep theirs.
+    /// (`re-align`, `union`, `ours`, `theirs`, `syntax`, `known`): none but where it merged
+    /// lines. A number apart from the others, so that the fields added beside it keep theirs.
     ///
     /// Field 70: `tried`
     pub tried: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,

@@ -21945,8 +21945,8 @@ pub struct LandMergedFile {
     )]
     pub path: ::buffa::alloc::string::String,
     /// The highest step of the merge that settled it, by its word (`re-align`, `union`,
-    /// `ours`, `theirs`, `syntax`); empty when the merge by lines settled it alone, or a
-    /// side's whole file was taken.
+    /// `ours`, `theirs`, `syntax`, `known`); empty when the merge by lines settled it alone,
+    /// or a side's whole file was taken.
     ///
     /// Field 2: `step`
     #[serde(
@@ -65003,8 +65003,8 @@ pub mod __buffa {
             /// Field 1: `path`
             pub path: &'a str,
             /// The highest step of the merge that settled it, by its word (`re-align`, `union`,
-            /// `ours`, `theirs`, `syntax`); empty when the merge by lines settled it alone, or a
-            /// side's whole file was taken.
+            /// `ours`, `theirs`, `syntax`, `known`); empty when the merge by lines settled it alone,
+            /// or a side's whole file was taken.
             ///
             /// Field 2: `step`
             pub step: &'a str,
@@ -65258,8 +65258,8 @@ pub mod __buffa {
                 self.0.reborrow().path
             }
             /// The highest step of the merge that settled it, by its word (`re-align`, `union`,
-            /// `ours`, `theirs`, `syntax`); empty when the merge by lines settled it alone, or a
-            /// side's whole file was taken.
+            /// `ours`, `theirs`, `syntax`, `known`); empty when the merge by lines settled it alone,
+            /// or a side's whole file was taken.
             ///
             /// Field 2: `step`
             #[must_use]
