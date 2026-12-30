@@ -238,6 +238,41 @@ impl<E: Env> Coalescer<E> {
         }
     }
 
+    /// Waits until everything applied so far is durable, as [`settle`](Self::settle) does,
+    /// but starts no barrier and is no answer waiting: for what follows the barriers that
+    /// the answers wait for, as the moves told to the watches.
+    ///
+    /// # Errors
+    ///
+    /// [`Failed`] once a barrier failed.
+    pub(crate) async fn durable(&self) -> Result<(), Failed> {
+        let target = {
+            let state = self.lock();
+            if let Some(why) = &state.failed {
+                return Err(Failed(Arc::clone(why)));
+            }
+            if state.durable >= state.applied {
+                return Ok(());
+            }
+            state.applied
+        };
+        loop {
+            let mut changed = pin!(self.changed.notified());
+            // Registered before the look, so that no change after it is missed.
+            changed.as_mut().enable();
+            {
+                let state = self.lock();
+                if let Some(why) = &state.failed {
+                    return Err(Failed(Arc::clone(why)));
+                }
+                if state.durable >= target {
+                    return Ok(());
+                }
+            }
+            changed.await;
+        }
+    }
+
     /// Starts a barrier if writes are pending, none runs, and no call is in flight: for the
     /// writes made outside calls, and those of calls cut before they waited.
     fn nudge(self: &Arc<Self>) {
