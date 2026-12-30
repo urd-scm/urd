@@ -54,8 +54,9 @@ Commands:
   import        Import a history from another system, or check an import again
   export        Write refs and tags, and their history, as a stream that `git fast-import` reads, or to a repository of git as its own objects
   remote        Name the servers the repository is on: add, remove or list its remotes
-  login         Keep a token for a server, read on standard input, never on the command line
+  login         Sign in to a server with an SSH key, or keep a token read on standard input
   logout        Forget the token kept for a server
+  key           Add or list the SSH keys a user signs in with, on a server
   publish       Send the repository to a server, check it there, then work through the server
   clone         Make a working copy of a repository on a server, in a workspace of its own
   sync          Move the working copy to the head of the workspace or the ref it follows on the server
@@ -294,9 +295,26 @@ const EXPORT_NODE: &str = concat!(
 
 const REMOTE_NODE: &str = r#"{"name":"remote","about":"Name the servers the repository is on: add, remove or list its remotes","options":[],"arguments":[],"commands":[{"name":"add","about":"Name a repository on a server: its base URL, as in `https://host/name`","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The remote's name: letters, digits, `-` and `_`"},{"name":"URL","required":true,"repeats":false,"help":"The repository's URL"}],"commands":[]},{"name":"remove","about":"Forget a remote","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The remote's name"}],"commands":[]},{"name":"list","about":"List the remotes, and which is the repository's server","options":[],"arguments":[],"commands":[]}]}"#;
 
-const LOGIN_NODE: &str = r#"{"name":"login","about":"Keep a token for a server, read on standard input, never on the command line","options":[],"arguments":[{"name":"REMOTE|URL","required":true,"repeats":false,"help":"The server: a remote's name, or a URL of a repository on it"}],"commands":[]}"#;
+const LOGIN_NODE: &str = concat!(
+    r#"{"name":"login","about":"Sign in to a server with an SSH key, or keep a token read on standard input","options":["#,
+    r#"{"long":"user","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"The user to sign in as: the one of the last sign-in at the server if none is given"},"#,
+    r#"{"long":"key","short":null,"value":"FILE","required":false,"repeats":false,"global":false,"help":"The SSH key that signs: a private key, or a public key the agent holds; else the key of the last sign-in, the agent's keys, then those of ~/.ssh"},"#,
+    r#"{"long":"token","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Keep a token read on standard input instead of signing in"}],"#,
+    r#""arguments":[{"name":"REMOTE|URL","required":true,"repeats":false,"help":"The server: a remote's name, or a URL of a repository on it"}],"commands":[]}"#,
+);
 
 const LOGOUT_NODE: &str = r#"{"name":"logout","about":"Forget the token kept for a server","options":[],"arguments":[{"name":"REMOTE|URL","required":true,"repeats":false,"help":"The server: a remote's name, or a URL of a repository on it"}],"commands":[]}"#;
+
+const KEY_NODE: &str = concat!(
+    r#"{"name":"key","about":"Add or list the SSH keys a user signs in with, on a server","options":[],"arguments":[],"commands":["#,
+    r#"{"name":"add","about":"Add a key to the user of the last sign-in, with the proof of a key it holds; or to another user, with a token that manages it","options":["#,
+    r#"{"long":"user","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"The user to add it to, with a token that manages the user: no proof is made"},"#,
+    r#"{"long":"key","short":null,"value":"FILE","required":false,"repeats":false,"global":false,"help":"The key that proves the user holds one already: the key of the last sign-in if none is given"}],"#,
+    r#""arguments":[{"name":"REMOTE|URL","required":true,"repeats":false,"help":"The server: a remote's name, or a URL of a repository on it"},{"name":"FILE","required":true,"repeats":false,"help":"The key: its public key, or its private key with the public key beside it"}],"commands":[]},"#,
+    r#"{"name":"list","about":"List the keys of the user of the token, or of another user","options":["#,
+    r#"{"long":"user","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"The user, with a token that may see it"}],"#,
+    r#""arguments":[{"name":"REMOTE|URL","required":true,"repeats":false,"help":"The server: a remote's name, or a URL of a repository on it"}],"commands":[]}]}"#,
+);
 
 const PUBLISH_NODE: &str = r#"{"name":"publish","about":"Send the repository to a server, check it there, then work through the server","options":[{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this ref on the server instead of a workspace, made at the head if the repository has no ref of that name"},{"long":"workspace","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this workspace on the server, made at the head if it is not there, instead of one of the user's own"}],"arguments":[{"name":"REMOTE","required":false,"repeats":false,"help":"The remote to publish to: the only one if none is named"}],"commands":[]}"#;
 
@@ -351,7 +369,7 @@ const LAND_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{REF_NODE},{TAGS_NODE},{ATTEST_NODE},{ATTESTATIONS_NODE},{ATTACH_NODE},{ATTACHMENTS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{RESOLVE_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REVERT_NODE},{GRAFT_NODE},{COMMIT_FILES_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE},{LAND_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{REF_NODE},{TAGS_NODE},{ATTEST_NODE},{ATTESTATIONS_NODE},{ATTACH_NODE},{ATTACHMENTS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{KEY_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{RESOLVE_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REVERT_NODE},{GRAFT_NODE},{COMMIT_FILES_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE},{LAND_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));

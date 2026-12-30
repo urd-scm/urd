@@ -68,7 +68,7 @@ fn what_the_cache_lacks_is_read_from_the_server_and_kept() {
         ok(&env, &a, &vars, &["commit", "-m", "one"]).await;
         ok(&env, &a, &vars, &["remote", "add", "origin", &server.url()]).await;
         let token = server.write.as_str().as_bytes();
-        let ran = urd_in(&env, &a, &vars, &["login", "origin"], token).await;
+        let ran = urd_in(&env, &a, &vars, &["login", "origin", "--token"], token).await;
         assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
         ok(&env, &a, &vars, &["publish"]).await;
         ok(

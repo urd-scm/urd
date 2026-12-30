@@ -96,7 +96,7 @@ fn same_output(through_daemon: bool) {
             &env,
             &a,
             &vars,
-            &["login", "origin"],
+            &["login", "origin", "--token"],
             server.write.as_str().as_bytes(),
         )
         .await;
@@ -260,7 +260,7 @@ fn each_command_of_workspaces_gives_the_same_output_locally_and_once_published()
             &env,
             &a,
             &vars,
-            &["login", "origin"],
+            &["login", "origin", "--token"],
             token.as_str().as_bytes(),
         )
         .await;

@@ -89,6 +89,7 @@ fn all_holds_every_code() {
             | Code::UnknownRemote
             | Code::RemoteExists
             | Code::InvalidToken
+            | Code::CannotSign
             | Code::Unreachable
             | Code::Unauthenticated
             | Code::Denied
@@ -124,7 +125,7 @@ fn all_holds_every_code() {
             | Code::ConflictsLeft => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 69);
+    assert_eq!(Code::ALL.len(), 70);
 }
 
 #[test]

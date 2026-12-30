@@ -132,7 +132,8 @@
 //! | `invalid-url` | 1 | a URL can't name a repository on a server: not `http` or `https`, no host, no repository's name; or plain `http` to a host off the loopback, unless `URD_INSECURE_PLAIN` is set |
 //! | `unknown-remote` | 1 | a remote named is not one the repository's configuration gives; or none is named, and the repository has no remote, or several |
 //! | `remote-exists` | 1 | `urd remote add` of a name given already |
-//! | `invalid-token` | 1 | `urd login` found no token on standard input, or text that does not read as one |
+//! | `invalid-token` | 1 | `urd login --token` found no token on standard input, or text that does not read as one |
+//! | `cannot-sign` | 1 | `urd login` or `urd key add` found no SSH key that signs in, only keys of other types than Ed25519 and ECDSA P-256, no `ssh-keygen`, or `ssh-keygen` could not sign: a passphrase not given, a key the agent does not hold, a security key not touched |
 //! | `unreachable` | 4 | the server could not be reached, the connection broke during a call, or no answer came in time |
 //! | `unauthenticated` | 1 | the server takes no call without a good token, and the command had none: none kept for the server, or one expired, revoked or of another server |
 //! | `denied` | 3 | the token is good, and does not allow the call: a write with a token that reads, a call of another repository, a change of the regions without a token that administers the repository, a read of a region by a user who is not of its readers, a write by one not of its writers, the revocation of another's attestation without a token that administers the repository, a write of an attachment of another's workspace, or of the repository or a redaction without a token that administers it |
@@ -339,6 +340,7 @@ pub mod context;
 pub mod failure;
 pub mod follow;
 pub mod git;
+pub mod logins;
 pub mod materialize;
 pub mod mounted;
 pub mod names;
@@ -351,6 +353,7 @@ pub mod repo;
 pub mod repository;
 pub mod resolve;
 pub mod revision;
+mod ssh;
 #[cfg(test)]
 mod testing;
 pub mod tokens;
@@ -361,8 +364,8 @@ pub use failure::{Code, Details, Exit, Failure};
 pub use output::{Answer, Document, Parts, Stop};
 
 use cli::{
-    Cli, Command, ExportArgs, ExportCommand, ImportCommand, NodeCommand, RedirectCommand,
-    RegionCommand, RemoteCommand, VerifyCommand, WsCommand,
+    Cli, Command, ExportArgs, ExportCommand, ImportCommand, KeyCommand, NodeCommand,
+    RedirectCommand, RegionCommand, RemoteCommand, VerifyCommand, WsCommand,
 };
 use output::{Json, Reply};
 
@@ -475,7 +478,7 @@ pub fn wants_threads(args: &[OsString]) -> bool {
             .is_some_and(|command| THREADED.contains(&command.as_str()))
 }
 
-/// Runs one of the commands of remote repositories: `remote`, `login`, `logout`,
+/// Runs one of the commands of remote repositories: `remote`, `login`, `logout`, `key`,
 /// `publish`, `clone`, `sync`, `unmount` and `redirect`; and `node`, the daemon that serves
 /// them.
 async fn dispatch_remote<E: Env>(
@@ -491,8 +494,29 @@ async fn dispatch_remote<E: Env>(
             RemoteCommand::Remove { name } => reply(commands::remote::remove(&name, context).await),
             RemoteCommand::List => reply(commands::remote::list(context).await),
         },
-        Command::Login { server } => reply(commands::login::login(&server, context).await),
+        Command::Login {
+            server,
+            user,
+            key,
+            token,
+        } => {
+            let args = commands::login::LoginArgs { user, key, token };
+            reply(commands::login::login(&server, &args, context).await)
+        }
         Command::Logout { server } => reply(commands::login::logout(&server, context).await),
+        Command::Key(args) => match args.command {
+            KeyCommand::Add {
+                server,
+                file,
+                user,
+                key,
+            } => reply(
+                commands::key::add(&server, &file, user.as_deref(), key.as_deref(), context).await,
+            ),
+            KeyCommand::List { server, user } => {
+                reply(commands::key::list(&server, user.as_deref(), context).await)
+            }
+        },
         Command::Publish(args) => reply(commands::publish::run(&args, context, err).await),
         Command::Clone(args) => reply(commands::clone::run(&args, context, err).await),
         Command::Sync => reply(commands::sync::run(context, err).await),
@@ -813,6 +837,7 @@ async fn dispatch<E: Env>(
             command @ (Command::Remote(_)
             | Command::Login { .. }
             | Command::Logout { .. }
+            | Command::Key(_)
             | Command::Publish(_)
             | Command::Clone(_)
             | Command::Sync

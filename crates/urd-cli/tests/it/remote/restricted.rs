@@ -39,7 +39,7 @@ struct People {
 async fn someone<E: Env>(env: &E, root: &Path, server: &Running, name: &str, op: Op) -> Vars {
     let vars = person(&root.join(format!("home-{name}")), false);
     let token = token_of(env, &server.dir, name, op).await;
-    let login = ["login", &server.url()];
+    let login = ["login", &server.url(), "--token"];
     let ran = urd_in(env, root, &vars, &login, token.as_str().as_bytes()).await;
     assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
     vars

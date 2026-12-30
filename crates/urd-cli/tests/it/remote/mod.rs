@@ -18,6 +18,8 @@ mod exit;
 mod guards;
 mod interrupted;
 mod links;
+#[cfg(unix)]
+mod login;
 #[cfg(target_os = "linux")]
 mod mount_writes;
 #[cfg(target_os = "linux")]

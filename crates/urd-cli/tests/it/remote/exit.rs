@@ -40,7 +40,7 @@ async fn two_people<E: Env>(env: &E, root: &Path, url: &str, token: &Token, plai
         env,
         &a,
         &vars,
-        &["login", "origin"],
+        &["login", "origin", "--token"],
         token.as_str().as_bytes(),
     )
     .await;

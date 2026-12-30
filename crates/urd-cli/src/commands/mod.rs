@@ -20,6 +20,7 @@ pub mod help;
 pub mod import;
 pub mod import_stream;
 pub mod init;
+pub mod key;
 pub mod land;
 pub mod log;
 pub mod login;

@@ -116,7 +116,7 @@ pub(crate) async fn published(
         env,
         top,
         vars,
-        &["login", "origin"],
+        &["login", "origin", "--token"],
         server.write.as_str().as_bytes(),
     )
     .await;

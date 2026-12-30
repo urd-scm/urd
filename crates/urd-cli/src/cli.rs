@@ -137,11 +137,21 @@ pub enum Command {
     Export(ExportArgs),
     /// Name the servers the repository is on: add, remove or list its remotes
     Remote(RemoteArgs),
-    /// Keep a token for a server, read on standard input, never on the command line
+    /// Sign in to a server with an SSH key, or keep a token read on standard input
     Login {
         /// The server: a remote's name, or a URL of a repository on it
         #[arg(value_name = "REMOTE|URL")]
         server: String,
+        /// The user to sign in as: the one of the last sign-in at the server if none is given
+        #[arg(long, value_name = "NAME")]
+        user: Option<String>,
+        /// The SSH key that signs: a private key, or a public key the agent holds; else the
+        /// key of the last sign-in, the agent's keys, then those of ~/.ssh
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
+        /// Keep a token read on standard input instead of signing in
+        #[arg(long, conflicts_with_all = ["user", "key"])]
+        token: bool,
     },
     /// Forget the token kept for a server
     Logout {
@@ -149,6 +159,8 @@ pub enum Command {
         #[arg(value_name = "REMOTE|URL")]
         server: String,
     },
+    /// Add or list the SSH keys a user signs in with, on a server
+    Key(KeyArgs),
     /// Send the repository to a server, check it there, then work through the server
     Publish(PublishArgs),
     /// Make a working copy of a repository on a server, in a workspace of its own
@@ -615,6 +627,45 @@ pub enum RemoteCommand {
     },
     /// List the remotes, and which is the repository's server
     List,
+}
+
+/// The arguments of `urd key`.
+#[derive(Debug, Args)]
+pub struct KeyArgs {
+    /// What to do with the keys
+    #[command(subcommand)]
+    pub command: KeyCommand,
+}
+
+/// The commands of `urd key`.
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Add a key to the user of the last sign-in, with the proof of a key it holds; or to
+    /// another user, with a token that manages it
+    Add {
+        /// The server: a remote's name, or a URL of a repository on it
+        #[arg(value_name = "REMOTE|URL")]
+        server: String,
+        /// The key: its public key, or its private key with the public key beside it
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// The user to add it to, with a token that manages the user: no proof is made
+        #[arg(long, value_name = "NAME")]
+        user: Option<String>,
+        /// The key that proves the user holds one already: the key of the last sign-in if
+        /// none is given
+        #[arg(long, value_name = "FILE", conflicts_with = "user")]
+        key: Option<PathBuf>,
+    },
+    /// List the keys of the user of the token, or of another user
+    List {
+        /// The server: a remote's name, or a URL of a repository on it
+        #[arg(value_name = "REMOTE|URL")]
+        server: String,
+        /// The user, with a token that may see it
+        #[arg(long, value_name = "NAME")]
+        user: Option<String>,
+    },
 }
 
 /// The arguments of `urd publish`.
