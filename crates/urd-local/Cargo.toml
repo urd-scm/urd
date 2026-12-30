@@ -7,6 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# The integration tests are one program, `it`: a test file is a module of tests/it/main.rs,
+# as a file directly under tests/ would not be built.
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+# Apart: the gate's trials run it alone by name, with many more seeds.
+[[test]]
+name = "trial"
+path = "tests/trial.rs"
 
 [features]
 # Deliberate bugs, for the tests that check that the trial catches them. Only the tests

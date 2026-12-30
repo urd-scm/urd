@@ -2,7 +2,7 @@
 //! after another. A measurement, run by hand in release:
 //!
 //! ```text
-//! cargo test --release -p urd-local --test records_speed -- --ignored --nocapture
+//! cargo test --release -p urd-local --test it -- --ignored --nocapture records_speed::
 //! ```
 //!
 //! The repository is made under the build's folder for tests (`CARGO_TARGET_TMPDIR`), with
