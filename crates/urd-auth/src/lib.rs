@@ -84,12 +84,19 @@
 //! A user keeps a token per server in a file of their own, which the command line writes
 //! and reads, and the daemon of their machine reads: [`kept`] reads it.
 //!
+//! # SSH keys and signatures
+//!
+//! A server signs a person in with an SSH key they hold: [`ssh`] reads SSH public keys and
+//! the signatures `ssh-keygen -Y sign` makes, strictly, and checks them, for the keys of
+//! Ed25519 and of ECDSA on P-256 alone, those of hardware security keys among them.
+//!
 //! Left to others: where a server keeps its key and the revoked ids, where a user's file of
 //! tokens is and how it is written, and which operation each call of a service needs.
 
 pub mod kept;
 mod key;
 mod revoked;
+pub mod ssh;
 mod token;
 mod verify;
 

@@ -1,6 +1,6 @@
 [package]
 name = "urd-auth"
-description = "Tokens of a server: signed by its root key, narrowed by their holders, checked against each call."
+description = "Tokens of a server: signed by its root key, narrowed by their holders, checked against each call; and the SSH keys and signatures people sign in with."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,9 +16,18 @@ name = "it"
 path = "tests/it/main.rs"
 
 [dependencies]
+# The armor of SSH signatures and the keys of `authorized_keys` lines: base64 of the standard
+# alphabet, with its padding.
+base64.workspace = true
 # The tokens: signed blocks of Datalog facts and checks, verified with a public key alone,
 # and narrowed by their holders with no key.
 biscuit-auth.workspace = true
+# The signatures of SSH keys of Ed25519, the hardware keys' among them.
+ed25519-dalek.workspace = true
+# The signatures of SSH keys of ECDSA on P-256, the hardware keys' among them.
+p256.workspace = true
+# The hashes an SSH signature signs: SHA-256 and SHA-512.
+sha2.workspace = true
 # The file of tokens a user keeps, by server.
 toml.workspace = true
 # The clock and the randomness every key and token is made with, and the file of tokens.

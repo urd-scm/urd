@@ -37,6 +37,12 @@ the pool reads of a worker that a crafted file may have taken over. A body eithe
 takes is exactly one frame, within its bounds, and encodes back to its bytes. Their seeds
 are bodies too.
 
+`ssh_signature` fuzzes the reader of SSH keys and signatures in `urd-auth`, which a server
+runs on what anyone who signs in sends: the blob of a signature, its armored text, and the
+line of a public key. What it takes has one form, and reads back to itself once written
+again; a check refuses a namespace not the signature's. Its seeds are the vectors of the
+tests of `urd-auth`, as blobs, armored and as lines.
+
 This directory is a cargo workspace of its own, because it builds only with a nightly
 toolchain. The CI job in `.github/workflows/fuzz.yml` pins the nightly it uses.
 
