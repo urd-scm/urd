@@ -267,6 +267,19 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         self.written(self.upstream.graft(call).await)
     }
 
+    async fn amend(&self, call: urd_engine::Amend) -> Result<urd_engine::Amended, Error> {
+        self.written(self.upstream.amend(call).await)
+    }
+
+    async fn change_versions(
+        &self,
+        change: urd_types::id::ChangeId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::VersionsPage, Error> {
+        self.upstream.change_versions(change, after, limit).await
+    }
+
     async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
         self.written(self.upstream.put_changesets(changesets).await)
     }

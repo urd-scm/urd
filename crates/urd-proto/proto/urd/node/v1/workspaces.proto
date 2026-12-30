@@ -225,6 +225,16 @@ message CommitRequest {
   // The paths whose changes it records, a file's or a folder's, from the top: every
   // change if none.
   repeated string paths = 8;
+  // Whether the changes go into a changeset of the workspace's stack, a new version of it
+  // made on the server with those above rebased onto it, instead of a new changeset: its
+  // change id is kept, and `change_id`, `millis` and `offset_minutes` are not read; an
+  // empty `message` keeps its message, and no change with no message is refused.
+  bool amend = 9;
+  // For an amend, the changeset amended, 32 bytes: empty for the head. A change at a path
+  // that a changeset above it changes is refused.
+  bytes into = 10;
+  // For an amend, the ref whose history is not amended; absent for none.
+  optional string onto = 11;
 }
 
 // Why a call changed nothing, where the daemon refused before the server was asked.
@@ -250,6 +260,12 @@ enum Refusal {
   REFUSAL_RESERVED = 8;
   // A path that is not redirected, for a call that stops serving one.
   REFUSAL_NOT_REDIRECTED = 9;
+  // An amend of a changeset below the head with a change at `path`, which a changeset
+  // above it changes too: amended into the head, it goes through.
+  REFUSAL_CHANGED_ABOVE = 10;
+  // An amend of a working copy that follows a ref, not a workspace: there is no stack on
+  // the server to amend.
+  REFUSAL_NO_STACK = 11;
 }
 
 message Refused {
@@ -278,6 +294,33 @@ message CommitResponse {
   repeated string warnings = 7;
   // The working copy, once on it.
   Workspace workspace = 8;
+  // For an amend, the changeset amended, as it was, 32 bytes; `changeset` is its new
+  // version, the same when nothing changed.
+  bytes amended = 9;
+  // For an amend, each changeset above, oldest first, and what it became.
+  repeated Rebased rebased = 10;
+  // For an amend, the files the rebase merged, the new version and a changeset above
+  // having changed them.
+  repeated AmendMerged merged = 11;
+}
+
+// A changeset above the one amended, and the changeset it became.
+message Rebased {
+  // The changeset as it was: 32 bytes.
+  bytes original = 1;
+  // The changeset rebased: 32 bytes.
+  bytes rebased = 2;
+}
+
+// A file the rebase of an amend merged.
+message AmendMerged {
+  // The changeset rebased that holds the merge: 32 bytes.
+  bytes changeset = 1;
+  // Its path.
+  string path = 2;
+  // The highest step of the merge that settled it, by its word; empty when the merge by
+  // lines settled it alone, or a side's whole file was taken.
+  string step = 3;
 }
 
 message MoveRequest {
