@@ -433,7 +433,7 @@ mod tests {
             });
             // The slow land is in its merge before the others come.
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            let beside = all_at_once(&engine, then, start).await;
+            let beside = all_at_once(&engine, then, tokio::time::Instant::now()).await;
             let (answer, slow_took) = slow.await.unwrap();
             // The one line of the file, changed on both sides, does not merge.
             assert!(
