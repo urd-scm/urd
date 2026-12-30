@@ -1,0 +1,69 @@
+name: Land
+
+# Landing under load, every week and on demand, each job on a runner of its own:
+# - a thousand clients landing at once onto one ref of urdd, run as the program it is, over the
+#   loopback; then the rules of landing checked on its store. The numbers go to the job's
+#   summary.
+# - the simulation of a thousand agents landing at once under faults, at full size (ten
+#   thousand lands), then a sweep of seeds at a smaller size. A failing seed prints how to run
+#   it alone.
+# A pull request that changes either test runs both, the sweep shorter.
+on:
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seeds of the sweep of the simulation
+        type: number
+        default: 50
+  schedule:
+    - cron: "41 2 * * 0"
+  pull_request:
+    paths:
+      - .github/workflows/land.yml
+      - crates/urdd/tests/it/land_load.rs
+      - crates/urd-engine/tests/it/land_dst.rs
+      - crates/urd-engine/tests/it/land_dst/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  load:
+    name: load (urdd, a thousand clients)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: land-load
+      - name: Load
+        env:
+          # The repositories on the runner's disk, not a memory-backed folder.
+          TMPDIR: ${{ runner.temp }}
+        run: cargo test --release -p urdd --test it land_load:: -- --ignored --nocapture
+
+  simulation:
+    name: simulation (a thousand agents, many seeds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: land-simulation
+      - name: Simulate
+        env:
+          URD_LAND_DST_SEEDS: ${{ inputs.seeds || (github.event_name == 'pull_request' && 5) || 50 }}
+        run: |
+          cargo test --release -p urd-engine --test it -- --ignored --nocapture --test-threads=1 \
+            land_dst::at_full_size land_dst::a_sweep_of_seeds
