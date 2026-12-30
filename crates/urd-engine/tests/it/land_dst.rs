@@ -311,6 +311,39 @@ pub(crate) struct Record {
     pub(crate) model: check::Model,
     pub(crate) violations: Vec<String>,
     pub(crate) stats: Stats,
+    /// The real time of each round, which the simulated run never reads.
+    pub(crate) rounds: Rounds,
+}
+
+/// The real time the lander's calls took, each a batch of rounds: those with no member
+/// back from merging its files, and those with some.
+#[derive(Debug, Default)]
+pub(crate) struct Rounds {
+    pub(crate) plain: Vec<Duration>,
+    pub(crate) back: Vec<Duration>,
+}
+
+impl Rounds {
+    /// How many of `times`, their median and their 99th percentile, in microseconds.
+    fn line(times: &[Duration]) -> String {
+        let mut times = times.to_vec();
+        times.sort_unstable();
+        let at = |part: usize| {
+            times
+                .get((times.len() * part / 100).min(times.len().saturating_sub(1)))
+                .map_or(0, Duration::as_micros)
+        };
+        format!("{} (p50 {} µs, p99 {} µs)", times.len(), at(50), at(99))
+    }
+
+    /// The rounds with no member back and those with some, for a person.
+    fn summary(&self) -> String {
+        format!(
+            "rounds with no member back from merging {}, with some {}",
+            Self::line(&self.plain),
+            Self::line(&self.back)
+        )
+    }
 }
 
 impl Record {
@@ -348,6 +381,7 @@ pub(crate) struct Outcome {
     pub(crate) digest: [u8; 32],
     pub(crate) events: usize,
     pub(crate) simulated: Duration,
+    pub(crate) rounds: Rounds,
 }
 
 /// The disk when nothing is wrong: an operation takes 10 to 100 µs, a sync 1 to 4 ms.
@@ -396,6 +430,7 @@ pub(crate) fn run(config: Config) -> Outcome {
         digest: trace.digest(),
         events: trace.len(),
         simulated,
+        rounds: std::mem::take(&mut record.rounds),
     }
 }
 
@@ -519,13 +554,14 @@ fn checked(config: Config) -> Outcome {
     let outcome = run(config);
     let wall = begun.elapsed();
     eprintln!(
-        "seed {}: {} agents, {} lands asked: {:?} simulated, {:.1} s real, {} events; {:#?}",
+        "seed {}: {} agents, {} lands asked: {:?} simulated, {:.1} s real, {} events; {}; {:#?}",
         config.seed,
         config.agents,
         config.lands,
         outcome.simulated,
         wall.as_secs_f64(),
         outcome.events,
+        outcome.rounds.summary(),
         outcome.stats
     );
     summarize(config, &outcome, wall);
@@ -555,7 +591,7 @@ fn summarize(config: Config, outcome: &Outcome, wall: Duration) {
          merged, {} answered busy (the lands that merged, by the busy answers each got first: \
          {:?}), {} settled by a resolution learned ({} learned); {} power cuts ({} at a \
          barrier), {} restarts, {} failed barriers; {} entries, {} lands and {} answers \
-         checked, {} merges replayed; {:.0} s simulated, {:.0} s real; broken rules: {}\n",
+         checked, {} merges replayed; {:.0} s simulated, {:.0} s real; {}; broken rules: {}\n",
         config.seed,
         config.agents,
         stats.landed,
@@ -576,6 +612,7 @@ fn summarize(config: Config, outcome: &Outcome, wall: Duration) {
         stats.merges_replayed,
         outcome.simulated.as_secs_f64(),
         wall.as_secs_f64(),
+        outcome.rounds.summary(),
         outcome.violations.len(),
     );
     if let Ok(mut file) = std::fs::OpenOptions::new()
