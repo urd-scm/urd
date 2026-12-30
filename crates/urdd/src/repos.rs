@@ -24,8 +24,9 @@
 //! Each repository held has a feed of the moves of its refs, for the watches of its refs:
 //! the server's calls are the only way its refs move while it is held, as its lock keeps
 //! every other program out. It has one of the moves of its workspaces too, for the watches
-//! of its workspaces, which its engine tells of each move. The feeds end at the start of
-//! the stop, so that the watches, which last until then, don't hold the stop up.
+//! of its workspaces, which its engine tells of each move once it is durable. The feeds end
+//! at the start of the stop, so that the watches, which last until then, don't hold the
+//! stop up.
 
 use std::collections::BTreeMap;
 use std::future::Future;

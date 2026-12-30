@@ -439,14 +439,14 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
 }
 
 /// The engine over the stores of `coalescer`, opening: telling `workspaces` of each move of a
-/// workspace once it applied (a watcher's part waits until it is durable, as any answer);
-/// committing what it lands and grafts as `committer`, within the bounds `land`, its lands onto each ref in batches, each batch
-/// answered once one barrier made it durable, the files both a stack and its ref changed
-/// merged with `merger`; with each
-/// removal of a region that stopped half way finished first, or left for the next opening
-/// if the store fails; and, in the background, the copies of the history of regions'
-/// folders, each time a region needs one and at the opening, for those a stop or a failure
-/// cut.
+/// workspace once a barrier made it durable, so that the watches never wait at a barrier
+/// for it, nor make one; committing what it lands and grafts as `committer`, within the
+/// bounds `land`, its lands onto each ref in batches, each batch answered once one barrier
+/// made it durable, the files both a stack and its ref changed merged with `merger`; with
+/// each removal of a region that stopped half way finished first, or left for the next
+/// opening if the store fails; and, in the background, the copies of the history of
+/// regions' folders, each time a region needs one and at the opening, for those a stop or a
+/// failure cut.
 fn open_engine<E: Env>(
     env: E,
     coalescer: &Arc<Coalescer<E>>,
@@ -457,6 +457,7 @@ fn open_engine<E: Env>(
 ) -> Opening<Engine<E, Objects<E>, impl MetaBackend + use<E>>> {
     let (objects, meta) = (coalescer.objects(), coalescer.meta());
     let durable = Arc::clone(coalescer);
+    let settled = Arc::clone(coalescer);
     let limits = LandLimits {
         max_file_bytes: land.max_file_bytes,
         max_files: land.max_files,
@@ -469,7 +470,17 @@ fn open_engine<E: Env>(
         let engine = Engine::open(env, objects, meta).await?;
         let engine = engine
             .on_region_copy(move || woken.notify_one())
-            .on_workspace_move(move |name, entry| workspaces.moved(name, entry))
+            .on_workspace_move(move |name, entry| {
+                // Told on a task of its own, a move may come after a later one: the watch
+                // reads what lies between from the log.
+                let (feed, settled) = (workspaces.clone(), Arc::clone(&settled));
+                let (name, entry) = (name.clone(), entry.clone());
+                tokio::spawn(async move {
+                    if settled.durable().await.is_ok() {
+                        feed.moved(&name, &entry);
+                    }
+                });
+            })
             .with_committer(committer)
             .with_land_limits(limits)
             .with_merger(merger)
