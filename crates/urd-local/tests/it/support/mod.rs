@@ -2,6 +2,7 @@
 //! readings of the trace, and a scratch directory on the real disk.
 
 #![allow(dead_code, reason = "each test crate uses a part of the support")]
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

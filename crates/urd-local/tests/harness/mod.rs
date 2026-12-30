@@ -43,6 +43,7 @@
 //! object that is there, whole, whether a barrier covered it or not.
 
 #![allow(dead_code, reason = "each test crate uses a part of the harness")]
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

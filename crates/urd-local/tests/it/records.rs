@@ -8,7 +8,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod support;
+use crate::support;
 
 use support::{Machine, in_sim, init, open_reading};
 use urd_env::sim::DiskFaults;

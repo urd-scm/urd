@@ -8,7 +8,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod support;
+use crate::support;
 
 use support::{Machine, repo};
 use urd_local::{Local, OBJECTS_DIR, Options};
