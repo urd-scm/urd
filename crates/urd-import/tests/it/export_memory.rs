@@ -12,8 +12,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod imports;
-mod support;
+use crate::imports;
 
 use std::io::{self, Write};
 
@@ -177,7 +176,7 @@ async fn what_is_held_does_not_grow_with_the_history() {
 /// build, by hand:
 ///
 /// ```sh
-/// cargo test --release -p urd-import --test export_memory -- --ignored --nocapture
+/// cargo test --release -p urd-import --test it -- --ignored --nocapture export_memory::
 /// ```
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement, run by hand in release"]

@@ -35,9 +35,9 @@
     reason = "the tests make repositories with git, on a real disk"
 )]
 
-mod exports;
-mod imports;
-mod support;
+use crate::exports;
+use crate::imports;
+use crate::support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;

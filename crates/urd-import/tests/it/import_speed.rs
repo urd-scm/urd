@@ -7,8 +7,8 @@
 //!
 //! ```sh
 //! URD_IMPORT_BENCH_REPO=/path/to/git.git \
-//!   cargo test --release -p urd-import --test import_speed -- --ignored --nocapture \
-//!   --test-threads 1 git_round_trip
+//!   cargo test --release -p urd-import --test it -- --ignored --nocapture \
+//!   --test-threads 1 import_speed::git_round_trip
 //! ```
 //!
 //! - `git_round_trip`: `git fast-export --all --signed-tags=verbatim --reencode=no
@@ -62,8 +62,7 @@
     reason = "counts and sizes shown as rates"
 )]
 
-mod imports;
-mod support;
+use crate::imports;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -504,6 +503,15 @@ fn import_child() {
     ));
 }
 
+/// The name the test harness knows the test `name` of this file by: its path in the test
+/// program, whose modules the files are.
+fn test_path(name: &str) -> String {
+    let module = module_path!()
+        .split_once("::")
+        .map_or("", |(_, module)| module);
+    format!("{module}::{name}")
+}
+
 #[test]
 #[ignore = "a measurement, run by hand in release, after `a_whole_import`"]
 fn an_import_killed_then_run_again() {
@@ -526,7 +534,7 @@ fn an_import_killed_then_run_again() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "import_child",
+            &test_path("import_child"),
             "--ignored",
             "--nocapture",
             "--test-threads",

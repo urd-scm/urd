@@ -24,7 +24,7 @@
     reason = "the tests make repositories with git, on a real disk"
 )]
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::path::Path;

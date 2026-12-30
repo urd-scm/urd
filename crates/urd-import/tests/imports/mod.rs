@@ -6,6 +6,11 @@
     unreachable_pub,
     reason = "each test file uses its own part of the support"
 )]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
 
 pub mod probe;
 

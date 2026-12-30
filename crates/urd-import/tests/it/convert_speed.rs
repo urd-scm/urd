@@ -19,7 +19,8 @@
 //!
 //! ```sh
 //! URD_IMPORT_BENCH_REPO=/path/to/git.git \
-//!   cargo test --release -p urd-import --test convert_speed -- --ignored --nocapture --test-threads 1
+//!   cargo test --release -p urd-import --test it -- --ignored --nocapture --test-threads 1 \
+//!     convert_speed::
 //! ```
 
 #![allow(

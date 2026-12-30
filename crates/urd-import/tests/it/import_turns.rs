@@ -13,8 +13,8 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod imports;
-mod support;
+use crate::imports;
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

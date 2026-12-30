@@ -2,8 +2,8 @@
 # the arguments given to cargo to build and run them for each mutant of that file (the first
 # line that matches wins). A file no line names runs every test of its package: correct, but
 # slow where a package has many test programs, since each mutant builds them all.
-crates/urd-import/src/export.rs --lib --test=export_git --test=export_law --test=export_made --test=export_unusual --test=export_from
-crates/urd-import/src/export/* --lib --test=export_git --test=export_law --test=export_made --test=export_unusual --test=export_from
+crates/urd-import/src/export.rs --lib --test=it
+crates/urd-import/src/export/* --lib --test=it
 # urd-env: the simulation and its tests are built only with the feature `sim`.
 crates/urd-env/* --features=sim
 # urd-cli: each file runs the test programs that together reach every line of it that any test

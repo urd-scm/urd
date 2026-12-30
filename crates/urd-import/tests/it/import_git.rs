@@ -25,8 +25,8 @@
     reason = "the tests make repositories with git, on a real disk"
 )]
 
-mod imports;
-mod support;
+use crate::imports;
+use crate::support;
 
 use urd_engine::Engine;
 use urd_env::RealEnv;

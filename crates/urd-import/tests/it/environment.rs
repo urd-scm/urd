@@ -15,7 +15,7 @@
     reason = "the tests make repositories with git, on a real disk, and run themselves again"
 )]
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,11 +32,26 @@ const CHILD: &str = "URD_IMPORT_TEST_CHILD";
 /// The seed of the history both runs know.
 const SEED: u64 = 41;
 
+/// The name the test harness knows the test `name` of this file by: its path in the test
+/// program, whose modules the files are.
+fn test_path(name: &str) -> String {
+    let module = module_path!()
+        .split_once("::")
+        .map_or("", |(_, module)| module);
+    format!("{module}::{name}")
+}
+
 /// Runs the test `name` of this file again, as a child process, with `vars` set; checks
 /// that it passed.
 fn run_as_child(name: &str, dir: &Path, vars: &[(&str, &std::ffi::OsStr)]) {
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+        .args([
+            "--exact",
+            &test_path(name),
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
         .env(CHILD, dir)
         .envs(vars.iter().copied())
         .output()
