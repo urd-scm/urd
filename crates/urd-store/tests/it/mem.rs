@@ -1,5 +1,5 @@
 //! `MemObjects` on plain cases: what each call answers, what the store holds after it, and
-//! many tasks on several threads at once. The contract (`tests/contract.rs`) covers every
+//! many tasks on several threads at once. The contract (`tests/it/contract.rs`) covers every
 //! promise; these tests pin what the contract can't see, such as what the store holds.
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
