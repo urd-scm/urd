@@ -52,32 +52,11 @@ name = "it"
 path = "tests/it/main.rs"
 
 # Apart: built only with the feature `sim`. The gate's trials run `trial` alone by name.
+# The tests of the simulation are one program, `sim`: a file of theirs is a module of
+# tests/sim/main.rs.
 [[test]]
-name = "sim_contract"
-required-features = ["sim"]
-
-[[test]]
-name = "sim_disk"
-required-features = ["sim"]
-
-[[test]]
-name = "sim_harness"
-required-features = ["sim"]
-
-[[test]]
-name = "sim_metadata"
-required-features = ["sim"]
-
-[[test]]
-name = "sim_dir_sync"
-required-features = ["sim"]
-
-[[test]]
-name = "sim_lock"
-required-features = ["sim"]
-
-[[test]]
-name = "sim_identity"
+name = "sim"
+path = "tests/sim/main.rs"
 required-features = ["sim"]
 
 [[test]]
