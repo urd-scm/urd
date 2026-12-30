@@ -57,7 +57,8 @@
 //!
 //! and at the end, the rules of the whole state (`common::rules`).
 //!
-//! A failing seed prints how to run it alone. `URD_LAND_DST_SEEDS` sets how many seeds the
+//! A failing seed prints how to run it alone, in the build profile it ran in: debug and
+//! release builds do not run a seed the same. `URD_LAND_DST_SEEDS` sets how many seeds the
 //! sweep tries, `URD_LAND_DST_AGENTS` and `URD_LAND_DST_LANDS` the size of each run.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
@@ -88,8 +89,10 @@ const AGENTS: usize = 1_000;
 /// that the run lands well over a thousand, within a few minutes of a debug build.
 const LANDS: usize = 200;
 
-/// The lands of the run at full size, in release, for a scheduled job.
-const FULL: usize = 10_000;
+/// The lands of the run at full size, in release, for a scheduled job: about 2 GB and three
+/// minutes. The simulation's trace keeps every event, and the events grow faster than the
+/// lands: ten thousand took more memory than a runner has.
+const FULL: usize = 5_000;
 
 /// The seed of the run in CI.
 const SEED: u64 = 1;
@@ -130,10 +133,16 @@ impl Config {
     }
 
     /// The command that runs this seed alone.
+    /// The command that runs it alone. A seed runs the same in one build profile only: the
+    /// command builds as this run was built.
     fn replay(&self) -> String {
+        let release = match Build::now() {
+            Build::Debug => "",
+            Build::Release => " --release",
+        };
         format!(
-            "URD_LAND_DST_SEED={} URD_LAND_DST_AGENTS={} URD_LAND_DST_LANDS={} cargo test -p \
-             urd-engine --test it land_dst::replay -- --ignored --exact --nocapture",
+            "URD_LAND_DST_SEED={} URD_LAND_DST_AGENTS={} URD_LAND_DST_LANDS={} cargo test{release} \
+             -p urd-engine --test it land_dst::replay -- --ignored --exact --nocapture",
             self.seed, self.agents, self.lands
         )
     }
@@ -626,19 +635,44 @@ fn the_same_seed_runs_the_same_twice_byte_for_byte() {
     assert_eq!(first.stats, second.stats);
 }
 
-/// The seeds that found bugs, with the agents and the lands each ran: each is a test.
-const FOUND: &[(u64, usize, usize)] = &[
+/// A build profile: a seed runs the same in one profile only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Build {
+    Debug,
+    Release,
+}
+
+impl Build {
+    /// The profile of this build.
+    fn now() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Debug
+        } else {
+            Self::Release
+        }
+    }
+}
+
+/// The seeds that found bugs, with the agents and the lands each ran, and the build profile
+/// each ran in: each is a test, in that profile.
+const FOUND: &[(u64, usize, usize, Build)] = &[
     // One copy of a codemod's land refused for its clash, a later copy landed by the
     // resolution the server learned in between; the agent took that for a broken rule.
-    (7, 100, 400),
+    (7, 100, 400, Build::Debug),
     // A power cut took back the settling of a refused land, and the agent sent the refused
     // stack again, which a learned resolution settled; the model held it refused for good.
-    (3, 100, 400),
+    (3, 100, 400, Build::Debug),
+    // The tools changed and changed back since a stack's base: the land rightly took the
+    // stack's side with nothing to merge, and the model called it a lost update.
+    (108, 200, 2_000, Build::Release),
 ];
 
 #[test]
 fn the_seeds_that_found_bugs_keep_the_rules() {
-    for &(seed, agents, lands) in FOUND {
+    for &(seed, agents, lands, build) in FOUND {
+        if build != Build::now() {
+            continue;
+        }
         let config = Config {
             seed,
             agents,
@@ -650,7 +684,7 @@ fn the_seeds_that_found_bugs_keep_the_rules() {
 }
 
 #[test]
-#[ignore = "ten thousand lands, for a scheduled job in release"]
+#[ignore = "five thousand lands, for a scheduled job in release"]
 fn at_full_size() {
     let seed = std::env::var("URD_LAND_DST_SEED")
         .ok()
