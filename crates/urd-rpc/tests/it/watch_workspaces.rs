@@ -297,13 +297,16 @@ fn case() -> impl Strategy<Value = (usize, Vec<Step>)> {
     (1..=4_usize).prop_flat_map(|count| (Just(count), prop::collection::vec(step(count), 1..40)))
 }
 
+/// A workspace as a watcher is given it: `(version, exists, reset)`.
+type Now = (u64, bool, bool);
+
 /// A watcher of the model: its watch, and for each workspace where it started and what it
 /// expects first.
 struct Watcher {
     watch: Reading,
     /// For each workspace: the version after which its moves come, and the workspace as
-    /// it was, `(version, exists, reset)`, if it comes first.
-    starts: BTreeMap<WorkspaceName, (u64, Option<(u64, bool, bool)>)>,
+    /// it was, if it comes first.
+    starts: BTreeMap<WorkspaceName, (u64, Option<Now>)>,
 }
 
 #[allow(clippy::too_many_lines, reason = "one arm per step, in order")]
@@ -505,7 +508,7 @@ fn a_watch_gives_the_workspace_as_it_is_then_each_move_with_its_cause() {
                     WorkspaceEvent::Moved { name, entry } => {
                         seen.entry(name).or_default().push(entry);
                     }
-                    other => panic!("not a move: {other:?}"),
+                    other @ WorkspaceEvent::Now { .. } => panic!("not a move: {other:?}"),
                 }
             }
         }
@@ -551,7 +554,7 @@ fn versions(part: &WorkspacePart) -> Vec<u64> {
         .iter()
         .map(|event| match event {
             WorkspaceEvent::Moved { entry, .. } => entry.version,
-            other => panic!("not a move: {other:?}"),
+            other @ WorkspaceEvent::Now { .. } => panic!("not a move: {other:?}"),
         })
         .collect()
 }
@@ -651,25 +654,25 @@ fn a_watch_cut_by_the_servers_stop_opens_again_where_it_was_and_misses_nothing()
         engine.make_workspace(&ws("w"), head).await.unwrap();
         // Served again: from the last version it saw, every move since, once.
         let again = Watched::serve(env, repo, &ServiceOptions::default()).await;
-        let held = seen[&ws("w")].version().unwrap();
+        let seen_at = seen[&ws("w")].version().unwrap();
         let mut watch = again
             .client
-            .watch_workspaces(&[(ws("w"), Some(held))])
+            .watch_workspaces(&[(ws("w"), Some(seen_at))])
             .await
             .unwrap();
         let log = again.log(&ws("w")).await;
         let seen = read_until(
             &mut watch,
-            &BTreeMap::from([(ws("w"), held)]),
+            &BTreeMap::from([(ws("w"), seen_at)]),
             &BTreeMap::from([(ws("w"), newest(&log))]),
         )
         .await;
         let expected: Vec<LogEntry> = log
             .into_iter()
-            .filter(|entry| entry.version > held)
+            .filter(|entry| entry.version > seen_at)
             .collect();
         assert_eq!(expected.len(), 6);
-        assert!(seen[&ws("w")].now.is_empty());
+        assert_eq!(seen[&ws("w")].now, []);
         assert_eq!(seen[&ws("w")].moves, expected);
         drop(watch);
         again.server.stop().await;
@@ -710,13 +713,13 @@ fn a_watcher_too_slow_to_keep_up_is_ended_and_the_next_watch_catches_up_from_the
             .await;
             (head, version) = (Some(id), next);
         }
-        let mut held = made.version;
+        let mut seen_at = made.version;
         let ended = loop {
             match watch.next().await {
                 Ok(Some(part)) => {
                     for event in part.events {
                         if let WorkspaceEvent::Moved { entry, .. } = event {
-                            held = entry.version;
+                            seen_at = entry.version;
                         }
                     }
                 }
@@ -728,16 +731,16 @@ fn a_watcher_too_slow_to_keep_up_is_ended_and_the_next_watch_catches_up_from_the
             matches!(&ended, Error::Transport(Transport { detail, .. }) if detail.contains("resource_exhausted")),
             "{ended:?}"
         );
-        assert!(held < version, "the watcher kept up");
+        assert!(seen_at < version, "the watcher kept up");
         // The next watch, from the last version seen, gives every move since from the log.
         let mut again = watched
             .client
-            .watch_workspaces(&[(ws("w"), Some(held))])
+            .watch_workspaces(&[(ws("w"), Some(seen_at))])
             .await
             .unwrap();
         let seen = read_until(
             &mut again,
-            &BTreeMap::from([(ws("w"), held)]),
+            &BTreeMap::from([(ws("w"), seen_at)]),
             &BTreeMap::from([(ws("w"), version)]),
         )
         .await;
@@ -745,7 +748,7 @@ fn a_watcher_too_slow_to_keep_up_is_ended_and_the_next_watch_catches_up_from_the
             .log(&ws("w"))
             .await
             .into_iter()
-            .filter(|entry| entry.version > held)
+            .filter(|entry| entry.version > seen_at)
             .collect();
         assert_eq!(seen[&ws("w")].moves, expected);
         drop(again);
