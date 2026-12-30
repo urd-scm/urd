@@ -25,6 +25,14 @@
 //! conflicts. Each file merged lands, and is named in the answer and in the ref's log with
 //! the highest step that settled it ([`LandMergedFile`]).
 //!
+//! **Step 5.** The conflicts those steps leave are looked up among the resolutions the ref
+//! keeps, learned from its own landed history alone: a file a land was refused for, which
+//! the same workspace then landed settled onto the same ref, teaches what took each
+//! conflict's place ([`known`], [`Engine::learn`]). Remembering a refusal is one read and one
+//! transaction in the refusal's path; the records ride along with a land's own read and
+//! transaction, so a land makes no call more for them; and the learning runs after the
+//! answer, in a task of its own.
+//!
 //! The stack lands as it is: each changeset keeps its author, its times of writing, its
 //! message, its change id, its provenance and its extra data; its committer is the
 //! repository's ([`Engine::with_committer`](crate::Engine::with_committer)), its commit time
@@ -47,6 +55,7 @@
 //! twice. A land whose answer was lost, sent again, finds its own transaction in the log of
 //! its workspace and answers the same.
 
+pub(crate) mod known;
 mod merge;
 mod overlay;
 mod rules;
@@ -83,15 +92,21 @@ use crate::engine::tree_error;
 use crate::join::join_all;
 use crate::query::is_ancestor;
 use crate::state::{
-    Cause, INDEX_VALUE, KNOWN_KEY, LandEntry, Move, REGIONS_KEY, RefLand, RefLogEntry,
-    WorkspaceRecord, decode_landed, decode_regions, decode_workspace, encode_landed, encode_ref,
-    encode_workspace, index_key, landed_key, log_prefix, ref_key, ref_log_prefix, workspace_key,
+    Cause, INDEX_VALUE, KNOWN_KEY, LandEntry, Move, REGIONS_KEY, RefLand, RefLogEntry, RefusedFile,
+    WorkspaceRecord, decode_land_conflicts, decode_landed, decode_regions, decode_workspace,
+    encode_landed, encode_ref, encode_workspace, index_key, land_conflicts_key, landed_key,
+    log_prefix, ref_key, ref_log_prefix, workspace_key,
 };
 use crate::{
     AttestationKind, ChangesetRefusal, Damage, Engine, Error, MAX_PAGE, Ref, RefName, Refusal,
     RegionMap, Workspace, WorkspaceName,
 };
 use overlay::{Kept, Overlay};
+
+pub use known::{
+    KnownLimits, LEARN_TIME, Learnt, MAX_KNOWN, MAX_KNOWN_BYTES, MAX_KNOWN_RESOLUTION, MAX_LESSONS,
+    MAX_REFUSED_FILES,
+};
 
 /// The most changesets a stack may hold: each costs a condition and a write of its land
 /// record, and the index entry of the changeset it became, in the one transaction of a
@@ -560,6 +575,8 @@ pub(crate) struct Landing<E, O, M> {
     pub(crate) lander: Option<Arc<dyn Lander<E, O, M>>>,
     /// The graph records its rounds read or wrote, shared by its clones.
     pub(crate) kept: Kept,
+    /// What its lands left to learn from, shared by its clones.
+    pub(crate) learning: known::Learning,
 }
 
 impl<E, O, M> Clone for Landing<E, O, M> {
@@ -570,6 +587,7 @@ impl<E, O, M> Clone for Landing<E, O, M> {
             merger: self.merger.clone(),
             lander: self.lander.clone(),
             kept: self.kept.clone(),
+            learning: self.learning.clone(),
         }
     }
 }
@@ -582,6 +600,7 @@ impl<E, O, M> Default for Landing<E, O, M> {
             merger: None,
             lander: None,
             kept: Kept::default(),
+            learning: known::Learning::default(),
         }
     }
 }
@@ -678,7 +697,10 @@ pub(crate) async fn land<E: Env, O: ObjectBackend, M: MetaBackend>(
             Box::pin(merge::outside(engine, &request, deadline));
         match outside.await? {
             merge::Outside::Merged(premerged) => merged = Some(premerged),
-            merge::Outside::Refused(why) => {
+            merge::Outside::Refused(why, refused) => {
+                // Remembered as well as it can be: a store that fails loses what the
+                // server would learn, never the answer.
+                let _ = known::remember(engine, &request, refused).await;
                 return Err(Error::Refused(Refusal::Land(Box::new(why))));
             }
             // The round answers it, as it finds it.
@@ -770,6 +792,10 @@ struct Prepared {
     squashed: bool,
     /// The files it merged.
     merged: Vec<LandMergedFile>,
+    /// Whether its workspace has records of refused lands, which its transaction removes.
+    forgets: bool,
+    /// What it leaves to learn from, once it landed.
+    lesson: Option<known::Lesson>,
 }
 
 impl Prepared {
@@ -899,7 +925,8 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             Ok(Step::Answer(answer)) => done.answered.push((index, LandOutcome::answered(answer))),
             Ok(Step::Merge) => done.answered.push((index, LandOutcome(Fate::Merge))),
             Ok(Step::Land(prepared)) => {
-                ops += member_ops(prepared.pairs.len(), prepared.made.len());
+                ops += member_ops(prepared.pairs.len(), prepared.made.len())
+                    + usize::from(prepared.forgets);
                 if let Some(next) = prepared.tip() {
                     tip = next;
                 }
@@ -931,6 +958,11 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     match engine.meta.txn(txn).await.map_err(Error::meta)? {
         Outcome::Committed { revision } => {
             engine.tell_moves(revision, &told);
+            let lessons = landing
+                .iter_mut()
+                .filter_map(|(_, prepared)| prepared.lesson.take())
+                .collect();
+            engine.landing.learning.queue(lessons);
             done.answered
                 .extend(committed(landing, head, tip, revision));
         }
@@ -1033,6 +1065,9 @@ struct Stack {
     /// The land record of each changeset of the stack, in its order; none read for a stack
     /// too long for a round, which waits.
     landed: Vec<Option<MetaEntry>>,
+    /// The files of the workspace's refused lands, read with the land records, if it has
+    /// a record of them (empty if it does not read).
+    refused: Option<Vec<RefusedFile>>,
 }
 
 /// Finds the stack of each member `pending` from its workspace as read, over the round's
@@ -1102,13 +1137,19 @@ async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
         })
         .collect();
     read_ahead(lands, &bases, false, infos.into_iter().collect()).await?;
+    // With them, the records of each workspace's refused lands: no read more.
     let keys: Vec<Vec<u8>> = found
         .iter()
-        .filter_map(|found| match found {
-            Ahead::Stack(stack) if fits(stack) => {
-                Some(stack.stacked.iter().map(|one| landed_key(one.id)))
-            }
-            Ahead::Stack(_) | Ahead::Answer(_) => None,
+        .zip(pending)
+        .filter_map(|(found, &index)| match (found, members.get(index)) {
+            (Ahead::Stack(stack), Some(member)) if fits(stack) => Some(
+                stack
+                    .stacked
+                    .iter()
+                    .map(|one| landed_key(one.id))
+                    .chain([land_conflicts_key(&member.request.workspace)]),
+            ),
+            _ => None,
         })
         .flatten()
         .collect();
@@ -1119,11 +1160,16 @@ async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
         .map_err(Error::meta)?
         .value
         .into_iter();
-    for found in &mut found {
-        if let Ahead::Stack(stack) = found
+    for (found, &index) in found.iter_mut().zip(pending) {
+        if let (Ahead::Stack(stack), Some(member)) = (found, members.get(index))
             && fits(stack)
         {
             stack.landed = landed.by_ref().take(stack.stacked.len()).collect();
+            let key = land_conflicts_key(&member.request.workspace);
+            stack.refused = landed
+                .next()
+                .flatten()
+                .map(|entry| decode_land_conflicts(&key, &entry.value).unwrap_or_default());
         }
     }
     // The stacks' own trees, down the paths they change, read at once for all of them: the
@@ -1225,6 +1271,7 @@ async fn stack<E: Env, O: ObjectBackend, M: MetaBackend>(
         stacked,
         base,
         landed: Vec::new(),
+        refused: None,
     })))
 }
 
@@ -1288,6 +1335,9 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
         }
         for &made in &prepared.made {
             moves.push(Write::Put(index_key(made), INDEX_VALUE.to_vec()));
+        }
+        if prepared.forgets {
+            moves.push(Write::Delete(land_conflicts_key(name)));
         }
         lands.push(LandEntry {
             by,
@@ -1394,11 +1444,13 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
         stacked: stack,
         base,
         landed,
+        refused: records,
     } = *stack;
     if let Some(why) = rules::squash_required(&context) {
         return Ok(refused(why));
     }
-    if member_ops(stack.len(), stack.len()) > context.room {
+    let forgets = records.is_some();
+    if member_ops(stack.len(), stack.len()) + usize::from(forgets) > context.room {
         return Ok(Step::Later);
     }
     // No changeset lands twice.
@@ -1446,6 +1498,10 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
             };
             // A squash makes one changeset of them all.
             made.dedup();
+            let lesson = match (records, pairs.last()) {
+                (Some(files), Some(&(_, tip))) => known::lesson(&request.onto, &stack, files, tip),
+                _ => None,
+            };
             Ok(Step::Land(Prepared {
                 record,
                 version,
@@ -1453,6 +1509,8 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
                 made,
                 squashed: request.squash,
                 merged: checked.merged,
+                forgets,
+                lesson,
             }))
         }
         Err(error) => Ok(Step::Answer(Err(error))),

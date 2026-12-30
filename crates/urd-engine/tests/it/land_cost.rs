@@ -417,3 +417,120 @@ fn a_land_makes_the_same_calls_however_far_the_ref_moved_since_its_base() {
         );
     });
 }
+
+/// A changeset on `parent` writing `files`, at `millis`: its bytes, its contents put.
+async fn work(
+    engine: &CountingEngine,
+    parent: ChangesetId,
+    files: &[(&str, &[u8])],
+    millis: i64,
+) -> Vec<u8> {
+    engine
+        .put_contents(files.iter().map(|(_, bytes)| bytes.to_vec()).collect())
+        .await
+        .unwrap();
+    let made = changeset(
+        &[parent],
+        files
+            .iter()
+            .map(|(at, bytes)| (path(at), write(bytes)))
+            .collect(),
+        millis,
+    );
+    encoded(&made).0
+}
+
+/// Makes the workspace `name` at `base` with a changeset writing `files`: the request to
+/// land it onto `main`.
+async fn made_at(
+    engine: &CountingEngine,
+    name: &str,
+    base: ChangesetId,
+    files: &[(&str, &[u8])],
+    millis: i64,
+) -> LandRequest {
+    let workspace = WorkspaceName::new(name).unwrap();
+    let info = engine.make_workspace(&workspace, Some(base)).await.unwrap();
+    let bytes = work(engine, base, files, millis).await;
+    let created = engine
+        .create_changesets(&workspace, vec![bytes], info.version)
+        .await
+        .unwrap();
+    LandRequest {
+        workspace,
+        expected: created.version,
+        onto: RefName::new("main").unwrap(),
+        squash: false,
+        message: None,
+    }
+}
+
+/// A land of a workspace whose earlier land was refused for a file its stack and the ref
+/// both changed makes the calls a land of a workspace never refused makes: the records of
+/// the refusal are read with the records of the land, and go in its transaction. What the
+/// server learns from them, it learns once the land is answered, in calls of its own.
+#[test]
+fn a_land_with_records_of_a_refusal_makes_the_calls_of_a_land_without() {
+    run(async {
+        let objects = Counting::new(MemObjects::new());
+        let meta = CountingMeta::new(MemMeta::new());
+        let (engine, _) = Engine::init(Clock::new(), objects.clone(), meta.clone())
+            .await
+            .unwrap();
+        let engine = engine.with_merger(std::sync::Arc::new(urd_engine::NoSyntax));
+        let take = || Calls::of(&objects.take(), &meta.take());
+        let main = RefName::new("main").unwrap();
+        let file = |fifth: &str, last: &str| {
+            format!("a\nb\nc\nd\n{fifth}\nf\ng\nh\ni\n{last}\n").into_bytes()
+        };
+        let (base, ours, theirs) = (file("e", "j"), file("e w", "j"), file("e main", "j"));
+        engine.put_contents(vec![base.clone()]).await.unwrap();
+        let root = changeset(&[], [(path("f"), write(&base))].into(), 0);
+        let (bytes, root_id) = encoded(&root);
+        engine.put_changesets(vec![bytes]).await.unwrap();
+        engine
+            .make_ref(&main, root_id, RefRules::default())
+            .await
+            .unwrap();
+        let w = made_at(&engine, "w", root_id, &[("f", &ours)], 1).await;
+        let bytes = work(&engine, root_id, &[("f", &theirs)], 2).await;
+        let moved = engine.put_changesets(vec![bytes]).await.unwrap()[0];
+        let version = engine.reference(&main).await.unwrap().unwrap().version;
+        engine.move_ref(&main, moved, version).await.unwrap();
+        // Refused: the conflict is kept for the workspace.
+        assert!(engine.land(w.clone()).await.is_err());
+        // A land first, which pays the walk of an engine's first land.
+        let u = made_at(&engine, "u", moved, &[("u", b"u\n")], 3).await;
+        engine.land(u).await.unwrap();
+
+        // The workspace synced and settled lands: counted.
+        let head = engine.reference(&main).await.unwrap().unwrap().head;
+        let settled = file("e main", "j of w");
+        let bytes = work(&engine, head, &[("f", &settled)], 4).await;
+        let created = engine
+            .create_changesets(&w.workspace, vec![bytes], w.expected)
+            .await
+            .unwrap();
+        take();
+        engine
+            .land(LandRequest {
+                expected: created.version,
+                ..w
+            })
+            .await
+            .unwrap();
+        let with = take();
+        // A workspace never refused lands the same way: counted.
+        let head = engine.reference(&main).await.unwrap().unwrap().head;
+        let v = made_at(&engine, "v", head, &[("v", b"v\n")], 5).await;
+        take();
+        engine.land(v).await.unwrap();
+        let without = take();
+        eprintln!("a land with records of a refusal: {with:?}");
+        eprintln!("a land without: {without:?}");
+        assert_eq!(with, without, "a land with records, and one without");
+        // What the server learns, apart.
+        assert_eq!(engine.learn().await.unwrap().kept, 1);
+        eprintln!("learning from it: {:?}", take());
+    });
+}

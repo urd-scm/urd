@@ -326,7 +326,7 @@ fn a_land_the_server_merged_names_the_files_and_steps_and_a_refusal_the_steps_tr
                 path: path("f"),
                 kind: ConflictKind::BothChanged,
                 landed: vec![merged.after.head, landed.after.head],
-                tried: vec![Step::Realign],
+                tried: vec![Step::Realign, Step::Known],
             }])
         );
         server.stop().await;

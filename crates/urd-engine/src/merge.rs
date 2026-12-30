@@ -5,8 +5,9 @@
 //! A file merges here as it merges in a working copy that moves, with the same ladder and
 //! the same rules: the rules of the attributes file of the side merged into, read under the
 //! same bounds; never a formatter nor the command of `regenerate`, which a server never
-//! runs; no known resolution. The syntax-tree step only where the caller gives one (a land,
-//! through its merger); a revert and a graft go without it.
+//! runs. The syntax-tree step only where the caller gives one (a land, through its merger),
+//! and the known resolutions of step 5 only for a land, those its ref keeps (see
+//! [`crate::land`]); a revert and a graft go without either.
 
 use std::sync::Arc;
 
@@ -14,7 +15,8 @@ use urd_env::Env;
 use urd_meta::MetaBackend;
 use urd_store::{Namespace, ObjectBackend};
 use urd_text::{
-    ATTRIBUTES_FILE, Attributes, Ladder, MergeRule, Settled, Step, SyntaxMerge, TextError,
+    ATTRIBUTES_FILE, Attributes, Ladder, MergeRule, Resolution, Settled, Step, SyntaxMerge,
+    TextError,
 };
 use urd_types::Hash;
 use urd_types::changeset::FileKind;
@@ -24,7 +26,7 @@ use urd_types::path::RepoPath;
 use urd_types::tree::{Entry, File};
 
 use crate::engine::Engine;
-use crate::{Damage, Error, MAX_MERGE_LINES, MergeConflictKind, RegionMap, RepoApi};
+use crate::{Damage, Error, MAX_MERGE_LINES, MergeConflictKind, RefName, RegionMap, RepoApi};
 
 /// The largest attributes file a merge reads, as a working copy that moves reads it: a
 /// larger one, an empty one, or one that is not a regular file, is taken for none.
@@ -94,14 +96,16 @@ pub(crate) fn decide(base: Option<File>, ours: &Place, theirs: Option<File>) -> 
     }
 }
 
-/// How a file both sides changed is merged: the rules of the attributes, and the
-/// syntax-tree merge, if any.
+/// How a file both sides changed is merged: the rules of the attributes, the syntax-tree
+/// merge, and the ref whose known resolutions step 5 looks up, if any.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct How<'a> {
     /// The rules of the attributes file.
     pub(crate) attributes: Option<&'a Arc<Attributes>>,
     /// The syntax-tree merge, step 4.
     pub(crate) syntax: Option<&'a Arc<dyn SyntaxMerge>>,
+    /// The ref whose resolutions settle the conflicts left, step 5: a land's.
+    pub(crate) known: Option<&'a RefName>,
 }
 
 /// What the merge of a file both sides changed gives.
@@ -136,8 +140,9 @@ impl Unsettled {
     }
 
     /// A file of `kind` that the ladder did not settle, with the rule `rule` and, if
-    /// `syntax`, the syntax-tree step: the steps tried, those that merge contents.
-    fn tried(kind: MergeConflictKind, rule: Option<&MergeRule>, syntax: bool) -> Self {
+    /// `syntax`, the syntax-tree step, and if `known`, the known resolutions: the steps
+    /// tried, those that merge contents.
+    fn tried(kind: MergeConflictKind, rule: Option<&MergeRule>, syntax: bool, known: bool) -> Self {
         let mut tried = Vec::new();
         if kind == MergeConflictKind::Content {
             tried.push(Step::Realign);
@@ -149,6 +154,9 @@ impl Unsettled {
             }
             if syntax {
                 tried.push(Step::Syntax);
+            }
+            if known {
+                tried.push(Step::Known);
             }
         }
         Self {
@@ -220,17 +228,37 @@ pub(crate) async fn both<E: Env, O: ObjectBackend, M: MetaBackend>(
     let rule = how
         .attributes
         .and_then(|attributes| attributes.rules(path.as_str()).merge.cloned());
-    let settled = laddered(engine, path, how, [base_bytes, ours_bytes, theirs_bytes]).await;
-    let (bytes, settled) = match settled {
-        Ok(merged) => merged,
-        Err(kind) => {
-            return Ok(FileMerge::Conflict(Unsettled::tried(
-                kind,
-                rule.as_ref(),
-                how.syntax.is_some(),
-            )));
-        }
+    let syntax = how.syntax.is_some();
+    let mut resolution =
+        match laddered(engine, path, how, [base_bytes, ours_bytes, theirs_bytes]).await {
+            Ok(resolution) => resolution,
+            Err(kind) => {
+                return Ok(FileMerge::Conflict(Unsettled::tried(
+                    kind,
+                    rule.as_ref(),
+                    syntax,
+                    false,
+                )));
+            }
+        };
+    // Step 5, for the conflicts left, in one read: never for a file the rule `regenerate`
+    // makes again where commands run.
+    let known = how
+        .known
+        .filter(|_| !resolution.is_clean())
+        .filter(|_| !matches!(rule, Some(MergeRule::Regenerate(_))));
+    if let Some(onto) = known {
+        crate::land::known::settle(engine, onto, path, &mut resolution).await?;
+    }
+    let Some(bytes) = resolution.content() else {
+        return Ok(FileMerge::Conflict(Unsettled::tried(
+            MergeConflictKind::Content,
+            rule.as_ref(),
+            syntax,
+            known.is_some(),
+        )));
     };
+    let settled = resolution.settled().to_vec();
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let ids = engine.put_all(ns, vec![(bytes, None)]).await?;
     let Some(&content) = ids.first() else {
@@ -258,7 +286,7 @@ async fn laddered<E: Env, O: ObjectBackend, M: MetaBackend>(
     path: &RepoPath,
     how: How<'_>,
     [base, ours, theirs]: [Vec<u8>; 3],
-) -> Result<(Vec<u8>, Vec<Settled>), MergeConflictKind> {
+) -> Result<Resolution, MergeConflictKind> {
     match how.syntax {
         Some(syntax) => {
             let (attributes, syntax) = (how.attributes.cloned(), Arc::clone(syntax));
@@ -285,29 +313,25 @@ async fn laddered<E: Env, O: ObjectBackend, M: MetaBackend>(
 }
 
 /// The three versions `[base, ours, theirs]` of the file at `path` merged by the ladder
-/// with no command and no known resolution: the file merged, and what each step settled;
-/// or how the sides disagree.
+/// with no command and no known resolution: what the steps settled, and the conflicts they
+/// left; or how the sides disagree, for files the ladder does not merge by lines.
 fn ladder(
     attributes: Option<&Attributes>,
     syntax: Option<&dyn SyntaxMerge>,
     path: &str,
     [base, ours, theirs]: [&[u8]; 3],
-) -> Result<(Vec<u8>, Vec<Settled>), MergeConflictKind> {
+) -> Result<Resolution, MergeConflictKind> {
     let ladder = Ladder {
         attributes,
         commands: None,
         syntax,
         known: None,
     };
-    let resolution = match ladder.resolve(path, base, ours, theirs) {
-        Ok(resolution) => resolution,
-        Err(TextError::TooManyLines) => return Err(MergeConflictKind::TooLarge),
-        Err(TextError::NotText) => return Err(MergeConflictKind::Binary),
-        Err(_) => return Err(MergeConflictKind::Content),
-    };
-    match resolution.content() {
-        Some(bytes) => Ok((bytes, resolution.settled().to_vec())),
-        None => Err(MergeConflictKind::Content),
+    match ladder.resolve(path, base, ours, theirs) {
+        Ok(resolution) => Ok(resolution),
+        Err(TextError::TooManyLines) => Err(MergeConflictKind::TooLarge),
+        Err(TextError::NotText) => Err(MergeConflictKind::Binary),
+        Err(_) => Err(MergeConflictKind::Content),
     }
 }
 

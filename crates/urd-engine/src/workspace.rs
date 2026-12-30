@@ -14,7 +14,7 @@ use crate::engine::Engine;
 use crate::query::page_limit;
 use crate::state::{
     Cause, DIR_VALUE, MAX_OWNER_LEN, Move, WORKSPACE_PREFIX, WorkspaceRecord, decode_workspace,
-    encode_workspace, log_prefix, owner_key, owner_prefix, workspace_key,
+    encode_workspace, land_conflicts_key, log_prefix, owner_key, owner_prefix, workspace_key,
 };
 use crate::{
     Damage, Error, LogEntry, LogPage, MovesPage, Refusal, Workspace, WorkspaceInfo, WorkspaceName,
@@ -431,7 +431,11 @@ pub(crate) async fn delete<E: Env, O: ObjectBackend, M: MetaBackend>(
             by,
             previous: Some(expected),
         };
-        let mut writes = vec![Write::Delete(key.clone())];
+        // With the records of its refused lands, if it has some.
+        let mut writes = vec![
+            Write::Delete(key.clone()),
+            Write::Delete(land_conflicts_key(name)),
+        ];
         if let Some(user) = &record.owner {
             writes.push(Write::Delete(note_of(user, name)?));
         }

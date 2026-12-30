@@ -33,6 +33,10 @@
 //! | `attachhist/`, the subject, the kind, the byte 0, the name, the byte 0, then 8 bytes ([`attachment_history_prefix`]) | the entry of the log of that revision names the attachment: the place of its version in the history, or empty for none ([`encode_attachment_note`]) |
 //! | `attachgen/<name>` ([`attachment_generation_key`]) | the generation of the history of the attachments of the workspace ([`encode_attachment_generation`]) |
 //! | `attachver/`, the subject, the generation in 8 bytes, the kind, the byte 0, the name, the byte 0, the place in 8 bytes, then 8 bytes ([`attachment_versions_prefix`]) | one version of an attachment, the revision that made it last ([`encode_attachment_version`]) |
+//! | `landconflicts/<name>` ([`land_conflicts_key`]) | the files of the workspace's lands refused for conflicts, to learn from ([`encode_land_conflicts`]) |
+//! | `known/<ref>`, the byte 0, then 32 bytes ([`known_key`]) | a resolution the ref keeps ([`KnownResolution`]) |
+//! | `knownseq/<ref>`, the byte 0, then 8 bytes ([`known_order_key`]) | a place in the order of the ref's resolutions ([`KnownOrder`]) |
+//! | `knownn/<ref>` ([`known_count_key`]) | the count of the ref's resolutions ([`KnownCount`]) |
 //!
 //! A workspace's name has no `/` (see [`WorkspaceName`]), so the keys of one workspace
 //! never start with those of another: `wslog/a/` is not a prefix of `wslog/a.b/`. The keys
@@ -56,6 +60,14 @@
 //! `refdir/<name>` says a ref is below its own name. So two refs made at once whose names
 //! clash can't both be made: each transaction holds a condition the other's writes break.
 //! Tags keep their own keys alike, under `tag/` and `tagdir/`.
+//!
+//! The files of the refused lands of a workspace, which a server learns from once the
+//! workspace lands them settled (see [`crate::land`]), are one value: a land reads it with
+//! its records of landed changesets, and removes it in its transaction; a deletion of the
+//! workspace removes it too. Each resolution a ref keeps is under the hash of its file's path
+//! and of its conflict's sides ([`known_hash`]), as a path may be longer than a key; beside
+//! it, its place in the order the ref's were kept, and their count, all written together on
+//! the condition of the version of the count: so they agree, and the oldest go first.
 //!
 //! The declaration of a source is written once, by the first declaration, and its value
 //! never changes. Each write of entries of its map puts it again, unchanged, on the
@@ -132,12 +144,21 @@ use urd_text::Step;
 use urd_types::path::RepoPath;
 
 use crate::regions::is_user_name;
+
+mod known;
+
 use crate::{
     Annotation, Approvals, AttachSubject, Attachment, AttachmentAction, AttachmentKind,
     AttachmentLogEntry, AttachmentName, AttachmentVersion, Attestation, AttestationKind,
     CopyProgress, LandMergedFile, LoggedAttachment, Moves, Redaction, RefName, RefRules, Region,
     RegionChange, RegionMap, RegionState, Revoked, SourceId, SourceName, Subject, Tag, Tagger,
     WorkspaceName,
+};
+pub use known::{
+    KNOWN_COUNT_PREFIX, KNOWN_ORDER_PREFIX, KNOWN_PREFIX, KnownCount, KnownOrder, KnownResolution,
+    LAND_CONFLICTS_PREFIX, RefusedFile, decode_known_count, decode_land_conflicts,
+    encode_known_count, encode_land_conflicts, known_count_key, known_hash, known_key,
+    known_order_key, known_order_prefix, known_prefix, land_conflicts_key,
 };
 
 /// The key of the format of the engine's state.
@@ -2168,6 +2189,20 @@ impl<'a> Fields<'a> {
             }),
             Ok(_) => Err(error(StateProblem::NotAMap)),
             Err(cbor) => Err(error(StateProblem::Cbor(cbor))),
+        }
+    }
+
+    /// The fields of `value`, a map inside the value at `key`.
+    fn nested(key: &'a [u8], value: Value) -> Result<Self, StateError> {
+        match value {
+            Value::Map(fields) => Ok(Self {
+                key,
+                fields: fields.into_iter().peekable(),
+            }),
+            _ => Err(StateError {
+                key: key.to_vec(),
+                problem: StateProblem::NotAMap,
+            }),
         }
     }
 

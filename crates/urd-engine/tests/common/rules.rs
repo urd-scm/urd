@@ -9,10 +9,12 @@ use urd_derive::{
     StoredRecords, alias_key, content_info, decode_alias, derived, info_key,
 };
 use urd_engine::state::{
-    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, KNOWN_KEY, LANDED_PREFIX, LOG_PREFIX, MAP_PREFIX,
-    Move, NAME_END, OWNER_PREFIX, REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX, RefCause,
-    RefLogEntry, SOURCE_PREFIX, TAG_DIR_PREFIX, TAG_PREFIX, WORKSPACE_PREFIX, decode_declaration,
-    decode_landed, decode_mapped, decode_ref, decode_tag, decode_workspace,
+    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, KNOWN_COUNT_PREFIX, KNOWN_KEY, KNOWN_ORDER_PREFIX,
+    KNOWN_PREFIX, KnownCount, KnownOrder, KnownResolution, LAND_CONFLICTS_PREFIX, LANDED_PREFIX,
+    LOG_PREFIX, MAP_PREFIX, Move, NAME_END, OWNER_PREFIX, REF_DIR_PREFIX, REF_LOG_PREFIX,
+    REF_PREFIX, RefCause, RefLogEntry, RefusedFile, SOURCE_PREFIX, TAG_DIR_PREFIX, TAG_PREFIX,
+    WORKSPACE_PREFIX, decode_declaration, decode_known_count, decode_land_conflicts, decode_landed,
+    decode_mapped, decode_ref, decode_tag, decode_workspace,
 };
 use urd_engine::{Moves, Oid, RefName, RefRules, Tag};
 use urd_meta::{APPEND_SUFFIX_LEN, Entry, KeyRange, MetaBackend, MetaError};
@@ -96,6 +98,14 @@ pub struct State {
     pub sources: BTreeMap<String, (Hash, u64)>,
     /// The map of each source: each id, and the changeset it became.
     pub map: BTreeMap<(String, Vec<u8>), ChangesetId>,
+    /// The files of the refused lands of each workspace that keeps some.
+    pub refused: BTreeMap<String, Vec<RefusedFile>>,
+    /// The resolutions of each ref that keeps some, by their hashes.
+    pub known: BTreeMap<String, BTreeMap<Hash, KnownResolution>>,
+    /// The order of the resolutions of each ref, by place.
+    pub known_order: BTreeMap<String, BTreeMap<u64, KnownOrder>>,
+    /// The count of the resolutions of each ref that has one.
+    pub known_counts: BTreeMap<String, KnownCount>,
 }
 
 /// What a store of objects may keep in the metadata store, besides the engine: its records,
@@ -202,6 +212,7 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
             latest = latest.max(Some(entry.version));
             state.index.insert(id);
         } else if !read_named(&mut state, &key, &entry)?
+            && !read_known(&mut state, &key, &entry)?
             && !OTHERS.iter().any(|prefix| key.starts_with(prefix))
         {
             return Err(broken(format!("{shown}: a key of no one")));
@@ -216,7 +227,114 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
             "the generation of the changesets at {generation:?}, an entry of the index at {latest:?}"
         )));
     }
+    check_resolutions(&state)?;
     Ok(state)
+}
+
+/// The byte 0 that ends the name of a ref in `rest`, the rest of a key after its prefix:
+/// the name, and what follows the byte.
+fn ref_and_rest<'a>(shown: &str, rest: &'a [u8]) -> Result<(String, &'a [u8]), Problem> {
+    let end = rest
+        .iter()
+        .position(|&byte| byte == NAME_END)
+        .ok_or_else(|| broken(format!("{shown}: no end to the name of a ref")))?;
+    let (name, after) = rest.split_at(end);
+    Ok((name_of(name)?, &after[1..]))
+}
+
+/// Reads into `state` the entry `entry` of `key`, if it is a key of the records of refused
+/// lands or of the resolutions refs keep: whether it is.
+fn read_known(state: &mut State, key: &[u8], entry: &Entry) -> Result<bool, Problem> {
+    let shown = key.escape_ascii().to_string();
+    let decoded = |e: urd_engine::state::StateError| broken(e.to_string());
+    if let Some(name) = key.strip_prefix(LAND_CONFLICTS_PREFIX) {
+        let files = decode_land_conflicts(key, &entry.value).map_err(decoded)?;
+        state.refused.insert(text(name)?, files);
+    } else if let Some(rest) = key.strip_prefix(KNOWN_ORDER_PREFIX) {
+        let (name, place) = ref_and_rest(&shown, rest)?;
+        let place: [u8; 8] = place
+            .try_into()
+            .map_err(|_| broken(format!("{shown}: not a place")))?;
+        let order = KnownOrder::decode(key, &entry.value).map_err(decoded)?;
+        state
+            .known_order
+            .entry(name)
+            .or_default()
+            .insert(u64::from_be_bytes(place), order);
+    } else if let Some(name) = key.strip_prefix(KNOWN_COUNT_PREFIX) {
+        let count = decode_known_count(key, &entry.value).map_err(decoded)?;
+        state.known_counts.insert(name_of(name)?, count);
+    } else if let Some(rest) = key.strip_prefix(KNOWN_PREFIX) {
+        let (name, hash) = ref_and_rest(&shown, rest)?;
+        let hash: [u8; 32] = hash
+            .try_into()
+            .map_err(|_| broken(format!("{shown}: not a hash")))?;
+        let known = KnownResolution::decode(key, &entry.value).map_err(decoded)?;
+        state
+            .known
+            .entry(name)
+            .or_default()
+            .insert(Hash::from_bytes(hash), known);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Checks that each workspace with records of refused lands is there, and that the
+/// resolutions of each ref, their order and their count agree: no resolution half written.
+fn check_resolutions(state: &State) -> Result<(), Problem> {
+    for name in state.refused.keys() {
+        if !state.workspaces.contains_key(name) {
+            return Err(broken(format!(
+                "records of refused lands of {name}, a workspace not there"
+            )));
+        }
+    }
+    let refs: BTreeSet<&String> = state
+        .known
+        .keys()
+        .chain(state.known_order.keys())
+        .chain(state.known_counts.keys())
+        .collect();
+    let none = BTreeMap::new();
+    for name in refs {
+        let known = state.known.get(name).unwrap_or(&none);
+        let order = state.known_order.get(name).cloned().unwrap_or_default();
+        let Some(count) = state.known_counts.get(name) else {
+            return Err(broken(format!("resolutions of {name} without a count")));
+        };
+        let bytes: u64 = known.values().map(|one| one.lines.len() as u64).sum();
+        if count.count != known.len() as u64 || count.count != order.len() as u64 {
+            return Err(broken(format!(
+                "{name} counts {} resolutions, keeps {} in {} places",
+                count.count,
+                known.len(),
+                order.len()
+            )));
+        }
+        if count.bytes != bytes {
+            return Err(broken(format!(
+                "{name} counts {} bytes of resolutions, keeps {bytes}",
+                count.bytes
+            )));
+        }
+        for (hash, one) in known {
+            let expected = KnownOrder {
+                hash: *hash,
+                len: one.lines.len() as u64,
+            };
+            if order.get(&one.place) != Some(&expected) || one.place >= count.next {
+                return Err(broken(format!(
+                    "a resolution of {name} at place {}, which holds {:?} (next {})",
+                    one.place,
+                    order.get(&one.place),
+                    count.next
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads into `state` the entry `entry` of `key`, if it is a key of a ref, its log or its

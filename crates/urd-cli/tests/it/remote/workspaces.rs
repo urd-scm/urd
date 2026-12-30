@@ -573,7 +573,7 @@ fn a_land_the_server_merged_names_the_files_and_a_clash_it_left_the_steps_tried(
         assert_eq!(conflicts[0]["kind"], "both-changed", "{refused}");
         assert_eq!(
             conflicts[0]["tried"],
-            serde_json::json!(["re-align"]),
+            serde_json::json!(["re-align", "known"]),
             "{refused}"
         );
         assert!(

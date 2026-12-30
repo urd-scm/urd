@@ -38,7 +38,10 @@ use crate::{
     SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo,
     WorkspaceName, WorkspacesPage,
 };
-use crate::{LandLimits, LandMember, LandMerger, LandOutcome, LandRequest, Landed, Lander};
+use crate::{
+    KnownLimits, LandLimits, LandMember, LandMerger, LandOutcome, LandRequest, Landed, Lander,
+    Learnt,
+};
 use urd_types::Hash;
 
 /// How many times [`Engine::index`] checks changesets again and writes their entries while
@@ -207,6 +210,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
                 merger: self.landing.merger.clone(),
                 lander: None,
                 kept: self.landing.kept.clone(),
+                learning: self.landing.learning.clone(),
             },
         }
     }
@@ -370,6 +374,44 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     pub fn with_lander(mut self, lander: Arc<dyn Lander<E, O, M>>) -> Self {
         self.landing.lander = Some(lander);
         self
+    }
+
+    /// The same engine, remembering the conflicts of refused lands and keeping the
+    /// resolutions it learns within `limits`, in place of [`KnownLimits::default`]: see
+    /// [`learn`](Self::learn).
+    #[must_use]
+    pub fn with_known_limits(mut self, limits: KnownLimits) -> Self {
+        self.landing.learning.limits = limits;
+        self
+    }
+
+    /// The same engine, calling `wake` each time a land leaves something to learn
+    /// ([`learn`](Self::learn)), once its transaction committed. Clones of it call it too,
+    /// as those acting for a caller, and share what waits.
+    #[must_use]
+    pub fn on_learn(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        self.landing.learning.on_learn(Arc::new(wake));
+        self
+    }
+
+    /// Learns from the lands that wait, for at most [`LEARN_TIME`](crate::LEARN_TIME): what
+    /// a server runs in the background, each time [`on_learn`](Self::on_learn) tells it.
+    ///
+    /// An engine that merges ([`with_merger`](Self::with_merger)) remembers, for its
+    /// workspace, each file a land was refused for, its merge having left conflicts in it;
+    /// when that workspace lands those files settled onto the same ref, what took each
+    /// conflict's place, where the landed file shows it for certain, becomes a resolution the
+    /// ref keeps, and a later land onto that ref meeting the same conflict, in the same file,
+    /// is settled by it, at step 5 of the ladder (see [`land`](crate::land)). Each land
+    /// learned from is taken from what waits, learned or not: a store that fails loses it,
+    /// and nothing else; each resolution is kept whole or not at all.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if a store fails, [`Error::Damaged`] if a value of the resolutions
+    /// does not decode: the lands not reached wait for the next run.
+    pub async fn learn(&self) -> Result<Learnt, Error> {
+        Box::pin(crate::land::known::learn(self)).await
     }
 
     /// Lands `members`, requests onto the ref `onto`, in one transaction: each checked

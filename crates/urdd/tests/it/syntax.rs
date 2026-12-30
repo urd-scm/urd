@@ -186,7 +186,10 @@ fn a_worker_that_dies_leaves_its_file_a_conflict_and_the_land_refused_as_one() {
         };
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].kind, ConflictKind::BothChanged);
-        assert_eq!(conflicts[0].tried, [Step::Realign, Step::Syntax]);
+        assert_eq!(
+            conflicts[0].tried,
+            [Step::Realign, Step::Syntax, Step::Known]
+        );
         let stats = merger.stats().unwrap();
         assert!(stats.died >= 1, "{stats:?}");
         assert_eq!(stats.reused, 0);
