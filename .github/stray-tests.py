@@ -3,24 +3,29 @@
 
 Usage: stray-tests.py [ROOT]
 
-A package whose manifest sets `autotests = false` builds as integration tests only the
-targets its `[[test]]` sections declare: most hold one, `it`, at `tests/it/main.rs`, whose
-modules are the files beside it. A file added anywhere else would be skipped without a
-word. For each such package under `ROOT/crates` (the current directory by default), this
-checks that:
+Every package under `ROOT/crates` (the current directory by default) must set
+`autotests = false` in its manifest, so that it builds as integration tests only the targets
+its `[[test]]` sections declare: most hold one, `it`, at `tests/it/main.rs`, whose modules are
+the files beside it. Cargo would otherwise make a program of every file directly under
+`tests/`, each linking the package's whole tree, and a new package would start doing so
+without a word. For each package, this checks that:
 
+- its manifest sets `autotests = false`;
 - every `.rs` file directly under `tests/` is the path of a declared `[[test]]`;
-- every `.rs` file directly under `tests/it/`, and every folder there with a `mod.rs`, is a
-  module that `tests/it/main.rs` declares.
+- in the folder of a declared `[[test]]` whose path is `tests/<name>/main.rs`, every `.rs`
+  file, and every folder with a `mod.rs`, is a module that `main.rs` declares; and so on
+  down, in each folder of a module (`mod.rs`, or `name.rs` beside a folder `name/`).
 
-Packages that still let cargo find their tests (no `autotests = false`) are left alone:
-there, every file directly under `tests/` is a test program already.
+A file reached only by a `#[path]` attribute counts as declared by the file that names it.
 """
 
 import pathlib
 import re
 import sys
 import tomllib
+
+MODULE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.M)
+PATH = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
 
 
 def declared_tests(package, manifest):
@@ -37,17 +42,43 @@ def declared_tests(package, manifest):
     return paths
 
 
-def declared_modules(main):
-    """The names of the modules a crate root declares with `mod name;`."""
-    pattern = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.M)
-    return set(pattern.findall(main.read_text(encoding="utf-8")))
+def undeclared(root, folder):
+    """The problems of `folder`, whose modules the file `root` declares, and of the folders of
+    its modules below."""
+    text = root.read_text(encoding="utf-8")
+    modules = set(MODULE.findall(text))
+    # Files a `#[path]` names: relative to the folder of the file that names them.
+    named = {(root.parent / path).resolve() for path in PATH.findall(text)}
+    problems = []
+    if not folder.is_dir():
+        return problems
+    for entry in sorted(folder.iterdir()):
+        if entry == root:
+            continue
+        if entry.is_file() and entry.suffix == ".rs":
+            name, below, own = entry.stem, folder / entry.stem, entry
+        elif entry.is_dir() and (entry / "mod.rs").is_file():
+            name, below, own = entry.name, entry, entry / "mod.rs"
+        else:
+            continue
+        if own.resolve() in named:
+            continue
+        if name not in modules:
+            problems.append(f"{entry}: not declared in {root} (add `mod {name};`)")
+            continue
+        problems += undeclared(own, below)
+    return problems
 
 
 def check(package):
     """The problems of one package, as lines to print."""
     manifest = tomllib.loads((package / "Cargo.toml").read_text(encoding="utf-8"))
     if manifest.get("package", {}).get("autotests", True):
-        return []
+        return [
+            f"{package / 'Cargo.toml'}: set `autotests = false` and declare the integration "
+            f"tests as one program, `it`, at tests/it/main.rs: [[test]] name = \"it\" "
+            f"path = \"tests/it/main.rs\""
+        ]
     tests = package / "tests"
     if not tests.is_dir():
         return []
@@ -60,16 +91,11 @@ def check(package):
                 f"{file}: not a declared test target; move it under tests/it/ and declare it "
                 f"in tests/it/main.rs, or declare it as a [[test]] in {package / 'Cargo.toml'}"
             )
-    it = tests / "it"
-    main = it / "main.rs"
-    if main.is_file():
-        modules = declared_modules(main)
-        candidates = [f for f in it.glob("*.rs") if f.name != "main.rs"]
-        candidates += [d for d in it.iterdir() if d.is_dir() and (d / "mod.rs").is_file()]
-        for candidate in sorted(candidates):
-            name = candidate.stem if candidate.is_file() else candidate.name
-            if name not in modules:
-                problems.append(f"{candidate}: not declared in {main} (add `mod {name};`)")
+    for path in sorted(declared):
+        parts = pathlib.PurePosixPath(path).parts
+        main = package / path
+        if len(parts) == 3 and parts[0] == "tests" and parts[2] == "main.rs" and main.is_file():
+            problems += undeclared(main, main.parent)
     return problems
 
 
@@ -81,7 +107,11 @@ def main():
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
-        print(f"{len(problems)} test file(s) that no test target builds", file=sys.stderr)
+        print(
+            f"{len(problems)} problem(s): a package that lets cargo find its tests, or a test "
+            f"file that no test target builds",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
