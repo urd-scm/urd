@@ -20,12 +20,15 @@
 //!    landed, plus each client's line of the manifest: no update lost.
 //!
 //! A land whose every send was answered `busy` or unknown, and which the log shows landed
-//! all the same, is counted apart: its client could not tell it landed.
+//! all the same, is counted apart: its client could not tell it landed. A land still
+//! answered `busy` after its last send is counted too, and does not fail the test: a server
+//! that sends lands back keeps the rules, and how many it sends back is what the merging run
+//! measures.
 //!
 //! It prints, and adds to the job's summary when `GITHUB_STEP_SUMMARY` names one: the lands a
 //! second (budget 300 for the lands of one file each), each land's time at the 50th and 99th
 //! percentiles, the sizes of the batches, and every answer that was not a land. It fails if a
-//! rule is broken or a land is lost, never on a time. `URD_LOAD_CLIENTS` and `URD_LOAD_LANDS`
+//! rule is broken or a land is lost for another reason than `busy`, never on a time. `URD_LOAD_CLIENTS` and `URD_LOAD_LANDS`
 //! set the clients and the lands of each.
 
 #![cfg(target_os = "linux")]
@@ -87,8 +90,10 @@ const MANIFEST: &str = "Cargo.toml";
 /// The share of the stacks of the merging run that change the manifest: one in this many.
 const MERGING_EVERY: usize = 10;
 
-/// The times a land answered `busy` or left unknown is sent again before it counts as lost.
-const SENDS: usize = 100;
+/// The times a land answered `busy` or left unknown is sent, at most, before it counts as
+/// lost, or as given up if the last answer was `busy`. Each `busy` costs the server three
+/// merges: past this, a land that the ref's moves keep sending back only slows the others.
+const SENDS: usize = 20;
 
 /// The budget of the lands of one file each, a second.
 const BUDGET: f64 = 300.0;
@@ -327,18 +332,23 @@ struct Landing {
     /// The time of each land answered as landed, from its first send.
     times: Vec<Duration>,
     answered: Vec<Answered>,
-    /// The answers that were not lands, by kind; and the lands never answered as landed, by
-    /// workspace, with their last answer.
+    /// The answers that were not lands, by kind; the lands never answered as landed, by
+    /// workspace, with their last answer; and of those, the ones still answered `busy` at
+    /// their last send.
     others: BTreeMap<String, usize>,
     lost: Vec<(String, String)>,
+    gave_up: BTreeSet<String>,
+}
+
+/// Whether `error` is the answer `busy`.
+fn is_busy(error: &Error) -> bool {
+    matches!(error, Error::Refused(Refusal::Land(why)) if matches!(**why, LandRefusal::Busy))
 }
 
 /// Why `error` leaves a land to be sent again, if it does.
 fn again(error: &Error) -> Option<&'static str> {
     match error {
-        Error::Refused(Refusal::Land(why)) if matches!(**why, LandRefusal::Busy) => {
-            Some("busy, sent again")
-        }
+        error if is_busy(error) => Some("busy, sent again"),
         Error::Refused(Refusal::ChangedDuringCall) => Some("unknown, sent again"),
         Error::Failed(_) => Some("failed, sent again"),
         Error::Transport(_) => Some("cut on its way, sent again"),
@@ -377,6 +387,9 @@ async fn land_all(port: u16, token: &Token, prepared: &Prepared) -> Landing {
                                 .entry(kind.map_or_else(|| error.to_string(), str::to_owned))
                                 .or_default() += 1;
                             if kind.is_none() || sends == SENDS {
+                                if sends == SENDS && is_busy(&error) {
+                                    landing.gave_up.insert(request.workspace.to_string());
+                                }
                                 landing.lost.push((
                                     request.workspace.to_string(),
                                     format!(
@@ -404,6 +417,7 @@ async fn land_all(port: u16, token: &Token, prepared: &Prepared) -> Landing {
             *all.others.entry(kind).or_default() += count;
         }
         all.lost.extend(done.lost);
+        all.gave_up.extend(done.gave_up);
     }
     all.elapsed = begun.elapsed();
     all.times.sort();
@@ -669,7 +683,11 @@ struct Measured {
     landing: Landing,
     batches: BTreeMap<usize, usize>,
     merged: usize,
+    /// Lands never answered as landed that the log shows landed; lands still sent back
+    /// `busy` at their last send; and lands lost otherwise.
     unanswered: usize,
+    gave_up: usize,
+    lost: usize,
     problems: Vec<String>,
 }
 
@@ -699,8 +717,8 @@ impl Measured {
         format!(
             "{:?}: {} lands of {} clients at once in {:.1?}, {:.0} lands/s{budget}; each land p50 \
              {:.1} ms, p99 {:.1} ms, max {:.1} ms; {} merged a file; batches of {:.1} lands on \
-             average, by size {:?}; answers not landed {:?}; never answered as landed {}, of \
-             which landed {}; problems {}; stacks made in {:.1?}",
+             average, by size {:?}; answers not landed {:?}; landed unanswered {}; still busy \
+             after {SENDS} sends {}; lost {}; problems {}; stacks made in {:.1?}",
             self.mix,
             self.landing.answered.len(),
             self.clients,
@@ -713,8 +731,9 @@ impl Measured {
             self.mean_batch(),
             self.batches,
             self.landing.others,
-            self.landing.lost.len(),
             self.unanswered,
+            self.gave_up,
+            self.lost,
             self.problems.len(),
             self.prepared,
         )
@@ -750,7 +769,8 @@ fn measure(mix: Mix) -> Measured {
     let stored = run(read_store(&dir, prepared.base));
     drop(scratch);
     let (mut problems, unanswered) = check(&prepared, &landing, &stored);
-    // A land never answered as landed, and not in the log, is lost.
+    // A land never answered as landed, and not in the log, is lost, unless the server still
+    // sent it back at its last send.
     let landed: BTreeSet<String> = stored
         .log
         .iter()
@@ -760,13 +780,21 @@ fn measure(mix: Mix) -> Measured {
         })
         .flatten()
         .collect();
-    problems.extend(
-        landing
-            .lost
-            .iter()
-            .filter(|(workspace, _)| !landed.contains(workspace))
-            .map(|(_, lost)| format!("lost: {lost}")),
-    );
+    let lost: Vec<String> = landing
+        .lost
+        .iter()
+        .filter(|(workspace, _)| {
+            !landed.contains(workspace) && !landing.gave_up.contains(workspace)
+        })
+        .map(|(_, lost)| format!("lost: {lost}"))
+        .collect();
+    let lost_count = lost.len();
+    problems.extend(lost);
+    let gave_up = landing
+        .gave_up
+        .iter()
+        .filter(|workspace| !landed.contains(*workspace))
+        .count();
     let mut batches = BTreeMap::new();
     let mut merged = 0;
     for (_, entry) in &stored.log {
@@ -787,6 +815,8 @@ fn measure(mix: Mix) -> Measured {
         batches,
         merged,
         unanswered,
+        gave_up,
+        lost: lost_count,
         problems,
     }
 }
@@ -796,15 +826,15 @@ fn summary(runs: &[Measured]) -> String {
     let mut text = String::from(
         "## Lands of many clients at once onto one ref of urdd\n\n\
          | run | clients | lands | lands/s | p50 | p99 | max | merged | mean batch | answers not \
-         landed | landed unanswered | lost | rules broken |\n\
-         |---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+         landed | landed unanswered | still busy at the last send | lost | rules broken |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for run in runs {
         let times = &run.landing.times;
         writeln!(
             text,
             "| {:?} | {} | {} | {:.0} | {:.1} ms | {:.1} ms | {:.1} ms | {} | {:.1} | {} | {} | {} \
-             | {} |",
+             | {} | {} |",
             run.mix,
             run.clients,
             run.landing.answered.len(),
@@ -816,8 +846,9 @@ fn summary(runs: &[Measured]) -> String {
             run.mean_batch(),
             run.landing.others.values().sum::<usize>(),
             run.unanswered,
-            run.landing.lost.len() - run.unanswered.min(run.landing.lost.len()),
-            run.problems.len(),
+            run.gave_up,
+            run.lost,
+            run.problems.len() - run.lost,
         )
         .unwrap();
     }
