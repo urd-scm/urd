@@ -776,7 +776,7 @@ fn the_rules_come_from_the_ref_and_never_from_the_stack() {
                 "g.txt",
                 ConflictKind::BothChanged,
                 vec![landed],
-                &[Step::Realign, Step::Syntax]
+                &[Step::Realign, Step::Syntax, Step::Known]
             )]
         );
         // A rule the ref gained since the stack's base holds.

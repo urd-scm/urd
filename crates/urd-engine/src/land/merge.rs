@@ -7,7 +7,9 @@
 //! attributes file of the head merged against, read once; the syntax-tree merge is the one
 //! the engine's merger gives for this land, dropped once its files are merged. A file of
 //! more than [`MAX_MERGE_BYTES`] on a side is not merged, nor one left once the land's time
-//! to merge has run out.
+//! to merge has run out. The conflicts the steps before leave are looked up among the
+//! resolutions the ref keeps, at step 5 ([`known`](super::known)); a file left in conflict
+//! still is named in the refusal, for its workspace to remember.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use urd_meta::MetaBackend;
 use urd_store::ObjectBackend;
 use urd_text::{Attributes, SyntaxMerge};
 use urd_types::changeset::FileChange;
-use urd_types::id::ChangesetId;
+use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::RepoPath;
 use urd_types::tree::File;
 
@@ -26,7 +28,8 @@ use super::{
     MAX_MERGE_BYTES, MAX_OPS, Mode, Nodes, check, stack_of,
 };
 use crate::merge::{Decision, FileMerge, How, Place, Unsettled, both, decide, read_attributes};
-use crate::{Engine, Error, MergeConflictKind};
+use crate::state::RefusedFile;
+use crate::{Engine, Error, MergeConflictKind, RefName};
 
 /// The files of a stack merged outside the round, against a head of the ref.
 #[derive(Clone, Debug)]
@@ -45,8 +48,9 @@ pub(crate) struct Premerged {
 pub(super) enum Outside {
     /// The files merged: the member lands with them.
     Merged(Premerged),
-    /// A refusal, with the files that did not settle.
-    Refused(LandRefusal),
+    /// A refusal, with the files that did not settle, and those of them the ladder merged
+    /// by lines and left in conflict, to remember.
+    Refused(LandRefusal, Vec<RefusedFile>),
     /// Nothing to merge as things are: the workspace moved, the ref is gone, the stack is
     /// refused. The member lands again as it is, and the round answers it.
     Again,
@@ -74,8 +78,8 @@ pub(super) async fn outside<E: Env, O: ObjectBackend, M: MetaBackend>(
         _ => return Ok(Outside::Again),
     };
     let (regions, regions_version) = engine.read_regions().await?;
-    let attributes =
-        read_attributes(engine, &regions, Some(engine.tree_of(head.head).await?)).await?;
+    let against = engine.tree_of(head.head).await?;
+    let attributes = read_attributes(engine, &regions, Some(against)).await?;
     let syntax = match &engine.landing.merger {
         Some(merger) => merger.syntax().await,
         None => None,
@@ -96,6 +100,9 @@ pub(super) async fn outside<E: Env, O: ObjectBackend, M: MetaBackend>(
         attributes,
         syntax: syntax.as_ref(),
         deadline,
+        onto: &request.onto,
+        against,
+        refused: Vec::new(),
     };
     let mut nodes = Nodes::new(&engine.objects);
     let checks = check(
@@ -118,7 +125,7 @@ pub(super) async fn outside<E: Env, O: ObjectBackend, M: MetaBackend>(
                 .collect(),
             merged: checked.merged,
         }),
-        Checks::Refused(why) => Outside::Refused(why),
+        Checks::Refused(why) => Outside::Refused(why, merging.refused),
         Checks::Merge => Outside::Again,
     })
 }
@@ -131,6 +138,12 @@ pub(crate) struct Merging<'a> {
     syntax: Option<&'a Arc<dyn SyntaxMerge>>,
     /// When the time to merge runs out, in milliseconds since the Unix epoch.
     deadline: i64,
+    /// The ref landed onto, whose resolutions step 5 looks up.
+    onto: &'a RefName,
+    /// The tree of the head merged against.
+    against: TreeId,
+    /// The files the ladder merged by lines and left in conflict.
+    refused: Vec<RefusedFile>,
 }
 
 impl Merging<'_> {
@@ -170,6 +183,7 @@ impl Merging<'_> {
         let how = How {
             attributes: self.attributes.as_ref(),
             syntax: self.syntax,
+            known: Some(self.onto),
         };
         // The caller's engine reads and stores the contents, as the caller may.
         let engine = context.caller;
@@ -184,7 +198,19 @@ impl Merging<'_> {
                     kind,
                     command,
                     tried,
-                }) => Err((kind_of(kind, command), tried)),
+                }) => {
+                    if kind == MergeConflictKind::Content && !command && !tried.is_empty() {
+                        self.refused.push(RefusedFile {
+                            path: path.clone(),
+                            onto: self.onto.clone(),
+                            against: self.against,
+                            base: base.map(|file| file.content),
+                            ours: ours.content,
+                            theirs: theirs.content,
+                        });
+                    }
+                    Err((kind_of(kind, command), tried))
+                }
             },
         )
     }

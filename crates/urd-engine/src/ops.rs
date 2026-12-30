@@ -725,6 +725,7 @@ async fn merge<E: Env, O: ObjectBackend, M: MetaBackend>(
                 let how = How {
                     attributes: attributes.as_ref(),
                     syntax: None,
+                    known: None,
                 };
                 match both(engine, &ns, &path, how, base, ours, theirs).await? {
                     FileMerge::Conflict(unsettled) => {
