@@ -23,9 +23,9 @@
     reason = "runs git, the one program that says what ignore files mean, and times it"
 )]
 
-mod ignore_cases;
-mod ignore_trees;
-mod support;
+use crate::ignore_cases;
+use crate::ignore_trees;
+use crate::support;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

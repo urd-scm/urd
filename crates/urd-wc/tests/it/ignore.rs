@@ -7,7 +7,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod ignore_cases;
+use crate::ignore_cases;
 
 use std::fmt::Write as _;
 

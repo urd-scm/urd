@@ -2,6 +2,11 @@
 //! expect, a simulated machine, and the comparison that reads every file.
 
 #![allow(dead_code, reason = "each test crate uses a part of the support")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
 
 pub(crate) mod oracle;
 pub(crate) mod trial;

@@ -6,7 +6,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod support;
+use crate::support;
 
 use support::trial::{Setup, trial};
 use urd_env::sim::Trace;
