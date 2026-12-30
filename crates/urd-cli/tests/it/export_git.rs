@@ -16,7 +16,7 @@
     reason = "the repositories written to are on the real disk, which git reads"
 )]
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 

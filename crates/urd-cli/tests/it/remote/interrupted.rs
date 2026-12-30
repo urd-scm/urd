@@ -15,8 +15,8 @@ use urd_rpc::RemoteClient;
 use urd_types::Hash;
 use urd_types::object::ObjectType;
 
-use crate::common::{ok, person, urd, urd_in};
-use crate::server::{HOST, Minted, sim_server, sim_url};
+use super::common::{ok, person, urd, urd_in};
+use super::server::{HOST, Minted, sim_server, sim_url};
 use crate::support::{mkdir, write};
 
 /// How many objects of `ids` the server lacks, asked until the network lets it answer.

@@ -8,8 +8,8 @@ use urd_auth::Token;
 use urd_cli::Exit;
 use urd_env::Env;
 
-use crate::common::{files, ok, on_loopback, on_turmoil, person, urd_in};
-use crate::server::sim_url;
+use super::common::{files, ok, on_loopback, on_turmoil, person, urd_in};
+use super::server::sim_url;
 use crate::support::{executable, mkdir, write};
 
 /// The whole story, in `root`, against the repository at `url`, with `token`; `plain` for a

@@ -13,7 +13,7 @@
     reason = "the repository of git is on the real disk, in a directory of its own"
 )]
 
-mod support;
+use crate::support;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

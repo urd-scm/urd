@@ -7,7 +7,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

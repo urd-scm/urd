@@ -9,9 +9,9 @@ use serde_json::Value;
 use urd_auth::Op;
 use urd_cli::Exit;
 
-use crate::common::{ok, on_loopback, person, urd, urd_in};
-use crate::node::{Daemon, knows_main};
-use crate::server::token_of;
+use super::common::{ok, on_loopback, person, urd, urd_in};
+use super::node::{Daemon, knows_main};
+use super::server::token_of;
 use crate::support::git;
 use crate::support::{Ran, mkdir, write};
 

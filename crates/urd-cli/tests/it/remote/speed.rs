@@ -10,7 +10,7 @@
 //! release build:
 //!
 //! ```sh
-//! cargo test --release -p urd-cli --test remote speed -- --ignored --nocapture
+//! cargo test --release -p urd-cli --test it remote::speed:: -- --ignored --nocapture
 //! ```
 
 #![allow(
@@ -26,7 +26,7 @@ use urd_cli::Exit;
 use urd_engine::{RepoApi, WorkspaceName};
 use urd_env::RealEnv;
 
-use crate::common::{ok, on_loopback, person, urd, urd_in};
+use super::common::{ok, on_loopback, person, urd, urd_in};
 use crate::support::git;
 
 /// The files of the first changeset.

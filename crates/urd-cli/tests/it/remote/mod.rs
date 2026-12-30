@@ -7,9 +7,6 @@
     reason = "tests may panic on bad fixtures"
 )]
 
-#[path = "../support/mod.rs"]
-mod support;
-
 mod apply;
 mod attachments;
 mod attestations;

@@ -18,11 +18,11 @@ use std::path::Path;
 use serde_json::{Value, json};
 use urd_cli::Exit;
 
-use crate::common::{ok, person, urd};
-use crate::mounts::{
+use super::common::{ok, person, urd};
+use super::mounts::{
     blocking, doc, failed, is_mounted, kept_at, mounting, on_mounts, up, workspace_of,
 };
-use crate::node::{published, with};
+use super::node::{published, with};
 
 /// The details of the failure `redirect-refused` that `ran` gave.
 fn refused(ran: &crate::support::Ran) -> Value {

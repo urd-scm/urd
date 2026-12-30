@@ -12,8 +12,8 @@ use urd_auth::{Op, Token};
 use urd_cli::Exit;
 use urd_env::Env;
 
-use crate::common::{files, ok, on_loopback, on_turmoil, person, urd, urd_in};
-use crate::server::{sim_url, token_of};
+use super::common::{files, ok, on_loopback, on_turmoil, person, urd, urd_in};
+use super::server::{sim_url, token_of};
 use crate::support::{Ran, mkdir, write};
 
 /// A person's variables.
