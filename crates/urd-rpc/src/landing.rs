@@ -65,7 +65,7 @@ pub(crate) fn landed_message(landed: &Landed) -> pb::LandResponse {
 }
 
 /// A step of the merge, by its word, from the wire.
-fn step(word: &str, what: &'static str) -> Read<Step> {
+pub(crate) fn step(word: &str, what: &'static str) -> Read<Step> {
     Step::from_word(word).ok_or_else(|| Bad::new(what, "not a step of the resolver"))
 }
 
@@ -183,29 +183,49 @@ fn kind(message: &pe::Conflict) -> Read<ConflictKind> {
     })
 }
 
+/// A path of a stack that clashes, for the wire.
+pub(crate) fn conflict_message(conflict: &Conflict) -> pe::Conflict {
+    let (kind, other) = kind_message(&conflict.kind);
+    pe::Conflict {
+        path: conflict.path.as_str().to_owned(),
+        kind: buffa::EnumValue::Known(kind),
+        other,
+        landed: conflict.landed.iter().map(|&id| id_bytes(id)).collect(),
+        tried: conflict
+            .tried
+            .iter()
+            .map(|step| step.word().to_owned())
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// A path of a stack that clashes, from the wire.
+pub(crate) fn conflict(message: &pe::Conflict) -> Read<Conflict> {
+    let path =
+        urd_types::path::RepoPath::new(&message.path).map_err(|error| Bad::new("path", error))?;
+    Ok(Conflict {
+        path,
+        kind: kind(message)?,
+        landed: message
+            .landed
+            .iter()
+            .map(|bytes| id(bytes, "landed"))
+            .collect::<Read<_>>()?,
+        tried: message
+            .tried
+            .iter()
+            .map(|word| step(word, "tried"))
+            .collect::<Read<_>>()?,
+    })
+}
+
 /// Why a land is refused, for the wire; `None` for a refusal of a later version.
 pub(crate) fn refused_message(why: &LandRefusal) -> Option<pe::LandRefused> {
     use pe::land_refused::Why as W;
     let why = match why {
         LandRefusal::Conflicts(conflicts) => W::Conflicts(Box::new(pe::Conflicts {
-            conflicts: conflicts
-                .iter()
-                .map(|conflict| {
-                    let (kind, other) = kind_message(&conflict.kind);
-                    pe::Conflict {
-                        path: conflict.path.as_str().to_owned(),
-                        kind: buffa::EnumValue::Known(kind),
-                        other,
-                        landed: conflict.landed.iter().map(|&id| id_bytes(id)).collect(),
-                        tried: conflict
-                            .tried
-                            .iter()
-                            .map(|step| step.word().to_owned())
-                            .collect(),
-                        ..Default::default()
-                    }
-                })
-                .collect(),
+            conflicts: conflicts.iter().map(conflict_message).collect(),
             ..Default::default()
         })),
         LandRefusal::StackHasMerge { id } => W::StackHasMerge(id_bytes(*id)),
@@ -281,22 +301,7 @@ pub(crate) fn refused(message: &pe::LandRefused) -> Read<LandRefusal> {
                 conflicts
                     .conflicts
                     .iter()
-                    .map(|conflict| {
-                        Ok(Conflict {
-                            path: path(&conflict.path, "path")?,
-                            kind: kind(conflict)?,
-                            landed: conflict
-                                .landed
-                                .iter()
-                                .map(|bytes| id(bytes, "landed"))
-                                .collect::<Read<_>>()?,
-                            tried: conflict
-                                .tried
-                                .iter()
-                                .map(|word| step(word, "tried"))
-                                .collect::<Read<_>>()?,
-                        })
-                    })
+                    .map(conflict)
                     .collect::<Read<_>>()?,
             ),
             W::StackHasMerge(bytes) => LandRefusal::StackHasMerge {

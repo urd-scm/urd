@@ -128,6 +128,8 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (REPO, "CommitFiles", Op::Write),
     (REPO, "Revert", Op::Write),
     (REPO, "Graft", Op::Write),
+    (REPO, "Amend", Op::Write),
+    (REPO, "ChangeVersions", Op::Read),
     (VIEW, "Changesets", Op::Read),
     (VIEW, "History", Op::Read),
     (VIEW, "Diff", Op::Read),
@@ -166,6 +168,7 @@ pub const OWNED: &[&str] = &[
     "CommitFiles",
     "Revert",
     "Graft",
+    "Amend",
 ];
 
 /// Whether the token of a call administers the repository it names: what a guard leaves in

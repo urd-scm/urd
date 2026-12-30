@@ -147,7 +147,43 @@ message Refusal {
     // Rules of a ref that break a bound, or a move of a ref its rules keep for lands. A
     // number apart from the others, so that the refusals added beside it keep theirs.
     RefRulesRefused ref_rules = 80;
+    // An amend that breaks a rule of amends: nothing moved. A number apart from the others,
+    // so that the refusals added beside it keep theirs.
+    AmendRefused amend = 90;
   }
+}
+
+// Why an amend breaks a rule of amends.
+message AmendRefused {
+  // Which rule.
+  oneof why {
+    // The changeset is not of the workspace's stack: its id. Its code is
+    // `failed_precondition`.
+    bytes not_in_stack = 1;
+    // Changesets above the one amended change paths its new version changed too, and the
+    // merge does not settle them. Its code is `failed_precondition`.
+    AmendConflicts conflicts = 2;
+    // A changeset of the stack with more than one parent: its id. Its code is
+    // `failed_precondition`.
+    bytes stack_has_merge = 3;
+    // A changeset of the stack that is a snapshot: its id. Its code is
+    // `failed_precondition`.
+    bytes snapshot = 4;
+    // More changesets in the stack than an amend takes. Its code is `invalid_argument`.
+    TooManyItems stack_too_long = 5;
+    // The repository does not amend. Its code is `unimplemented`.
+    Empty unsupported = 6;
+  }
+}
+
+// The paths that do not settle in the changesets above an amended one.
+message AmendConflicts {
+  // The first changeset above, in the order of the stack, that changes one of them: its
+  // id.
+  bytes above = 1;
+  // Each path once, in the order of paths; `landed` names the changesets above that change
+  // it, newest first.
+  repeated Conflict conflicts = 2;
 }
 
 // Rules of a ref that break a bound, or a move of a ref its rules keep for lands.

@@ -1595,6 +1595,37 @@ impl RepoApi for RemoteClient {
         })
     }
 
+    async fn amend(&self, call: urd_engine::Amend) -> Result<urd_engine::Amended, Error> {
+        let request = crate::amending::request_message(call);
+        let answer = self
+            .call(self.client.amend_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(crate::amending::amended(&answer))
+    }
+
+    async fn change_versions(
+        &self,
+        change: urd_types::id::ChangeId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::VersionsPage, Error> {
+        let request = pb::ChangeVersionsRequest {
+            change: change.as_bytes().to_vec(),
+            after,
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .change_versions_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(crate::amending::versions(&answer))
+    }
+
     async fn set_attachment(
         &self,
         subject: &urd_engine::AttachSubject,
