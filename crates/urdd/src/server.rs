@@ -1,8 +1,9 @@
 //! The server: a data folder's repositories on one listener, its admin service on another,
 //! until a stop.
 //!
-//! [`Server::open`] takes the data folder: its lock, its configuration, its certificate, the
-//! public half of its key and its list of revoked tokens.
+//! [`Server::open`] takes the data folder: its lock, its configuration, its certificate, its
+//! key, which checks every token and signs those of sign-ins, its list of revoked tokens,
+//! and its users, each read once to check it.
 //! [`Server::run`] serves the two listeners it is given, which come from the environment's
 //! network, so the same server runs on the real network and in the simulation. Each
 //! connection runs on a task of its own, its calls in parallel as the engine allows; one
@@ -28,7 +29,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
-use urd_auth::{Op, Verifier};
+use urd_auth::{Op, RootKey, Verifier};
 use urd_engine::{Engine, LandLimits, LandMerger, RepoApi};
 use urd_env::{Env, Listener, LockOf};
 use urd_meta::MetaBackend;
@@ -36,6 +37,7 @@ use urd_rpc::{Guard, ServiceOptions, WorkspaceFeed};
 use urd_store::ObjectBackend;
 use urd_types::changeset::Person;
 
+use crate::accounts;
 use crate::admin;
 use crate::config::{Config, Land};
 use crate::durable::{Coalescer, Objects, Settle};
@@ -44,9 +46,11 @@ use crate::lander::Landers;
 use crate::limits::{Admission, ConnectionSlots, Metered};
 use crate::linger;
 use crate::log::Logged;
+use crate::login::{self, Login};
 use crate::repos::{Opened, Opener, Opening, Repos, Resolver};
 use crate::tls;
 use crate::tokens::Revocations;
+use crate::users::{self, UsersError};
 
 /// How long a client may take to finish the handshake of TLS.
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -135,6 +139,8 @@ pub struct Server<E: Env> {
     syntax: Arc<Syntax>,
     /// What checks the token of each call.
     verifier: Arc<Verifier>,
+    /// The folder's key, which signs the tokens of sign-ins.
+    key: Arc<RootKey>,
     /// The data folder's lock, held until the server is dropped.
     _lock: LockOf<E>,
 }
@@ -152,13 +158,15 @@ impl<E: Env> std::fmt::Debug for Server<E> {
 
 impl<E: Env> Server<E> {
     /// Takes the data folder `dir` to serve it: reads and checks its configuration, takes
-    /// its lock, reads its key, of which it keeps the public half, and its list of revoked
-    /// tokens, and the certificate and key of TLS if it names them.
+    /// its lock, reads its key, which it keeps in memory to sign the tokens of sign-ins, its
+    /// list of revoked tokens, every user's file, and the certificate and key of TLS if it
+    /// names them.
     ///
     /// # Errors
     ///
     /// [`ServeError::Folder`] if `dir` is no data folder, its configuration is not valid,
-    /// its key or its list of revoked tokens does not read, or another holds its lock; [`ServeError::PlainNotLoopback`] if it would serve plain
+    /// its key, its list of revoked tokens or a user's file does not read, or another holds
+    /// its lock; [`ServeError::PlainNotLoopback`] if it would serve plain
     /// HTTP to the network unasked; [`ServeError::Tls`] if its certificate or key can't be
     /// used.
     pub async fn open(env: E, dir: &Path, options: Options) -> Result<Self, ServeError> {
@@ -173,8 +181,18 @@ impl<E: Env> Server<E> {
             .ok_or_else(|| FolderError::Busy {
                 lock: dir.join(folder::LOCK_FILE),
             })?;
-        let verifier = Arc::new(Verifier::new(folder::read_key(&env, dir).await?.public()));
+        let key = Arc::new(folder::read_key(&env, dir).await?);
+        let verifier = Arc::new(Verifier::new(key.public()));
         verifier.revoke(folder::read_revoked(&env, dir).await?);
+        users::check_all(&env, dir)
+            .await
+            .map_err(|error| match error {
+                UsersError::Folder(error) => error,
+                error => FolderError::Invalid {
+                    file: users::users_dir(dir),
+                    why: error.to_string(),
+                },
+            })?;
         let tls = match &config.tls {
             Some(files) => Some(
                 tls::acceptor(&env, dir, files)
@@ -192,6 +210,7 @@ impl<E: Env> Server<E> {
             options,
             syntax,
             verifier,
+            key,
             _lock: lock,
         })
     }
@@ -291,8 +310,11 @@ impl<E: Env> Server<E> {
             .with_interceptor(Arc::new(Settle::<E>::new()))
             .with_time_limit(limits.call_time);
         let repos_router = Logged::new(Metered::new(
-            urd_rpc::router_with(Resolver(Arc::clone(repos)), &options)
-                .route("/healthz", health(accepting)),
+            self.signing(
+                urd_rpc::router_with(Resolver(Arc::clone(repos)), &options),
+                &admission,
+            )
+            .route("/healthz", health(accepting)),
             budget.clone(),
         ));
         let admin_router = Logged::new(Metered::new(
@@ -314,6 +336,38 @@ impl<E: Env> Server<E> {
             budget,
         ));
         (repos_router, admin_router)
+    }
+
+    /// `router`, with the services of signing in and of users beside the repositories', each
+    /// call through `admission` first.
+    fn signing(
+        &self,
+        router: axum::Router,
+        admission: &Arc<dyn connectrpc::Interceptor>,
+    ) -> axum::Router {
+        let time_limit = self.config.limits.call_time;
+        let login = Arc::new(Login::new(
+            self.env.clone(),
+            &self.dir,
+            Arc::clone(&self.key),
+            self.config.login.clone(),
+        ));
+        let auth = urd_proto::auth::v1::AuthServer::new(login::Service(Arc::clone(&login)));
+        let people = urd_proto::users::v1::UsersServer::new(accounts::Service::new(
+            self.env.clone(),
+            &self.dir,
+            Arc::clone(&self.verifier),
+            login,
+        ));
+        router
+            .route_service(
+                &format!("/{}/{{*method}}", urd_proto::AUTH_SERVICE),
+                served(auth, admission, time_limit),
+            )
+            .route_service(
+                &format!("/{}/{{*method}}", urd_proto::USERS_SERVICE),
+                served(people, admission, time_limit),
+            )
     }
 
     async fn serve<A, L, M, F>(
@@ -716,6 +770,27 @@ async fn connection<S>(
     if let Some(left) = returned.take() {
         linger::linger(left, wound(winding)).await;
     }
+}
+
+/// What puts in a request the authority its client named.
+type WithAuthority = fn(http::Request<axum::body::Body>) -> http::Request<axum::body::Body>;
+
+/// The service of `dispatcher`, each call through `admission` and cut at `time_limit`, its
+/// request carrying the authority its client named.
+fn served<D: connectrpc::Dispatcher>(
+    dispatcher: D,
+    admission: &Arc<dyn connectrpc::Interceptor>,
+    time_limit: Duration,
+) -> tower::util::MapRequest<connectrpc::ConnectRpcService<D>, WithAuthority> {
+    let service = connectrpc::ConnectRpcService::new(dispatcher)
+        .with_deadline_policy(
+            connectrpc::DeadlinePolicy::new()
+                .with_max(time_limit)
+                .with_default_timeout(time_limit),
+        )
+        .with_interceptor_arc(Arc::clone(admission));
+    let authority: WithAuthority = login::with_authority;
+    tower::util::MapRequest::new(service, authority)
 }
 
 /// Why a server's lands merge without the syntax step when it was given no workers.

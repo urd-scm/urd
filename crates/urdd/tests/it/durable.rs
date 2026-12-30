@@ -436,6 +436,10 @@ const AT_ONCE: &[(&str, &str)] = &[
 /// The package of the daemon of a machine, which no server of repositories serves.
 const NODE_PACKAGE: &str = "urd.node.";
 
+/// The packages of the services of the server itself, signing in and its users, whose calls
+/// read and write no repository.
+const SERVER_PACKAGES: [&str; 2] = ["urd.auth.", "urd.users."];
+
 /// Every method of every service of a repository that the definitions in `urd-proto`
 /// declare, as `(package.Service, Method)`, and whether it answers with a stream.
 fn declared_methods() -> BTreeMap<(String, String), bool> {
@@ -468,6 +472,9 @@ fn declared_methods() -> BTreeMap<(String, String), bool> {
                     rest.trim_end_matches('{').trim().clone_into(&mut service);
                 } else if let Some(rest) = line.strip_prefix("rpc ")
                     && !package.starts_with(NODE_PACKAGE)
+                    && !SERVER_PACKAGES
+                        .iter()
+                        .any(|server| package.starts_with(server))
                 {
                     let method = rest.split('(').next().unwrap().trim().to_owned();
                     let streams = rest.contains("returns (stream ");
