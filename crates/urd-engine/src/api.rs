@@ -9,6 +9,7 @@ use urd_git::oid::Oid;
 use urd_store::{Namespace, RegionId};
 use urd_text::Settled;
 use urd_types::Hash;
+use urd_types::agent::{Agent, ModelPattern};
 use urd_types::changeset::{Changeset, FileChange, FileKind, Person, Timestamp};
 use urd_types::id::{ChangeId, ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::path::{Name, RepoPath};
@@ -76,8 +77,12 @@ pub const MAX_APPROVALS: u32 = 64;
 pub const MAX_APPROVAL_PATHS: usize = 64;
 
 /// The most users a rule of a ref may name: those whose attestations of a tree count
-/// ([`Tested::by`]), or the approvers ([`Approvals::approvers`]).
+/// ([`Tested::by`]), the approvers ([`Approvals::approvers`]), or the users a rule of who
+/// approves names ([`Approvals::by`]).
 pub const MAX_RULE_USERS: usize = 64;
+
+/// The most models one entry of a rule of who approves may name ([`ApproveBy::models`]).
+pub const MAX_RULE_MODELS: usize = 16;
 
 /// The rules of a ref, set when it is made and changed by an admin
 /// ([`set_ref_rules`](RepoApi::set_ref_rules)). Kept as a map in the ref's value, so that a
@@ -138,11 +143,22 @@ pub struct Tested {
 /// The rule of approvals of a ref: each changeset of a stack that changes a path under
 /// [`paths`](Self::paths) (any path, if none) needs [`count`](Self::count) attestations of
 /// the kind [`kind`](Self::kind) of its change, by its patch id, holding when it lands, by
-/// as many users who write the repository, other than its author, and among
-/// [`approvers`](Self::approvers) if it names some. Its author is any user named as the
-/// changeset's author (by name or email), the owner of the workspace it lands from, and the
-/// user who lands it. Whether a user writes the repository is what the attestation recorded
-/// when it was made ([`Attestation::writer`](crate::Attestation::writer)).
+/// users who write the repository, among [`approvers`](Self::approvers) if it names some.
+/// Whether a user writes the repository is what the attestation recorded when it was made
+/// ([`Attestation::writer`](crate::Attestation::writer)).
+///
+/// An attestation is by a person, or by an agent working for them
+/// ([`Attestation::agent`](crate::Attestation::agent)). [`by`](Self::by) says, for
+/// everyone and per user, whose count: the person's, an agent's, or either, and of which
+/// models. They count once per identity ([`Counting::PerIdentity`], the default): the
+/// person is one, each model and id of their agents another, so a person and their agent
+/// count as two; or once per person ([`Counting::PerPerson`]). The approvals of the
+/// changeset's own people count unless [`refuse_self`](Self::refuse_self) says otherwise:
+/// any user named as its author (by name or email), the owner of the workspace it lands
+/// from, and the user who lands it, and their agents.
+///
+/// A rule kept before agents and this choice existed reads with the defaults: either
+/// counts, per identity, and the changeset's own people too, which they did not then.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Approvals {
     /// How many: at least 1, at most [`MAX_APPROVALS`].
@@ -155,9 +171,86 @@ pub struct Approvals {
     /// The users whose approvals count, at most [`MAX_RULE_USERS`], kept in their order,
     /// each once: none for any user who writes the repository.
     pub approvers: Vec<String>,
+    /// Whether the approvals of the changeset's own people are refused: its author, the
+    /// owner of the workspace, who lands it, and their agents. They count if not.
+    pub refuse_self: bool,
+    /// Who may approve, for everyone and per user: the entry of the user if there is one,
+    /// else the one for everyone, else either, of any model. Kept with the one for everyone
+    /// first, then by user, each once, at most [`MAX_RULE_USERS`] users.
+    pub by: Vec<ApproveBy>,
+    /// How the approvals are counted.
+    pub counting: Counting,
+}
+
+/// Who may approve, for one user or for everyone: an entry of [`Approvals::by`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ApproveBy {
+    /// The user it is for: none for everyone, a user's entry winning over it.
+    pub user: Option<String>,
+    /// Whose approvals count: the person's, an agent's, or either.
+    pub approver: Approver,
+    /// The models an agent's approval must be of, one of them matching: any, if none. At
+    /// most [`MAX_RULE_MODELS`], kept in their order, each once; none with
+    /// [`Approver::Person`].
+    pub models: Vec<ModelPattern>,
+}
+
+/// Whose approvals count: a person's, an agent's, or either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Approver {
+    /// Either the person's or an agent's: the default.
+    #[default]
+    Either,
+    /// The person's alone.
+    Person,
+    /// An agent's alone.
+    Agent,
+}
+
+/// How approvals are counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Counting {
+    /// Once per identity: the person, and each model and id of their agents, the same model
+    /// without an id being one. The default.
+    #[default]
+    PerIdentity,
+    /// Once per person, whoever of the person and their agents gave it.
+    PerPerson,
 }
 
 impl Approvals {
+    /// The rule of `count` approvals of `kind` of every changeset, by any writer, the rest
+    /// as by default.
+    pub fn new(count: u32, kind: crate::AttestationKind) -> Self {
+        Self {
+            count,
+            kind,
+            paths: Vec::new(),
+            approvers: Vec::new(),
+            refuse_self: false,
+            by: Vec::new(),
+            counting: Counting::PerIdentity,
+        }
+    }
+
+    /// Who may approve for `user`, and of which models: the entry of the user, else the one
+    /// for everyone, else either, of any model.
+    pub fn approver_for(&self, user: &str) -> (Approver, &[ModelPattern]) {
+        let entry = self
+            .by
+            .binary_search_by(|entry| entry.user.as_deref().cmp(&Some(user)))
+            .ok()
+            .or_else(|| {
+                self.by
+                    .first()
+                    .filter(|entry| entry.user.is_none())
+                    .map(|_| 0)
+            });
+        entry.map_or((Approver::Either, &[][..]), |n| {
+            (self.by[n].approver, &self.by[n].models[..])
+        })
+    }
+
     /// Whether a change to `path` needs approvals.
     pub fn covers(&self, path: &RepoPath) -> bool {
         self.paths.is_empty()
@@ -1603,9 +1696,12 @@ pub trait RepoApi: Send + Sync {
     /// ([`Changeset::patch_id`](urd_types::changeset::Changeset::patch_id)), which a clean
     /// rebase keeps; or its tree. The author is the caller, as the repository knows it (the
     /// user an engine acts for, the user of the token a server checked), never one the call
-    /// names; the time is the repository's. The same user attesting the same kind of the
-    /// same subject again replaces the attestation, revoked or not, with a new time. An
-    /// expiry at or before that time is kept, expired at once.
+    /// names; the time is the repository's. An agent working for the caller names itself
+    /// with `agent` ([`Agent`](urd_types::agent::Agent)), declared, not checked: the caller
+    /// and each identity of their agents (its model and id, not its program) keep one
+    /// attestation each. The same user, with the same agent or none, attesting the same
+    /// kind of the same subject again replaces the attestation, revoked or not, with a new
+    /// time. An expiry at or before that time is kept, expired at once.
     ///
     /// One transaction, which logs the attestation ([`attestation_log`](Self::attestation_log)),
     /// after reading the changeset, and its list of changes whole if it is sharded. A server
@@ -1628,8 +1724,9 @@ pub trait RepoApi: Send + Sync {
         kind: &crate::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&Agent>,
     ) -> impl Future<Output = Result<crate::Attestation, Error>> + Send {
-        let _ = (of, about, kind, note, expires);
+        let _ = (of, about, kind, note, expires, agent);
         std::future::ready(Err(not_kept()))
     }
 
@@ -1655,8 +1752,10 @@ pub trait RepoApi: Send + Sync {
     }
 
     /// Revokes the attestation of the kind `kind` by the user `by` of the subject `about` of
-    /// the known changeset `of`, and gives it as the repository keeps it: with who revoked it
-    /// (the caller) and when. Revoked already, it is given as it is, and nothing changes.
+    /// the known changeset `of`, the one `agent` made for them if given (by its model and
+    /// id), else theirs as a person, and gives it as the repository keeps it: with who
+    /// revoked it (the caller) and when. Revoked already, it is given as it is, and nothing
+    /// changes.
     ///
     /// One transaction, which logs the revocation, on the condition that the attestation is
     /// as read: one made again meanwhile is read again. A server lets the author revoke an
@@ -1674,8 +1773,9 @@ pub trait RepoApi: Send + Sync {
         about: crate::About,
         kind: &crate::AttestationKind,
         by: &str,
+        agent: Option<&Agent>,
     ) -> impl Future<Output = Result<crate::Attestation, Error>> + Send {
-        let _ = (of, about, kind, by);
+        let _ = (of, about, kind, by, agent);
         std::future::ready(Err(not_kept()))
     }
 
@@ -1695,13 +1795,15 @@ pub trait RepoApi: Send + Sync {
         kind: &crate::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&Agent>,
     ) -> impl Future<Output = Result<crate::Attestation, Error>> + Send {
-        let _ = (tree, kind, note, expires);
+        let _ = (tree, kind, note, expires, agent);
         std::future::ready(Err(not_kept()))
     }
 
-    /// Revokes the attestation of the kind `kind` by the user `by` of the tree `tree`, as
-    /// [`revoke`](Self::revoke) revokes one of the tree of a changeset.
+    /// Revokes the attestation of the kind `kind` by the user `by`, or by `agent` for them,
+    /// of the tree `tree`, as [`revoke`](Self::revoke) revokes one of the tree of a
+    /// changeset.
     ///
     /// # Errors
     ///
@@ -1711,8 +1813,9 @@ pub trait RepoApi: Send + Sync {
         tree: TreeId,
         kind: &crate::AttestationKind,
         by: &str,
+        agent: Option<&Agent>,
     ) -> impl Future<Output = Result<crate::Attestation, Error>> + Send {
-        let _ = (tree, kind, by);
+        let _ = (tree, kind, by, agent);
         std::future::ready(Err(not_kept()))
     }
 
@@ -2403,6 +2506,10 @@ pub struct Amend {
     /// The committer of the new version and of the changesets rebased; the caller if none,
     /// as [`RepoApi::caller`] names it, with no email.
     pub committer: Option<Person>,
+    /// The agent that amends it for the caller, as it names itself: the new version's
+    /// provenance is then the agent's ([`Agent::provenance`]); with none, the changeset's
+    /// is kept. Those rebased above it keep theirs.
+    pub agent: Option<Box<Agent>>,
 }
 
 /// What [`RepoApi::amend`] did.

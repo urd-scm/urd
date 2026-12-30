@@ -143,6 +143,7 @@ pub(crate) async fn work(
         onto: main_ref(),
         squash: false,
         message: None,
+        agent: None,
     }
 }
 

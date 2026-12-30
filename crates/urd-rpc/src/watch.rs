@@ -28,10 +28,11 @@ use connectrpc::{
 use futures_util::stream::{self, Stream};
 use tokio::sync::mpsc;
 use urd_engine::{
-    Approvals, AttestationKind, Error, MAX_ITEMS, MAX_PAGE, Moves, Ref, RefName, RefRules, RepoApi,
-    TransportKind,
+    Approvals, ApproveBy, Approver, AttestationKind, Counting, Error, MAX_ITEMS, MAX_PAGE, Moves,
+    Ref, RefName, RefRules, RepoApi, TransportKind,
 };
 use urd_proto::watch::v1 as pw;
+use urd_types::agent::ModelPattern;
 
 use crate::RemoteClient;
 use crate::errors::{from_connect, malformed, to_connect, transport};
@@ -354,6 +355,46 @@ impl<A: RepoApi + 'static> Watch<A> {
     }
 }
 
+/// An entry of a rule of who approves, for the wire of the watch.
+fn approve_by_message(entry: &ApproveBy) -> pw::ApproveBy {
+    pw::ApproveBy {
+        user: entry.user.clone(),
+        approver: buffa::EnumValue::Known(match entry.approver {
+            Approver::Either => pw::Approver::APPROVER_EITHER,
+            Approver::Person => pw::Approver::APPROVER_PERSON,
+            Approver::Agent => pw::Approver::APPROVER_AGENT,
+        }),
+        models: entry.models.iter().map(ToString::to_string).collect(),
+        ..Default::default()
+    }
+}
+
+/// An entry of a rule of who approves, from the wire of the watch.
+fn approve_by(message: &pw::__buffa::view::ApproveByView<'_>) -> Read<ApproveBy> {
+    let approver = match message.approver {
+        buffa::EnumValue::Known(pw::Approver::APPROVER_EITHER) => Approver::Either,
+        buffa::EnumValue::Known(pw::Approver::APPROVER_PERSON) => Approver::Person,
+        buffa::EnumValue::Known(pw::Approver::APPROVER_AGENT) => Approver::Agent,
+        buffa::EnumValue::Unknown(value) => {
+            return Err(Bad::new(
+                "approvals.by.approver",
+                format!("unknown value {value}"),
+            ));
+        }
+    };
+    Ok(ApproveBy {
+        user: message.user.map(str::to_owned),
+        approver,
+        models: message
+            .models
+            .iter()
+            .map(|text| {
+                ModelPattern::new(text).map_err(|error| Bad::new("approvals.by.models", error))
+            })
+            .collect::<Read<_>>()?,
+    })
+}
+
 /// The ref `name`, as `now` says, for the wire.
 fn state_message(name: &RefName, now: Option<&Ref>) -> pw::RefState {
     let rules = now.map(|now| &now.rules);
@@ -368,6 +409,12 @@ fn state_message(name: &RefName, now: Option<&Ref>) -> pw::RefState {
                 .map(|path| path.as_str().to_owned())
                 .collect(),
             approvers: approvals.approvers.clone(),
+            refuse_self: approvals.refuse_self,
+            by: approvals.by.iter().map(approve_by_message).collect(),
+            counting: buffa::EnumValue::Known(match approvals.counting {
+                Counting::PerIdentity => pw::Counting::COUNTING_PER_IDENTITY,
+                Counting::PerPerson => pw::Counting::COUNTING_PER_PERSON,
+            }),
             ..Default::default()
         });
     let tested = rules.and_then(|rules| rules.tested.as_ref());
@@ -422,6 +469,20 @@ fn state(message: &pw::__buffa::view::RefStateView<'_>) -> Read<(RefName, Option
                 .iter()
                 .map(|user| (*user).to_owned())
                 .collect(),
+            refuse_self: approvals.refuse_self,
+            by: approvals.by.iter().map(approve_by).collect::<Read<_>>()?,
+            counting: match approvals.counting {
+                buffa::EnumValue::Known(pw::Counting::COUNTING_PER_IDENTITY) => {
+                    Counting::PerIdentity
+                }
+                buffa::EnumValue::Known(pw::Counting::COUNTING_PER_PERSON) => Counting::PerPerson,
+                buffa::EnumValue::Unknown(value) => {
+                    return Err(Bad::new(
+                        "approvals.counting",
+                        format!("unknown value {value}"),
+                    ));
+                }
+            },
         })),
     };
     let now = Ref {

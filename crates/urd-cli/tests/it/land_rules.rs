@@ -155,9 +155,7 @@ fn rules_are_shown_set_marked_and_turned_off() {
             "{text}"
         );
         assert!(
-            text.contains(
-                "under docs, src needs 2 approval by writers other than its author among bob, cleo"
-            ),
+            text.contains("under docs, src needs 2 approval by writers among bob, cleo"),
             "{text}"
         );
         assert!(text.contains("strict"), "{text}");
@@ -274,6 +272,7 @@ fn a_refused_land_says_what_to_do_and_lands_once_it_is_done() {
                 "Bob",
                 "--approvals",
                 "1",
+                "--self-refused",
                 "--squash",
             ],
         )
@@ -288,7 +287,7 @@ fn a_refused_land_says_what_to_do_and_lands_once_it_is_done() {
         let (details, err) = rejected(&ran(&env, &["land", "--json"]).await);
         assert_eq!(details["reason"], "squash-required", "{details}");
         assert!(err.contains("--squash"), "{err}");
-        // Unapproved: the author's own approval does not count.
+        // Unapproved: the author's own approval does not count, as the rule refuses it.
         ok(&env, &["attest", "@"]).await;
         let (details, err) = rejected(&ran(&env, &["land", "--squash", "--json"]).await);
         assert_eq!(details["reason"], "unapproved", "{details}");

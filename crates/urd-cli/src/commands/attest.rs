@@ -41,6 +41,7 @@ use urd_engine::{
     TransportKind,
 };
 use urd_env::Env;
+use urd_types::agent::Agent;
 use urd_types::changeset::Timestamp;
 use urd_types::id::{ChangesetId, TreeId};
 
@@ -153,6 +154,35 @@ pub struct AttestationEntry {
     /// Whether its author wrote the repository when they made it: only a writer's approval
     /// counts toward a ref's rule of approvals.
     pub writer: bool,
+    /// The agent that made it for its author, as it named itself; absent for the author's
+    /// own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentEntry>,
+}
+
+/// An agent, as a document writes it: its model, its id and its program, each of the last
+/// two absent if it gave none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AgentEntry {
+    /// Its model, `provider,family,version`.
+    pub model: String,
+    /// Its id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Its program and its version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+}
+
+impl AgentEntry {
+    /// The entry of `agent`.
+    pub fn of(agent: &Agent) -> Self {
+        Self {
+            model: agent.model.to_string(),
+            id: agent.id.as_ref().map(ToString::to_string),
+            program: agent.program.as_ref().map(ToString::to_string),
+        }
+    }
 }
 
 /// Who revoked an attestation and when, as a document writes it.
@@ -192,17 +222,37 @@ impl AttestationEntry {
             }),
             state,
             writer: attestation.writer,
+            agent: attestation.agent.as_ref().map(AgentEntry::of),
         }
     }
 
-    /// Its author, as a line for a person names them: marked if they did not write the
-    /// repository.
+    /// Its author, as a line for a person names them: with the agent that made it for
+    /// them, and marked if they did not write the repository.
     fn author(&self) -> String {
-        if self.writer {
-            self.by.clone()
-        } else {
-            format!("{} (reader)", self.by)
+        let mut author = self.named();
+        if !self.writer {
+            author.push_str(" (reader)");
         }
+        author
+    }
+
+    /// Its author, with the agent that made it for them, if one did: `bob, with MODEL
+    /// (PROGRAM, id ID)`.
+    fn named(&self) -> String {
+        let mut author = self.by.clone();
+        if let Some(agent) = &self.agent {
+            let _ = write!(author, ", with {}", agent.model);
+            let more: Vec<String> = agent
+                .program
+                .iter()
+                .cloned()
+                .chain(agent.id.iter().map(|id| format!("id {id}")))
+                .collect();
+            if !more.is_empty() {
+                let _ = write!(author, " ({})", more.join(", "));
+            }
+        }
+        author
     }
 
     /// The entry as a line for a person, its columns `width` wide: kind, author, time, then
@@ -286,7 +336,7 @@ impl Answer for Attested {
             Some(changeset) => format!(
                 "{} by {} of the {} of {} ({} {subject})",
                 attestation.kind,
-                attestation.by,
+                attestation.named(),
                 attestation.about,
                 changeset.get(..SHORT_ID_DIGITS).unwrap_or(changeset),
                 if attestation.about == "change" {
@@ -297,7 +347,9 @@ impl Answer for Attested {
             ),
             None => format!(
                 "{} by {} of the tree {}",
-                attestation.kind, attestation.by, attestation.subject
+                attestation.kind,
+                attestation.named(),
+                attestation.subject
             ),
         };
         let when = |millis| {
@@ -332,6 +384,8 @@ impl Answer for Attested {
 /// attestation without a token that administers the repository; the failures of the
 /// repository and of the server.
 pub async fn run<E: Env>(args: &AttestArgs, context: &mut Context<E>) -> Result<Attested, Failure> {
+    let agent = crate::agent::agent(&args.provenance, context.vars())?;
+    let agent = agent.as_ref();
     let location = context.repository().await?;
     let offset = context.utc_offset().unwrap_or(0);
     let now = millis_now(context.env());
@@ -340,7 +394,7 @@ pub async fn run<E: Env>(args: &AttestArgs, context: &mut Context<E>) -> Result<
     let done = async {
         let id = match (&args.revision, args.tree_id) {
             (_, Some(tree)) => {
-                return tree_attestation(&opened.engine, args, tree, now)
+                return tree_attestation(&opened.engine, args, (tree, agent), now)
                     .await
                     .map(|kept| (None, kept))
                     .map_err(|error| tree_failure(&error, tree, &location));
@@ -367,7 +421,12 @@ pub async fn run<E: Env>(args: &AttestArgs, context: &mut Context<E>) -> Result<
                     .map_err(|error| engine_failure(&error, &location))?,
             };
             match by {
-                Some(by) => opened.engine.revoke(id, about, &args.kind, &by).await,
+                Some(by) => {
+                    opened
+                        .engine
+                        .revoke(id, about, &args.kind, &by, agent)
+                        .await
+                }
                 None => Err(Error::Refused(Refusal::Attestation(
                     AttestationRefusal::NoUser,
                 ))),
@@ -376,7 +435,7 @@ pub async fn run<E: Env>(args: &AttestArgs, context: &mut Context<E>) -> Result<
             let expires = args.expires.map(|expiry| expiry.at(now));
             opened
                 .engine
-                .attest(id, about, &args.kind, args.note.as_deref(), expires)
+                .attest(id, about, &args.kind, args.note.as_deref(), expires, agent)
                 .await
         };
         kept.map(|kept| (Some(id), kept))
@@ -408,13 +467,13 @@ pub async fn run<E: Env>(args: &AttestArgs, context: &mut Context<E>) -> Result<
 async fn tree_attestation<A: RepoApi>(
     api: &A,
     args: &AttestArgs,
-    tree: TreeId,
+    (tree, agent): (TreeId, Option<&Agent>),
     now: i64,
 ) -> Result<Attestation, Error> {
     if !args.revoke {
         let expires = args.expires.map(|expiry| expiry.at(now));
         return api
-            .attest_tree(tree, &args.kind, args.note.as_deref(), expires)
+            .attest_tree(tree, &args.kind, args.note.as_deref(), expires, agent)
             .await;
     }
     let by = match &args.by {
@@ -422,7 +481,7 @@ async fn tree_attestation<A: RepoApi>(
         None => api.caller().await?,
     };
     match by {
-        Some(by) => api.revoke_tree(tree, &args.kind, &by).await,
+        Some(by) => api.revoke_tree(tree, &args.kind, &by, agent).await,
         None => Err(Error::Refused(Refusal::Attestation(
             AttestationRefusal::NoUser,
         ))),

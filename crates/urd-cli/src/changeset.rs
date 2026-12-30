@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 use std::io;
 
 use serde::Serialize;
+use urd_types::agent::Agent;
 use urd_types::changeset::{Changeset, Person, Provenance, Signature, SignatureScheme, Timestamp};
 use urd_types::hash::Hash;
 use urd_types::id::ChangesetId;
@@ -240,7 +241,11 @@ pub fn write_text(
         let _ = writeln!(text, "grafted   {}", short(&from));
     }
     let author = &changeset.author;
-    let _ = writeln!(text, "author    {} <{}>", author.name, author.email);
+    let _ = write!(text, "author    {} <{}>", author.name, author.email);
+    if let Some(agent) = agent_text(changeset) {
+        let _ = write!(text, ", with {agent}");
+    }
+    text.push('\n');
     let _ = writeln!(text, "date      {}", time_text(changeset.author_time));
     text.push('\n');
     for line in changeset.message.lines() {
@@ -252,6 +257,17 @@ pub fn write_text(
     }
     text.push('\n');
     out.write_all(text.as_bytes())
+}
+
+/// The agent that wrote `changeset` for its author, as its provenance names it: its model,
+/// then its program and its id when known; the model as written if it breaks its form (a
+/// changeset made before the form was checked); `None` without a model.
+fn agent_text(changeset: &Changeset) -> Option<String> {
+    let provenance = changeset.provenance.as_ref()?;
+    match Agent::from_provenance(provenance) {
+        Ok(agent) => agent.map(|agent| agent.to_string()),
+        Err(_) => provenance.model.clone(),
+    }
 }
 
 /// The changeset that `changeset` was grafted from, as its `extra` records it, if it was.

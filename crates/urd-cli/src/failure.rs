@@ -609,13 +609,14 @@ pub enum Details {
     /// Of `rejected`.
     Rejected {
         /// The rule broken, as a word: one of the engine's refusals (`missing-content`,
-        /// `wrong-size`, `unknown-parent`, `tree` and others), `changeset-rules` when the
+        /// `wrong-size`, `unknown-parent`, `tree`, `bad-provenance` and others), `changeset-rules` when the
         /// changes break a rule of changesets before they are sent, a rule of lands
         /// (`stack-has-merge`, `snapshot`, `already-landed`, `file-too-large`,
         /// `too-many-files`, `stack-too-long`, `unsupported`), a rule a ref sets for its
         /// lands (`squash-required`, `unapproved` with the first changeset that lacks
         /// approvals, `untested`), rules of a ref refused (`approvals`, `too-many-paths`,
-        /// `no-testers`, `too-many-users`, `bad-user`, `lands-only`, `rules-not-kept`), or a
+        /// `no-testers`, `too-many-users`, `bad-user`, `twice-in-approve-by`,
+        /// `too-many-models`, `models-for-person`, `lands-only`, `rules-not-kept`), or a
         /// rule of amends (`stack-has-merge`, `snapshot`, `stack-too-long`, `unsupported`,
         /// with the changeset at fault); `unknown-tree` for a tree named by an id the
         /// repository does not hold.

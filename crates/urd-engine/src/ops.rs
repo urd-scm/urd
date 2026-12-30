@@ -196,6 +196,7 @@ async fn apply<E: Env, O: ObjectBackend, M: MetaBackend>(
         onto: onto.clone(),
         squash: false,
         message: None,
+        agent: None,
     };
     applied.landed = Some(Box::pin(engine.land(request)).await?);
     Ok(applied)

@@ -3,13 +3,79 @@
 
 use urd_engine::{
     AttestationKind, Conflict, ConflictContext, ConflictHunk, ConflictKind, LandMergedFile,
-    LandRefusal, LandRequest, Landed, OtherChange, Step, Unapproved,
+    LandRefusal, LandRequest, Landed, MAX_UNCOUNTED, NotCounted, OtherChange, Step, Unapproved,
+    Uncounted,
 };
 use urd_proto::v1 as pb;
 use urd_proto::v1::error as pe;
 use urd_types::id::PatchId;
 
 use crate::wire::{self, Bad, Read, count, id, id_bytes, size};
+
+/// An approval that did not count, for the wire.
+fn uncounted_message(one: &Uncounted) -> pe::Uncounted {
+    use pe::NotCounted as N;
+    pe::Uncounted {
+        by: one.by.clone(),
+        agent: one
+            .agent
+            .as_ref()
+            .map_or_else(buffa::MessageField::none, |agent| {
+                buffa::MessageField::some(wire::agent_message(agent))
+            }),
+        why: buffa::EnumValue::Known(match one.why {
+            NotCounted::Revoked => N::NOT_COUNTED_REVOKED,
+            NotCounted::Expired => N::NOT_COUNTED_EXPIRED,
+            NotCounted::NotWriter => N::NOT_COUNTED_NOT_WRITER,
+            NotCounted::NotApprover => N::NOT_COUNTED_NOT_APPROVER,
+            NotCounted::Own => N::NOT_COUNTED_OWN,
+            NotCounted::PersonRefused => N::NOT_COUNTED_PERSON_REFUSED,
+            NotCounted::AgentRefused => N::NOT_COUNTED_AGENT_REFUSED,
+            NotCounted::ModelRefused => N::NOT_COUNTED_MODEL_REFUSED,
+            NotCounted::SamePerson => N::NOT_COUNTED_SAME_PERSON,
+        }),
+        ..Default::default()
+    }
+}
+
+/// The approvals that did not count, from the wire: at most as many as a refusal names,
+/// each by a user, for a reason this version knows.
+fn uncounted(messages: &[pe::Uncounted]) -> Read<Vec<Uncounted>> {
+    use pe::NotCounted as N;
+    if messages.len() > MAX_UNCOUNTED {
+        return Err(Bad::new("uncounted", format!("more than {MAX_UNCOUNTED}")));
+    }
+    messages
+        .iter()
+        .map(|one| {
+            if !urd_engine::is_user_name(&one.by) {
+                return Err(Bad::new("uncounted.by", "a user's name"));
+            }
+            let why = match one.why {
+                buffa::EnumValue::Known(N::NOT_COUNTED_REVOKED) => NotCounted::Revoked,
+                buffa::EnumValue::Known(N::NOT_COUNTED_EXPIRED) => NotCounted::Expired,
+                buffa::EnumValue::Known(N::NOT_COUNTED_NOT_WRITER) => NotCounted::NotWriter,
+                buffa::EnumValue::Known(N::NOT_COUNTED_NOT_APPROVER) => NotCounted::NotApprover,
+                buffa::EnumValue::Known(N::NOT_COUNTED_OWN) => NotCounted::Own,
+                buffa::EnumValue::Known(N::NOT_COUNTED_PERSON_REFUSED) => NotCounted::PersonRefused,
+                buffa::EnumValue::Known(N::NOT_COUNTED_AGENT_REFUSED) => NotCounted::AgentRefused,
+                buffa::EnumValue::Known(N::NOT_COUNTED_MODEL_REFUSED) => NotCounted::ModelRefused,
+                buffa::EnumValue::Known(N::NOT_COUNTED_SAME_PERSON) => NotCounted::SamePerson,
+                _ => {
+                    return Err(Bad::new(
+                        "uncounted.why",
+                        "a reason this version does not know",
+                    ));
+                }
+            };
+            Ok(Uncounted {
+                by: one.by.clone(),
+                agent: wire::agent(one.agent.as_option(), "uncounted.agent")?,
+                why,
+            })
+        })
+        .collect()
+}
 
 /// A request to land, for the wire.
 pub(crate) fn request_message(request: &LandRequest) -> pb::LandRequest {
@@ -19,6 +85,12 @@ pub(crate) fn request_message(request: &LandRequest) -> pb::LandRequest {
         onto: request.onto.as_str().to_owned(),
         squash: request.squash,
         message: request.message.clone(),
+        agent: request
+            .agent
+            .as_ref()
+            .map_or_else(buffa::MessageField::none, |agent| {
+                buffa::MessageField::some(wire::agent_message(agent))
+            }),
         ..Default::default()
     }
 }
@@ -31,6 +103,7 @@ pub(crate) fn request(message: &pb::LandRequest) -> Read<LandRequest> {
         onto: wire::ref_name(&message.onto, "onto")?,
         squash: message.squash,
         message: message.message.clone(),
+        agent: wire::agent(message.agent.as_option(), "agent")?.map(Box::new),
     })
 }
 
@@ -387,6 +460,7 @@ pub(crate) fn refused_message(why: &LandRefusal) -> Option<pe::LandRefused> {
                     patch: one.patch.hash().as_bytes().to_vec(),
                     approvals: one.approvals,
                     needed: one.needed,
+                    uncounted: one.uncounted.iter().map(uncounted_message).collect(),
                     ..Default::default()
                 })
                 .collect(),
@@ -461,6 +535,7 @@ pub(crate) fn refused(message: &pe::LandRefused) -> Read<LandRefusal> {
                             patch: PatchId::from_hash(wire::hash(&one.patch, "patch")?),
                             approvals: one.approvals,
                             needed: one.needed,
+                            uncounted: uncounted(&one.uncounted)?,
                         })
                     })
                     .collect::<Read<_>>()?,

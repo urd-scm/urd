@@ -39,6 +39,7 @@ use urd_meta::{InvalidTxn, MetaError, Part};
 use urd_proto::v1 as pb;
 use urd_proto::v1::error as pe;
 use urd_store::StoreError;
+use urd_types::agent::{AgentError, AgentPart, AgentProblem};
 use urd_types::cbor::DecodeError;
 use urd_types::changeset::ChangesetError;
 use urd_types::object::{ObjectError, ObjectType};
@@ -159,7 +160,10 @@ fn ref_rules_code(refused: &pe::RefRulesRefused) -> Option<ErrorCode> {
         | W::TooManyPaths(_)
         | W::NoTesters(_)
         | W::TooManyUsers(_)
-        | W::BadUser(_) => ErrorCode::InvalidArgument,
+        | W::BadUser(_)
+        | W::TwiceInApproveBy(_)
+        | W::TooManyModels(_)
+        | W::ModelsForPerson(_) => ErrorCode::InvalidArgument,
         W::LandsOnly(_) => ErrorCode::FailedPrecondition,
     })
 }
@@ -171,6 +175,12 @@ fn ref_rules_refused_message(why: &RefRulesRefusal) -> Option<pe::RefRulesRefuse
         Box::new(pe::TooManyItems {
             count,
             max,
+            ..Default::default()
+        })
+    };
+    let entry = |user: &Option<String>| {
+        Box::new(pe::ApproveByEntry {
+            user: user.clone(),
             ..Default::default()
         })
     };
@@ -188,6 +198,11 @@ fn ref_rules_refused_message(why: &RefRulesRefusal) -> Option<pe::RefRulesRefuse
             W::TooManyUsers(items(self::count(*count), self::count(*max)))
         }
         RefRulesRefusal::BadUser { user } => W::BadUser(user.clone()),
+        RefRulesRefusal::TwiceInApproveBy { user } => W::TwiceInApproveBy(entry(user)),
+        RefRulesRefusal::TooManyModels { count, max } => {
+            W::TooManyModels(items(self::count(*count), self::count(*max)))
+        }
+        RefRulesRefusal::ModelsForPerson { user } => W::ModelsForPerson(entry(user)),
         _ => return None,
     };
     Some(pe::RefRulesRefused {
@@ -223,6 +238,16 @@ fn ref_rules_refused(message: &pe::RefRulesRefused) -> Read<RefRulesRefusal> {
                 max: size(too.max),
             },
             W::BadUser(user) => RefRulesRefusal::BadUser { user: user.clone() },
+            W::TwiceInApproveBy(entry) => RefRulesRefusal::TwiceInApproveBy {
+                user: entry.user.clone(),
+            },
+            W::TooManyModels(too) => RefRulesRefusal::TooManyModels {
+                count: size(too.count),
+                max: size(too.max),
+            },
+            W::ModelsForPerson(entry) => RefRulesRefusal::ModelsForPerson {
+                user: entry.user.clone(),
+            },
         },
     )
 }
@@ -1269,6 +1294,9 @@ fn changeset_refusal_message(why: &ChangesetRefusal) -> Option<pe::ChangesetRefu
                 ..Default::default()
             }))
         }
+        ChangesetRefusal::BadProvenance(error) => {
+            W::BadProvenance(Box::new(bad_provenance_message(*error)))
+        }
         _ => return None,
     };
     Some(pe::ChangesetRefusal {
@@ -1338,7 +1366,69 @@ fn changeset_refusal(message: &pe::ChangesetRefusal) -> Read<ChangesetRefusal> {
             path: path(&missing.path)?,
             conflict: id(&missing.conflict, "conflict")?,
         },
+        W::BadProvenance(bad) => ChangesetRefusal::BadProvenance(bad_provenance(bad)?),
     })
+}
+
+/// What is wrong with a provenance, for the wire.
+fn bad_provenance_message(error: AgentError) -> pe::BadProvenance {
+    let part = match error.part {
+        AgentPart::Model => pe::AgentPart::AGENT_PART_MODEL,
+        AgentPart::Provider => pe::AgentPart::AGENT_PART_PROVIDER,
+        AgentPart::Family => pe::AgentPart::AGENT_PART_FAMILY,
+        AgentPart::Version => pe::AgentPart::AGENT_PART_VERSION,
+        AgentPart::Id => pe::AgentPart::AGENT_PART_ID,
+        AgentPart::Program => pe::AgentPart::AGENT_PART_PROGRAM,
+    };
+    let (problem, character) = match error.problem {
+        AgentProblem::Missing => (pe::AgentProblem::AGENT_PROBLEM_MISSING, 0),
+        AgentProblem::Empty => (pe::AgentProblem::AGENT_PROBLEM_EMPTY, 0),
+        AgentProblem::TooLong => (pe::AgentProblem::AGENT_PROBLEM_TOO_LONG, 0),
+        AgentProblem::Char(c) => (pe::AgentProblem::AGENT_PROBLEM_CHAR, u32::from(c)),
+        AgentProblem::TooManyParts => (pe::AgentProblem::AGENT_PROBLEM_TOO_MANY_PARTS, 0),
+        AgentProblem::Version => (pe::AgentProblem::AGENT_PROBLEM_VERSION, 0),
+    };
+    pe::BadProvenance {
+        part: buffa::EnumValue::Known(part),
+        problem: buffa::EnumValue::Known(problem),
+        character,
+        ..Default::default()
+    }
+}
+
+/// What is wrong with a provenance, from the wire: a part and a problem this version knows,
+/// a character with the problem of one alone.
+fn bad_provenance(message: &pe::BadProvenance) -> Read<AgentError> {
+    let part = match message.part {
+        buffa::EnumValue::Known(pe::AgentPart::AGENT_PART_MODEL) => AgentPart::Model,
+        buffa::EnumValue::Known(pe::AgentPart::AGENT_PART_PROVIDER) => AgentPart::Provider,
+        buffa::EnumValue::Known(pe::AgentPart::AGENT_PART_FAMILY) => AgentPart::Family,
+        buffa::EnumValue::Known(pe::AgentPart::AGENT_PART_VERSION) => AgentPart::Version,
+        buffa::EnumValue::Known(pe::AgentPart::AGENT_PART_ID) => AgentPart::Id,
+        buffa::EnumValue::Known(pe::AgentPart::AGENT_PART_PROGRAM) => AgentPart::Program,
+        _ => return Err(Bad::new("part", "a part this version does not know")),
+    };
+    let problem = match message.problem {
+        buffa::EnumValue::Known(pe::AgentProblem::AGENT_PROBLEM_MISSING) => AgentProblem::Missing,
+        buffa::EnumValue::Known(pe::AgentProblem::AGENT_PROBLEM_EMPTY) => AgentProblem::Empty,
+        buffa::EnumValue::Known(pe::AgentProblem::AGENT_PROBLEM_TOO_LONG) => AgentProblem::TooLong,
+        buffa::EnumValue::Known(pe::AgentProblem::AGENT_PROBLEM_CHAR) => AgentProblem::Char(
+            char::from_u32(message.character)
+                .ok_or_else(|| Bad::new("character", "not a character"))?,
+        ),
+        buffa::EnumValue::Known(pe::AgentProblem::AGENT_PROBLEM_TOO_MANY_PARTS) => {
+            AgentProblem::TooManyParts
+        }
+        buffa::EnumValue::Known(pe::AgentProblem::AGENT_PROBLEM_VERSION) => AgentProblem::Version,
+        _ => return Err(Bad::new("problem", "a problem this version does not know")),
+    };
+    if message.character != 0 && !matches!(problem, AgentProblem::Char(_)) {
+        return Err(Bad::new(
+            "character",
+            "a character with a problem of one alone",
+        ));
+    }
+    Ok(AgentError { part, problem })
 }
 
 /// Two paths, for the wire.

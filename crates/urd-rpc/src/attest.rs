@@ -18,6 +18,7 @@ use urd_engine::{
     AttestationRefusal, Attestations, Error, Refusal, RepoApi, Revoked, Subject,
 };
 use urd_proto::attest::v1 as pa;
+use urd_types::agent::Agent;
 use urd_types::id::{ChangesetId, PatchId, TreeId};
 
 use crate::auth::Administers;
@@ -90,8 +91,8 @@ impl Who {
 /// Each call: its request read, the repository asked, its answer written.
 mod calls {
     use super::{
-        Bad, ConnectError, Error, RepoApi, Who, about, attestation_message, entry_message, kind,
-        refusal, size, to_connect, wire,
+        Bad, ConnectError, Error, RepoApi, Who, about, agent, attestation_message, entry_message,
+        kind, refusal, size, to_connect, wire,
     };
     use urd_engine::AttestationRefusal;
     use urd_proto::attest::v1 as pa;
@@ -110,6 +111,8 @@ mod calls {
         request: pa::AttestRequest,
     ) -> Answer<pa::AttestResponse> {
         let kind = kind(&request.kind)?;
+        let agent = agent(request.agent.as_option(), "agent")?;
+        let agent = agent.as_ref();
         let made = match request.tree.as_deref() {
             Some(tree) => {
                 repo.attest_tree(
@@ -117,6 +120,7 @@ mod calls {
                     &kind,
                     request.note.as_deref(),
                     request.expires,
+                    agent,
                 )
                 .await
             }
@@ -127,6 +131,7 @@ mod calls {
                     &kind,
                     request.note.as_deref(),
                     request.expires,
+                    agent,
                 )
                 .await
             }
@@ -181,10 +186,12 @@ mod calls {
                 by: request.by,
             })));
         }
+        let agent = agent(request.agent.as_option(), "agent")?;
+        let agent = agent.as_ref();
         let revoked = match (tree, of) {
-            (Some(tree), _) => repo.revoke_tree(tree, &kind, &request.by).await,
+            (Some(tree), _) => repo.revoke_tree(tree, &kind, &request.by, agent).await,
             (None, Some(of)) => {
-                repo.revoke(of, about(request.about), &kind, &request.by)
+                repo.revoke(of, about(request.about), &kind, &request.by, agent)
                     .await
             }
             (None, None) => return Err(Bad::missing("changeset").into()),
@@ -262,8 +269,51 @@ fn attestation_message(attestation: &Attestation) -> pa::Attestation {
             .map(|revoked| revoked.by.clone()),
         revoked_at: attestation.revoked.as_ref().map(|revoked| revoked.millis),
         writer: attestation.writer,
+        agent: attestation
+            .agent
+            .as_ref()
+            .map_or_else(buffa::MessageField::none, |agent| {
+                buffa::MessageField::some(agent_message(agent))
+            }),
         ..Default::default()
     }
+}
+
+/// An agent, for the wire of attestations.
+fn agent_message(agent: &Agent) -> pa::Agent {
+    pa::Agent {
+        model: agent.model.as_str().to_owned(),
+        id: agent.id.as_ref().map(|id| id.as_str().to_owned()),
+        program: agent
+            .program
+            .as_ref()
+            .map(|program| program.as_str().to_owned()),
+        ..Default::default()
+    }
+}
+
+/// The agent of the field `what`, from the wire of attestations: none if absent.
+fn agent(message: Option<&pa::Agent>, what: &'static str) -> Read<Option<Agent>> {
+    message
+        .map(|agent| {
+            wire::agent_of(
+                &agent.model,
+                agent.id.as_deref(),
+                agent.program.as_deref(),
+                what,
+            )
+        })
+        .transpose()
+}
+
+/// The field of an agent of a request, if there is one.
+fn agent_field<P>(agent: Option<&Agent>) -> buffa::MessageField<pa::Agent, P>
+where
+    P: Default + buffa::ProtoBox<pa::Agent>,
+{
+    agent.map_or_else(buffa::MessageField::none, |agent| {
+        buffa::MessageField::some(agent_message(agent))
+    })
 }
 
 /// An attestation, from the wire: of a subject this version knows, by a user, revoked by one
@@ -307,6 +357,7 @@ fn attestation(message: &pa::Attestation) -> Read<Attestation> {
         note: message.note.clone(),
         revoked,
         writer: message.writer,
+        agent: agent(message.agent.as_option(), "agent")?,
     })
 }
 
@@ -373,8 +424,8 @@ impl RemoteClient {
         of: ChangesetId,
         about: About,
         kind: &AttestationKind,
-        note: Option<&str>,
-        expires: Option<i64>,
+        (note, expires): (Option<&str>, Option<i64>),
+        agent: Option<&Agent>,
     ) -> Result<Attestation, Error> {
         let request = pa::AttestRequest {
             changeset: wire::id_bytes(of),
@@ -382,6 +433,7 @@ impl RemoteClient {
             kind: kind.as_str().to_owned(),
             note: note.map(str::to_owned),
             expires,
+            agent: agent_field(agent),
             ..Default::default()
         };
         let client = self.attest_client();
@@ -397,8 +449,8 @@ impl RemoteClient {
         &self,
         tree: TreeId,
         kind: &AttestationKind,
-        note: Option<&str>,
-        expires: Option<i64>,
+        (note, expires): (Option<&str>, Option<i64>),
+        agent: Option<&Agent>,
     ) -> Result<Attestation, Error> {
         let request = pa::AttestRequest {
             tree: Some(wire::id_bytes(tree)),
@@ -406,6 +458,7 @@ impl RemoteClient {
             kind: kind.as_str().to_owned(),
             note: note.map(str::to_owned),
             expires,
+            agent: agent_field(agent),
             ..Default::default()
         };
         let client = self.attest_client();
@@ -422,12 +475,14 @@ impl RemoteClient {
         tree: TreeId,
         kind: &AttestationKind,
         by: &str,
+        agent: Option<&Agent>,
     ) -> Result<Attestation, Error> {
         let request = pa::RevokeRequest {
             tree: Some(wire::id_bytes(tree)),
             about: about_message(About::Tree),
             kind: kind.as_str().to_owned(),
             by: by.to_owned(),
+            agent: agent_field(agent),
             ..Default::default()
         };
         let client = self.attest_client();
@@ -462,12 +517,14 @@ impl RemoteClient {
         about: About,
         kind: &AttestationKind,
         by: &str,
+        agent: Option<&Agent>,
     ) -> Result<Attestation, Error> {
         let request = pa::RevokeRequest {
             changeset: wire::id_bytes(of),
             about: about_message(about),
             kind: kind.as_str().to_owned(),
             by: by.to_owned(),
+            agent: agent_field(agent),
             ..Default::default()
         };
         let client = self.attest_client();

@@ -1189,6 +1189,9 @@ fn ref_rules_refusal(why: &RefRulesRefusal) -> &'static str {
         RefRulesRefusal::NoTesters => "no-testers",
         RefRulesRefusal::TooManyUsers { .. } => "too-many-users",
         RefRulesRefusal::BadUser { .. } => "bad-user",
+        RefRulesRefusal::TwiceInApproveBy { .. } => "twice-in-approve-by",
+        RefRulesRefusal::TooManyModels { .. } => "too-many-models",
+        RefRulesRefusal::ModelsForPerson { .. } => "models-for-person",
         _ => "other",
     }
 }
@@ -1204,6 +1207,7 @@ fn changeset_refusal(why: &ChangesetRefusal) -> (&'static str, Option<&RepoPath>
         ChangesetRefusal::MissingContent { path, .. } => ("missing-content", Some(path)),
         ChangesetRefusal::WrongSize { path, .. } => ("wrong-size", Some(path)),
         ChangesetRefusal::CopySource { path, .. } => ("copy-source", Some(path)),
+        ChangesetRefusal::BadProvenance(_) => ("bad-provenance", None),
         ChangesetRefusal::Tree(
             TreeRefusal::DeleteMissing { path }
             | TreeRefusal::DeleteDirectory { path }

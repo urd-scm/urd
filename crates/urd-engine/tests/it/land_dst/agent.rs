@@ -661,6 +661,7 @@ fn request(name: WorkspaceName, expected: u64, squash: bool) -> LandRequest {
         onto: main_ref(),
         squash,
         message: None,
+        agent: None,
     }
 }
 

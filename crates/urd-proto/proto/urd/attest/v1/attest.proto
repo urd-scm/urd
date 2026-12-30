@@ -12,7 +12,9 @@
 // the server finds its patch id or its tree.
 //
 // The author of an attestation is the user of the caller's token (its `user` fact), which
-// the server stamps: no request names it. Any token that reads the repository attests,
+// the server stamps: no request names it. An agent working for the user, with the user's
+// token, names itself beside (`Agent`): the user and each identity of their agents, its
+// model and its id, keep one attestation each. Any token that reads the repository attests,
 // lists and reads the log; the author of an attestation revokes it, and so does a token
 // that administers the repository. Whether an attestation counts is for the rules of a ref
 // to say.
@@ -26,8 +28,9 @@ package urd.attest.v1;
 
 // The attestations of a repository.
 service Attestations {
-  // Attests the change or the tree of a changeset, for the caller. The same user attesting
-  // the same kind of the same subject again replaces the attestation. Needs `read`.
+  // Attests the change or the tree of a changeset, for the caller. The same user, with the
+  // same agent or none, attesting the same kind of the same subject again replaces the
+  // attestation. Needs `read`.
   rpc Attest(AttestRequest) returns (AttestResponse);
   // The attestations of the change and of the tree of a changeset. Needs `read`.
   rpc List(ListRequest) returns (ListResponse);
@@ -69,7 +72,22 @@ message Attestation {
   // Whether the token that made it could write the repository: only a writer's approval
   // counts toward a ref's rule of approvals. False for one made before this was recorded.
   bool writer = 10;
+  // The agent that made it for its author; absent for the author as a person, as for one
+  // made before agents were recorded.
+  Agent agent = 11;
 }
+
+// An agent working for a user, with the user's token, as it names itself: declared, never
+// proven, and checked for its form alone.
+message Agent {
+  // Its model, exactly `provider,family,version`, as `acme,large,2.1`.
+  string model = 1;
+  // Its id, which tells two agents of one user apart; absent if it gave none.
+  optional string id = 2;
+  // Its program with its version, as `acme-cli/3.1`; absent if it gave none.
+  optional string program = 3;
+}
+
 
 // An attestation to make.
 message AttestRequest {
@@ -87,6 +105,9 @@ message AttestRequest {
   // no known changeset need have: as the tree a land onto a `tested` ref names. `about` is
   // then ignored.
   optional bytes tree = 6;
+  // The agent that makes it for the caller, as it names itself; absent for the caller as a
+  // person.
+  Agent agent = 7;
 }
 
 // The attestation as the repository keeps it.
@@ -128,6 +149,9 @@ message RevokeRequest {
   string by = 4;
   // Instead of a changeset, the 32 bytes of the id of a tree. `about` is then ignored.
   optional bytes tree = 5;
+  // The agent that made it for its author, by its model and id (its program is not
+  // read); absent for the author's own.
+  Agent agent = 6;
 }
 
 // The attestation as the repository keeps it, revoked.

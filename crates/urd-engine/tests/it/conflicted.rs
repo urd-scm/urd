@@ -301,6 +301,7 @@ fn no_ref_takes_a_conflicted_changeset_nor_its_descendants() {
                 onto: main_ref(),
                 squash,
                 message: None,
+                agent: None,
             };
             assert_eq!(
                 refusal(repo.engine.land(landing).await),
@@ -379,6 +380,7 @@ fn a_conflicted_stack_is_refused_before_any_merge() {
                 onto: main_ref(),
                 squash,
                 message: None,
+                agent: None,
             };
             // Named for its conflict, not for the clash at `b` a merge would find.
             assert_eq!(

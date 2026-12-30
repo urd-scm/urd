@@ -64,7 +64,7 @@ fn kinds() -> Vec<AttestationKind> {
 async fn attested<A: RepoApi>(repo: &A, head: ChangesetId, by: &str) {
     for kind in kinds() {
         let made = repo
-            .attest(head, About::Change, &kind, Some("passed"), None)
+            .attest(head, About::Change, &kind, Some("passed"), None, None)
             .await
             .unwrap();
         assert_eq!(made.by, by);

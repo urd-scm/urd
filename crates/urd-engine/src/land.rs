@@ -171,6 +171,11 @@ pub struct LandRequest {
     /// The message of the squashed changeset; `None` joins the stack's messages. Only with
     /// `squash`.
     pub message: Option<String>,
+    /// The agent that lands it for the caller, as it names itself: kept with the land in the
+    /// ref's log ([`LandEntry::agent`](crate::state::LandEntry::agent)). The changesets
+    /// landed keep their own provenance. Boxed: a request is held by every future of a
+    /// land, and most have no agent.
+    pub agent: Option<Box<urd_types::agent::Agent>>,
 }
 
 /// What a land did.
@@ -318,11 +323,13 @@ pub struct Unapproved {
     pub id: ChangesetId,
     /// Its patch id: what its approvals are of.
     pub patch: PatchId,
-    /// The approvals that count: holding, by writers other than its author, among the
-    /// approvers if the rule names some.
+    /// The approvals that count, as the rule counts them.
     pub approvals: u32,
     /// How many it needs.
     pub needed: u32,
+    /// The approvals given that did not count, with why: the first
+    /// [`MAX_UNCOUNTED`](crate::MAX_UNCOUNTED).
+    pub uncounted: Vec<crate::Uncounted>,
 }
 
 impl fmt::Display for LandRefusal {
@@ -393,6 +400,13 @@ impl fmt::Display for LandRefusal {
                     let lacks = one.needed.saturating_sub(one.approvals);
                     let separator = if n == 0 { "" } else { "," };
                     write!(f, "{separator} changeset {} needs {lacks} more", one.id)?;
+                    for (n, uncounted) in one.uncounted.iter().enumerate() {
+                        let before = if n == 0 { " (not counted: " } else { "; " };
+                        write!(f, "{before}{uncounted}")?;
+                    }
+                    if !one.uncounted.is_empty() {
+                        f.write_str(")")?;
+                    }
                 }
                 Ok(())
             }
@@ -1477,6 +1491,7 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
             pairs: prepared.pairs.clone(),
             squashed: prepared.squashed,
             merged: prepared.merged.clone(),
+            agent: member.request.agent.as_deref().cloned(),
         });
     }
     let entry = RefLand {

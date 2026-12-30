@@ -1095,10 +1095,11 @@ impl<E: Env> RepoApi for Remote<E> {
         kind: &urd_engine::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
         self.inner
             .client
-            .attest(of, about, kind, note, expires)
+            .attest(of, about, kind, note, expires, agent)
             .await
     }
 
@@ -1112,10 +1113,11 @@ impl<E: Env> RepoApi for Remote<E> {
         kind: &urd_engine::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
         self.inner
             .client
-            .attest_tree(tree, kind, note, expires)
+            .attest_tree(tree, kind, note, expires, agent)
             .await
     }
 
@@ -1124,8 +1126,9 @@ impl<E: Env> RepoApi for Remote<E> {
         tree: TreeId,
         kind: &urd_engine::AttestationKind,
         by: &str,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
-        self.inner.client.revoke_tree(tree, kind, by).await
+        self.inner.client.revoke_tree(tree, kind, by, agent).await
     }
 
     async fn revoke(
@@ -1134,8 +1137,9 @@ impl<E: Env> RepoApi for Remote<E> {
         about: urd_engine::About,
         kind: &urd_engine::AttestationKind,
         by: &str,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
-        self.inner.client.revoke(of, about, kind, by).await
+        self.inner.client.revoke(of, about, kind, by, agent).await
     }
 
     async fn attestation_log(

@@ -483,6 +483,7 @@ fn what(message: &str) -> commit::What {
             name: "Ada Lovelace".to_owned(),
             email: "ada@example.com".to_owned(),
         },
+        agent: None,
         offset: Some(0),
         only: Vec::new(),
     }

@@ -14,6 +14,7 @@ use urd_env::Env;
 use urd_git::oid::Oid;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
 use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, RegionId, StoreFetch};
+use urd_types::agent::Agent;
 use urd_types::changeset::{Changeset, FileChangeList, Person};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::object::{Object, ObjectType};
@@ -1451,8 +1452,10 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         kind: &crate::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&Agent>,
     ) -> Result<crate::Attestation, Error> {
-        Box::pin(crate::attest::attest(self, of, about, kind, note, expires)).await
+        let said = (note, expires, agent);
+        Box::pin(crate::attest::attest(self, of, about, kind, said)).await
     }
 
     async fn attestations(&self, of: ChangesetId) -> Result<crate::Attestations, Error> {
@@ -1465,8 +1468,9 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         about: crate::About,
         kind: &crate::AttestationKind,
         by: &str,
+        agent: Option<&Agent>,
     ) -> Result<crate::Attestation, Error> {
-        Box::pin(crate::attest::revoke(self, of, about, kind, by)).await
+        Box::pin(crate::attest::revoke(self, of, about, kind, (by, agent))).await
     }
 
     async fn attest_tree(
@@ -1475,8 +1479,10 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         kind: &crate::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&Agent>,
     ) -> Result<crate::Attestation, Error> {
-        Box::pin(crate::attest::attest_tree(self, tree, kind, note, expires)).await
+        let said = (note, expires, agent);
+        Box::pin(crate::attest::attest_tree(self, tree, kind, said)).await
     }
 
     async fn revoke_tree(
@@ -1484,8 +1490,9 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         tree: TreeId,
         kind: &crate::AttestationKind,
         by: &str,
+        agent: Option<&Agent>,
     ) -> Result<crate::Attestation, Error> {
-        Box::pin(crate::attest::revoke_tree(self, tree, kind, by)).await
+        Box::pin(crate::attest::revoke_tree(self, tree, kind, (by, agent))).await
     }
 
     async fn attestation_log(

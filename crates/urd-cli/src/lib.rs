@@ -325,6 +325,7 @@ use clap::error::ErrorKind;
 use urd_env::Env;
 
 pub mod access;
+pub mod agent;
 pub mod api;
 pub mod changeset;
 pub mod checkout;
@@ -723,18 +724,23 @@ async fn dispatch<E: Env>(
             amend: true,
             into,
             onto,
+            provenance,
         }) => {
             let asked = commands::amend::Asked {
                 messages: &messages,
                 paths: &paths,
                 into: into.as_deref(),
                 onto: onto.as_ref(),
+                provenance: &provenance,
             };
             reply(Box::pin(commands::amend::run(asked, context)).await)
         }
         Some(Command::Commit {
-            messages, paths, ..
-        }) => reply(commands::commit::run(&messages, &paths, context).await),
+            messages,
+            paths,
+            provenance,
+            ..
+        }) => reply(commands::commit::run(&messages, &paths, &provenance, context).await),
         Some(Command::Log(args)) if json => document(commands::log::document(&args, context).await),
         Some(Command::Log(args)) => {
             written(commands::log::text(&args, context, &mut Parts::new(out)).await)
@@ -910,12 +916,6 @@ mod tests {
 
     use super::*;
 
-    /// The size of the future a function of three arguments gives: the function is not
-    /// called.
-    fn size3<A, B, C, F: Future>(_: impl FnOnce(A, B, C) -> F) -> usize {
-        size_of::<F>()
-    }
-
     /// The size of the future a function of four arguments gives: the function is not
     /// called.
     fn size4<A, B, C, D, F: Future>(_: impl FnOnce(A, B, C, D) -> F) -> usize {
@@ -933,7 +933,7 @@ mod tests {
         for (name, size, bound) in [
             ("run", size4(run::<SimEnv>), 8_704),
             ("dispatch", size4(dispatch::<SimEnv>), 7_680),
-            ("commit", size3(commands::commit::run::<SimEnv>), 6_144),
+            ("commit", size4(commands::commit::run::<SimEnv>), 6_144),
         ] {
             assert!(
                 size <= bound,

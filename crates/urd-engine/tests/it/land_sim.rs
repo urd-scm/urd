@@ -121,6 +121,7 @@ async fn lands(env: SimEnv, stacks: Vec<Stack>) -> Result<(), String> {
             onto: main.clone(),
             squash: false,
             message: None,
+            agent: None,
         };
         tasks.spawn(async move { (agent, engine.land(request).await) });
     }

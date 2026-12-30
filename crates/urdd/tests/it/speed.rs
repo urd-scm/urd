@@ -506,6 +506,7 @@ async fn land_requests(server: &Running, main: &RefName) -> Vec<Vec<LandRequest>
                     onto: main.clone(),
                     squash: false,
                     message: None,
+                    agent: None,
                 });
             }
             requests
@@ -657,6 +658,7 @@ fn a_land_alone_and_a_commit_of_ten_files_alone() {
                 onto: main.clone(),
                 squash: false,
                 message: None,
+                agent: None,
             };
             let begun = Instant::now();
             let landed = repo.land(request).await.unwrap();
@@ -756,6 +758,7 @@ async fn stack(
         onto: RefName::new("main").unwrap(),
         squash: false,
         message: None,
+        agent: None,
     }
 }
 

@@ -562,6 +562,7 @@ async fn amend_undo_restore_delete(
             edits: BTreeMap::new(),
             message: Some("again".to_owned()),
             committer: None,
+            agent: None,
         })
         .await
         .unwrap();

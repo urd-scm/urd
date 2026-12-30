@@ -8,8 +8,6 @@
 //! attestations of each changeset of the stack that needs them, all at once; for `tested`,
 //! one scan of those of the tree the ref would move to.
 
-use std::collections::BTreeSet;
-
 use urd_env::Env;
 use urd_meta::MetaBackend;
 use urd_store::ObjectBackend;
@@ -18,9 +16,10 @@ use urd_types::id::{ChangesetId, PatchId};
 use urd_types::shard::FetchError;
 
 use super::{Context, LandRefusal, Nodes, Stacked, Unapproved};
+use crate::approvals::count;
 use crate::attest::of_kind;
 use crate::join::join_all;
-use crate::{Attestation, Damage, Error, Subject};
+use crate::{Damage, Error, Subject};
 
 /// The refusal of a land that is not squashed onto a ref whose lands are.
 pub(super) fn squash_required<E, O, M>(context: &Context<'_, E, O, M>) -> Option<LandRefusal> {
@@ -29,10 +28,10 @@ pub(super) fn squash_required<E, O, M>(context: &Context<'_, E, O, M>) -> Option
 
 /// The refusal of a stack, landing from a workspace of `owner`, whose changesets lack the
 /// approvals the ref's rules ask for: each changeset that changes a path the rule covers
-/// needs that many attestations of its kind of its patch id, holding at the time of the
-/// land, by users who wrote the repository when they made them, among the rule's approvers
-/// if it names some, other than its author (named as its author, the owner, the user who
-/// lands it). With a squash, each changeset of the stack still needs its own.
+/// needs that many attestations of its kind of its patch id that count, as
+/// [`approvals`](crate::approvals) says, its own people being those named as its author,
+/// the owner and the user who lands it. With a squash, each changeset of the stack still
+/// needs its own.
 pub(super) async fn approvals<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
     nodes: &mut Nodes<'_, O>,
@@ -68,20 +67,15 @@ pub(super) async fn approvals<E: Env, O: ObjectBackend, M: MetaBackend>(
     let mut changesets = Vec::new();
     for ((stacked, patch), found) in needing.iter().zip(&patches).zip(read) {
         let found = found?;
-        let users: BTreeSet<&str> = found
-            .iter()
-            .filter(|attestation| attestation.holds_at(context.millis) && attestation.writer)
-            .filter(|attestation| named(&rule.approvers, &attestation.by))
-            .filter(|attestation| !authored(attestation, &stacked.changeset.author, owner, lander))
-            .map(|attestation| attestation.by.as_str())
-            .collect();
-        let approvals = u32::try_from(users.len()).unwrap_or(u32::MAX);
+        let own = |by: &str| authored(by, &stacked.changeset.author, owner, lander);
+        let (approvals, uncounted) = count(rule, &found, context.millis, own);
         if approvals < rule.count {
             changesets.push(Unapproved {
                 id: stacked.id,
                 patch: *patch,
                 approvals,
                 needed: rule.count,
+                uncounted,
             });
         }
     }
@@ -91,24 +85,9 @@ pub(super) async fn approvals<E: Env, O: ObjectBackend, M: MetaBackend>(
     }))
 }
 
-/// Whether `user` is among `users`, a rule's list of users in their order: any user, if it
-/// names none.
-fn named(users: &[String], user: &str) -> bool {
-    users.is_empty()
-        || users
-            .binary_search_by(|named| named.as_str().cmp(user))
-            .is_ok()
-}
-
-/// Whether `attestation` is by the author of a changeset written by `author`, landing from
-/// a workspace of `owner`, landed by `lander`: then it does not count.
-fn authored(
-    attestation: &Attestation,
-    author: &Person,
-    owner: Option<&str>,
-    lander: Option<&str>,
-) -> bool {
-    let by = attestation.by.as_str();
+/// Whether `by` is one of the own people of a changeset written by `author`, landing from a
+/// workspace of `owner`, landed by `lander`.
+fn authored(by: &str, author: &Person, owner: Option<&str>, lander: Option<&str>) -> bool {
     by == author.name || by == author.email || owner == Some(by) || lander == Some(by)
 }
 

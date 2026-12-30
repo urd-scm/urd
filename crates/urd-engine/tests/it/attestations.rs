@@ -88,6 +88,7 @@ fn an_approval_of_a_change_is_kept_by_its_patch_id_with_its_author_and_time() {
                 &kind("approval"),
                 Some("looks right"),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -100,6 +101,7 @@ fn an_approval_of_a_change_is_kept_by_its_patch_id_with_its_author_and_time() {
             note: Some("looks right".to_owned()),
             revoked: None,
             writer: true,
+            agent: None,
         };
         assert_eq!(made, expected);
         repo.clock.set(EPOCH_MILLIS + 20);
@@ -125,7 +127,7 @@ fn an_attestation_of_a_tree_is_kept_by_the_tree_and_shown_for_every_changeset_of
         let tree = repo.engine.root_tree(first).await.unwrap();
         let ci = as_user(&repo, "ci");
         let made = ci
-            .attest(first, About::Tree, &kind("ci/linux"), None, None)
+            .attest(first, About::Tree, &kind("ci/linux"), None, None, None)
             .await
             .unwrap();
         assert_eq!(made.subject, Subject::Tree(tree));
@@ -147,10 +149,10 @@ fn a_rebased_changeset_shows_the_approvals_of_its_version_before() {
         assert_eq!(patch, rebased_patch);
         let ada = as_user(&repo, "ada");
         let approval = ada
-            .attest(before, About::Change, &kind("approval"), None, None)
+            .attest(before, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
-        ada.attest(before, About::Tree, &kind("ci/linux"), None, None)
+        ada.attest(before, About::Tree, &kind("ci/linux"), None, None, None)
             .await
             .unwrap();
         let listed = repo.engine.attestations(after).await.unwrap();
@@ -181,9 +183,16 @@ fn the_same_user_attesting_the_same_kind_again_replaces_it() {
         let (_, other) = history(&repo).await;
         let (work, _) = work(&repo, other, 3).await;
         let ada = as_user(&repo, "ada");
-        ada.attest(work, About::Change, &kind("approval"), Some("first"), None)
-            .await
-            .unwrap();
+        ada.attest(
+            work,
+            About::Change,
+            &kind("approval"),
+            Some("first"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         repo.clock.set(EPOCH_MILLIS + 5);
         let again = ada
             .attest(
@@ -192,6 +201,7 @@ fn the_same_user_attesting_the_same_kind_again_replaces_it() {
                 &kind("approval"),
                 None,
                 Some(EPOCH_MILLIS + 99),
+                None,
             )
             .await
             .unwrap();
@@ -216,7 +226,7 @@ fn attestations_are_listed_by_kind_then_by_user() {
             ("ada", "approval"),
         ] {
             as_user(&repo, user)
-                .attest(work, About::Change, &kind(what), None, None)
+                .attest(work, About::Change, &kind(what), None, None, None)
                 .await
                 .unwrap();
         }
@@ -246,14 +256,14 @@ fn a_revoked_attestation_is_kept_with_who_revoked_it_and_when() {
         let (work, _) = work(&repo, other, 3).await;
         let ada = as_user(&repo, "ada");
         let made = ada
-            .attest(work, About::Change, &kind("approval"), None, None)
+            .attest(work, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
         repo.clock.set(EPOCH_MILLIS + 7);
         // An admin's engine revokes it: who may is the server's to check.
         let admin = as_user(&repo, "root");
         let revoked = admin
-            .revoke(work, About::Change, &kind("approval"), "ada")
+            .revoke(work, About::Change, &kind("approval"), "ada", None)
             .await
             .unwrap();
         let expected = Attestation {
@@ -272,7 +282,7 @@ fn a_revoked_attestation_is_kept_with_who_revoked_it_and_when() {
         let log = repo.engine.attestation_log(None, 100).await.unwrap();
         repo.clock.set(EPOCH_MILLIS + 8);
         assert_eq!(
-            ada.revoke(work, About::Change, &kind("approval"), "ada")
+            ada.revoke(work, About::Change, &kind("approval"), "ada", None)
                 .await
                 .unwrap(),
             expected
@@ -280,7 +290,7 @@ fn a_revoked_attestation_is_kept_with_who_revoked_it_and_when() {
         assert_eq!(repo.engine.attestation_log(None, 100).await.unwrap(), log);
         // Attested again, it holds again.
         let again = ada
-            .attest(work, About::Change, &kind("approval"), None, None)
+            .attest(work, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
         assert_eq!(again.revoked, None);
@@ -294,7 +304,7 @@ fn revoking_an_attestation_that_is_not_there_is_refused() {
         let (_, other) = history(&repo).await;
         let (work, patch) = work(&repo, other, 3).await;
         let ada = as_user(&repo, "ada");
-        ada.attest(work, About::Change, &kind("approval"), None, None)
+        ada.attest(work, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
         let missing = |what: &str, by: &str, subject| {
@@ -306,14 +316,14 @@ fn revoking_an_attestation_that_is_not_there_is_refused() {
         };
         assert_eq!(
             refusal(
-                ada.revoke(work, About::Change, &kind("approval"), "bob")
+                ada.revoke(work, About::Change, &kind("approval"), "bob", None)
                     .await
             ),
             missing("approval", "bob", Subject::Change(patch))
         );
         assert_eq!(
             refusal(
-                ada.revoke(work, About::Change, &kind("ci/linux"), "ada")
+                ada.revoke(work, About::Change, &kind("ci/linux"), "ada", None)
                     .await
             ),
             missing("ci/linux", "ada", Subject::Change(patch))
@@ -321,7 +331,7 @@ fn revoking_an_attestation_that_is_not_there_is_refused() {
         let tree = repo.engine.root_tree(work).await.unwrap();
         assert_eq!(
             refusal(
-                ada.revoke(work, About::Tree, &kind("approval"), "ada")
+                ada.revoke(work, About::Tree, &kind("approval"), "ada", None)
                     .await
             ),
             missing("approval", "ada", Subject::Tree(tree))
@@ -343,6 +353,7 @@ fn an_attestation_past_its_expiry_is_listed_with_it() {
                 &kind("approval"),
                 None,
                 Some(EPOCH_MILLIS + 100),
+                None,
             )
             .await
             .unwrap();
@@ -355,7 +366,7 @@ fn an_attestation_past_its_expiry_is_listed_with_it() {
         assert!(listed.of_change[0].is_expired_at(listed.now));
         assert!(!listed.of_change[0].holds_at(listed.now));
         // One made expired already is kept, and listed expired.
-        ada.attest(work, About::Tree, &kind("ci/linux"), None, Some(1))
+        ada.attest(work, About::Tree, &kind("ci/linux"), None, Some(1), None)
             .await
             .unwrap();
         let listed = repo.engine.attestations(work).await.unwrap();
@@ -373,15 +384,29 @@ fn a_note_is_at_most_four_kibibytes() {
         assert_eq!(MAX_NOTE, 4096);
         let longest = "é".repeat(MAX_NOTE / 2);
         let made = ada
-            .attest(work, About::Change, &kind("approval"), Some(&longest), None)
+            .attest(
+                work,
+                About::Change,
+                &kind("approval"),
+                Some(&longest),
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(made.note.as_deref(), Some(longest.as_str()));
         let longer = format!("{longest}x");
         assert_eq!(
             refusal(
-                ada.attest(work, About::Change, &kind("approval"), Some(&longer), None)
-                    .await
+                ada.attest(
+                    work,
+                    About::Change,
+                    &kind("approval"),
+                    Some(&longer),
+                    None,
+                    None
+                )
+                .await
             ),
             Refusal::Attestation(AttestationRefusal::NoteTooLong {
                 len: MAX_NOTE + 1,
@@ -390,7 +415,7 @@ fn a_note_is_at_most_four_kibibytes() {
         );
         // An empty note is none.
         let made = ada
-            .attest(work, About::Change, &kind("approval"), Some(""), None)
+            .attest(work, About::Change, &kind("approval"), Some(""), None, None)
             .await
             .unwrap();
         assert_eq!(made.note, None);
@@ -407,19 +432,19 @@ fn an_engine_acting_for_no_one_attests_and_revokes_nothing() {
         assert_eq!(
             refusal(
                 repo.engine
-                    .attest(work, About::Change, &kind("approval"), None, None)
+                    .attest(work, About::Change, &kind("approval"), None, None, None)
                     .await
             ),
             none
         );
         as_user(&repo, "ada")
-            .attest(work, About::Change, &kind("approval"), None, None)
+            .attest(work, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
         assert_eq!(
             refusal(
                 repo.engine
-                    .revoke(work, About::Change, &kind("approval"), "ada")
+                    .revoke(work, About::Change, &kind("approval"), "ada", None)
                     .await
             ),
             none
@@ -429,7 +454,7 @@ fn an_engine_acting_for_no_one_attests_and_revokes_nothing() {
         assert_eq!(
             refusal(
                 comma
-                    .attest(work, About::Change, &kind("approval"), None, None)
+                    .attest(work, About::Change, &kind("approval"), None, None, None)
                     .await
             ),
             Refusal::Attestation(AttestationRefusal::BadUser {
@@ -448,11 +473,11 @@ fn an_attestation_names_a_known_changeset() {
         let ada = as_user(&repo, "ada");
         for about in [About::Change, About::Tree] {
             assert!(matches!(
-                ada.attest(unknown, about, &kind("approval"), None, None).await,
+                ada.attest(unknown, about, &kind("approval"), None, None, None).await,
                 Err(Error::Unknown(id)) if id == unknown
             ));
             assert!(matches!(
-                ada.revoke(unknown, about, &kind("approval"), "ada").await,
+                ada.revoke(unknown, about, &kind("approval"), "ada", None).await,
                 Err(Error::Unknown(id)) if id == unknown
             ));
         }
@@ -472,15 +497,22 @@ fn the_log_holds_every_attestation_and_revocation_oldest_first_in_pages() {
         let ada = as_user(&repo, "ada");
         let bob = as_user(&repo, "bob");
         let first = ada
-            .attest(work, About::Change, &kind("approval"), None, None)
+            .attest(work, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
         let second = bob
-            .attest(work, About::Tree, &kind("ci/linux"), Some("green"), None)
+            .attest(
+                work,
+                About::Tree,
+                &kind("ci/linux"),
+                Some("green"),
+                None,
+                None,
+            )
             .await
             .unwrap();
         let third = bob
-            .revoke(work, About::Change, &kind("approval"), "ada")
+            .revoke(work, About::Change, &kind("approval"), "ada", None)
             .await
             .unwrap();
         let page = repo.engine.attestation_log(None, 100).await.unwrap();
@@ -523,11 +555,11 @@ fn an_attestation_and_a_revocation_are_one_transaction_each() {
         let ada = as_user(&repo, "ada");
         let revision = || async { repo.meta.get(b"engine/format").await.unwrap().revision };
         let before = revision().await;
-        ada.attest(work, About::Change, &kind("approval"), None, None)
+        ada.attest(work, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
         assert_eq!(revision().await, before + 1);
-        ada.revoke(work, About::Change, &kind("approval"), "ada")
+        ada.revoke(work, About::Change, &kind("approval"), "ada", None)
             .await
             .unwrap();
         assert_eq!(revision().await, before + 2);
@@ -542,10 +574,17 @@ fn the_records_lie_by_subject_kind_and_user_and_decode_only_as_written() {
         let (work, patch) = work(&repo, other, 3).await;
         let ada = as_user(&repo, "ada");
         let made = ada
-            .attest(work, About::Change, &kind("approval"), Some("ok"), Some(9))
+            .attest(
+                work,
+                About::Change,
+                &kind("approval"),
+                Some("ok"),
+                Some(9),
+                None,
+            )
             .await
             .unwrap();
-        let key = attestation_key(&Subject::Change(patch), &kind("approval"), "ada");
+        let key = attestation_key(&Subject::Change(patch), &kind("approval"), "ada", None);
         let mut expected_key = b"attest/c".to_vec();
         expected_key.extend_from_slice(patch.hash().as_bytes());
         expected_key.extend_from_slice(b"approval\0ada");
@@ -598,13 +637,14 @@ fn the_records_lie_by_subject_kind_and_user_and_decode_only_as_written() {
                 millis: 2,
             }),
             writer: false,
+            agent: None,
         };
         let mut frozen = vec![0xa7, 0x00, 0x01, 0x01, 0x58, 0x20];
         frozen.extend_from_slice(&[3; 32]);
         frozen.extend_from_slice(&[0x02, 0x62, b'c', b'i', 0x03, 0x61, b'b', 0x04, 0x20]);
         frozen.extend_from_slice(&[0x07, 0x61, b'c', 0x08, 0x02]);
         assert_eq!(encode_attestation(&revoked), frozen);
-        let key = attestation_key(&revoked.subject, &revoked.kind, &revoked.by);
+        let key = attestation_key(&revoked.subject, &revoked.kind, &revoked.by, None);
         assert_eq!(decode_attestation(&key, &frozen).unwrap(), revoked);
 
         // Refused: a field unknown, out of place, of the wrong type; a revocation half
@@ -644,7 +684,7 @@ fn an_attestation_says_whether_its_author_writes_the_repository() {
         let ada = as_user(&repo, "ada");
         assert!(ada.writes());
         let made = ada
-            .attest(work, About::Change, &kind("approval"), None, None)
+            .attest(work, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
         assert!(made.writer);
@@ -653,27 +693,27 @@ fn an_attestation_says_whether_its_author_writes_the_repository() {
         let reader = as_user(&repo, "rita").writing(false);
         assert!(!reader.writes());
         let read = reader
-            .attest(work, About::Change, &kind("approval"), None, None)
+            .attest(work, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
         assert!(!read.writer);
         let listed = repo.engine.attestations(work).await.unwrap().of_change;
         assert_eq!(listed, vec![made.clone(), read.clone()]);
         let again = as_user(&repo, "rita")
-            .attest(work, About::Change, &kind("approval"), None, None)
+            .attest(work, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
         assert!(again.writer);
         // A revocation keeps the mark of the attestation it revokes.
         let revoked = as_user(&repo, "root")
             .writing(false)
-            .revoke(work, About::Change, &kind("approval"), "ada")
+            .revoke(work, About::Change, &kind("approval"), "ada", None)
             .await
             .unwrap();
         assert!(revoked.writer);
         // A value written before the mark was kept has no field 9: not a writer's. The
         // field is `true` or absent: `false` is not how it is written.
-        let key = attestation_key(&Subject::Change(patch), &kind("approval"), "ada");
+        let key = attestation_key(&Subject::Change(patch), &kind("approval"), "ada", None);
         let mut old = vec![0xa5, 0x00, 0x00, 0x01, 0x58, 0x20];
         old.extend_from_slice(patch.hash().as_bytes());
         old.extend_from_slice(&[0x02, 0x68]);
@@ -702,7 +742,7 @@ fn an_implementation_that_keeps_no_attestations_refuses_every_one() {
         let refused = Refusal::Attestation(AttestationRefusal::NotKept);
         assert_eq!(
             refusal(
-                bare.attest(work, About::Change, &kind("approval"), None, None)
+                bare.attest(work, About::Change, &kind("approval"), None, None, None)
                     .await
             ),
             refused
@@ -710,7 +750,7 @@ fn an_implementation_that_keeps_no_attestations_refuses_every_one() {
         assert_eq!(refusal(bare.attestations(work).await), refused);
         assert_eq!(
             refusal(
-                bare.revoke(work, About::Change, &kind("approval"), "ada")
+                bare.revoke(work, About::Change, &kind("approval"), "ada", None)
                     .await
             ),
             refused

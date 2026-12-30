@@ -23,7 +23,7 @@
 //! | `regionlog/`, then 8 bytes ([`REGION_LOG_PREFIX`]) | one change of a region ([`encode_region_change`]) |
 //! | `regioncopy/<region>` ([`region_copy_key`]) | the copy of the history of a region's folder, while it runs ([`CopyJob`]) |
 //! | `withdrawn/`, then the 32 bytes of a content's id ([`withdrawn_key`]) | the id of the region whose copy withdrew the public copy of the content ([`decode_withdrawn`]) |
-//! | `attest/`, `c` for a change or `t` for a tree, its 32 bytes, the kind, the byte 0, the user ([`attestation_key`]) | the attestation ([`encode_attestation`]) |
+//! | `attest/`, `c` for a change or `t` for a tree, its 32 bytes, the kind, the byte 0, the user; for an agent's, the byte 0, its model, and the byte 0 and its id if it has one ([`attestation_key`]) | the attestation ([`encode_attestation`]) |
 //! | `attestlog/`, then 8 bytes ([`ATTESTATION_LOG_PREFIX`]) | one attestation as a call made or revoked it ([`encode_attestation`]) |
 //! | `landed/`, then the 32 bytes of a changeset's id ([`landed_key`]) | the changeset it became when its stack landed ([`encode_landed`]), set once |
 //! | `attach/`, the subject ([`attach_subject_bytes`]), the kind, the byte 0, the name ([`attachment_key`]) | the attachment ([`encode_attachment`]) |
@@ -94,7 +94,11 @@
 //!
 //! The attestations of a subject lie together under its prefix, by kind and then by user: a
 //! kind holds no byte 0, which sorts before every byte a kind holds, and a user no control
-//! character, so the key of one attestation never starts with another's. Making an
+//! character, so the key of one user's attestation never starts with another user's. The
+//! user's own comes first, then those of the user's agents, by model and id: a model holds
+//! no byte 0, nor does an id, so the key of an agent's starts with its user's and with that
+//! of the same model without an id, and with no other. Keys are read whole or scanned by
+//! kind, never by user. Making an
 //! attestation again puts its key again; revoking it puts it on the condition of the
 //! version read. Each appends the attestation as it left it to the log, in the same
 //! transaction.
@@ -136,6 +140,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use urd_types::Hash;
+use urd_types::agent::{Agent, AgentId, AgentProgram, Model, ModelPattern};
 use urd_types::cbor::{self, DecodeError, Value};
 use urd_types::changeset::{Person, Timestamp};
 use urd_types::id::{ChangeId, ChangesetId, ContentId, PatchId, TreeId};
@@ -150,11 +155,11 @@ mod known;
 mod versions;
 
 use crate::{
-    Annotation, Approvals, AttachSubject, Attachment, AttachmentAction, AttachmentKind,
-    AttachmentLogEntry, AttachmentName, AttachmentVersion, Attestation, AttestationKind,
-    CopyProgress, LandMergedFile, LoggedAttachment, Moves, Redaction, RefName, RefRules, Region,
-    RegionChange, RegionMap, RegionState, Revoked, SourceId, SourceName, Subject, Tag, Tagger,
-    WorkspaceName,
+    Annotation, Approvals, ApproveBy, Approver, AttachSubject, Attachment, AttachmentAction,
+    AttachmentKind, AttachmentLogEntry, AttachmentName, AttachmentVersion, Attestation,
+    AttestationKind, CopyProgress, Counting, LandMergedFile, LoggedAttachment, Moves, Redaction,
+    RefName, RefRules, Region, RegionChange, RegionMap, RegionState, Revoked, SourceId, SourceName,
+    Subject, Tag, Tagger, WorkspaceName,
 };
 pub use known::{
     KNOWN_COUNT_PREFIX, KNOWN_ORDER_PREFIX, KNOWN_PREFIX, KnownCount, KnownOrder, KnownResolution,
@@ -372,9 +377,15 @@ pub fn encode_ref(head: ChangesetId, rules: &RefRules) -> Vec<u8> {
 /// forward and `1` anywhere; each rule of lands is left out when it is off, so the rules of a
 /// ref made before rules of lands existed are what they were. `tested` is the map `{0:
 /// kind, 1: users}`, the kind of attestation that counts and the users whose attestations
-/// do; `approvals` the map `{0: count, 1: kind, 2: paths, 3: approvers}`, the paths and the
-/// approvers each left out when there are none; each list an array of texts in their order,
-/// each once; `strict` and `squash` are `true`.
+/// do; `approvals` the map `{0: count, 1: kind, 2: paths, 3: approvers, 4: refuse self, 5:
+/// by, 6: counting}`, the paths and the approvers each left out when there are none; each
+/// list an array of texts in their order, each once; refuse self `true`, left out when the
+/// changeset's own people count; by an array of maps `{0: user, 1: approver, 2: models}`,
+/// the entry for everyone first, without a user, then by user, each once, the approver `0`
+/// either, `1` the person, `2` an agent, the models an array of texts in their order, each
+/// once, left out when there are none, and the whole left out when there is no entry;
+/// counting `1` for once per person, left out for once per identity. A rule written before
+/// the last three existed is read with their defaults. `strict` and `squash` are `true`.
 pub fn rules_value(rules: &RefRules) -> Value {
     let moves = match rules.moves {
         Moves::Forward => 0,
@@ -406,6 +417,18 @@ pub fn rules_value(rules: &RefRules) -> Value {
         if !approvals.approvers.is_empty() {
             entry.push((3, texts_value(&approvals.approvers)));
         }
+        if approvals.refuse_self {
+            entry.push((4, Value::Bool(true)));
+        }
+        if !approvals.by.is_empty() {
+            entry.push((
+                5,
+                Value::Array(approvals.by.iter().map(approve_by_value).collect()),
+            ));
+        }
+        if approvals.counting == Counting::PerPerson {
+            entry.push((6, Value::Unsigned(1)));
+        }
         fields.push((2, Value::Map(entry)));
     }
     if rules.strict {
@@ -415,6 +438,90 @@ pub fn rules_value(rules: &RefRules) -> Value {
         fields.push((4, Value::Bool(true)));
     }
     Value::Map(fields)
+}
+
+/// The map of an entry of a rule of who approves, as [`rules_value`] writes it.
+fn approve_by_value(entry: &ApproveBy) -> Value {
+    let mut fields = Vec::new();
+    if let Some(user) = &entry.user {
+        fields.push((0, Value::Text(user.clone())));
+    }
+    let approver = match entry.approver {
+        Approver::Either => 0,
+        Approver::Person => 1,
+        Approver::Agent => 2,
+    };
+    fields.push((1, Value::Unsigned(approver)));
+    if !entry.models.is_empty() {
+        let models = entry
+            .models
+            .iter()
+            .map(|model| Value::Text(model.to_string()))
+            .collect();
+        fields.push((2, Value::Array(models)));
+    }
+    Value::Map(fields)
+}
+
+/// An entry of a rule of who approves, from its map: `None` if it is not one
+/// [`rules_value`] writes.
+fn decode_approve_by(value: Value) -> Option<ApproveBy> {
+    let Value::Map(fields) = value else {
+        return None;
+    };
+    let mut fields = fields.into_iter().peekable();
+    let user = match fields.next_if(|(key, _)| *key == 0) {
+        Some((_, Value::Text(user))) if is_user_name(&user) => Some(user),
+        Some(_) => return None,
+        None => None,
+    };
+    let approver = match fields.next() {
+        Some((1, Value::Unsigned(0))) => Approver::Either,
+        Some((1, Value::Unsigned(1))) => Approver::Person,
+        Some((1, Value::Unsigned(2))) => Approver::Agent,
+        _ => return None,
+    };
+    let models = match fields.next() {
+        Some((2, Value::Array(items))) if !items.is_empty() => {
+            let mut models: Vec<ModelPattern> = Vec::with_capacity(items.len());
+            for item in items {
+                let Value::Text(text) = item else {
+                    return None;
+                };
+                let model = ModelPattern::new(&text).ok()?;
+                if models.last().is_some_and(|last| *last >= model) {
+                    return None;
+                }
+                models.push(model);
+            }
+            models
+        }
+        Some(_) => return None,
+        None => Vec::new(),
+    };
+    let person = approver == Approver::Person && !models.is_empty();
+    (fields.next().is_none() && !person).then_some(ApproveBy {
+        user,
+        approver,
+        models,
+    })
+}
+
+/// The entries of a rule of who approves, from the array `items`: `None` unless there is
+/// one at least, the one for everyone first, then by user, each once.
+fn decode_by(items: Vec<Value>) -> Option<Vec<ApproveBy>> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut by: Vec<ApproveBy> = Vec::with_capacity(items.len());
+    for item in items {
+        let entry = decode_approve_by(item)?;
+        if by.last().is_some_and(|last| last.user >= entry.user) {
+            return None;
+        }
+        by.push(entry);
+    }
+    Some(by)
 }
 
 /// The array of the texts `texts`.
@@ -556,11 +663,38 @@ fn decode_approvals(entry: Vec<(u64, Value)>) -> Option<Approvals> {
         }
         _ => Vec::new(),
     };
+    let refuse_self = match next {
+        Some((4, Value::Bool(true))) => {
+            next = entry.next();
+            true
+        }
+        Some((4, _)) => return None,
+        _ => false,
+    };
+    let by = match next {
+        Some((5, Value::Array(items))) => {
+            next = entry.next();
+            decode_by(items)?
+        }
+        Some((5, _)) => return None,
+        _ => Vec::new(),
+    };
+    let counting = match next {
+        Some((6, Value::Unsigned(1))) => {
+            next = entry.next();
+            Counting::PerPerson
+        }
+        Some((6, _)) => return None,
+        _ => Counting::PerIdentity,
+    };
     next.is_none().then_some(Approvals {
         count,
         kind,
         paths,
         approvers,
+        refuse_self,
+        by,
+        counting,
     })
 }
 
@@ -1448,27 +1582,46 @@ pub fn attestation_prefix(subject: &Subject) -> Vec<u8> {
     [ATTESTATION_PREFIX, &[tag], hash.as_bytes()].concat()
 }
 
-/// The key of the attestation of `subject` of the kind `kind` by `user`: the prefix of the
-/// subject ([`attestation_prefix`]), the kind, the byte 0, then the user.
-pub fn attestation_key(subject: &Subject, kind: &AttestationKind, user: &str) -> Vec<u8> {
-    [
+/// The key of the attestation of `subject` of the kind `kind` by `user`, made by `agent`
+/// for them if given: the prefix of the subject ([`attestation_prefix`]), the kind, the
+/// byte 0, then the user; for an agent's, the byte 0 and its model, then the byte 0 and its
+/// id if it has one. Its program is not part of it.
+pub fn attestation_key(
+    subject: &Subject,
+    kind: &AttestationKind,
+    user: &str,
+    agent: Option<&Agent>,
+) -> Vec<u8> {
+    let mut key = [
         &attestation_prefix(subject)[..],
         kind.as_str().as_bytes(),
         &[NAME_END],
         user.as_bytes(),
     ]
-    .concat()
+    .concat();
+    if let Some(agent) = agent {
+        key.push(NAME_END);
+        key.extend_from_slice(agent.model.as_str().as_bytes());
+        if let Some(id) = &agent.id {
+            key.push(NAME_END);
+            key.extend_from_slice(id.as_str().as_bytes());
+        }
+    }
+    key
 }
 
 /// The bytes of `attestation`, the value of its key and of an entry of the log.
 ///
 /// They are the map `{0: about, 1: subject, 2: kind, 3: by, 4: made, 5: expires, 6: note,
-/// 7: revoked by, 8: revoked at, 9: writer}`: what the subject is, `0` a change or `1` a
+/// 7: revoked by, 8: revoked at, 9: writer, 10: model, 11: agent's id, 12: program}`: what
+/// the subject is, `0` a change or `1` a
 /// tree; its 32 bytes, the patch id or the tree's id; the kind and the author, texts; the
 /// times, in milliseconds since the Unix epoch, the expiry left out when there is none; the
 /// note, a text left out when there is none; who revoked it and when, both left out while it
 /// is not revoked; `true` if its author wrote the repository, left out if not, as in the
-/// values written before it was recorded.
+/// values written before it was recorded; the agent that made it, texts, all left out for
+/// the author as a person, as in the values written before agents, and its id and its
+/// program each left out when it gave none.
 pub fn encode_attestation(attestation: &Attestation) -> Vec<u8> {
     let (about, hash) = match attestation.subject {
         Subject::Change(patch) => (CHANGE, patch.hash()),
@@ -1494,7 +1647,38 @@ pub fn encode_attestation(attestation: &Attestation) -> Vec<u8> {
     if attestation.writer {
         fields.push((9, Value::Bool(true)));
     }
+    if let Some(agent) = &attestation.agent {
+        fields.push((10, Value::Text(agent.model.as_str().to_owned())));
+        if let Some(id) = &agent.id {
+            fields.push((11, Value::Text(id.as_str().to_owned())));
+        }
+        if let Some(program) = &agent.program {
+            fields.push((12, Value::Text(program.as_str().to_owned())));
+        }
+    }
     encode(&Value::Map(fields))
+}
+
+/// The agent of an attestation, from the fields 10 to 12 `fields` reads: none if none is
+/// there.
+fn decode_agent(fields: &mut Fields<'_>) -> Result<Option<Agent>, StateError> {
+    let model = fields.text(10)?;
+    let id = fields.text(11)?;
+    let program = fields.text(12)?;
+    let Some(model) = model else {
+        return match (id, program) {
+            (None, None) => Ok(None),
+            _ => Err(fields.error(StateProblem::Inconsistent)),
+        };
+    };
+    let model = Model::new(&model).map_err(|_| fields.error(StateProblem::Malformed(10)))?;
+    let id = id
+        .map(|id| AgentId::new(&id).map_err(|_| fields.error(StateProblem::Malformed(11))))
+        .transpose()?;
+    let program = program
+        .map(|text| AgentProgram::new(&text).map_err(|_| fields.error(StateProblem::Malformed(12))))
+        .transpose()?;
+    Ok(Some(Agent { model, id, program }))
 }
 
 /// The value of the field of an attestation's subject that says it is a change.
@@ -1547,6 +1731,7 @@ pub fn decode_attestation(key: &[u8], bytes: &[u8]) -> Result<Attestation, State
         Some(Value::Bool(false)) => return Err(fields.error(StateProblem::NotCanonical)),
         Some(_) => return Err(fields.error(StateProblem::Malformed(9))),
     };
+    let agent = decode_agent(&mut fields)?;
     fields.finish()?;
     let revoked = match (revoked_by, revoked_at) {
         (None, None) => None,
@@ -1563,6 +1748,7 @@ pub fn decode_attestation(key: &[u8], bytes: &[u8]) -> Result<Attestation, State
         note,
         revoked,
         writer,
+        agent,
     })
 }
 
@@ -2493,7 +2679,10 @@ const LANDED_CAUSE: u64 = 2;
 /// stack that landed squashed, left out otherwise; and the files the land merged, an array
 /// of maps `{0: path, 1: step}`, the step's word left out when the merge by lines settled
 /// the file alone, the array left out when the land merged none (so an entry of a land that
-/// merged nothing is what it was before lands merged).
+/// merged nothing is what it was before lands merged); and the agent that landed it for
+/// the user who did, the map `{0: model, 1: id, 2: program}` of texts, the id and the
+/// program each left out when it gave none, the whole left out for no agent (so the entry
+/// of a land by a person is what it was before agents).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RefLand {
     /// The head before.
@@ -2523,6 +2712,8 @@ pub struct LandEntry {
     pub squashed: bool,
     /// The files the land merged, in the order of paths.
     pub merged: Vec<LandMergedFile>,
+    /// The agent that landed it for the user who did, as it named itself, if one did.
+    pub agent: Option<Agent>,
 }
 
 impl RefLand {
@@ -2571,6 +2762,9 @@ impl LandEntry {
                 .collect();
             fields.push((5, Value::Array(merged)));
         }
+        if let Some(agent) = &self.agent {
+            fields.push((6, agent_value(agent)));
+        }
         Value::Map(fields)
     }
 
@@ -2583,6 +2777,7 @@ impl LandEntry {
         let mut by = None;
         let (mut workspace, mut version, mut pairs, mut squashed) = (None, None, None, false);
         let mut merged = Vec::new();
+        let mut agent = None;
         let mut last = None;
         for (key, value) in entries {
             if last.is_some_and(|last| last >= key) {
@@ -2619,6 +2814,7 @@ impl LandEntry {
                         merged.push(merged_file(item).ok_or_else(malformed)?);
                     }
                 }
+                (6, value) => agent = Some(decode_agent_value(value).ok_or_else(malformed)?),
                 // False and empty are written by leaving the field out.
                 (4, Value::Bool(false)) | (5, Value::Array(_)) => {
                     return Err(fields.error(StateProblem::NotCanonical));
@@ -2635,10 +2831,47 @@ impl LandEntry {
                 pairs,
                 squashed,
                 merged,
+                agent,
             }),
             _ => Err(malformed()),
         }
     }
+}
+
+/// The map `{0: model, 1: id, 2: program}` of `agent`, the id and the program each left out
+/// when it gave none.
+fn agent_value(agent: &Agent) -> Value {
+    let mut fields = vec![(0, Value::Text(agent.model.as_str().to_owned()))];
+    if let Some(id) = &agent.id {
+        fields.push((1, Value::Text(id.as_str().to_owned())));
+    }
+    if let Some(program) = &agent.program {
+        fields.push((2, Value::Text(program.as_str().to_owned())));
+    }
+    Value::Map(fields)
+}
+
+/// The agent whose map, as [`agent_value`] writes it, is `value`: `None` if it is not one.
+fn decode_agent_value(value: Value) -> Option<Agent> {
+    let Value::Map(fields) = value else {
+        return None;
+    };
+    let mut fields = fields.into_iter().peekable();
+    let model = match fields.next() {
+        Some((0, Value::Text(model))) => Model::new(&model).ok()?,
+        _ => return None,
+    };
+    let id = match fields.next_if(|(key, _)| *key == 1) {
+        Some((_, Value::Text(id))) => Some(AgentId::new(&id).ok()?),
+        Some(_) => return None,
+        None => None,
+    };
+    let program = match fields.next() {
+        Some((2, Value::Text(program))) => Some(AgentProgram::new(&program).ok()?),
+        Some(_) => return None,
+        None => None,
+    };
+    Some(Agent { model, id, program })
 }
 
 /// A file a land merged, from its value in the entry of the land: the map `{0: path}`, or

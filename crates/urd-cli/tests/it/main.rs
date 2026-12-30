@@ -4,6 +4,7 @@
 
 mod support;
 
+mod agents;
 mod amend;
 mod apply;
 mod attachments;

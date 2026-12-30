@@ -114,6 +114,226 @@ impl ::buffa::Enumeration for MergeConflictKind {
         ]
     }
 }
+/// A part of an agent's identity.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum AgentPart {
+    /// Not given: never sent.
+    AGENT_PART_UNSPECIFIED = 0i32,
+    /// The model as a whole.
+    AGENT_PART_MODEL = 1i32,
+    /// The model's provider, its first part.
+    AGENT_PART_PROVIDER = 2i32,
+    /// The model's family, its second part.
+    AGENT_PART_FAMILY = 3i32,
+    /// The model's version, its third part.
+    AGENT_PART_VERSION = 4i32,
+    /// The agent's id: the provenance's session.
+    AGENT_PART_ID = 5i32,
+    /// The agent's program: the provenance's agent.
+    AGENT_PART_PROGRAM = 6i32,
+}
+impl AgentPart {
+    ///Idiomatic alias for [`Self::AGENT_PART_UNSPECIFIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Unspecified: Self = Self::AGENT_PART_UNSPECIFIED;
+    ///Idiomatic alias for [`Self::AGENT_PART_MODEL`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Model: Self = Self::AGENT_PART_MODEL;
+    ///Idiomatic alias for [`Self::AGENT_PART_PROVIDER`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Provider: Self = Self::AGENT_PART_PROVIDER;
+    ///Idiomatic alias for [`Self::AGENT_PART_FAMILY`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Family: Self = Self::AGENT_PART_FAMILY;
+    ///Idiomatic alias for [`Self::AGENT_PART_VERSION`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Version: Self = Self::AGENT_PART_VERSION;
+    ///Idiomatic alias for [`Self::AGENT_PART_ID`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Id: Self = Self::AGENT_PART_ID;
+    ///Idiomatic alias for [`Self::AGENT_PART_PROGRAM`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Program: Self = Self::AGENT_PART_PROGRAM;
+}
+impl ::core::default::Default for AgentPart {
+    fn default() -> Self {
+        Self::AGENT_PART_UNSPECIFIED
+    }
+}
+impl ::buffa::Enumeration for AgentPart {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::AGENT_PART_UNSPECIFIED),
+            1i32 => ::core::option::Option::Some(Self::AGENT_PART_MODEL),
+            2i32 => ::core::option::Option::Some(Self::AGENT_PART_PROVIDER),
+            3i32 => ::core::option::Option::Some(Self::AGENT_PART_FAMILY),
+            4i32 => ::core::option::Option::Some(Self::AGENT_PART_VERSION),
+            5i32 => ::core::option::Option::Some(Self::AGENT_PART_ID),
+            6i32 => ::core::option::Option::Some(Self::AGENT_PART_PROGRAM),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::AGENT_PART_UNSPECIFIED => "AGENT_PART_UNSPECIFIED",
+            Self::AGENT_PART_MODEL => "AGENT_PART_MODEL",
+            Self::AGENT_PART_PROVIDER => "AGENT_PART_PROVIDER",
+            Self::AGENT_PART_FAMILY => "AGENT_PART_FAMILY",
+            Self::AGENT_PART_VERSION => "AGENT_PART_VERSION",
+            Self::AGENT_PART_ID => "AGENT_PART_ID",
+            Self::AGENT_PART_PROGRAM => "AGENT_PART_PROGRAM",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "AGENT_PART_UNSPECIFIED" => {
+                ::core::option::Option::Some(Self::AGENT_PART_UNSPECIFIED)
+            }
+            "AGENT_PART_MODEL" => ::core::option::Option::Some(Self::AGENT_PART_MODEL),
+            "AGENT_PART_PROVIDER" => {
+                ::core::option::Option::Some(Self::AGENT_PART_PROVIDER)
+            }
+            "AGENT_PART_FAMILY" => ::core::option::Option::Some(Self::AGENT_PART_FAMILY),
+            "AGENT_PART_VERSION" => {
+                ::core::option::Option::Some(Self::AGENT_PART_VERSION)
+            }
+            "AGENT_PART_ID" => ::core::option::Option::Some(Self::AGENT_PART_ID),
+            "AGENT_PART_PROGRAM" => {
+                ::core::option::Option::Some(Self::AGENT_PART_PROGRAM)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::AGENT_PART_UNSPECIFIED,
+            Self::AGENT_PART_MODEL,
+            Self::AGENT_PART_PROVIDER,
+            Self::AGENT_PART_FAMILY,
+            Self::AGENT_PART_VERSION,
+            Self::AGENT_PART_ID,
+            Self::AGENT_PART_PROGRAM,
+        ]
+    }
+}
+/// What is wrong with a part of an agent's identity.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum AgentProblem {
+    /// Not given: never sent.
+    AGENT_PROBLEM_UNSPECIFIED = 0i32,
+    /// The part is not there: the model has fewer than three parts.
+    AGENT_PROBLEM_MISSING = 1i32,
+    /// The part is empty.
+    AGENT_PROBLEM_EMPTY = 2i32,
+    /// The part is longer than it may be.
+    AGENT_PROBLEM_TOO_LONG = 3i32,
+    /// The part holds a character it may not: `character`.
+    AGENT_PROBLEM_CHAR = 4i32,
+    /// The model has more than three parts.
+    AGENT_PROBLEM_TOO_MANY_PARTS = 5i32,
+    /// The version does not start with numbers separated by dots.
+    AGENT_PROBLEM_VERSION = 6i32,
+}
+impl AgentProblem {
+    ///Idiomatic alias for [`Self::AGENT_PROBLEM_UNSPECIFIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Unspecified: Self = Self::AGENT_PROBLEM_UNSPECIFIED;
+    ///Idiomatic alias for [`Self::AGENT_PROBLEM_MISSING`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Missing: Self = Self::AGENT_PROBLEM_MISSING;
+    ///Idiomatic alias for [`Self::AGENT_PROBLEM_EMPTY`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Empty: Self = Self::AGENT_PROBLEM_EMPTY;
+    ///Idiomatic alias for [`Self::AGENT_PROBLEM_TOO_LONG`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const TooLong: Self = Self::AGENT_PROBLEM_TOO_LONG;
+    ///Idiomatic alias for [`Self::AGENT_PROBLEM_CHAR`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Char: Self = Self::AGENT_PROBLEM_CHAR;
+    ///Idiomatic alias for [`Self::AGENT_PROBLEM_TOO_MANY_PARTS`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const TooManyParts: Self = Self::AGENT_PROBLEM_TOO_MANY_PARTS;
+    ///Idiomatic alias for [`Self::AGENT_PROBLEM_VERSION`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Version: Self = Self::AGENT_PROBLEM_VERSION;
+}
+impl ::core::default::Default for AgentProblem {
+    fn default() -> Self {
+        Self::AGENT_PROBLEM_UNSPECIFIED
+    }
+}
+impl ::buffa::Enumeration for AgentProblem {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::AGENT_PROBLEM_UNSPECIFIED),
+            1i32 => ::core::option::Option::Some(Self::AGENT_PROBLEM_MISSING),
+            2i32 => ::core::option::Option::Some(Self::AGENT_PROBLEM_EMPTY),
+            3i32 => ::core::option::Option::Some(Self::AGENT_PROBLEM_TOO_LONG),
+            4i32 => ::core::option::Option::Some(Self::AGENT_PROBLEM_CHAR),
+            5i32 => ::core::option::Option::Some(Self::AGENT_PROBLEM_TOO_MANY_PARTS),
+            6i32 => ::core::option::Option::Some(Self::AGENT_PROBLEM_VERSION),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::AGENT_PROBLEM_UNSPECIFIED => "AGENT_PROBLEM_UNSPECIFIED",
+            Self::AGENT_PROBLEM_MISSING => "AGENT_PROBLEM_MISSING",
+            Self::AGENT_PROBLEM_EMPTY => "AGENT_PROBLEM_EMPTY",
+            Self::AGENT_PROBLEM_TOO_LONG => "AGENT_PROBLEM_TOO_LONG",
+            Self::AGENT_PROBLEM_CHAR => "AGENT_PROBLEM_CHAR",
+            Self::AGENT_PROBLEM_TOO_MANY_PARTS => "AGENT_PROBLEM_TOO_MANY_PARTS",
+            Self::AGENT_PROBLEM_VERSION => "AGENT_PROBLEM_VERSION",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "AGENT_PROBLEM_UNSPECIFIED" => {
+                ::core::option::Option::Some(Self::AGENT_PROBLEM_UNSPECIFIED)
+            }
+            "AGENT_PROBLEM_MISSING" => {
+                ::core::option::Option::Some(Self::AGENT_PROBLEM_MISSING)
+            }
+            "AGENT_PROBLEM_EMPTY" => {
+                ::core::option::Option::Some(Self::AGENT_PROBLEM_EMPTY)
+            }
+            "AGENT_PROBLEM_TOO_LONG" => {
+                ::core::option::Option::Some(Self::AGENT_PROBLEM_TOO_LONG)
+            }
+            "AGENT_PROBLEM_CHAR" => {
+                ::core::option::Option::Some(Self::AGENT_PROBLEM_CHAR)
+            }
+            "AGENT_PROBLEM_TOO_MANY_PARTS" => {
+                ::core::option::Option::Some(Self::AGENT_PROBLEM_TOO_MANY_PARTS)
+            }
+            "AGENT_PROBLEM_VERSION" => {
+                ::core::option::Option::Some(Self::AGENT_PROBLEM_VERSION)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::AGENT_PROBLEM_UNSPECIFIED,
+            Self::AGENT_PROBLEM_MISSING,
+            Self::AGENT_PROBLEM_EMPTY,
+            Self::AGENT_PROBLEM_TOO_LONG,
+            Self::AGENT_PROBLEM_CHAR,
+            Self::AGENT_PROBLEM_TOO_MANY_PARTS,
+            Self::AGENT_PROBLEM_VERSION,
+        ]
+    }
+}
 /// The kind of an error of the operating system.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -830,6 +1050,150 @@ impl ::buffa::Enumeration for Side {
     }
     fn values() -> &'static [Self] {
         &[Self::SIDE_UNSPECIFIED, Self::SIDE_BEFORE, Self::SIDE_AFTER]
+    }
+}
+/// Why an approval did not count.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum NotCounted {
+    /// Not given: never sent.
+    NOT_COUNTED_UNSPECIFIED = 0i32,
+    /// It was revoked.
+    NOT_COUNTED_REVOKED = 1i32,
+    /// It expired.
+    NOT_COUNTED_EXPIRED = 2i32,
+    /// Its author did not write the repository when they made it.
+    NOT_COUNTED_NOT_WRITER = 3i32,
+    /// The rule names approvers, and not its author.
+    NOT_COUNTED_NOT_APPROVER = 4i32,
+    /// It is by one of the changeset's own people, or their agent, whom the rule refuses.
+    NOT_COUNTED_OWN = 5i32,
+    /// It is the person's, and the rule takes an agent's alone for them.
+    NOT_COUNTED_PERSON_REFUSED = 6i32,
+    /// It is an agent's, and the rule takes the person's alone for its author.
+    NOT_COUNTED_AGENT_REFUSED = 7i32,
+    /// It is an agent's of a model the rule does not take.
+    NOT_COUNTED_MODEL_REFUSED = 8i32,
+    /// The rule counts once per person, and its author counted already.
+    NOT_COUNTED_SAME_PERSON = 9i32,
+}
+impl NotCounted {
+    ///Idiomatic alias for [`Self::NOT_COUNTED_UNSPECIFIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Unspecified: Self = Self::NOT_COUNTED_UNSPECIFIED;
+    ///Idiomatic alias for [`Self::NOT_COUNTED_REVOKED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Revoked: Self = Self::NOT_COUNTED_REVOKED;
+    ///Idiomatic alias for [`Self::NOT_COUNTED_EXPIRED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Expired: Self = Self::NOT_COUNTED_EXPIRED;
+    ///Idiomatic alias for [`Self::NOT_COUNTED_NOT_WRITER`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const NotWriter: Self = Self::NOT_COUNTED_NOT_WRITER;
+    ///Idiomatic alias for [`Self::NOT_COUNTED_NOT_APPROVER`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const NotApprover: Self = Self::NOT_COUNTED_NOT_APPROVER;
+    ///Idiomatic alias for [`Self::NOT_COUNTED_OWN`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Own: Self = Self::NOT_COUNTED_OWN;
+    ///Idiomatic alias for [`Self::NOT_COUNTED_PERSON_REFUSED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const PersonRefused: Self = Self::NOT_COUNTED_PERSON_REFUSED;
+    ///Idiomatic alias for [`Self::NOT_COUNTED_AGENT_REFUSED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const AgentRefused: Self = Self::NOT_COUNTED_AGENT_REFUSED;
+    ///Idiomatic alias for [`Self::NOT_COUNTED_MODEL_REFUSED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const ModelRefused: Self = Self::NOT_COUNTED_MODEL_REFUSED;
+    ///Idiomatic alias for [`Self::NOT_COUNTED_SAME_PERSON`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const SamePerson: Self = Self::NOT_COUNTED_SAME_PERSON;
+}
+impl ::core::default::Default for NotCounted {
+    fn default() -> Self {
+        Self::NOT_COUNTED_UNSPECIFIED
+    }
+}
+impl ::buffa::Enumeration for NotCounted {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::NOT_COUNTED_UNSPECIFIED),
+            1i32 => ::core::option::Option::Some(Self::NOT_COUNTED_REVOKED),
+            2i32 => ::core::option::Option::Some(Self::NOT_COUNTED_EXPIRED),
+            3i32 => ::core::option::Option::Some(Self::NOT_COUNTED_NOT_WRITER),
+            4i32 => ::core::option::Option::Some(Self::NOT_COUNTED_NOT_APPROVER),
+            5i32 => ::core::option::Option::Some(Self::NOT_COUNTED_OWN),
+            6i32 => ::core::option::Option::Some(Self::NOT_COUNTED_PERSON_REFUSED),
+            7i32 => ::core::option::Option::Some(Self::NOT_COUNTED_AGENT_REFUSED),
+            8i32 => ::core::option::Option::Some(Self::NOT_COUNTED_MODEL_REFUSED),
+            9i32 => ::core::option::Option::Some(Self::NOT_COUNTED_SAME_PERSON),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::NOT_COUNTED_UNSPECIFIED => "NOT_COUNTED_UNSPECIFIED",
+            Self::NOT_COUNTED_REVOKED => "NOT_COUNTED_REVOKED",
+            Self::NOT_COUNTED_EXPIRED => "NOT_COUNTED_EXPIRED",
+            Self::NOT_COUNTED_NOT_WRITER => "NOT_COUNTED_NOT_WRITER",
+            Self::NOT_COUNTED_NOT_APPROVER => "NOT_COUNTED_NOT_APPROVER",
+            Self::NOT_COUNTED_OWN => "NOT_COUNTED_OWN",
+            Self::NOT_COUNTED_PERSON_REFUSED => "NOT_COUNTED_PERSON_REFUSED",
+            Self::NOT_COUNTED_AGENT_REFUSED => "NOT_COUNTED_AGENT_REFUSED",
+            Self::NOT_COUNTED_MODEL_REFUSED => "NOT_COUNTED_MODEL_REFUSED",
+            Self::NOT_COUNTED_SAME_PERSON => "NOT_COUNTED_SAME_PERSON",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "NOT_COUNTED_UNSPECIFIED" => {
+                ::core::option::Option::Some(Self::NOT_COUNTED_UNSPECIFIED)
+            }
+            "NOT_COUNTED_REVOKED" => {
+                ::core::option::Option::Some(Self::NOT_COUNTED_REVOKED)
+            }
+            "NOT_COUNTED_EXPIRED" => {
+                ::core::option::Option::Some(Self::NOT_COUNTED_EXPIRED)
+            }
+            "NOT_COUNTED_NOT_WRITER" => {
+                ::core::option::Option::Some(Self::NOT_COUNTED_NOT_WRITER)
+            }
+            "NOT_COUNTED_NOT_APPROVER" => {
+                ::core::option::Option::Some(Self::NOT_COUNTED_NOT_APPROVER)
+            }
+            "NOT_COUNTED_OWN" => ::core::option::Option::Some(Self::NOT_COUNTED_OWN),
+            "NOT_COUNTED_PERSON_REFUSED" => {
+                ::core::option::Option::Some(Self::NOT_COUNTED_PERSON_REFUSED)
+            }
+            "NOT_COUNTED_AGENT_REFUSED" => {
+                ::core::option::Option::Some(Self::NOT_COUNTED_AGENT_REFUSED)
+            }
+            "NOT_COUNTED_MODEL_REFUSED" => {
+                ::core::option::Option::Some(Self::NOT_COUNTED_MODEL_REFUSED)
+            }
+            "NOT_COUNTED_SAME_PERSON" => {
+                ::core::option::Option::Some(Self::NOT_COUNTED_SAME_PERSON)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::NOT_COUNTED_UNSPECIFIED,
+            Self::NOT_COUNTED_REVOKED,
+            Self::NOT_COUNTED_EXPIRED,
+            Self::NOT_COUNTED_NOT_WRITER,
+            Self::NOT_COUNTED_NOT_APPROVER,
+            Self::NOT_COUNTED_OWN,
+            Self::NOT_COUNTED_PERSON_REFUSED,
+            Self::NOT_COUNTED_AGENT_REFUSED,
+            Self::NOT_COUNTED_MODEL_REFUSED,
+            Self::NOT_COUNTED_SAME_PERSON,
+        ]
     }
 }
 /// Why a call failed.
@@ -3552,6 +3916,30 @@ impl ::buffa::Message for RefRulesRefused {
                 __buffa::oneof::ref_rules_refused::Why::BadUser(x) => {
                     size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
                 }
+                __buffa::oneof::ref_rules_refused::Why::TwiceInApproveBy(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::ref_rules_refused::Why::TooManyModels(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::ref_rules_refused::Why::ModelsForPerson(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -3611,6 +3999,30 @@ impl ::buffa::Message for RefRulesRefused {
                 }
                 __buffa::oneof::ref_rules_refused::Why::BadUser(x) => {
                     ::buffa::types::put_string_field(7u32, x, buf);
+                }
+                __buffa::oneof::ref_rules_refused::Why::TwiceInApproveBy(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        8u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::ref_rules_refused::Why::TooManyModels(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        9u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::ref_rules_refused::Why::ModelsForPerson(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        10u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
                 }
             }
         }
@@ -3753,6 +4165,72 @@ impl ::buffa::Message for RefRulesRefused {
                     ),
                 );
             }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::ref_rules_refused::Why::TwiceInApproveBy(
+                        ref mut existing,
+                    ),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::ref_rules_refused::Why::TwiceInApproveBy(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            9u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::ref_rules_refused::Why::TooManyModels(
+                        ref mut existing,
+                    ),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::ref_rules_refused::Why::TooManyModels(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            10u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::ref_rules_refused::Why::ModelsForPerson(
+                        ref mut existing,
+                    ),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::ref_rules_refused::Why::ModelsForPerson(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -3779,6 +4257,120 @@ pub mod ref_rules_refused {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::ref_rules_refused::Why;
+}
+/// The entry of a rule of who approves that a refusal names.
+#[derive(Clone, PartialEq, Default)]
+pub struct ApproveByEntry {
+    /// The user it is for; absent for everyone.
+    ///
+    /// Field 1: `user`
+    pub user: ::core::option::Option<::buffa::alloc::string::String>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for ApproveByEntry {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("ApproveByEntry").field("user", &self.user).finish()
+    }
+}
+impl ApproveByEntry {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.ApproveByEntry";
+}
+impl ApproveByEntry {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::user`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_user(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.user = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(ApproveByEntry);
+impl ::buffa::MessageName for ApproveByEntry {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "ApproveByEntry";
+    const FULL_NAME: &'static str = "urd.repo.v1.ApproveByEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.ApproveByEntry";
+}
+impl ::buffa::Message for ApproveByEntry {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let Some(ref v) = self.user {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let Some(ref v) = self.user {
+            ::buffa::types::put_string_field(1u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.user.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.user = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for ApproveByEntry {
+    const PROTO_FQN: &'static str = "urd.repo.v1.ApproveByEntry";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
 }
 /// A call on attachments that breaks a rule of attachments.
 #[derive(Clone, PartialEq, Default)]
@@ -8169,6 +8761,14 @@ impl ::buffa::Message for ChangesetRefusal {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::changeset_refusal::Why::BadProvenance(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -8262,6 +8862,14 @@ impl ::buffa::Message for ChangesetRefusal {
                 __buffa::oneof::changeset_refusal::Why::MissingConflict(x) => {
                     ::buffa::types::put_len_delimited_header(
                         13u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::changeset_refusal::Why::BadProvenance(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        14u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -8510,6 +9118,28 @@ impl ::buffa::Message for ChangesetRefusal {
                     );
                 }
             }
+            14u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::changeset_refusal::Why::BadProvenance(
+                        ref mut existing,
+                    ),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::changeset_refusal::Why::BadProvenance(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -8650,6 +9280,160 @@ impl ::buffa::Message for MissingConflict {
 }
 impl ::buffa::ExtensionSet for MissingConflict {
     const PROTO_FQN: &'static str = "urd.repo.v1.MissingConflict";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// A provenance whose model, session or agent is not one an agent may give: which part, and
+/// what is wrong with it.
+#[derive(Clone, PartialEq, Default)]
+pub struct BadProvenance {
+    /// The part.
+    ///
+    /// Field 1: `part`
+    pub part: ::buffa::EnumValue<AgentPart>,
+    /// What is wrong with it.
+    ///
+    /// Field 2: `problem`
+    pub problem: ::buffa::EnumValue<AgentProblem>,
+    /// With `AGENT_PROBLEM_CHAR`, the character it holds, as its code point.
+    ///
+    /// Field 3: `character`
+    pub character: u32,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for BadProvenance {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("BadProvenance")
+            .field("part", &self.part)
+            .field("problem", &self.problem)
+            .field("character", &self.character)
+            .finish()
+    }
+}
+impl BadProvenance {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.BadProvenance";
+}
+::buffa::impl_default_instance!(BadProvenance);
+impl ::buffa::MessageName for BadProvenance {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "BadProvenance";
+    const FULL_NAME: &'static str = "urd.repo.v1.BadProvenance";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.BadProvenance";
+}
+impl ::buffa::Message for BadProvenance {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        {
+            let val = self.part.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        {
+            let val = self.problem.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if self.character != 0u32 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(self.character) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        {
+            let val = self.part.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(1u32, val, buf);
+            }
+        }
+        {
+            let val = self.problem.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(2u32, val, buf);
+            }
+        }
+        if self.character != 0u32 {
+            ::buffa::types::put_uint32_field(3u32, self.character, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.part = ::buffa::EnumValue::from(::buffa::types::decode_int32(buf)?);
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.problem = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.character = ::buffa::types::decode_uint32(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.part = ::buffa::EnumValue::from(0);
+        self.problem = ::buffa::EnumValue::from(0);
+        self.character = 0u32;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for BadProvenance {
+    const PROTO_FQN: &'static str = "urd.repo.v1.BadProvenance";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -19440,7 +20224,7 @@ pub struct UnapprovedChangeset {
     ///
     /// Field 2: `patch`
     pub patch: ::buffa::alloc::vec::Vec<u8>,
-    /// The approvals that count, holding, by users other than its author.
+    /// The approvals that count, as the rule counts them.
     ///
     /// Field 3: `approvals`
     pub approvals: u32,
@@ -19448,6 +20232,11 @@ pub struct UnapprovedChangeset {
     ///
     /// Field 4: `needed`
     pub needed: u32,
+    /// The approvals given that did not count, with why: the first 16, by user, then by
+    /// agent.
+    ///
+    /// Field 5: `uncounted`
+    pub uncounted: ::buffa::alloc::vec::Vec<Uncounted>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -19458,6 +20247,7 @@ impl ::core::fmt::Debug for UnapprovedChangeset {
             .field("patch", &self.patch)
             .field("approvals", &self.approvals)
             .field("needed", &self.needed)
+            .field("uncounted", &self.uncounted)
             .finish()
     }
 }
@@ -19484,7 +20274,7 @@ impl ::buffa::Message for UnapprovedChangeset {
     /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
     /// points reject, never a silently wrapped size.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
@@ -19500,12 +20290,20 @@ impl ::buffa::Message for UnapprovedChangeset {
         if self.needed != 0u32 {
             size += 1u64 + ::buffa::types::uint32_encoded_len(self.needed) as u64;
         }
+        for v in &self.uncounted {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -19521,6 +20319,14 @@ impl ::buffa::Message for UnapprovedChangeset {
         }
         if self.needed != 0u32 {
             ::buffa::types::put_uint32_field(4u32, self.needed, buf);
+        }
+        for v in &self.uncounted {
+            ::buffa::types::put_len_delimited_header(
+                5u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -19563,6 +20369,18 @@ impl ::buffa::Message for UnapprovedChangeset {
                 )?;
                 self.needed = ::buffa::types::decode_uint32(buf)?;
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.uncounted.push(elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -19575,11 +20393,174 @@ impl ::buffa::Message for UnapprovedChangeset {
         self.patch.clear();
         self.approvals = 0u32;
         self.needed = 0u32;
+        self.uncounted.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
 impl ::buffa::ExtensionSet for UnapprovedChangeset {
     const PROTO_FQN: &'static str = "urd.repo.v1.UnapprovedChangeset";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// An approval given that did not count.
+#[derive(Clone, PartialEq, Default)]
+pub struct Uncounted {
+    /// Its author.
+    ///
+    /// Field 1: `by`
+    pub by: ::buffa::alloc::string::String,
+    /// The agent that made it for its author; absent for the author's own.
+    ///
+    /// Field 2: `agent`
+    pub agent: ::buffa::MessageField<
+        crate::v1::Agent,
+        ::buffa::Inline<crate::v1::Agent>,
+    >,
+    /// Why it did not count.
+    ///
+    /// Field 3: `why`
+    pub why: ::buffa::EnumValue<NotCounted>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for Uncounted {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("Uncounted")
+            .field("by", &self.by)
+            .field("agent", &self.agent)
+            .field("why", &self.why)
+            .finish()
+    }
+}
+impl Uncounted {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Uncounted";
+}
+::buffa::impl_default_instance!(Uncounted);
+impl ::buffa::MessageName for Uncounted {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "Uncounted";
+    const FULL_NAME: &'static str = "urd.repo.v1.Uncounted";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Uncounted";
+}
+impl ::buffa::Message for Uncounted {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.by.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.by) as u64;
+        }
+        if self.agent.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.agent.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        {
+            let val = self.why.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.by.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.by, buf);
+        }
+        if self.agent.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.agent.write_to(__cache, buf);
+        }
+        {
+            let val = self.why.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(3u32, val, buf);
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.by, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.agent.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.why = ::buffa::EnumValue::from(::buffa::types::decode_int32(buf)?);
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.by.clear();
+        self.agent = ::buffa::MessageField::none();
+        self.why = ::buffa::EnumValue::from(0);
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for Uncounted {
+    const PROTO_FQN: &'static str = "urd.repo.v1.Uncounted";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -20771,6 +21752,15 @@ pub mod __buffa {
                     ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
                 ),
                 BadUser(::buffa::alloc::string::String),
+                TwiceInApproveBy(
+                    ::buffa::alloc::boxed::Box<super::super::super::ApproveByEntry>,
+                ),
+                TooManyModels(
+                    ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
+                ),
+                ModelsForPerson(
+                    ::buffa::alloc::boxed::Box<super::super::super::ApproveByEntry>,
+                ),
             }
             impl ::buffa::Oneof for Why {}
         }
@@ -20951,6 +21941,9 @@ pub mod __buffa {
                 MissingConflict(
                     ::buffa::alloc::boxed::Box<super::super::super::MissingConflict>,
                 ),
+                BadProvenance(
+                    ::buffa::alloc::boxed::Box<super::super::super::BadProvenance>,
+                ),
             }
             impl ::buffa::Oneof for Why {}
             impl From<super::super::super::ObjectError> for Why {
@@ -21042,6 +22035,17 @@ pub mod __buffa {
             impl From<super::super::super::MissingConflict>
             for ::core::option::Option<Why> {
                 fn from(v: super::super::super::MissingConflict) -> Self {
+                    Self::Some(Why::from(v))
+                }
+            }
+            impl From<super::super::super::BadProvenance> for Why {
+                fn from(v: super::super::super::BadProvenance) -> Self {
+                    Self::BadProvenance(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::BadProvenance>
+            for ::core::option::Option<Why> {
+                fn from(v: super::super::super::BadProvenance) -> Self {
                     Self::Some(Why::from(v))
                 }
             }

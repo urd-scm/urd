@@ -569,6 +569,7 @@ fn lands_at_once_through_the_server_each_land_once_committed_as_its_committer() 
                 onto: main.clone(),
                 squash: false,
                 message: None,
+                agent: None,
             });
         }
         // The first lands alone, then the others at once.

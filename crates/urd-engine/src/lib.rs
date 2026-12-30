@@ -521,6 +521,7 @@ macro_rules! planted {
 
 mod amend;
 mod api;
+mod approvals;
 mod attach;
 mod attest;
 mod bug;
@@ -545,17 +546,19 @@ mod workspace;
 
 pub use api::{Amend, AmendMergedFile, Amended, ChangeVersion, VersionCause, VersionsPage};
 pub use api::{
-    Annotation, Approvals, ChangesPage, Created, FilesPage, Found, FoundMapped, HistoryPage,
-    HistoryRange, Listing, LogEntry, LogPage, MAX_APPROVAL_PATHS, MAX_APPROVALS, MAX_BATCH,
-    MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE, MAX_RANGE,
-    MAX_RULE_USERS, Moves, MovesPage, Ref, RefRules, RefsPage, RepoApi, Tag, TagChangesetsPage,
-    Tagger, TagsPage, Tested, Workspace, WorkspaceInfo, WorkspacesPage,
+    Annotation, Approvals, ApproveBy, Approver, ChangesPage, Counting, Created, FilesPage, Found,
+    FoundMapped, HistoryPage, HistoryRange, Listing, LogEntry, LogPage, MAX_APPROVAL_PATHS,
+    MAX_APPROVALS, MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES,
+    MAX_PAGE, MAX_RANGE, MAX_RULE_MODELS, MAX_RULE_USERS, Moves, MovesPage, Ref, RefRules,
+    RefsPage, RepoApi, Tag, TagChangesetsPage, Tagger, TagsPage, Tested, Workspace, WorkspaceInfo,
+    WorkspacesPage,
 };
 pub use api::{
     Applied, Base, CommitFiles, Committed, Contents, Edit, GRAFT_FROM, Graft, MAX_CONFLICTS,
     MAX_INLINE_BYTES, MAX_MERGE_LINES, MergedFile, Revert,
 };
 pub use api::{SyncConflict, SyncOnto, SyncRequest, Synced};
+pub use approvals::{MAX_UNCOUNTED, NotCounted, Uncounted};
 pub use attach::{
     AttachSubject, Attachment, AttachmentAction, AttachmentHistoryPage, AttachmentKind,
     AttachmentLogEntry, AttachmentLogPage, AttachmentName, AttachmentRefusal, AttachmentVersion,

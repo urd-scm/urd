@@ -8,7 +8,10 @@
 //! and the engine finds its patch id or its tree.
 //!
 //! The author of an attestation is the user the engine acts for ([`Engine::acting_for`]),
-//! which a server sets from the token it checked: never a user the call names. Each records
+//! which a server sets from the token it checked: never a user the call names. An agent that
+//! works for the user, with the user's token, names itself beside ([`Agent`]): the user and
+//! each identity of their agents (its model and its id) keep one attestation each of a
+//! subject and kind, which a ref's rules count apart or together. Each records
 //! whether its author could write the repository, as the engine was told
 //! ([`Engine::writing`]): a server says whether the caller's token writes it. Whether an
 //! attestation counts (which users, which kinds, writers only) is for a ref's rules to
@@ -25,6 +28,7 @@ use std::str::FromStr;
 use urd_env::Env;
 use urd_meta::{Cond, KeyRange, MetaBackend, Outcome, Txn, Write, append_key};
 use urd_store::{ObjectBackend, StoreFetch};
+use urd_types::agent::Agent;
 use urd_types::changeset::FileChanges;
 use urd_types::id::{ChangesetId, PatchId, TreeId};
 use urd_types::shard::FetchError;
@@ -153,6 +157,11 @@ pub struct Attestation {
     /// wrote it. Only a writer's approval counts toward a ref's rule of approvals. One made
     /// before this was recorded is not a writer's.
     pub writer: bool,
+    /// The agent that made it for its author, as it named itself: none for the author as a
+    /// person, as for one made before agents were recorded. Its model and its id are part of
+    /// what the attestation is of (with the subject, the kind and the author); its program
+    /// is what it was made with last.
+    pub agent: Option<Agent>,
 }
 
 impl Attestation {
@@ -346,19 +355,22 @@ async fn patch_of<E: Env, O: ObjectBackend, M: MetaBackend>(
         })
 }
 
+/// What an attestation says besides its subject and its kind: its note, its expiry, and
+/// the agent that makes it.
+pub(crate) type Said<'a> = (Option<&'a str>, Option<i64>, Option<&'a Agent>);
+
 /// See [`RepoApi::attest`](crate::RepoApi::attest).
 pub(crate) async fn attest<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     of: ChangesetId,
     about: About,
     kind: &AttestationKind,
-    note: Option<&str>,
-    expires: Option<i64>,
+    said: Said<'_>,
 ) -> Result<Attestation, Error> {
     author(engine)?;
-    checked_note(note)?;
+    checked_note(said.0)?;
     let subject = subject(engine, of, about).await?;
-    attest_subject(engine, subject, kind, note, expires).await
+    attest_subject(engine, subject, kind, said).await
 }
 
 /// See [`RepoApi::attest_tree`](crate::RepoApi::attest_tree).
@@ -366,13 +378,12 @@ pub(crate) async fn attest_tree<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     tree: TreeId,
     kind: &AttestationKind,
-    note: Option<&str>,
-    expires: Option<i64>,
+    said: Said<'_>,
 ) -> Result<Attestation, Error> {
     author(engine)?;
-    checked_note(note)?;
+    checked_note(said.0)?;
     stored_tree(engine, tree).await?;
-    attest_subject(engine, Subject::Tree(tree), kind, note, expires).await
+    attest_subject(engine, Subject::Tree(tree), kind, said).await
 }
 
 /// Refuses a note longer than [`MAX_NOTE`].
@@ -403,13 +414,13 @@ async fn stored_tree<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
 }
 
-/// Attests `subject` for the user `engine` acts for, as `kind`: one transaction.
+/// Attests `subject` for the user `engine` acts for, as `kind`, with what it says beside:
+/// one transaction.
 async fn attest_subject<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     subject: Subject,
     kind: &AttestationKind,
-    note: Option<&str>,
-    expires: Option<i64>,
+    (note, expires, agent): Said<'_>,
 ) -> Result<Attestation, Error> {
     let by = author(engine)?;
     let note = note.filter(|note| !note.is_empty());
@@ -422,9 +433,15 @@ async fn attest_subject<E: Env, O: ObjectBackend, M: MetaBackend>(
         note: note.map(str::to_owned),
         revoked: None,
         writer: engine.writes(),
+        agent: agent.cloned(),
     };
     let bytes = encode_attestation(&attestation);
-    let key = attestation_key(&attestation.subject, &attestation.kind, &attestation.by);
+    let key = attestation_key(
+        &attestation.subject,
+        &attestation.kind,
+        &attestation.by,
+        attestation.agent.as_ref(),
+    );
     let txn = Txn::new(
         Vec::new(),
         vec![
@@ -480,7 +497,7 @@ pub(crate) async fn of_kind<E: Env, O: ObjectBackend, M: MetaBackend>(
     kind: &AttestationKind,
 ) -> Result<Vec<Attestation>, Error> {
     // The key of the user "" is the prefix of the keys of every user.
-    scan(engine, attestation_key(subject, kind, "")).await
+    scan(engine, attestation_key(subject, kind, "", None)).await
 }
 
 /// Every attestation whose key starts with `prefix`: one scan, page by page.
@@ -502,7 +519,14 @@ async fn scan<E: Env, O: ObjectBackend, M: MetaBackend>(
         let mut last = None;
         for (key, entry) in read.value {
             let attestation = decode_attestation(&key, &entry.value)?;
-            if attestation_key(&attestation.subject, &attestation.kind, &attestation.by) != key {
+            let agent = attestation.agent.as_ref();
+            if attestation_key(
+                &attestation.subject,
+                &attestation.kind,
+                &attestation.by,
+                agent,
+            ) != key
+            {
                 return Err(StateError {
                     key,
                     problem: StateProblem::Inconsistent,
@@ -519,17 +543,21 @@ async fn scan<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
 }
 
+/// Whose attestation a revocation names: its author, and the agent that made it for them,
+/// none for the author as a person.
+pub(crate) type Whose<'a> = (&'a str, Option<&'a Agent>);
+
 /// See [`RepoApi::revoke`](crate::RepoApi::revoke).
 pub(crate) async fn revoke<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     of: ChangesetId,
     about: About,
     kind: &AttestationKind,
-    by: &str,
+    whose: Whose<'_>,
 ) -> Result<Attestation, Error> {
     author(engine)?;
     let subject = subject(engine, of, about).await?;
-    revoke_subject(engine, subject, kind, by).await
+    revoke_subject(engine, subject, kind, whose).await
 }
 
 /// See [`RepoApi::revoke_tree`](crate::RepoApi::revoke_tree).
@@ -537,21 +565,21 @@ pub(crate) async fn revoke_tree<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     tree: TreeId,
     kind: &AttestationKind,
-    by: &str,
+    whose: Whose<'_>,
 ) -> Result<Attestation, Error> {
-    revoke_subject(engine, Subject::Tree(tree), kind, by).await
+    revoke_subject(engine, Subject::Tree(tree), kind, whose).await
 }
 
-/// Revokes the attestation of `subject` of the kind `kind` by `by`, for the user `engine`
-/// acts for.
+/// Revokes the attestation of `subject` of the kind `kind` by `by`, made by `agent` for
+/// them if given, for the user `engine` acts for.
 async fn revoke_subject<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     subject: Subject,
     kind: &AttestationKind,
-    by: &str,
+    (by, agent): Whose<'_>,
 ) -> Result<Attestation, Error> {
     let caller = author(engine)?;
-    let key = attestation_key(&subject, kind, by);
+    let key = attestation_key(&subject, kind, by, agent);
     for _ in 0..REVOKE_ATTEMPTS {
         let read = engine.meta.get(&key).await.map_err(Error::meta)?;
         let Some(entry) = read.value else {

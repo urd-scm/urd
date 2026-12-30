@@ -133,6 +133,7 @@ fn request(name: &str, expected: u64) -> LandRequest {
         onto: main_ref(),
         squash: false,
         message: None,
+        agent: None,
     }
 }
 
@@ -1093,6 +1094,7 @@ fn the_state_of_a_land_decodes_only_as_it_is_written() {
             pairs: vec![(id(2), id(3))],
             squashed: true,
             merged: Vec::new(),
+            agent: None,
         }],
     };
     let bytes = land.encode();
@@ -1143,4 +1145,86 @@ fn the_state_of_a_land_decodes_only_as_it_is_written() {
     assert!(RefLogEntry::decode(b"k", &none.encode()).is_err());
     // The key of a record of a land.
     assert_eq!(landed_key(id(9)), [&b"landed/"[..], &[9; 32]].concat());
+}
+
+#[test]
+fn the_entry_of_a_land_by_an_agent_names_it_after_the_rest_and_strictly() {
+    use urd_engine::state::{LandEntry, RefLand};
+    use urd_types::agent::{Agent, AgentId, AgentProgram, Model};
+    let id = |n: u8| ChangesetId::from_hash(urd_types::Hash::from_bytes([n; 32]));
+    let entry = |agent| RefLand {
+        before: id(1),
+        after: id(3),
+        millis: 5,
+        previous: 7,
+        lands: vec![LandEntry {
+            by: Some("ada".to_owned()),
+            workspace: WorkspaceName::new("w").unwrap(),
+            version: 6,
+            pairs: vec![(id(2), id(3))],
+            squashed: false,
+            merged: Vec::new(),
+            agent,
+        }],
+    };
+    let person = entry(None).encode();
+    let full = entry(Some(Agent {
+        model: Model::new("acme,large,2.1").unwrap(),
+        id: Some(AgentId::new("run-7").unwrap()),
+        program: Some(AgentProgram::new("acme-cli/3.1").unwrap()),
+    }));
+    let bytes = full.encode();
+    // The entry of the land, a map of four fields then five: the agent last.
+    let starts = |bytes: &[u8], head: u8| {
+        bytes
+            .windows(6)
+            .any(|window| window == [head, 0x00, 0x63, b'a', b'd', b'a'])
+    };
+    assert!(starts(&person, 0xa4), "{person:02x?}");
+    assert!(starts(&bytes, 0xa5), "{bytes:02x?}");
+    let mut tail = vec![0x06, 0xa3, 0x00, 0x6e];
+    tail.extend(b"acme,large,2.1");
+    tail.extend([0x01, 0x65]);
+    tail.extend(b"run-7");
+    tail.extend([0x02, 0x6c]);
+    tail.extend(b"acme-cli/3.1");
+    assert!(bytes.ends_with(&tail), "{bytes:02x?}");
+    assert_eq!(
+        RefLogEntry::decode(b"k", &bytes),
+        Ok(RefLogEntry::Land(full.clone()))
+    );
+    // The model alone.
+    let alone = entry(Some(Agent::of(Model::new("example,base,1.0").unwrap())));
+    let mut tail = vec![0x06, 0xa1, 0x00, 0x70];
+    tail.extend(b"example,base,1.0");
+    assert!(alone.encode().ends_with(&tail));
+    assert_eq!(
+        RefLogEntry::decode(b"k", &alone.encode()),
+        Ok(RefLogEntry::Land(alone))
+    );
+    // A model that breaks its form, or fields out of order, are refused.
+    let bad = [&bytes[..bytes.len() - tail_len(&full)], &{
+        let mut bad = vec![0x06, 0xa1, 0x00, 0x6a];
+        bad.extend(b"acme,large");
+        bad
+    }]
+    .concat();
+    assert!(RefLogEntry::decode(b"k", &bad).is_err());
+    let swapped = [&bytes[..bytes.len() - tail_len(&full)], &{
+        let mut swapped = vec![0x06, 0xa2, 0x01, 0x65];
+        swapped.extend(b"run-7");
+        swapped.extend([0x00, 0x6e]);
+        swapped.extend(b"acme,large,2.1");
+        swapped
+    }]
+    .concat();
+    assert!(RefLogEntry::decode(b"k", &swapped).is_err());
+}
+
+/// The length of the agent's field at the end of the encoded `land`, with its key.
+fn tail_len(land: &urd_engine::state::RefLand) -> usize {
+    let mut without = land.clone();
+    without.lands[0].agent = None;
+    // The map's head is one byte either way: the lengths differ by the field alone.
+    land.encode().len() - without.encode().len()
 }

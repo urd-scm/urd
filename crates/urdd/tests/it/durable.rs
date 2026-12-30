@@ -881,6 +881,7 @@ async fn lander(repo: &RemoteClient, shared: &Shared, which: usize) {
             onto: main.clone(),
             squash: false,
             message: None,
+            agent: None,
         };
         match repo.land(request).await {
             Ok(landed) => {

@@ -114,9 +114,10 @@ message RefRules {
 }
 
 // The rule of approvals of a ref: each changeset of a stack that changes a path under one of
-// `paths` (any path, if none) needs `count` attestations of the kind `kind` of its change,
-// holding, by as many users other than its author who wrote the repository when they made
-// them, and among `approvers` if it names some.
+// `paths` (any path, if none) needs `count` attestations of the kind `kind` of its change
+// that count: holding, by users who wrote the repository when they made them, among
+// `approvers` if it names some, of the changeset's own people only if `refuse_self` is
+// false, as `by` says of persons and agents, counted as `counting` says.
 message ApprovalRule {
   // How many: 1 to 64.
   uint32 count = 1;
@@ -127,6 +128,57 @@ message ApprovalRule {
   // The users whose approvals count, at most 64, in their order, each once: none for any
   // user who writes the repository.
   repeated string approvers = 4;
+  // Whether the approvals of the changeset's own people (its author, the workspace's
+  // owner, who lands it, and their agents) are refused: they count if not.
+  bool refuse_self = 5;
+  // Who may approve, for everyone and per user: the entry for everyone first, without a
+  // user, then by user, each once, at most 64 users. None: either, of any model.
+  repeated ApproveBy by = 6;
+  // How the approvals are counted.
+  Counting counting = 7;
+}
+
+// Who may approve, for one user or for everyone: an entry of `ApprovalRule.by`.
+message ApproveBy {
+  // The user it is for; absent for everyone, a user's entry winning over it.
+  optional string user = 1;
+  // Whose approvals count.
+  Approver approver = 2;
+  // The models an agent's approval must be of, one of them matching, each
+  // `provider,family,version`, followed by `+` for that version or a later one of its
+  // provider and family: any model if none. At most 16, in their order, each once; none
+  // with `APPROVER_PERSON`.
+  repeated string models = 3;
+}
+
+// Whose approvals count.
+enum Approver {
+  // The person's, or an agent's working for them: the default.
+  APPROVER_EITHER = 0;
+  // The person's alone.
+  APPROVER_PERSON = 1;
+  // An agent's alone.
+  APPROVER_AGENT = 2;
+}
+
+// How approvals are counted.
+enum Counting {
+  // Once per identity: the person, and each model and id of their agents, the same model
+  // without an id being one. The default.
+  COUNTING_PER_IDENTITY = 0;
+  // Once per person, whoever of the person and their agents gave it.
+  COUNTING_PER_PERSON = 1;
+}
+
+// An agent working for a user, with the user's token, as it names itself: declared, never
+// proven, and checked for its form alone.
+message Agent {
+  // Its model, exactly `provider,family,version`, as `acme,large,2.1`.
+  string model = 1;
+  // Its id, which tells two agents of one user apart; absent if it gave none.
+  optional string id = 2;
+  // Its program with its version, as `acme-cli/3.1`; absent if it gave none.
+  optional string program = 3;
 }
 
 // A ref: its head, its rules, and its version.

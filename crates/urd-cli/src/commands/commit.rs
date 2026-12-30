@@ -8,7 +8,8 @@
 //!    empty one is left out, and the others are joined by one blank line. None left is
 //!    `empty-message`.
 //! 2. **Who.** The identity of the configuration (`no-identity` if missing), before any
-//!    work.
+//!    work; and the agent that commits for the user, if `--provenance` or `URD_PROVENANCE`
+//!    names its model (see [`crate::agent`]): `usage` for one that breaks its form.
 //! 3. **The status**, as `urd status` takes it (see [`repo::scan`]), with the head of the
 //!    workspace and its version; with paths, only the changes at them or below. A path
 //!    given is taken from the working directory, its `.` and `..` as written: one outside
@@ -26,8 +27,9 @@
 //! 6. **The changeset**: the head as its parent, if there is one; the file changes, a
 //!    deletion for a removed file, sent first as nodes if their list is too long to be
 //!    inline; the identity as author, the time of the environment's clock with the offset
-//!    of the local time zone (UTC, with a warning, if the program could not tell it), and
-//!    a fresh change id.
+//!    of the local time zone (UTC, with a warning, if the program could not tell it), a
+//!    fresh change id, and the agent's provenance: its model, its program (`unknown` if
+//!    none is given) and its id as the session.
 //! 7. **The creation**, on the condition that the workspace is still at the version read
 //!    at step 3: `workspace-moved` if it is not, `rejected` if the engine refuses the
 //!    changeset. A refusal of the contents or of the changeset when the regions on the
@@ -69,6 +71,7 @@ use urd_engine::{
 use urd_env::Env;
 use urd_proto::node::v1 as pn;
 use urd_store::{Namespace, RegionId};
+use urd_types::agent::Agent;
 use urd_types::changeset::{BuiltFileChanges, Person, Timestamp};
 use urd_types::id::{ChangeId, ChangesetId, ContentId};
 use urd_types::object::{Object, ObjectType};
@@ -78,6 +81,7 @@ use urd_wc::commit::Record;
 use urd_wc::{Change, FileState, VerifyError, read_verified};
 
 use crate::checkout::Follows;
+use crate::cli::ProvenanceArgs;
 use crate::commands::status::{bad_answer, id_of, problem_entry, problem_line, system_path};
 use crate::context::Context;
 use crate::failure::{Code, Details, Failure, WorkspaceEntry};
@@ -150,12 +154,14 @@ impl Answer for Commit {
 pub async fn run<E: Env>(
     messages: &[String],
     paths: &[PathBuf],
+    provenance: &ProvenanceArgs,
     context: &mut Context<E>,
 ) -> Result<Commit, Failure> {
     let message = message_of(messages)?;
     let author = context.identity().await?;
+    let agent = crate::agent::agent(provenance, context.vars())?;
     if let Some(mounted) = context.mounted().await? {
-        let what = (message, author);
+        let what = (message, author, agent);
         return Box::pin(of_mounted(context, &mounted, what, paths)).await;
     }
     let location = context.repository().await?;
@@ -165,6 +171,7 @@ pub async fn run<E: Env>(
     let what = What {
         message,
         author,
+        agent,
         offset: context.utc_offset(),
         only,
     };
@@ -315,7 +322,7 @@ pub(crate) fn among(only: &[RepoPath], path: &RepoPath) -> bool {
 async fn of_mounted<E: Env>(
     context: &mut Context<E>,
     mounted: &Mounted,
-    (message, author): (String, Person),
+    (message, author, agent): (String, Person, Option<Agent>),
     paths: &[PathBuf],
 ) -> Result<Commit, Failure> {
     let location = Location::of_top(mounted.top.clone());
@@ -337,6 +344,7 @@ async fn of_mounted<E: Env>(
         offset_minutes: offset_minutes.into(),
         change_id: change_id(&env)?.as_bytes().to_vec(),
         paths: only.iter().map(|path| path.as_str().to_owned()).collect(),
+        agent: mounted::agent_field(agent.as_ref()),
         ..Default::default()
     };
     let control = mounted::control(&env, &mounted.node).await?;
@@ -470,6 +478,8 @@ pub struct What {
     pub message: String,
     /// The author.
     pub author: Person,
+    /// The agent that commits for the author, if one does.
+    pub agent: Option<Agent>,
     /// The offset of the local time zone from UTC, in minutes, if the program could tell it.
     pub offset: Option<i16>,
     /// The paths whose changes it records, files or folders: every change if empty.
@@ -539,6 +549,7 @@ pub async fn commit<E: Env, A: RepoApi>(
             offset_minutes,
         },
         change_id: change_id(env)?,
+        provenance: what.agent.as_ref().map(Agent::provenance),
     };
     let bytes = urd_wc::commit::changeset(&parents, built, record).to_bytes();
     let made = ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes));

@@ -79,6 +79,7 @@ async fn land<M: MetaBackend>(
             onto: main_ref(),
             squash: false,
             message: None,
+            agent: None,
         })
         .await
 }

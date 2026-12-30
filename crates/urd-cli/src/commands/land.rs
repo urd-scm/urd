@@ -20,7 +20,9 @@
 //!    snapshot in it, a changeset landed already, a file or a stack too large) is
 //!    `rejected`, naming the rule. With `--squash`, the stack lands as one changeset of its
 //!    net changes, its message the `-m` given, else the stack's messages joined. A ref that
-//!    is not there is `no-such-reference`.
+//!    is not there is `no-such-reference`. An agent that lands for the user, named as `urd
+//!    commit` takes it, is kept with the land in the ref's log; the changesets made keep
+//!    the stack's provenance.
 //! 3. The workspace's plans, its attachments of the kind `plan`, are copied to the change of
 //!    the first changeset landed, so that they outlive the workspace; with
 //!    `--keep-attachments`, every attachment of the workspace. The land done, a copy that
@@ -54,6 +56,7 @@ use urd_engine::{
 };
 use urd_env::Env;
 use urd_meta::MetaBackend;
+use urd_types::agent::Agent;
 use urd_types::id::ChangesetId;
 
 use crate::checkout::Follows;
@@ -232,6 +235,7 @@ struct Asked {
     squash: bool,
     message: Option<String>,
     keep: KeepAttachments,
+    agent: Option<Agent>,
 }
 
 /// Runs `urd land`, a line of progress on `err` at a terminal.
@@ -249,7 +253,9 @@ pub async fn run<E: Env>(
     } else {
         Some(message_of(&args.messages)?)
     };
+    let agent = crate::agent::agent(&args.provenance, context.vars())?;
     let asked = Asked {
+        agent,
         onto: match &args.onto {
             Some(onto) => onto.clone(),
             None => RefName::new(DEFAULT_ONTO).map_err(|error| {
@@ -330,6 +336,7 @@ async fn land<E: Env, M: MetaBackend>(
         onto: asked.onto,
         squash: asked.squash,
         message: asked.message,
+        agent: asked.agent.map(Box::new),
     };
     let landed = land_again_if_busy(&opened.engine, request)
         .await
@@ -382,6 +389,7 @@ async fn of_mounted<E: Env>(
         onto: asked.onto,
         squash: asked.squash,
         message: asked.message,
+        agent: asked.agent.map(Box::new),
     };
     let landed = land_again_if_busy(&client, request)
         .await
@@ -564,9 +572,9 @@ fn rule_hint(why: &LandRefusal, onto: &RefName) -> String {
                 })
                 .collect();
             format!(
-                "nothing landed: ask for approvals ({}) by users who write the repository, \
-                 other than the author, and among the approvers `urd ref rules {onto}` names if \
-                 it names some, each with `urd attest REVISION --kind {kind}`; then land again",
+                "nothing landed: ask for approvals ({}) that the rule `urd ref rules {onto}` \
+                 shows counts, by users who write the repository, each with `urd attest \
+                 REVISION --kind {kind}`; then land again",
                 asks.join(", ")
             )
         }

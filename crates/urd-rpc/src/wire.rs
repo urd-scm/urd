@@ -13,15 +13,16 @@ use std::str::FromStr;
 use urd_derive::{KeptDamage, KeptKey, KeptProblem};
 use urd_engine::state::{Cause, Move, decode_tag, encode_tag};
 use urd_engine::{
-    Approvals, AttestationKind, ChangesPage, ContentInfo, FilesPage, Found, FoundMapped,
-    HistoryPage, HistoryRange, Listing, LogEntry, LogPage, Moves, NoGitTree, Oid, Ref, RefName,
-    RefRules, RefsPage, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage,
-    Tested, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
+    Approvals, ApproveBy, Approver, AttestationKind, ChangesPage, ContentInfo, Counting, FilesPage,
+    Found, FoundMapped, HistoryPage, HistoryRange, Listing, LogEntry, LogPage, Moves, NoGitTree,
+    Oid, Ref, RefName, RefRules, RefsPage, SourceId, SourceIdPrefix, SourceName, Tag,
+    TagChangesetsPage, TagsPage, Tested, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_engine::{Base, CommitFiles, Contents, Edit, Graft, MergedFile, Revert, Settled, Step};
 use urd_proto::v1 as pb;
 use urd_proto::v1::__buffa::view;
 use urd_types::Hash;
+use urd_types::agent::{Agent, AgentError, AgentId, AgentProgram, Model, ModelPattern};
 use urd_types::changeset::{Changeset, FileChange, FileKind, Person};
 use urd_types::id::{ChangesetId, Id, IdPrefix, Kind};
 use urd_types::object::{Object, ObjectType};
@@ -429,6 +430,12 @@ pub(crate) fn rules_message(rules: &RefRules) -> pb::RefRules {
             .map(|path| path.as_str().to_owned())
             .collect(),
         approvers: approvals.approvers.clone(),
+        refuse_self: approvals.refuse_self,
+        by: approvals.by.iter().map(approve_by_message).collect(),
+        counting: buffa::EnumValue::Known(match approvals.counting {
+            Counting::PerIdentity => pb::Counting::COUNTING_PER_IDENTITY,
+            Counting::PerPerson => pb::Counting::COUNTING_PER_PERSON,
+        }),
         ..Default::default()
     });
     pb::RefRules {
@@ -449,6 +456,90 @@ pub(crate) fn rules_message(rules: &RefRules) -> pb::RefRules {
             .map_or_else(Vec::new, |tested| tested.by.clone()),
         ..Default::default()
     }
+}
+
+/// An entry of a rule of who approves, for the wire.
+fn approve_by_message(entry: &ApproveBy) -> pb::ApproveBy {
+    pb::ApproveBy {
+        user: entry.user.clone(),
+        approver: buffa::EnumValue::Known(match entry.approver {
+            Approver::Either => pb::Approver::APPROVER_EITHER,
+            Approver::Person => pb::Approver::APPROVER_PERSON,
+            Approver::Agent => pb::Approver::APPROVER_AGENT,
+        }),
+        models: entry.models.iter().map(ToString::to_string).collect(),
+        ..Default::default()
+    }
+}
+
+/// An entry of a rule of who approves, from the wire: its models each a pattern; whether
+/// the user is good, the repository checks.
+fn approve_by(message: &pb::ApproveBy) -> Read<ApproveBy> {
+    let approver = match message.approver {
+        buffa::EnumValue::Known(pb::Approver::APPROVER_EITHER) => Approver::Either,
+        buffa::EnumValue::Known(pb::Approver::APPROVER_PERSON) => Approver::Person,
+        buffa::EnumValue::Known(pb::Approver::APPROVER_AGENT) => Approver::Agent,
+        buffa::EnumValue::Unknown(value) => {
+            return Err(Bad::new(
+                "approvals.by.approver",
+                format!("unknown value {value}"),
+            ));
+        }
+    };
+    Ok(ApproveBy {
+        user: message.user.clone(),
+        approver,
+        models: message
+            .models
+            .iter()
+            .map(|text| {
+                ModelPattern::new(text).map_err(|error| Bad::new("approvals.by.models", error))
+            })
+            .collect::<Read<_>>()?,
+    })
+}
+
+/// An agent, for the wire of the repository.
+pub(crate) fn agent_message(agent: &Agent) -> pb::Agent {
+    pb::Agent {
+        model: agent.model.as_str().to_owned(),
+        id: agent.id.as_ref().map(|id| id.as_str().to_owned()),
+        program: agent
+            .program
+            .as_ref()
+            .map(|program| program.as_str().to_owned()),
+        ..Default::default()
+    }
+}
+
+/// An agent, from its fields on the wire, the field `what`: its model exactly, its id and
+/// its program each checked if given.
+pub(crate) fn agent_of(
+    model: &str,
+    id: Option<&str>,
+    program: Option<&str>,
+    what: &'static str,
+) -> Read<Agent> {
+    let bad = |error: AgentError| Bad::new(what, error);
+    Ok(Agent {
+        model: Model::new(model).map_err(bad)?,
+        id: id.map(AgentId::new).transpose().map_err(bad)?,
+        program: program.map(AgentProgram::new).transpose().map_err(bad)?,
+    })
+}
+
+/// The agent of the field `what`, from the wire of the repository: none if absent.
+pub(crate) fn agent(message: Option<&pb::Agent>, what: &'static str) -> Read<Option<Agent>> {
+    message
+        .map(|agent| {
+            agent_of(
+                &agent.model,
+                agent.id.as_deref(),
+                agent.program.as_deref(),
+                what,
+            )
+        })
+        .transpose()
 }
 
 /// The rule of a tested tree of a ref, from the wire: the kind `kind`, if there is one, and
@@ -500,6 +591,20 @@ pub(crate) fn rules(message: Option<&pb::RefRules>) -> Read<RefRules> {
                 .map(|text| path(text, "approvals.paths"))
                 .collect::<Read<_>>()?,
             approvers: approvals.approvers.clone(),
+            refuse_self: approvals.refuse_self,
+            by: approvals.by.iter().map(approve_by).collect::<Read<_>>()?,
+            counting: match approvals.counting {
+                buffa::EnumValue::Known(pb::Counting::COUNTING_PER_IDENTITY) => {
+                    Counting::PerIdentity
+                }
+                buffa::EnumValue::Known(pb::Counting::COUNTING_PER_PERSON) => Counting::PerPerson,
+                buffa::EnumValue::Unknown(value) => {
+                    return Err(Bad::new(
+                        "approvals.counting",
+                        format!("unknown value {value}"),
+                    ));
+                }
+            },
         })),
     };
     Ok(RefRules {

@@ -499,6 +499,7 @@ fn what_does_not_settle_stays_as_a_conflict_with_its_context() {
                 onto: main_ref(),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await;
         assert_eq!(
@@ -534,6 +535,7 @@ fn a_land_and_an_amend_answer_a_conflict_with_the_same_context() {
                 onto: main_ref(),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await;
         let Refusal::Land(why) = refusal(landing) else {
@@ -576,6 +578,7 @@ fn a_land_and_an_amend_answer_a_conflict_with_the_same_context() {
                 .into(),
                 message: None,
                 committer: None,
+                agent: None,
             })
             .await;
         let Refusal::Amend(why) = refusal(amending) else {
