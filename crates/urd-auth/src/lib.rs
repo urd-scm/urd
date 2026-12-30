@@ -1,7 +1,8 @@
 //! Tokens of a server: signed by its root key, narrowed by their holders, checked against
 //! each call.
 //!
-//! A server has a root key pair. Its private half signs tokens ([`RootKey::mint`]); its
+//! A server has a root key pair. Its private half signs tokens ([`RootKey::mint`] for one
+//! grant, [`RootKey::mint_rights`] for the rights of a user who signed in); its
 //! public half is all a checker needs ([`Verifier`]): no list of tokens, no call to anyone.
 //! A token says who holds it, which repositories it is for, what it allows and until when.
 //! Its holder can narrow it, alone and with no key ([`Token::narrow`]): a token that only
@@ -22,11 +23,17 @@
 //! | `user($name)` | who the token was made for: the name the logs give, and the name a server checks against the people of each region of a repository |
 //! | `repo($name)` | the repository it is for; `repo("*")` for every repository of the server |
 //! | `op($op)` | the most it allows, `"read"`, `"write"` or `"admin"`: each allows what those before it allow |
+//! | `right($repo, $op)` | in a token of a user's rights: `$op`, the most it allows on the repository `$repo`, or on every one for `"*"` |
+//! | `users($repo)` | in a token of a user's rights: it manages the users of the repository `$repo`, or of every one for `"*"`: it makes users, adds and removes their keys, and grants them read or write there |
 //! | `expires($date)` | when it expires; the block also checks it itself, with `check if time($time), $time <= $date` |
 //! | `path($prefix)` | kept for folder access: a token limited to the folders under these prefixes. None is written yet, and a token without one covers every path |
 //!
-//! A token has one of each, but `path`: the rights it gives are those of its `repo` facts
-//! with its `op` facts, so a token with two of either gives every pair.
+//! A token of one grant has one `repo` and one `op`, and no `path`: the rights it gives are
+//! those of its `repo` facts with its `op` facts, so a token with two of either gives every
+//! pair. A token of a user's rights has none of either, and a `right` per repository, of
+//! which the largest that reaches a repository holds, and a `users` per repository whose
+//! users it manages. The users right is apart from the operations: `admin` does not hold it,
+//! and it reads nothing.
 //!
 //! The `user` of a token is a name its server's admin chose when the token was minted, and
 //! the same name is what the admin writes in a region of a repository: a folder whose files
@@ -44,13 +51,18 @@
 //! |---|---|
 //! | `time($date)` | the server's time, from its environment |
 //! | `resource($name)` | the repository the call is for; `resource("*")` for a service of the server itself, such as the one that makes repositories |
-//! | `operation($op)` | what the call needs: `"read"`, `"write"` or `"admin"` |
+//! | `operation($op)` | what the call needs: `"read"`, `"write"` or `"admin"`; `"users"` to manage the users of the resource ([`Verifier::check_users`]); `"account"` to reach the keys of the token's own user, with `resource("*")` ([`Verifier::check_account`]) |
 //!
 //! And one policy, which the facts of the token's first block alone can meet: the call is
-//! allowed if the token names a user, if its `op` allows the call's `operation`, and if its
-//! `repo` is the call's `resource` or `"*"`. Then every check of every block must pass.
+//! allowed if the token names a user and either its `op` allows the call's `operation` and
+//! its `repo` is the call's `resource` or `"*"`; or one of its `right` facts does so; or the
+//! call manages users and one of its `users` facts names the `resource` or `"*"`; or the call
+//! is on the account of its user. An operation allows those below it, `"admin"` neither
+//! `"users"` nor `"account"`. Then every check of every block must pass.
 //! So a holder narrows a token with checks such as `check if operation("read")`, `check if
-//! resource("mono")` or `check if time($time), $time <= 2026-12-23T00:00:00Z`.
+//! resource("mono")` or `check if time($time), $time <= 2026-12-23T00:00:00Z`. A token
+//! narrowed to operations or to a repository no longer reaches its user's account: given to
+//! a program, it does not add keys.
 //!
 //! # Two failures
 //!
@@ -102,5 +114,5 @@ mod verify;
 
 pub use key::{KeyError, PublicKey, RootKey};
 pub use revoked::{Revoked, RevokedError};
-pub use token::{Grant, Narrowing, Op, Repos, Token, TokenError};
+pub use token::{Grant, Narrowing, Op, Repos, Rights, Token, TokenError};
 pub use verify::{CACHED, Call, Caller, Refusal, Target, Verifier};

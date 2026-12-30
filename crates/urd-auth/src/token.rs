@@ -108,6 +108,9 @@ impl FromStr for Repos {
 pub(crate) const ALL_REPOS: &str = "*";
 
 /// What a token grants: the facts of its first block.
+///
+/// A token of one grant is what an admin mints by hand; one of a user's rights, as a
+/// sign-in mints it, is [`Rights`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
     /// Who it is for: the name the logs give, and the regions of a repository name.
@@ -118,6 +121,26 @@ pub struct Grant {
     pub op: Op,
     /// When it expires, to the second: a token is good up to that second, and refused past
     /// it.
+    pub expires: SystemTime,
+}
+
+/// What a user may do, as a server's list of users says it: what the token of a sign-in
+/// grants.
+///
+/// Its first block holds `user`, a fact `right($repo, $op)` per grant, a fact `users($repo)`
+/// per repository whose users it manages, and `expires` (see the crate's documentation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rights {
+    /// Who it is for.
+    pub user: String,
+    /// The most each repository allows: a repository by its name, or every repository. Of
+    /// two grants that reach a repository, the larger holds.
+    pub grants: Vec<(Repos, Op)>,
+    /// The repositories whose users it manages: it makes users, adds and removes their keys,
+    /// and grants them those repositories. The right gives no access to a repository: it is
+    /// apart from the operations, and an admin's token does not hold it.
+    pub users: Vec<Repos>,
+    /// When it expires, to the second.
     pub expires: SystemTime,
 }
 
@@ -242,18 +265,8 @@ impl RootKey {
     /// `*`, or an expiry before 1970; [`TokenError::Random`] if `env` has no randomness to
     /// give.
     pub fn mint<E: Env>(&self, env: &E, grant: &Grant) -> Result<Token, TokenError> {
-        if grant.user.is_empty() {
-            return Err(TokenError::Invalid {
-                why: "an empty user".to_owned(),
-            });
-        }
-        if let Repos::One(name) = &grant.repos
-            && (name.is_empty() || name == ALL_REPOS)
-        {
-            return Err(TokenError::Invalid {
-                why: format!("{name:?} is not the name of a repository"),
-            });
-        }
+        check_user(&grant.user)?;
+        check_repos(&grant.repos)?;
         let expires = date(grant.expires)?;
         let expiry = expiry_check(grant.expires)?;
         let builder = Biscuit::builder()
@@ -263,6 +276,57 @@ impl RootKey {
             .and_then(|builder| builder.fact(fact("expires", &[expires])))
             .and_then(|builder| builder.check(expiry))
             .map_err(|error| invalid(&error))?;
+        self.sign(env, builder)
+    }
+
+    /// A token that grants `rights`, signed by this key: what a sign-in gives a user.
+    ///
+    /// # Errors
+    ///
+    /// As [`RootKey::mint`]: [`TokenError::Invalid`] for an empty user or repository name, a
+    /// repository named `*`, or an expiry before 1970; [`TokenError::Random`] if `env` has
+    /// no randomness to give.
+    pub fn mint_rights<E: Env>(&self, env: &E, rights: &Rights) -> Result<Token, TokenError> {
+        check_user(&rights.user)?;
+        for repos in rights
+            .grants
+            .iter()
+            .map(|(repos, _)| repos)
+            .chain(&rights.users)
+        {
+            check_repos(repos)?;
+        }
+        let expires = date(rights.expires)?;
+        let expiry = expiry_check(rights.expires)?;
+        let mut builder = Biscuit::builder()
+            .fact(fact("user", &[string(&rights.user)]))
+            .map_err(|error| invalid(&error))?;
+        for (repos, op) in &rights.grants {
+            builder = builder
+                .fact(fact(
+                    "right",
+                    &[string(repos.as_str()), string(op.as_str())],
+                ))
+                .map_err(|error| invalid(&error))?;
+        }
+        for repos in &rights.users {
+            builder = builder
+                .fact(fact("users", &[string(repos.as_str())]))
+                .map_err(|error| invalid(&error))?;
+        }
+        let builder = builder
+            .fact(fact("expires", &[expires]))
+            .and_then(|builder| builder.check(expiry))
+            .map_err(|error| invalid(&error))?;
+        self.sign(env, builder)
+    }
+
+    /// The token of the first block `builder`, signed by this key.
+    fn sign<E: Env>(
+        &self,
+        env: &E,
+        builder: biscuit_auth::builder::BiscuitBuilder,
+    ) -> Result<Token, TokenError> {
         let next = private_key(env).map_err(|error| TokenError::Random(error.to_string()))?;
         let token = builder
             .build_with_key_pair(
@@ -304,6 +368,28 @@ impl fmt::Display for TokenError {
 }
 
 impl std::error::Error for TokenError {}
+
+/// Checks that `user` names a user.
+fn check_user(user: &str) -> Result<(), TokenError> {
+    if user.is_empty() {
+        return Err(TokenError::Invalid {
+            why: "an empty user".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Checks that `repos` is `*` or names a repository: not empty, nor `*` itself.
+fn check_repos(repos: &Repos) -> Result<(), TokenError> {
+    if let Repos::One(name) = repos
+        && (name.is_empty() || name == ALL_REPOS)
+    {
+        return Err(TokenError::Invalid {
+            why: format!("{name:?} is not the name of a repository"),
+        });
+    }
+    Ok(())
+}
 
 /// A token that does not read, for the reason `error`.
 fn malformed(error: &biscuit_auth::error::Token) -> TokenError {
