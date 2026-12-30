@@ -20,5 +20,6 @@ mod regions;
 mod serve;
 mod speed;
 mod stop;
+mod sync_speed;
 mod syntax;
 mod tls;
