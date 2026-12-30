@@ -4,11 +4,11 @@
 //! ([`urd_wc::commit`]); then whether the server took a changeset whose answer was lost,
 //! and the ref it moves forward.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use urd_engine::{
-    Error, MAX_CALL_BYTES, MAX_ITEMS, Moves, RefName, RefRules, RegionAccess, RepoApi,
-    WorkspaceName,
+    Contents, Edit, Error, MAX_CALL_BYTES, MAX_ITEMS, MAX_PAGE, Moves, RefName, RefRules,
+    RegionAccess, RepoApi, WorkspaceName,
 };
 use urd_env::{Env, FileOf};
 use urd_proto::node::v1 as pn;
@@ -90,12 +90,6 @@ pub(super) async fn prepare<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
     parent: ChangesetId,
     request: &pn::CommitRequest,
 ) -> Result<Prepared, connectrpc::ConnectError> {
-    let mut paths = Vec::with_capacity(request.paths.len());
-    for path in &request.paths {
-        paths.push(RepoPath::new(path.as_str()).map_err(|error| {
-            connectrpc::ConnectError::invalid_argument(format!("{path}: {error}"))
-        })?);
-    }
     let change_id = <[u8; ChangeId::LEN]>::try_from(request.change_id.as_slice())
         .map(ChangeId::from_bytes)
         .map_err(|_| {
@@ -105,45 +99,10 @@ pub(super) async fn prepare<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
                 ChangeId::LEN
             ))
         })?;
-    let failed = |error: urd_vfs::VfsError| {
-        connectrpc::ConnectError::unavailable(format!("the working copy's status: {error}"))
+    let changes = match changes_taken(vfs, client, request, None).await? {
+        Ok(changes) => changes,
+        Err(refusal) => return Ok(Prepared::Refused(refusal)),
     };
-    // Not made durable first, which costs a sync of each file written since the last: the
-    // commit records the changes on the server, and the move onto it makes the working
-    // copy durable, the files it recorded let go.
-    let status = vfs.status().await.map_err(failed)?;
-    let changes: Vec<urd_wc::Change> = status
-        .changes
-        .iter()
-        .filter(|change| {
-            paths.is_empty()
-                || paths
-                    .iter()
-                    .any(|path| *path == change.path || path.is_ancestor_of(&change.path))
-        })
-        .filter_map(wc_change)
-        .collect();
-    if changes.is_empty() {
-        let message = if paths.is_empty() {
-            "nothing to commit: no file differs from the head".to_owned()
-        } else {
-            "nothing to commit: no file differs from the head at the paths given".to_owned()
-        };
-        return Ok(Prepared::Refused(refused(
-            pn::Refusal::REFUSAL_NOTHING_TO_COMMIT,
-            message,
-        )));
-    }
-    let access = client
-        .region_access()
-        .await
-        .map_err(|error| upstream(&error))?;
-    if let Some(refusal) = not_written(&changes, &access) {
-        return Ok(Prepared::Refused(refusal));
-    }
-    if let Some(refusal) = put_contents(vfs, client, &changes, &access).await? {
-        return Ok(Prepared::Refused(refusal));
-    }
     let parents = vec![parent];
     let mut nodes = Vec::new();
     let built = urd_wc::commit::file_changes(&parents, &changes, |node| nodes.push(node.bytes))
@@ -174,6 +133,155 @@ pub(super) async fn prepare<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
         id: ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes)),
         bytes,
         parents,
+        added: count(|change| matches!(change, urd_wc::Change::Added { .. })),
+        modified: count(|change| matches!(change, urd_wc::Change::Modified { .. })),
+        removed: count(|change| matches!(change, urd_wc::Change::Removed { .. })),
+    }))
+}
+
+/// The changes of `vfs` at the paths `request` names (every change if none), from its
+/// status, their contents that `client`'s server lacks sent, each in the namespace of its
+/// path; or the daemon's refusal: of no change (unless `amend` says that an amend with a
+/// message takes none), of a change in a region the user doesn't write, or of a file that
+/// changed as it was read. For an amend below the head, `amend` holds the paths changed
+/// above the changeset amended, whose changes are refused.
+async fn changes_taken<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
+    vfs: &Vfs<E, S, O>,
+    client: &RemoteClient,
+    request: &pn::CommitRequest,
+    amend: Option<&BTreeSet<RepoPath>>,
+) -> Result<Result<Vec<urd_wc::Change>, pn::Refused>, connectrpc::ConnectError> {
+    let mut paths = Vec::with_capacity(request.paths.len());
+    for path in &request.paths {
+        paths.push(RepoPath::new(path.as_str()).map_err(|error| {
+            connectrpc::ConnectError::invalid_argument(format!("{path}: {error}"))
+        })?);
+    }
+    let failed = |error: urd_vfs::VfsError| {
+        connectrpc::ConnectError::unavailable(format!("the working copy's status: {error}"))
+    };
+    // Not made durable first, which costs a sync of each file written since the last: the
+    // commit records the changes on the server, and the move onto it makes the working
+    // copy durable, the files it recorded let go.
+    let status = vfs.status().await.map_err(failed)?;
+    let changes: Vec<urd_wc::Change> = status
+        .changes
+        .iter()
+        .filter(|change| {
+            paths.is_empty()
+                || paths
+                    .iter()
+                    .any(|path| *path == change.path || path.is_ancestor_of(&change.path))
+        })
+        .filter_map(wc_change)
+        .collect();
+    let what = if request.amend { "amend" } else { "commit" };
+    // An amend may give a new message alone.
+    if changes.is_empty() && (!request.amend || request.message.is_empty()) {
+        let message = if paths.is_empty() {
+            format!("nothing to {what}: no file differs from the head")
+        } else {
+            format!("nothing to {what}: no file differs from the head at the paths given")
+        };
+        return Ok(Err(refused(
+            pn::Refusal::REFUSAL_NOTHING_TO_COMMIT,
+            message,
+        )));
+    }
+    if let Some(above) = amend
+        && let Some(change) = changes.iter().find(|change| above.contains(change.path()))
+    {
+        let path = change.path();
+        return Ok(Err(pn::Refused {
+            refusal: pn::Refusal::REFUSAL_CHANGED_ABOVE.into(),
+            message: format!(
+                "`{path}` is changed by a changeset above the one amended: its change can't go \
+                 below them"
+            ),
+            path: path.as_str().to_owned(),
+            ..Default::default()
+        }));
+    }
+    if changes.is_empty() {
+        return Ok(Ok(changes));
+    }
+    let access = client
+        .region_access()
+        .await
+        .map_err(|error| upstream(&error))?;
+    if let Some(refusal) = not_written(&changes, &access) {
+        return Ok(Err(refusal));
+    }
+    if let Some(refusal) = put_contents(vfs, client, &changes, &access).await? {
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(changes))
+}
+
+/// The edits of an amend made of a working copy's changes, not yet sent.
+pub(super) struct Edits {
+    pub(super) files: BTreeMap<RepoPath, Edit>,
+    pub(super) added: u64,
+    pub(super) modified: u64,
+    pub(super) removed: u64,
+}
+
+/// What became of an amend before it was sent.
+pub(super) enum PreparedAmend {
+    /// The edits, with their contents on the server.
+    Made(Edits),
+    /// The daemon refused it: nothing was sent, or only contents.
+    Refused(pn::Refused),
+}
+
+/// Takes the changes of `vfs` at the paths `request` names (every change if none), as
+/// [`prepare`] does, for an amend of `target` in a working copy on `head`: refused if one is
+/// at a path a changeset above `target` changes; sends their contents, and gives the edits
+/// that fold them into `target`.
+///
+/// # Errors
+///
+/// The failures of the server, as its own errors; of the core, as `unavailable`.
+pub(super) async fn prepare_amend<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
+    vfs: &Vfs<E, S, O>,
+    client: &RemoteClient,
+    (head, target): (ChangesetId, ChangesetId),
+    request: &pn::CommitRequest,
+) -> Result<PreparedAmend, connectrpc::ConnectError> {
+    let mut above = BTreeSet::new();
+    if target != head {
+        let mut after: Option<RepoPath> = None;
+        loop {
+            let page = client
+                .changed_files(Some(target), Some(head), after.as_ref(), MAX_PAGE)
+                .await
+                .map_err(|error| upstream(&error))?;
+            after = page.files.last().map(|(path, _)| path.clone());
+            above.extend(page.files.into_iter().map(|(path, _)| path));
+            if !page.more {
+                break;
+            }
+        }
+    }
+    let changes = match changes_taken(vfs, client, request, Some(&above)).await? {
+        Ok(changes) => changes,
+        Err(refusal) => return Ok(PreparedAmend::Refused(refusal)),
+    };
+    let mut edits = BTreeMap::new();
+    for change in &changes {
+        let edit = match change.now() {
+            Some(now) => Edit::Put {
+                contents: Contents::Id(now.content),
+                kind: now.kind,
+            },
+            None => Edit::Delete,
+        };
+        edits.insert(change.path().clone(), edit);
+    }
+    let count =
+        |kind: fn(&urd_wc::Change) -> bool| changes.iter().filter(|c| kind(c)).count() as u64;
+    Ok(PreparedAmend::Made(Edits {
+        files: edits,
         added: count(|change| matches!(change, urd_wc::Change::Added { .. })),
         modified: count(|change| matches!(change, urd_wc::Change::Modified { .. })),
         removed: count(|change| matches!(change, urd_wc::Change::Removed { .. })),

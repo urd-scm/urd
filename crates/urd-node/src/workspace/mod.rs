@@ -1478,6 +1478,150 @@ impl<E: Env> Workspaces<E> {
         })
     }
 
+    /// Folds the changes of the working copy `request` names into a changeset of the stack
+    /// of the workspace it follows, as the server amends it (`RepoApi::amend`), then moves the
+    /// working copy onto the new head, as a commit does: the changes folded in are no longer
+    /// changes, the others stay. Refused, before the server is asked, if the working copy
+    /// follows a ref, or for a change at a path that a changeset above the one amended
+    /// changes. The server makes the new head, so the move is named in the working copy's
+    /// record only once the server answered: a daemon that stops before leaves the working
+    /// copy behind the workspace, as another's move would, until a sync.
+    pub(crate) async fn amend(
+        &self,
+        request: pn::CommitRequest,
+    ) -> Result<pn::CommitResponse, ConnectError> {
+        let held = self.hold(&request.workspace).await?;
+        let _busy = held.busy.lock().await;
+        let mut record = self.settle(&held).await?;
+        let (client, followed) = self
+            .upstream(&record, &held.legacy)
+            .await
+            .map_err(ConnectError::unavailable)?;
+        let Followed::Workspace(name) = &followed else {
+            let refusal = commit::refused(
+                pn::Refusal::REFUSAL_NO_STACK,
+                "the working copy follows a ref, not a workspace: there is no stack to amend"
+                    .to_owned(),
+            );
+            return self.refused_commit(&held.id, refusal).await;
+        };
+        let on = changeset_of(&record)?;
+        let target = if request.into.is_empty() {
+            on
+        } else {
+            let hash = <[u8; 32]>::try_from(request.into.as_slice())
+                .map_err(|_| ConnectError::invalid_argument("into: an id of 32 bytes"))?;
+            ChangesetId::from_hash(Hash::from_bytes(hash))
+        };
+        let onto = request
+            .onto
+            .as_deref()
+            .map(urd_engine::RefName::new)
+            .transpose()
+            .map_err(|error| ConnectError::invalid_argument(format!("onto: {error}")))?;
+        let prepared = commit::prepare_amend(&held.vfs, &client, (on, target), &request).await?;
+        let commit::Edits {
+            files: edits,
+            added,
+            modified,
+            removed,
+        } = match prepared {
+            commit::PreparedAmend::Refused(refusal) => {
+                return self.refused_commit(&held.id, refusal).await;
+            }
+            commit::PreparedAmend::Made(edits) => edits,
+        };
+        let call = urd_engine::Amend {
+            workspace: name.clone(),
+            expected: record.version,
+            onto,
+            target,
+            edits,
+            message: (!request.message.is_empty()).then(|| request.message.clone()),
+            committer: Some(urd_types::changeset::Person {
+                name: request.author_name.clone(),
+                email: request.author_email.clone(),
+            }),
+        };
+        let amended = client
+            .amend(call)
+            .await
+            .map_err(|error| commit::upstream(&error))?;
+        if amended.changed() {
+            let new_head = amended.workspace.head.unwrap_or(on);
+            self.follow_amend(
+                &held,
+                &mut record,
+                &client,
+                new_head,
+                amended.workspace.version,
+            )
+            .await?;
+        }
+        let new = client
+            .changesets(&[amended.new])
+            .await
+            .map_err(|error| commit::upstream(&error))?;
+        let parents = new
+            .into_iter()
+            .flatten()
+            .flat_map(|changeset| changeset.parents)
+            .map(|parent| parent.hash().as_bytes().to_vec())
+            .collect();
+        Ok(pn::CommitResponse {
+            parents,
+            workspace: buffa::MessageField::some(self.message(&held.id).await?),
+            ..amended_response(&amended, [added, modified, removed])
+        })
+    }
+
+    /// Moves the working copy `held`, whose record is `record`, onto `to`, the new head an
+    /// amend on the server made at version `version` of its workspace, as a commit moves it.
+    async fn follow_amend(
+        &self,
+        held: &Held<E>,
+        record: &mut Record,
+        client: &RemoteClient,
+        to: ChangesetId,
+        version: u64,
+    ) -> Result<(), ConnectError> {
+        let tree = client
+            .root_tree(to)
+            .await
+            .map_err(|error| commit::upstream(&error))?;
+        let target = Target {
+            changeset: to.hash(),
+            tree: tree.hash(),
+            version,
+            follows: None,
+        };
+        // Taken: a daemon that stops from here on finishes the move without the server.
+        record.pending = Some(Pending {
+            changeset: to.hash().to_string(),
+            root_tree: Some(tree.hash().to_string()),
+            version: Some(version),
+            follows: None,
+        });
+        self.save(record).await.map_err(ConnectError::unavailable)?;
+        let report = self.go(record, &held.vfs, &target, None).await;
+        tell(held, &report.map_err(ConnectError::unavailable)?).await;
+        Ok(())
+    }
+
+    /// The answer of a commit or an amend of the working copy `id` that the daemon refused as
+    /// `refused`, before the server was asked.
+    async fn refused_commit(
+        &self,
+        id: &str,
+        refused: pn::Refused,
+    ) -> Result<pn::CommitResponse, ConnectError> {
+        Ok(pn::CommitResponse {
+            refused: buffa::MessageField::some(refused),
+            workspace: buffa::MessageField::some(self.message(id).await?),
+            ..Default::default()
+        })
+    }
+
     /// Moves the working copy `request` names to the changeset it names, merging its
     /// changes into it: refused if the working copy is no longer on the changeset the
     /// request expects. The move is named in the working copy's record before it starts,
@@ -2210,6 +2354,39 @@ fn changeset_of(record: &Record) -> Result<ChangesetId, ConnectError> {
 fn parse_hash(text: &str) -> Result<Hash, ConnectError> {
     text.parse()
         .map_err(|_| ConnectError::internal(format!("{text}: no id")))
+}
+
+/// The answer of the amend `amended`, of files added, modified and removed as `counts`
+/// says: the new version, the one it replaced, those rebased above it and the files merged.
+fn amended_response(amended: &urd_engine::Amended, counts: [u64; 3]) -> pn::CommitResponse {
+    let [added, modified, removed] = counts;
+    pn::CommitResponse {
+        changeset: amended.new.hash().as_bytes().to_vec(),
+        added,
+        modified,
+        removed,
+        amended: amended.old.hash().as_bytes().to_vec(),
+        rebased: amended
+            .rebased
+            .iter()
+            .map(|&(original, rebased)| pn::Rebased {
+                original: original.hash().as_bytes().to_vec(),
+                rebased: rebased.hash().as_bytes().to_vec(),
+                ..Default::default()
+            })
+            .collect(),
+        merged: amended
+            .merged
+            .iter()
+            .map(|file| pn::AmendMerged {
+                changeset: file.changeset.hash().as_bytes().to_vec(),
+                path: file.path.as_str().to_owned(),
+                step: file.step.map_or("", urd_engine::Step::word).to_owned(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
 }
 
 /// Tells the kernel of the mount of `held` what the move of its base `report` tells of made

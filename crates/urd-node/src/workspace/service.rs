@@ -74,8 +74,13 @@ impl<E: Env> pn::Workspaces for WorkspaceService<E> {
         request: ServiceRequest<'_, pn::CommitRequest>,
     ) -> ServiceResult<pn::CommitResponse> {
         self.workspaces.ready().await;
+        let request = request.to_owned_message();
         // Boxed: a commit holds the calls of its server, which are large.
-        let made = Box::pin(self.workspaces.commit(request.to_owned_message())).await?;
+        let made = if request.amend {
+            Box::pin(self.workspaces.amend(request)).await?
+        } else {
+            Box::pin(self.workspaces.commit(request)).await?
+        };
         Response::ok(made)
     }
 
