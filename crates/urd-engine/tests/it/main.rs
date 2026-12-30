@@ -27,6 +27,7 @@ mod infos;
 mod init;
 mod land;
 mod land_contended;
+mod land_copies;
 mod land_cost;
 mod land_dst;
 mod land_failures;

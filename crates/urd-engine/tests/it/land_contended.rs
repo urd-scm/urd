@@ -77,7 +77,7 @@ fn manifest(lines: &[(usize, &str)]) -> Vec<u8> {
 }
 
 /// A repository whose `main` is at a first changeset of `files`.
-async fn repository(files: &[(&str, Vec<u8>)]) -> (Repo, ChangesetId) {
+pub(crate) async fn repository(files: &[(&str, Vec<u8>)]) -> (Repo, ChangesetId) {
     let repo = Repo::new().await;
     repo.engine
         .put_contents(files.iter().map(|(_, bytes)| bytes.clone()).collect())
@@ -111,7 +111,7 @@ async fn repository(files: &[(&str, Vec<u8>)]) -> (Repo, ChangesetId) {
 
 /// Makes the workspace `name` at `base` with one changeset writing `files`: the request
 /// that lands it onto `main`.
-async fn work(
+pub(crate) async fn work(
     engine: &MemEngine,
     name: &str,
     base: ChangesetId,
@@ -147,7 +147,7 @@ async fn work(
 }
 
 /// Moves `main` forward by a changeset of `files` made elsewhere: what landed meanwhile.
-async fn advance(engine: &MemEngine, files: Vec<(&str, Vec<u8>)>, millis: i64) {
+pub(crate) async fn advance(engine: &MemEngine, files: Vec<(&str, Vec<u8>)>, millis: i64) {
     engine
         .put_contents(files.iter().map(|(_, bytes)| bytes.clone()).collect())
         .await
@@ -173,11 +173,12 @@ async fn bytes(engine: &MemEngine, at: ChangesetId, name: &str) -> Vec<u8> {
 
 /// What runs before a merger gives the syntax-tree merge of a land: given how many lands
 /// it has served, this one counted.
-type Before = Box<dyn Fn(usize) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+pub(crate) type Before =
+    Box<dyn Fn(usize) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// A merger with no syntax-tree step that counts the lands it serves, each a merge outside
 /// the round, and runs `before` for each.
-struct Counted {
+pub(crate) struct Counted {
     served: Arc<AtomicUsize>,
     before: Before,
 }
@@ -195,7 +196,7 @@ impl LandMerger for Counted {
 
 /// A merger that counts the merges outside the round and runs `before` for each: it, and
 /// its count.
-fn counted(before: Before) -> (Arc<Counted>, Arc<AtomicUsize>) {
+pub(crate) fn counted(before: Before) -> (Arc<Counted>, Arc<AtomicUsize>) {
     let served = Arc::new(AtomicUsize::new(0));
     let merger = Arc::new(Counted {
         served: Arc::clone(&served),
@@ -437,7 +438,7 @@ fn a_member_back_from_merging_lands_before_the_members_that_came_before_it() {
 
 /// The version of `f` in the tests of merging again: ten lines, the first `first` and the
 /// last `last`.
-fn ten(first: &str, last: &str) -> Vec<u8> {
+pub(crate) fn ten(first: &str, last: &str) -> Vec<u8> {
     let mut text = format!("{first}\n");
     for n in 2..10 {
         writeln!(text, "{n}").unwrap();
