@@ -5,6 +5,7 @@
 //! in the middle of the reads leaves the model as it was, for the next opening to check from.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::future::Future;
 use std::ops::Bound;
 use std::pin::Pin;
@@ -577,6 +578,50 @@ fn learn_again(record: &mut Record, rules: &Attributes, lesson: &Lesson) {
     }
 }
 
+/// The versions of the small file at `path` around a land of the stack `originals` whose
+/// base is at place `base`: as each changeset of the stack read and wrote it, and each
+/// version of the ref's since the base, for a person to read in a broken rule.
+fn sides_of(
+    record: &Record,
+    model: &Model,
+    originals: &[ChangesetId],
+    path: &RepoPath,
+    base: u64,
+) -> String {
+    let text = |bytes: &[u8]| -> String {
+        if bytes.len() > 400 {
+            format!("{} bytes", bytes.len())
+        } else {
+            format!("{:?}", String::from_utf8_lossy(bytes))
+        }
+    };
+    let mut out = String::new();
+    for id in originals {
+        if let Some(shared) = record.made.get(id).and_then(|made| made.shared.get(path)) {
+            let (read, wrote) = (text(&shared.base), text(&shared.ours));
+            write!(out, "{id} read {read} and wrote {wrote}; ").unwrap();
+        } else if let Some(change) = record.made.get(id).and_then(|made| made.changes.get(path)) {
+            write!(out, "{id} wrote {change:?}; ").unwrap();
+        }
+    }
+    // From the version the base holds on.
+    let versions = model.history.get(path).map_or(&[][..], Vec::as_slice);
+    let start = versions
+        .iter()
+        .map(|(at, _)| *at)
+        .filter(|at| *at <= base)
+        .max()
+        .unwrap_or(0);
+    let since: Vec<&(u64, ContentId)> = versions.iter().filter(|(at, _)| *at >= start).collect();
+    write!(out, "the ref's versions from the base's on {since:?}").unwrap();
+    if path.as_str() == TOOLS {
+        for (at, bytes) in model.tools.iter().filter(|(at, _)| *at >= start) {
+            write!(out, "; at {at} {}", text(bytes)).unwrap();
+        }
+    }
+    out
+}
+
 /// What a land of a log entry leaves to learn, as the server learns it: its workspace, the
 /// files it changed as they are after it, the tools at the stack's base and as the stack
 /// wrote them if it changed them, the place of the stack's base and the last place before
@@ -855,7 +900,21 @@ fn apply(record: &mut Record, read: &Read, kept: &Kept) {
         let merged: BTreeMap<&RepoPath, &LandMergedFile> =
             one.merged.iter().map(|file| (&file.path, file)).collect();
         for (path, (_, written)) in &changes {
-            let since = model.last_change.get(path).is_some_and(|&at| at > base);
+            // Changed since the base: for a shared file, which can go back to a version it
+            // had, the content at the tip is not the one at the base (both changes are then
+            // in the history, and three ways give the stack's side); for any other, a change
+            // landed after the base.
+            let since = match model.history.get(path) {
+                Some(versions) => {
+                    let at_base = versions
+                        .iter()
+                        .rev()
+                        .find(|(at, _)| *at <= base)
+                        .map(|(_, content)| *content);
+                    model.files.get(path).copied() != at_base
+                }
+                None => model.last_change.get(path).is_some_and(|&at| at > base),
+            };
             // The ref holds what the stack writes: the same change on both sides, nothing
             // to merge.
             let same = model.files.get(path).copied() == *written;
@@ -863,12 +922,15 @@ fn apply(record: &mut Record, read: &Read, kept: &Kept) {
                 (true, false) => problems.push(format!(
                     "revision {revision} lands {path} from the stack of {top} over a change made \
                      since its base, unmerged: a lost update (base {} at place {base}, the path \
-                     changed at place {:?}, the land's pairs {:?}, workspace {} at version {})",
+                     changed at place {:?}, the land's pairs {:?}, workspace {} at version {}, \
+                     merges recorded {:?}; {})",
                     stack.base,
                     model.last_change.get(path),
                     one.pairs,
                     one.workspace,
-                    one.version
+                    one.version,
+                    one.merged,
+                    sides_of(record, &model, &originals, path, base)
                 )),
                 (false, true) => problems.push(format!(
                     "revision {revision} merged {path}, which only the stack of {top} changed"
