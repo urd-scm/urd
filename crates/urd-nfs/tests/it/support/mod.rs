@@ -14,7 +14,7 @@
 )]
 
 pub mod client;
-#[path = "../../../urd-vfs/tests/support/mod.rs"]
+#[path = "../../../../urd-vfs/tests/support/mod.rs"]
 mod vfs;
 
 use std::path::PathBuf;

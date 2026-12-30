@@ -8,7 +8,7 @@
     reason = "tests and their helpers, which panic on a failure"
 )]
 
-mod support;
+use crate::support;
 
 use std::collections::{BTreeMap, BTreeSet};
 

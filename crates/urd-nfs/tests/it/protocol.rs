@@ -8,7 +8,7 @@
     reason = "tests and their helpers, which panic on a failure"
 )]
 
-mod support;
+use crate::support;
 
 use support::client::{Client, Denied, How, Set};
 use support::{Place, SALT, USER, dir, exec, file, link, runtime};
