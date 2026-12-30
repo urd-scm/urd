@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use urd_derive::{GraphRecord, RootTree, derive};
 use urd_engine::state::{decode_land_conflicts, index_key, land_conflicts_key};
 use urd_engine::{
@@ -794,7 +795,19 @@ async fn land<M: MetaBackend>(
     let send = |copies: &mut JoinSet<_>, n: usize| {
         let engine = engine.clone();
         let request = landing.request.clone();
-        copies.spawn(async move { (n, engine.land(request).await) });
+        copies.spawn(async move {
+            let begun = Instant::now();
+            let answer = engine.land(request).await;
+            let answered = Instant::now();
+            (
+                n,
+                Sent {
+                    begun,
+                    answered,
+                    answer,
+                },
+            )
+        });
     };
     match how {
         Send::Once => send(&mut copies, 0),
@@ -819,7 +832,9 @@ async fn land<M: MetaBackend>(
         }
     }
     answers.sort_by_key(|(n, _)| *n);
-    let answers: Vec<Result<Landed, Error>> = answers.into_iter().map(|(_, a)| a).collect();
+    let copies: Vec<Sent> = answers.into_iter().map(|(_, copy)| copy).collect();
+    same_answers(agent, &mut lock(with.shared), &landing, &copies);
+    let answers: Vec<Result<Landed, Error>> = copies.into_iter().map(|copy| copy.answer).collect();
     // A land answered as landed is the server's promise that it is durable: the model holds
     // it to that from the answer on, before the agent waits for anything.
     if let Some(landed) = answers.iter().find_map(|answer| answer.as_ref().ok())
@@ -853,6 +868,63 @@ async fn land<M: MetaBackend>(
                 lock(with.shared).agents[agent].workspace = None;
             }
             settled
+        }
+    }
+}
+
+/// A copy of a land an agent sent: when it was sent and answered, and its answer.
+struct Sent {
+    begun: Instant,
+    answered: Instant,
+    answer: Result<Landed, Error>,
+}
+
+/// Whether `answer` leaves the land's fate unknown: it may have landed.
+fn unknown(answer: &Result<Landed, Error>) -> bool {
+    matches!(
+        answer,
+        Err(Error::Failed(_) | Error::Refused(Refusal::ChangedDuringCall))
+    )
+}
+
+/// Checks that the copies of the land `landing` got the first one's answer: two copies on
+/// their way at once got one answer, and a copy sent once another landed got its answer,
+/// unless its own fate is unknown. Two times the same are taken as neither before the
+/// other.
+fn same_answers(agent: usize, record: &mut Record, landing: &Landing, copies: &[Sent]) {
+    let landed =
+        |answer: &Result<Landed, Error>| answer.as_ref().is_ok_and(|one| !one.up_to_date());
+    let alike = |one: &Result<Landed, Error>, other: &Result<Landed, Error>| match (one, other) {
+        (Ok(one), Ok(other)) => one == other,
+        (Err(one), Err(other)) => format!("{one:?}") == format!("{other:?}"),
+        _ => false,
+    };
+    for (n, one) in copies.iter().enumerate() {
+        for other in &copies[n + 1..] {
+            let (first, then) = if one.begun <= other.begun {
+                (one, other)
+            } else {
+                (other, one)
+            };
+            let together = then.begun < first.answered;
+            let after_landed =
+                then.begun > first.answered && landed(&first.answer) && !unknown(&then.answer);
+            if !(together || after_landed) {
+                continue;
+            }
+            record.stats.copies_checked += 1;
+            if !alike(&first.answer, &then.answer) {
+                let when = if together {
+                    "at once"
+                } else {
+                    "after it landed"
+                };
+                record.violation(format!(
+                    "agent {agent}'s land of {} sent again {when} got another answer: {:?}, \
+                     then {:?}",
+                    landing.top, first.answer, then.answer
+                ));
+            }
         }
     }
 }

@@ -54,6 +54,9 @@
 //!    for that file, as the model learns it again from the sides it knows (read before the
 //!    log at each step, so that the land it came from is checked by then); and a land
 //!    settled by one (step `known`) replays with those the ref keeps;
+//! 9. the copies of one land get the first one's answer: two copies on their way at once get
+//!    one answer, whatever it is, and a copy sent once another landed gets what it got, unless
+//!    its own fate is unknown;
 //!
 //! and at the end, the rules of the whole state (`common::rules`).
 //!
@@ -215,6 +218,8 @@ pub(crate) struct Stats {
     pub(crate) files_compared: usize,
     pub(crate) trees_compared: usize,
     pub(crate) answers_checked: usize,
+    /// Pairs of copies of one land whose answers were compared (invariant 9).
+    pub(crate) copies_checked: usize,
     pub(crate) refusals_checked: usize,
     pub(crate) recoveries: usize,
     /// Lands one copy of which was refused for clashes, and a later one landed.
@@ -591,7 +596,8 @@ fn summarize(config: Config, outcome: &Outcome, wall: Duration) {
          merged, {} answered busy (the lands that merged, by the busy answers each got first: \
          {:?}), {} settled by a resolution learned ({} learned); {} power cuts ({} at a \
          barrier), {} restarts, {} failed barriers; {} entries, {} lands and {} answers \
-         checked, {} merges replayed; {:.0} s simulated, {:.0} s real; {}; broken rules: {}\n",
+         checked, {} pairs of copies of a land compared, {} merges replayed; {:.0} s simulated, \
+         {:.0} s real; {}; broken rules: {}\n",
         config.seed,
         config.agents,
         stats.landed,
@@ -609,6 +615,7 @@ fn summarize(config: Config, outcome: &Outcome, wall: Duration) {
         stats.entries,
         stats.lands_checked,
         stats.answers_checked,
+        stats.copies_checked,
         stats.merges_replayed,
         outcome.simulated.as_secs_f64(),
         wall.as_secs_f64(),
