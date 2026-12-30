@@ -2,8 +2,8 @@
 //! is checked as the engine's own: ids of 32 bytes, names and paths by their rules.
 
 use urd_engine::{
-    AttestationKind, Conflict, ConflictKind, LandMergedFile, LandRefusal, LandRequest, Landed,
-    Step, Unapproved,
+    AttestationKind, Conflict, ConflictContext, ConflictHunk, ConflictKind, LandMergedFile,
+    LandRefusal, LandRequest, Landed, OtherChange, Step, Unapproved,
 };
 use urd_proto::v1 as pb;
 use urd_proto::v1::error as pe;
@@ -113,62 +113,62 @@ pub(crate) fn landed(message: &pb::LandResponse) -> Read<Landed> {
 }
 
 /// The kind of a conflict, for the wire.
-fn kind_message(kind: &ConflictKind) -> (pe::ConflictKind, Option<String>) {
+fn kind_message(kind: &ConflictKind) -> (pb::ConflictKind, Option<String>) {
     match kind {
-        ConflictKind::BothChanged => (pe::ConflictKind::CONFLICT_KIND_BOTH_CHANGED, None),
-        ConflictKind::DeleteChange => (pe::ConflictKind::CONFLICT_KIND_DELETE_CHANGE, None),
-        ConflictKind::Nested => (pe::ConflictKind::CONFLICT_KIND_NESTED, None),
+        ConflictKind::BothChanged => (pb::ConflictKind::CONFLICT_KIND_BOTH_CHANGED, None),
+        ConflictKind::DeleteChange => (pb::ConflictKind::CONFLICT_KIND_DELETE_CHANGE, None),
+        ConflictKind::Nested => (pb::ConflictKind::CONFLICT_KIND_NESTED, None),
         ConflictKind::Case { other } => (
-            pe::ConflictKind::CONFLICT_KIND_CASE,
+            pb::ConflictKind::CONFLICT_KIND_CASE,
             Some(other.as_str().to_owned()),
         ),
-        ConflictKind::Binary => (pe::ConflictKind::CONFLICT_KIND_BINARY, None),
-        ConflictKind::Kind => (pe::ConflictKind::CONFLICT_KIND_KIND, None),
-        ConflictKind::TooLarge => (pe::ConflictKind::CONFLICT_KIND_TOO_LARGE, None),
-        ConflictKind::TimeLimit => (pe::ConflictKind::CONFLICT_KIND_TIME_LIMIT, None),
-        ConflictKind::NeedsCommand => (pe::ConflictKind::CONFLICT_KIND_NEEDS_COMMAND, None),
+        ConflictKind::Binary => (pb::ConflictKind::CONFLICT_KIND_BINARY, None),
+        ConflictKind::Kind => (pb::ConflictKind::CONFLICT_KIND_KIND, None),
+        ConflictKind::TooLarge => (pb::ConflictKind::CONFLICT_KIND_TOO_LARGE, None),
+        ConflictKind::TimeLimit => (pb::ConflictKind::CONFLICT_KIND_TIME_LIMIT, None),
+        ConflictKind::NeedsCommand => (pb::ConflictKind::CONFLICT_KIND_NEEDS_COMMAND, None),
         // A reserved name; and a kind of a later version, sent as the clash of names it is
         // nearest.
-        _ => (pe::ConflictKind::CONFLICT_KIND_RESERVED, None),
+        _ => (pb::ConflictKind::CONFLICT_KIND_RESERVED, None),
     }
 }
 
 /// The kind of a conflict, from the wire.
-fn kind(message: &pe::Conflict) -> Read<ConflictKind> {
+fn kind(message: &pb::Conflict) -> Read<ConflictKind> {
     let path =
         |text: &str| urd_types::path::RepoPath::new(text).map_err(|error| Bad::new("other", error));
     Ok(match (message.kind, message.other.as_deref()) {
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_BOTH_CHANGED), None) => {
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_BOTH_CHANGED), None) => {
             ConflictKind::BothChanged
         }
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_DELETE_CHANGE), None) => {
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_DELETE_CHANGE), None) => {
             ConflictKind::DeleteChange
         }
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_NESTED), None) => {
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_NESTED), None) => {
             ConflictKind::Nested
         }
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_CASE), Some(other)) => {
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_CASE), Some(other)) => {
             ConflictKind::Case {
                 other: path(other)?,
             }
         }
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_RESERVED), None) => {
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_RESERVED), None) => {
             ConflictKind::Reserved
         }
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_BINARY), None) => {
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_BINARY), None) => {
             ConflictKind::Binary
         }
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_KIND), None) => ConflictKind::Kind,
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_TOO_LARGE), None) => {
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_KIND), None) => ConflictKind::Kind,
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_TOO_LARGE), None) => {
             ConflictKind::TooLarge
         }
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_TIME_LIMIT), None) => {
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_TIME_LIMIT), None) => {
             ConflictKind::TimeLimit
         }
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_NEEDS_COMMAND), None) => {
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_NEEDS_COMMAND), None) => {
             ConflictKind::NeedsCommand
         }
-        (buffa::EnumValue::Known(pe::ConflictKind::CONFLICT_KIND_UNSPECIFIED), _) => {
+        (buffa::EnumValue::Known(pb::ConflictKind::CONFLICT_KIND_UNSPECIFIED), _) => {
             return Err(Bad::missing("kind"));
         }
         (buffa::EnumValue::Unknown(value), _) => {
@@ -184,9 +184,9 @@ fn kind(message: &pe::Conflict) -> Read<ConflictKind> {
 }
 
 /// A path of a stack that clashes, for the wire.
-pub(crate) fn conflict_message(conflict: &Conflict) -> pe::Conflict {
+pub(crate) fn conflict_message(conflict: &Conflict) -> pb::Conflict {
     let (kind, other) = kind_message(&conflict.kind);
-    pe::Conflict {
+    pb::Conflict {
         path: conflict.path.as_str().to_owned(),
         kind: buffa::EnumValue::Known(kind),
         other,
@@ -196,12 +196,122 @@ pub(crate) fn conflict_message(conflict: &Conflict) -> pe::Conflict {
             .iter()
             .map(|step| step.word().to_owned())
             .collect(),
+        context: conflict.context.as_deref().map(context_message).into(),
         ..Default::default()
     }
 }
 
+/// The context of a conflict, for the wire.
+fn context_message(context: &ConflictContext) -> pb::ConflictContext {
+    let file = |file: Option<urd_types::tree::File>| file.as_ref().map(wire::file_message).into();
+    let lines = |range: &std::ops::Range<u64>| pb::LineRange {
+        start: range.start,
+        end: range.end,
+        ..Default::default()
+    };
+    pb::ConflictContext {
+        base: file(context.base),
+        ours: file(context.ours),
+        theirs: file(context.theirs),
+        hunks: context
+            .hunks
+            .iter()
+            .map(|hunk| pb::ConflictHunk {
+                base: buffa::MessageField::some(lines(&hunk.base)),
+                ours: buffa::MessageField::some(lines(&hunk.ours)),
+                theirs: buffa::MessageField::some(lines(&hunk.theirs)),
+                ours_text: hunk.ours_text.clone(),
+                theirs_text: hunk.theirs_text.clone(),
+                cut: hunk.cut,
+                ..Default::default()
+            })
+            .collect(),
+        more_hunks: context.more_hunks,
+        why: context
+            .why
+            .iter()
+            .map(|other| pb::OtherChange {
+                id: id_bytes(other.id),
+                change: other.change.map(|change| change.as_bytes().to_vec()),
+                message: other.message.clone(),
+                author: buffa::MessageField::some(wire::person_message(&other.author)),
+                plans: other
+                    .plans
+                    .iter()
+                    .map(|name| name.as_str().to_owned())
+                    .collect(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// The context of a conflict, from the wire.
+fn context(message: &pb::ConflictContext) -> Read<ConflictContext> {
+    let file = |field: Option<&pb::File>| field.map(wire::file).transpose();
+    let lines = |field: Option<&pb::LineRange>, what| {
+        let range = field.ok_or_else(|| Bad::missing(what))?;
+        if range.start > range.end {
+            return Err(Bad::new(what, "a range that ends before it starts"));
+        }
+        Ok(range.start..range.end)
+    };
+    let hunks = message
+        .hunks
+        .iter()
+        .map(|hunk| {
+            Ok(ConflictHunk {
+                base: lines(hunk.base.as_option(), "base")?,
+                ours: lines(hunk.ours.as_option(), "ours")?,
+                theirs: lines(hunk.theirs.as_option(), "theirs")?,
+                ours_text: hunk.ours_text.clone(),
+                theirs_text: hunk.theirs_text.clone(),
+                cut: hunk.cut,
+            })
+        })
+        .collect::<Read<_>>()?;
+    let why = message
+        .why
+        .iter()
+        .map(|other| {
+            Ok(OtherChange {
+                id: id(&other.id, "id")?,
+                change: other
+                    .change
+                    .as_deref()
+                    .map(|bytes| crate::amending::change_id(bytes, "change"))
+                    .transpose()?,
+                message: other.message.clone(),
+                author: wire::person(
+                    other
+                        .author
+                        .as_option()
+                        .ok_or_else(|| Bad::missing("author"))?,
+                ),
+                plans: other
+                    .plans
+                    .iter()
+                    .map(|name| {
+                        urd_engine::AttachmentName::new(name)
+                            .map_err(|error| Bad::new("plans", error))
+                    })
+                    .collect::<Read<_>>()?,
+            })
+        })
+        .collect::<Read<_>>()?;
+    Ok(ConflictContext {
+        base: file(message.base.as_option())?,
+        ours: file(message.ours.as_option())?,
+        theirs: file(message.theirs.as_option())?,
+        hunks,
+        more_hunks: message.more_hunks,
+        why,
+    })
+}
+
 /// A path of a stack that clashes, from the wire.
-pub(crate) fn conflict(message: &pe::Conflict) -> Read<Conflict> {
+pub(crate) fn conflict(message: &pb::Conflict) -> Read<Conflict> {
     let path =
         urd_types::path::RepoPath::new(&message.path).map_err(|error| Bad::new("path", error))?;
     Ok(Conflict {
@@ -217,6 +327,12 @@ pub(crate) fn conflict(message: &pe::Conflict) -> Read<Conflict> {
             .iter()
             .map(|word| step(word, "tried"))
             .collect::<Read<_>>()?,
+        context: message
+            .context
+            .as_option()
+            .map(context)
+            .transpose()?
+            .map(Box::new),
     })
 }
 
@@ -281,6 +397,9 @@ pub(crate) fn refused_message(why: &LandRefusal) -> Option<pe::LandRefused> {
             kind: kind.as_str().to_owned(),
             ..Default::default()
         })),
+        LandRefusal::Conflicted { changeset, paths } => W::Conflicted(Box::new(
+            crate::errors::conflicted_message(*changeset, paths),
+        )),
         _ => return None,
     };
     Some(pe::LandRefused {
@@ -350,6 +469,10 @@ pub(crate) fn refused(message: &pe::LandRefused) -> Read<LandRefusal> {
                 tree: id(&untested.tree, "tree")?,
                 kind: attestation_kind(&untested.kind, "kind")?,
             },
+            W::Conflicted(conflicted) => {
+                let (changeset, paths) = crate::errors::conflicted(conflicted)?;
+                LandRefusal::Conflicted { changeset, paths }
+            }
         },
     )
 }

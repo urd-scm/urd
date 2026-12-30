@@ -531,6 +531,7 @@ impl LogEntryDoc {
             Cause::Deleted => ("deleted", None),
             Cause::Landed => ("landed", None),
             Cause::Amended => ("amended", None),
+            Cause::Synced => ("synced", None),
             Cause::Undone { version } => ("undone", Some(*version)),
         };
         Self {

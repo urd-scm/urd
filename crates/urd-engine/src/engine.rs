@@ -1516,6 +1516,22 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         Box::pin(crate::amend::amend(self, call)).await
     }
 
+    async fn sync(&self, call: crate::SyncRequest) -> Result<crate::Synced, Error> {
+        Box::pin(crate::land::sync::sync(self, call)).await
+    }
+
+    async fn read_conflict_in(
+        &self,
+        ns: &Namespace,
+        id: urd_types::id::ConflictId,
+    ) -> Result<Option<urd_types::conflict::Conflict>, Error> {
+        self.check_namespace(ns, false).await?;
+        self.objects
+            .get_object_in(ns, id)
+            .await
+            .map_err(Error::objects)
+    }
+
     async fn change_versions(
         &self,
         change: urd_types::id::ChangeId,

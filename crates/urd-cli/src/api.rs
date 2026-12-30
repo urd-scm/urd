@@ -671,6 +671,16 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 
+    async fn sync(&self, mut call: urd_engine::SyncRequest) -> Result<urd_engine::Synced, Error> {
+        match self {
+            Self::Local(api, followed) => {
+                call.workspace = Self::local_name(&call.workspace, followed).clone();
+                Box::pin(api.sync(call)).await
+            }
+            Self::Remote(api) => Box::pin(api.sync(call)).await,
+        }
+    }
+
     async fn change_versions(
         &self,
         change: urd_types::id::ChangeId,

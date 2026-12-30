@@ -613,6 +613,7 @@ handlers! {
     revert: RevertRequest => RevertResponse [made_landed: land],
     graft: GraftRequest => GraftResponse [made_landed: land],
     amend: AmendRequest => AmendResponse,
+    sync: SyncRequest => SyncResponse,
 }
 
 /// The answer of a call that makes a changeset and may land it.
@@ -989,6 +990,17 @@ mod calls {
         owned(repo, who, &call.workspace).await?;
         let amended = repo.amend(call).await.map_err(failed)?;
         Ok(crate::amending::amended_message(&amended))
+    }
+
+    pub(super) async fn sync<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        request: pb::SyncRequest,
+    ) -> Answer<pb::SyncResponse> {
+        let call = crate::syncing::request(&request)?;
+        owned(repo, who, &call.workspace).await?;
+        let synced = repo.sync(call).await.map_err(failed)?;
+        Ok(crate::syncing::synced_message(&synced))
     }
 
     pub(super) async fn change_versions<A: RepoApi>(

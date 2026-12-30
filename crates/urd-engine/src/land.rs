@@ -64,11 +64,13 @@
 //! its round or merging, waits for the first's answer and answers it.
 
 pub(crate) mod above;
+mod context;
 mod flights;
 pub(crate) mod known;
 mod merge;
 mod overlay;
 mod rules;
+pub(crate) mod sync;
 
 use std::fmt;
 use std::future::Future;
@@ -113,6 +115,10 @@ use crate::{
 };
 use overlay::{Kept, Overlay};
 
+pub use context::{
+    ConflictContext, ConflictHunk, MAX_CONTEXT_FILES, MAX_CONTEXT_HUNKS, MAX_HUNK_TEXT,
+    MAX_WHY_MESSAGE, OtherChange,
+};
 pub use known::{
     KnownLimits, LEARN_TIME, Learnt, MAX_KNOWN, MAX_KNOWN_BYTES, MAX_KNOWN_RESOLUTION, MAX_LESSONS,
     MAX_REFUSED_FILES,
@@ -294,6 +300,15 @@ pub enum LandRefusal {
         /// The kind of attestation that counts.
         kind: AttestationKind,
     },
+    /// A changeset of the stack, or the stack's head, holds conflicts in its tree: a ref
+    /// takes none. The changeset named is the head if its tree holds them, else the nearest
+    /// ancestor whose tree does.
+    Conflicted {
+        /// The changeset.
+        changeset: ChangesetId,
+        /// The paths of the conflicts of its tree, in order.
+        paths: Vec<RepoPath>,
+    },
 }
 
 /// A changeset of a stack that lacks approvals.
@@ -361,6 +376,16 @@ impl fmt::Display for LandRefusal {
                  again"
             ),
             Self::SquashRequired => f.write_str("the ref takes only squashed lands"),
+            Self::Conflicted { changeset, paths } => {
+                write!(
+                    f,
+                    "the tree of {changeset} of the stack holds conflicts, which no ref takes:"
+                )?;
+                for path in paths {
+                    write!(f, " `{path}`")?;
+                }
+                Ok(())
+            }
             Self::Unapproved { kind, changesets } => {
                 f.write_str("the stack lacks approvals ")?;
                 write!(f, "({kind}):")?;
@@ -416,6 +441,9 @@ pub struct Conflict {
     /// The steps of the ladder the land tried on the file, in their order: none but where
     /// it merged lines.
     pub tried: Vec<LadderStep>,
+    /// What whoever resolves it reads first: the files, the hunks, why the other side
+    /// changed. None for a clash of names, and past [`MAX_CONTEXT_FILES`] conflicts.
+    pub context: Option<Box<ConflictContext>>,
 }
 
 /// How a path of a stack clashes with the ref it lands onto.
@@ -1341,6 +1369,11 @@ async fn stack<E: Env, O: ObjectBackend, M: MetaBackend>(
     let Some(top) = record.head else {
         return Ok(up_to_date());
     };
+    // A ref takes no conflict: nor a stack one of whose changesets holds one.
+    if let Some((changeset, paths)) = crate::conflicted::conflicted(engine, top).await? {
+        let why = LandRefusal::Conflicted { changeset, paths };
+        return Ok(Ahead::answer(Err(refusal(why))));
+    }
     let (stacked, base) = match stack_of(engine, top, head.head).await? {
         Ok(found) => found,
         Err(why) => return Ok(Ahead::answer(Err(refusal(why)))),
@@ -1929,6 +1962,11 @@ enum Judged {
 /// Judges `path`, which the ref changed since the base (from `on_base` to `on_tip`), and the
 /// stack changes (`changed`, to `on_stack`) or copies from.
 fn judged(changed: bool, [on_base, on_tip, on_stack]: [&Walked; 3]) -> Judged {
+    // A conflict held on a side is no file to merge: whoever holds it resolves it first.
+    let held = |walked: &Walked| matches!(walked.entry, Some(Entry::Conflict { .. }));
+    if held(on_base) || held(on_tip) || held(on_stack) {
+        return Judged::Conflict(ConflictKind::BothChanged);
+    }
     if !changed {
         // A copy's source that the ref changed is copied from as it is now; one the ref
         // removed is a conflict.
@@ -2066,7 +2104,7 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
         }
         return Ok(Checks::Done(Checked { resolved, merged }));
     }
-    conflicted(context, nodes, base, conflicts).await
+    conflicted(context, nodes, base, [tip_tree, stack_tree], conflicts).await
 }
 
 /// The refusal of a stack on `base` for `conflicts`, each naming the changesets that
@@ -2075,6 +2113,7 @@ async fn conflicted<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
     nodes: &mut Nodes<'_, O>,
     base: Option<ChangesetId>,
+    [tip_tree, stack_tree]: [TreeId; 2],
     conflicts: BTreeMap<RepoPath, Found>,
 ) -> Result<Checks, Error> {
     let named = if base == Some(context.tip) {
@@ -2082,19 +2121,43 @@ async fn conflicted<E: Env, O: ObjectBackend, M: MetaBackend>(
     } else {
         touched(context.engine, nodes, context.tip, base, &conflicts).await?
     };
-    let conflicts = conflicts
-        .into_iter()
-        .map(|(path, (kind, tried))| {
-            let landed = named.get(&path).cloned().unwrap_or_default();
-            Conflict {
-                path,
-                kind,
-                landed,
-                tried,
-            }
-        })
-        .collect();
-    Ok(Checks::Refused(LandRefusal::Conflicts(conflicts)))
+    let base_tree = match base {
+        Some(base) => Some(context.engine.tree_of(base).await?),
+        None => None,
+    };
+    let mut whys = context::Whys::default();
+    let mut answered = Vec::with_capacity(conflicts.len());
+    for (path, (kind, tried)) in conflicts {
+        let landed = named.get(&path).cloned().unwrap_or_default();
+        let named_files = !matches!(kind, ConflictKind::Case { .. } | ConflictKind::Reserved);
+        let context = if named_files && answered.len() < MAX_CONTEXT_FILES {
+            let files = [
+                walk(nodes, base_tree, &path).await?.file(),
+                walk(nodes, Some(stack_tree), &path).await?.file(),
+                walk(nodes, Some(tip_tree), &path).await?.file(),
+            ];
+            let found = context::context(
+                context.caller,
+                context.regions,
+                &path,
+                files,
+                &landed,
+                &mut whys,
+            )
+            .await?;
+            Some(Box::new(found))
+        } else {
+            None
+        };
+        answered.push(Conflict {
+            path,
+            kind,
+            landed,
+            tried,
+            context,
+        });
+    }
+    Ok(Checks::Refused(LandRefusal::Conflicts(answered)))
 }
 
 /// Whether `name` is one some systems can't hold: a name of a device that Windows reserves,

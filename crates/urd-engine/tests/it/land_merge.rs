@@ -169,7 +169,7 @@ fn request(name: &str, expected: u64) -> LandRequest {
 /// The refusal of a land, which must be one of a land.
 fn land_refusal(result: Result<Landed, Error>) -> LandRefusal {
     match refusal(result) {
-        Refusal::Land(why) => *why,
+        Refusal::Land(why) => common::without_context(*why),
         other => panic!("not a refusal of a land: {other:?}"),
     }
 }
@@ -209,6 +209,7 @@ fn conflict(name: &str, kind: ConflictKind, landed: Vec<ChangesetId>, tried: &[S
         kind,
         landed,
         tried: tried.to_vec(),
+        context: None,
     }
 }
 

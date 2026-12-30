@@ -26,6 +26,7 @@ mod region_access;
 mod regions;
 mod server_ops;
 mod speed;
+mod sync;
 mod transport;
 mod view;
 mod view_speed;

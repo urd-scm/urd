@@ -159,6 +159,9 @@ pub enum Cause {
     CAUSE_AMENDED = 6i32,
     /// Its head was put back to that of the version before the last move: an undo.
     CAUSE_UNDONE = 7i32,
+    /// Its stack was rebased onto a newer base: its head is the last changeset rebased, or
+    /// the base for a workspace of no changesets of its own.
+    CAUSE_SYNCED = 8i32,
 }
 impl Cause {
     ///Idiomatic alias for [`Self::CAUSE_UNSPECIFIED`]; `Debug` prints the variant name.
@@ -185,6 +188,9 @@ impl Cause {
     ///Idiomatic alias for [`Self::CAUSE_UNDONE`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const Undone: Self = Self::CAUSE_UNDONE;
+    ///Idiomatic alias for [`Self::CAUSE_SYNCED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Synced: Self = Self::CAUSE_SYNCED;
 }
 impl ::core::default::Default for Cause {
     fn default() -> Self {
@@ -288,6 +294,7 @@ impl ::buffa::Enumeration for Cause {
             5i32 => ::core::option::Option::Some(Self::CAUSE_LANDED),
             6i32 => ::core::option::Option::Some(Self::CAUSE_AMENDED),
             7i32 => ::core::option::Option::Some(Self::CAUSE_UNDONE),
+            8i32 => ::core::option::Option::Some(Self::CAUSE_SYNCED),
             _ => ::core::option::Option::None,
         }
     }
@@ -304,6 +311,7 @@ impl ::buffa::Enumeration for Cause {
             Self::CAUSE_LANDED => "CAUSE_LANDED",
             Self::CAUSE_AMENDED => "CAUSE_AMENDED",
             Self::CAUSE_UNDONE => "CAUSE_UNDONE",
+            Self::CAUSE_SYNCED => "CAUSE_SYNCED",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -316,6 +324,7 @@ impl ::buffa::Enumeration for Cause {
             "CAUSE_LANDED" => ::core::option::Option::Some(Self::CAUSE_LANDED),
             "CAUSE_AMENDED" => ::core::option::Option::Some(Self::CAUSE_AMENDED),
             "CAUSE_UNDONE" => ::core::option::Option::Some(Self::CAUSE_UNDONE),
+            "CAUSE_SYNCED" => ::core::option::Option::Some(Self::CAUSE_SYNCED),
             _ => ::core::option::Option::None,
         }
     }
@@ -329,6 +338,7 @@ impl ::buffa::Enumeration for Cause {
             Self::CAUSE_LANDED,
             Self::CAUSE_AMENDED,
             Self::CAUSE_UNDONE,
+            Self::CAUSE_SYNCED,
         ]
     }
 }

@@ -1165,6 +1165,11 @@ impl<E: Env> RepoApi for Remote<E> {
         self.inner.client.graft(call).await
     }
 
+    async fn sync(&self, mut call: urd_engine::SyncRequest) -> Result<urd_engine::Synced, Error> {
+        call.workspace = self.followed(call.workspace);
+        self.inner.client.sync(call).await
+    }
+
     async fn amend(&self, mut call: urd_engine::Amend) -> Result<urd_engine::Amended, Error> {
         let checkout = self.checkout();
         let Follows::Workspace(name) = &checkout.follows else {

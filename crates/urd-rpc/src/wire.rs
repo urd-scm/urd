@@ -345,6 +345,7 @@ pub(crate) fn log_entry_message(entry: &LogEntry) -> pb::WorkspaceMove {
         Cause::Landed => (pb::Cause::CAUSE_LANDED, None),
         Cause::Amended => (pb::Cause::CAUSE_AMENDED, None),
         Cause::Undone { version } => (pb::Cause::CAUSE_UNDONE, Some(version)),
+        Cause::Synced => (pb::Cause::CAUSE_SYNCED, None),
     };
     pb::WorkspaceMove {
         version: entry.version,
@@ -370,6 +371,7 @@ pub(crate) fn log_entry(message: &pb::WorkspaceMove) -> Read<LogEntry> {
         (buffa::EnumValue::Known(pb::Cause::CAUSE_DELETED), None) => Cause::Deleted,
         (buffa::EnumValue::Known(pb::Cause::CAUSE_LANDED), None) => Cause::Landed,
         (buffa::EnumValue::Known(pb::Cause::CAUSE_AMENDED), None) => Cause::Amended,
+        (buffa::EnumValue::Known(pb::Cause::CAUSE_SYNCED), None) => Cause::Synced,
         (buffa::EnumValue::Known(pb::Cause::CAUSE_UNDONE), Some(version)) => {
             Cause::Undone { version }
         }

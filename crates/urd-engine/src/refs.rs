@@ -225,6 +225,7 @@ pub(crate) async fn make_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
     if !engine.known_named(head).await? {
         return Err(Error::Refused(Refusal::UnknownChangeset(head)));
     }
+    Box::pin(refuse_conflicted(engine, head)).await?;
     let (conditions, writes) = REFS.guard(name);
     let put = Write::Put(ref_key(name), encode_ref(head, &rules));
     let made = RefMove {
@@ -253,6 +254,18 @@ pub(crate) async fn make_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
 }
 
+/// Refuses a ref at `head`, a known changeset, if its tree or an ancestor's holds conflicts:
+/// a ref would take them, and they live in workspaces alone.
+async fn refuse_conflicted<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    head: ChangesetId,
+) -> Result<(), Error> {
+    match crate::conflicted::conflicted(engine, head).await? {
+        Some((changeset, paths)) => Err(Error::Refused(Refusal::Conflicted { changeset, paths })),
+        None => Ok(()),
+    }
+}
+
 /// Moves the ref `name` to `to` if it is at version `expected`. See
 /// [`RepoApi::move_ref`](crate::RepoApi::move_ref).
 pub(crate) async fn move_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
@@ -264,6 +277,7 @@ pub(crate) async fn move_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
     if !engine.known_named(to).await? {
         return Err(Error::Refused(Refusal::UnknownChangeset(to)));
     }
+    Box::pin(refuse_conflicted(engine, to)).await?;
     let Some(now) = reference(engine, name).await? else {
         return Err(Error::RefMoved { now: None });
     };

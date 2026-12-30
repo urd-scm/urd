@@ -1604,6 +1604,15 @@ impl RepoApi for RemoteClient {
         self::answer(crate::amending::amended(&answer))
     }
 
+    async fn sync(&self, call: urd_engine::SyncRequest) -> Result<urd_engine::Synced, Error> {
+        let request = crate::syncing::request_message(call);
+        let answer = self
+            .call(self.client.sync_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(crate::syncing::synced(&answer))
+    }
+
     async fn change_versions(
         &self,
         change: urd_types::id::ChangeId,

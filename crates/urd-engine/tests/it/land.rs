@@ -139,7 +139,7 @@ fn request(name: &str, expected: u64) -> LandRequest {
 /// The refusal of a land, which must be one of a land.
 fn land_refusal(result: Result<Landed, Error>) -> LandRefusal {
     match refusal(result) {
-        Refusal::Land(why) => *why,
+        Refusal::Land(why) => common::without_context(*why),
         other => panic!("not a refusal of a land: {other:?}"),
     }
 }
@@ -360,6 +360,7 @@ fn overlapping_paths_are_refused_with_their_kinds_and_nothing_moves() {
             kind,
             landed,
             tried: Vec::new(),
+            context: None,
         };
         assert_eq!(
             conflicts,
@@ -840,6 +841,7 @@ fn a_copy_is_re_pointed_at_the_same_path_in_the_new_parent() {
                 kind: ConflictKind::DeleteChange,
                 landed: vec![removed],
                 tried: Vec::new(),
+                context: None,
             }])
         );
     });

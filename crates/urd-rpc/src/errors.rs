@@ -101,7 +101,8 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             | R::Region(_)
             | R::Land(_)
             | R::CopyFromMissing(_)
-            | R::Conflicts(_) => ErrorCode::FailedPrecondition,
+            | R::Conflicts(_)
+            | R::Conflicted(_) => ErrorCode::FailedPrecondition,
             R::NotOwner(_) | R::NotReader(_) | R::NotWriter(_) => ErrorCode::PermissionDenied,
             R::UnknownRegion(_) => ErrorCode::NotFound,
             R::ChangedDuringCall(_) => ErrorCode::Aborted,
@@ -109,6 +110,7 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             R::Attachment(refused) => attachment_code(refused)?,
             R::RefRules(refused) => ref_rules_code(refused)?,
             R::Amend(refused) => crate::amending::code(refused)?,
+            R::Sync(refused) => crate::syncing::code(refused)?,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
@@ -620,6 +622,9 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
             to: id_bytes(*to),
             ..Default::default()
         })),
+        Refusal::Conflicted { changeset, paths } => {
+            R::Conflicted(Box::new(conflicted_message(*changeset, paths)))
+        }
         Refusal::TagExists { name, there } => R::TagExists(Box::new(pe::TagExists {
             name: name.as_str().to_owned(),
             there: wire::tag_bytes(there),
@@ -677,6 +682,7 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         Refusal::Attachment(why) => R::Attachment(Box::new(attachment_refused_message(why)?)),
         Refusal::RefRules(why) => R::RefRules(Box::new(ref_rules_refused_message(why)?)),
         Refusal::Amend(why) => R::Amend(Box::new(crate::amending::refused_message(why)?)),
+        Refusal::Sync(why) => R::Sync(Box::new(crate::syncing::refused_message(why)?)),
         _ => return None,
     };
     Some(pe::Refusal {
@@ -1109,6 +1115,10 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
             head: id(&not.head, "head")?,
             to: id(&not.to, "to")?,
         },
+        R::Conflicted(conflicted) => {
+            let (changeset, paths) = self::conflicted(conflicted)?;
+            Refusal::Conflicted { changeset, paths }
+        }
         R::TagExists(exists) => Refusal::TagExists {
             name: wire::ref_name(&exists.name, "name")?,
             there: Box::new(wire::tag(&exists.name, &exists.there)?),
@@ -1164,6 +1174,7 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
         R::Attachment(refused) => Refusal::Attachment(attachment_refused(refused)?),
         R::RefRules(refused) => Refusal::RefRules(ref_rules_refused(refused)?),
         R::Amend(refused) => Refusal::Amend(Box::new(crate::amending::refused(refused)?)),
+        R::Sync(refused) => Refusal::Sync(Box::new(crate::syncing::refused(refused)?)),
         refusal @ (R::NoSuchParent(_)
         | R::MergeNeedsParent(_)
         | R::CopyFromMissing(_)
@@ -1251,12 +1262,43 @@ fn changeset_refusal_message(why: &ChangesetRefusal) -> Option<pe::ChangesetRefu
             ..Default::default()
         })),
         ChangesetRefusal::Conflicted { path } => W::Conflicted(path.as_str().to_owned()),
+        ChangesetRefusal::MissingConflict { path, conflict } => {
+            W::MissingConflict(Box::new(pe::MissingConflict {
+                path: path.as_str().to_owned(),
+                conflict: id_bytes(*conflict),
+                ..Default::default()
+            }))
+        }
         _ => return None,
     };
     Some(pe::ChangesetRefusal {
         why: Some(why),
         ..Default::default()
     })
+}
+
+/// A changeset whose tree holds conflicts at `paths`, for the wire.
+pub(crate) fn conflicted_message(
+    changeset: urd_types::id::ChangesetId,
+    paths: &[urd_types::path::RepoPath],
+) -> pe::Conflicted {
+    pe::Conflicted {
+        changeset: id_bytes(changeset),
+        paths: paths.iter().map(|path| path.as_str().to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+/// A changeset whose tree holds conflicts, and their paths, from the wire.
+pub(crate) fn conflicted(
+    message: &pe::Conflicted,
+) -> Read<(urd_types::id::ChangesetId, Vec<urd_types::path::RepoPath>)> {
+    let paths = message
+        .paths
+        .iter()
+        .map(|text| wire::path(text, "paths"))
+        .collect::<Read<Vec<_>>>()?;
+    Ok((id(&message.changeset, "changeset")?, paths))
 }
 
 /// Why a changeset is refused, from the wire.
@@ -1291,6 +1333,10 @@ fn changeset_refusal(message: &pe::ChangesetRefusal) -> Read<ChangesetRefusal> {
         },
         W::Conflicted(conflicted) => ChangesetRefusal::Conflicted {
             path: path(conflicted)?,
+        },
+        W::MissingConflict(missing) => ChangesetRefusal::MissingConflict {
+            path: path(&missing.path)?,
+            conflict: id(&missing.conflict, "conflict")?,
         },
     })
 }

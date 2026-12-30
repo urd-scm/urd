@@ -13,13 +13,15 @@ use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, StoreError, StoreFet
 use urd_types::changeset::{
     Changeset, FileChange, FileChanges, check_file_changes_async, file_changes_async,
 };
+use urd_types::conflict::Conflict;
 use urd_types::frame::MAX_PAYLOAD_LEN;
-use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
+use urd_types::id::{ChangesetId, ConflictId, ContentId, FileChangeListId, TreeId};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::RepoPath;
 use urd_types::shard::{FetchError, ReadError};
 use urd_types::tree::Entry;
 
+use crate::conflicted::{self, Marker};
 use crate::engine::{Engine, Known};
 use crate::state::{
     Cause, DIR_VALUE, Move, WorkspaceRecord, encode_workspace, log_prefix, workspace_key,
@@ -78,6 +80,8 @@ async fn create_once<E: Env, O: ObjectBackend, M: MetaBackend>(
     expected: u64,
 ) -> Result<Created, Error> {
     let mut batch = Batch::new(engine).await?;
+    // A workspace's changesets may hold conflicts.
+    batch.allow_conflicts();
     let mut last = None;
     for (index, bytes) in changesets.into_iter().enumerate() {
         last = Some(batch.add(index, bytes).await?);
@@ -149,6 +153,17 @@ pub(crate) struct Batch<'a, E, O, M> {
     /// Whether the changesets added are made by the caller as it adds them, so that none is
     /// known yet: what a land rebases.
     made_now: bool,
+    /// Whether the changesets may hold conflicts: those a workspace takes.
+    conflicts: bool,
+    /// The records of conflicts of the changesets met, as read or as checked: `None` for
+    /// one that has none.
+    markers: BTreeMap<ChangesetId, Option<Marker>>,
+    /// The records of conflicts of the changesets waiting, written before they are known.
+    marking: Vec<(ChangesetId, Marker)>,
+    /// The paths of the conflicts of the tree of the changeset being checked, as its
+    /// changes are checked: its first parent's, less those its changes take out or
+    /// replace, and its own.
+    conflict_paths: BTreeSet<RepoPath>,
 }
 
 /// The refusal of changeset `index` of the batch, whose id is `id`, for `why`.
@@ -191,7 +206,45 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             withdrawn,
             public: Vec::new(),
             made_now: false,
+            conflicts: false,
+            markers: BTreeMap::new(),
+            marking: Vec::new(),
+            conflict_paths: BTreeSet::new(),
         })
+    }
+
+    /// Says that the changesets added may hold conflicts: those of a workspace, which no
+    /// ref takes.
+    pub(crate) fn allow_conflicts(&mut self) {
+        self.conflicts = true;
+    }
+
+    /// The records of conflicts of `parents`, each with its id, in their order: read once,
+    /// then kept.
+    async fn parent_markers(
+        &mut self,
+        parents: &[ChangesetId],
+    ) -> Result<Vec<(ChangesetId, Option<Marker>)>, Error> {
+        let mut markers = Vec::with_capacity(parents.len());
+        for &parent in parents {
+            let marker = if let Some(marker) = self.markers.get(&parent) {
+                marker.clone()
+            } else {
+                let marker = conflicted::read(self.engine, parent).await?;
+                self.markers.insert(parent, marker.clone());
+                marker
+            };
+            markers.push((parent, marker));
+        }
+        Ok(markers)
+    }
+
+    /// Writes the records of conflicts of the changesets waiting: before they are known.
+    async fn write_markers(&mut self) -> Result<(), Error> {
+        for (id, marker) in std::mem::take(&mut self.marking) {
+            conflicted::write(self.engine, id, &marker).await?;
+        }
+        Ok(())
     }
 
     /// Takes `id` as known, without looking: the head of the ref a land rebases onto, or a
@@ -284,9 +337,18 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
                 .map_err(|error| list_error(index, id, top, error))?;
         }
 
+        let parents = self.parent_markers(&changeset.parents).await?;
+        self.conflict_paths = match parents.first() {
+            Some((_, Some(marker))) => marker.paths(),
+            _ => BTreeSet::new(),
+        };
         self.check_files(index, id, &changeset).await?;
+        let marker = Marker::of(std::mem::take(&mut self.conflict_paths), parents);
 
         if planted!(engine, HeadBeforeTree) {
+            if let Some(marker) = &marker {
+                conflicted::write(engine, id, marker).await?;
+            }
             // Stored, with its graph record and its index entry, and its tree only once the
             // head moved.
             engine
@@ -319,6 +381,10 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             Err(error) => return Err(Error::derive(error)),
         }
         self.derived.hold(ObjectType::Changeset, id.hash(), bytes);
+        if let Some(marker) = &marker {
+            self.marking.push((id, marker.clone()));
+        }
+        self.markers.insert(id, marker);
         self.waiting.push(id);
         self.known.insert(id);
         if self.derived.held_bytes() >= HELD_BYTES {
@@ -334,6 +400,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
     pub(crate) async fn make_known(&mut self) -> Result<(), Error> {
         let engine = self.engine;
         self.derived.write().await.map_err(Error::derive)?;
+        self.write_markers().await?;
         for id in std::mem::take(&mut self.waiting) {
             derive::<GraphRecord, O>(&engine.objects, id)
                 .await
@@ -357,6 +424,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
     pub(crate) async fn make_derived(&mut self) -> Result<(), Error> {
         let engine = self.engine;
         self.derived.write().await.map_err(Error::derive)?;
+        self.write_markers().await?;
         for id in std::mem::take(&mut self.waiting) {
             derive::<GraphRecord, O>(&engine.objects, id)
                 .await
@@ -447,6 +515,20 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
                 },
             ));
         }
+        if !self.conflict_paths.is_empty() {
+            // A conflict of the first parent's tree at the path, or in the directory a file
+            // written there replaces, is gone.
+            let gone: Vec<RepoPath> = self
+                .conflict_paths
+                .range(path.clone()..)
+                .take_while(|other| other.as_str().starts_with(path.as_str()))
+                .filter(|other| *other == path || path.is_ancestor_of(other))
+                .cloned()
+                .collect();
+            for other in gone {
+                self.conflict_paths.remove(&other);
+            }
+        }
         let (content, size, copy_from) = match change {
             FileChange::Change {
                 content,
@@ -455,59 +537,13 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
                 ..
             } => (content, size, copy_from),
             FileChange::Delete => return Ok(()),
-            FileChange::Conflict { .. } => {
-                return Err(refusal(
-                    index,
-                    id,
-                    ChangesetRefusal::Conflicted { path: path.clone() },
-                ));
+            FileChange::Conflict { conflict } => {
+                return self.check_conflict(index, id, path, *conflict, sizes).await;
             }
         };
+        self.check_content(index, id, path, *content, *size, sizes)
+            .await?;
         let engine = self.engine;
-        // The contents of a path in a region are there, and only there.
-        let key = (self.regions.namespace_of(path), *content);
-        let actual = if let Some(&actual) = sizes.get(&key) {
-            actual
-        } else {
-            // The length is in the info of the contents: they are read, once, only to heal
-            // an info that is missing.
-            let mut info = healed_info_in(&engine.objects, &key.0, *content)
-                .await
-                .map_err(Error::content)?;
-            if info.is_none()
-                && let Namespace::Region(region) = &key.0
-                && self.regions.is_copying(region)
-            {
-                info = copy_into(engine, &self.regions, region, *content).await?;
-            }
-            let Some(info) = info else {
-                return Err(refusal(
-                    index,
-                    id,
-                    ChangesetRefusal::MissingContent {
-                        path: path.clone(),
-                        content: *content,
-                    },
-                ));
-            };
-            if key.0.is_public() && self.withdrawn {
-                self.public.push((path.clone(), *content));
-            }
-            sizes.insert(key, info.size);
-            info.size
-        };
-        if actual != *size {
-            return Err(refusal(
-                index,
-                id,
-                ChangesetRefusal::WrongSize {
-                    path: path.clone(),
-                    content: *content,
-                    stated: *size,
-                    actual,
-                },
-            ));
-        }
         if let Some((from, parent)) = copy_from {
             // A parent waiting in the batch is made known first: its tree is read as any
             // known changeset's.
@@ -533,6 +569,110 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Checks a file of `path` whose contents `content` are of `size`: they are there, in the
+    /// namespace of the path, and of that length. `sizes` holds the lengths of the contents
+    /// met so far, in the namespace each was found in.
+    async fn check_content(
+        &mut self,
+        index: usize,
+        id: ChangesetId,
+        path: &RepoPath,
+        content: ContentId,
+        size: u64,
+        sizes: &mut BTreeMap<(Namespace, ContentId), u64>,
+    ) -> Result<(), Error> {
+        let engine = self.engine;
+        // The contents of a path in a region are there, and only there.
+        let key = (self.regions.namespace_of(path), content);
+        let actual = if let Some(&actual) = sizes.get(&key) {
+            actual
+        } else {
+            // The length is in the info of the contents: they are read, once, only to heal
+            // an info that is missing.
+            let mut info = healed_info_in(&engine.objects, &key.0, content)
+                .await
+                .map_err(Error::content)?;
+            if info.is_none()
+                && let Namespace::Region(region) = &key.0
+                && self.regions.is_copying(region)
+            {
+                info = copy_into(engine, &self.regions, region, content).await?;
+            }
+            let Some(info) = info else {
+                return Err(refusal(
+                    index,
+                    id,
+                    ChangesetRefusal::MissingContent {
+                        path: path.clone(),
+                        content,
+                    },
+                ));
+            };
+            if key.0.is_public() && self.withdrawn {
+                self.public.push((path.clone(), content));
+            }
+            sizes.insert(key, info.size);
+            info.size
+        };
+        if actual != size {
+            return Err(refusal(
+                index,
+                id,
+                ChangesetRefusal::WrongSize {
+                    path: path.clone(),
+                    content,
+                    stated: size,
+                    actual,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks the conflict `conflict` at `path`, of changeset `id`, at `index` in the
+    /// batch: a changeset of a workspace may hold one, whose object is in the namespace of
+    /// the path, and the files it names there, as a file's contents are.
+    async fn check_conflict(
+        &mut self,
+        index: usize,
+        id: ChangesetId,
+        path: &RepoPath,
+        conflict: ConflictId,
+        sizes: &mut BTreeMap<(Namespace, ContentId), u64>,
+    ) -> Result<(), Error> {
+        if !self.conflicts {
+            return Err(refusal(
+                index,
+                id,
+                ChangesetRefusal::Conflicted { path: path.clone() },
+            ));
+        }
+        let ns = self.regions.namespace_of(path);
+        let object = self
+            .engine
+            .objects
+            .get_object_in::<Conflict>(&ns, conflict)
+            .await
+            .map_err(Error::objects)?;
+        let Some(object) = object else {
+            return Err(refusal(
+                index,
+                id,
+                ChangesetRefusal::MissingConflict {
+                    path: path.clone(),
+                    conflict,
+                },
+            ));
+        };
+        let files = object.base.iter().chain(object.sides.iter().flatten());
+        for file in files.copied().collect::<Vec<_>>() {
+            self.check_content(index, id, path, file.content, file.size, sizes)
+                .await?;
+        }
+        self.conflict_paths.insert(path.clone());
         Ok(())
     }
 

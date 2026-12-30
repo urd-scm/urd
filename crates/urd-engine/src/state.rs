@@ -1021,12 +1021,13 @@ pub fn decode_head(key: &[u8], bytes: &[u8]) -> Result<Option<ChangesetId>, Stat
 /// restored, 7: how}`: the heads before and after the move, each the 32 bytes of an id and
 /// left out when there was none; the time of the move, in milliseconds since the Unix epoch
 /// (an integer, negative before it); the cause, `0` for [`Cause::Made`], `1` for
-/// [`Cause::Created`] and [`Cause::Amended`], `2` for [`Cause::Restored`] and
+/// [`Cause::Created`], [`Cause::Amended`] and [`Cause::Synced`], `2` for [`Cause::Restored`] and
 /// [`Cause::Undone`], `3` for [`Cause::Deleted`] and `4` for [`Cause::Landed`]; who moved
 /// it, a text, left out when the engine acted for no one; the version of the workspace
 /// before the move, left out when there was none; for a restore or an undo, the version
 /// whose head it restored; and how the move did what its cause says, `1` for an amend
-/// among creations and for an undo among restores, left out otherwise. A move written
+/// among creations and for an undo among restores, `2` for a sync among creations, left
+/// out otherwise. A move written
 /// before owners were kept has none of the keys from 4; one written before amends and
 /// undos has no key 7, and reads as a creation or a restore.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1077,13 +1078,17 @@ pub enum Cause {
         /// The version of the entry whose head it is.
         version: u64,
     },
+    /// Its stack was rebased onto a newer base ([`RepoApi::sync`](crate::RepoApi::sync)):
+    /// the head after is the last changeset rebased, or the base itself for a workspace of
+    /// no changesets of its own.
+    Synced,
 }
 
 impl Cause {
     const fn code(self) -> u64 {
         match self {
             Self::Made => 0,
-            Self::Created | Self::Amended => 1,
+            Self::Created | Self::Amended | Self::Synced => 1,
             Self::Restored { .. } | Self::Undone { .. } => 2,
             Self::Deleted => 3,
             Self::Landed => 4,
@@ -1095,6 +1100,7 @@ impl Cause {
     const fn how(self) -> Option<u64> {
         match self {
             Self::Amended | Self::Undone { .. } => Some(HOW_OTHER),
+            Self::Synced => Some(HOW_SYNCED),
             Self::Made | Self::Created | Self::Restored { .. } | Self::Deleted | Self::Landed => {
                 None
             }
@@ -1105,7 +1111,12 @@ impl Cause {
     pub const fn restored(self) -> Option<u64> {
         match self {
             Self::Restored { version } | Self::Undone { version } => Some(version),
-            Self::Made | Self::Created | Self::Deleted | Self::Landed | Self::Amended => None,
+            Self::Made
+            | Self::Created
+            | Self::Deleted
+            | Self::Landed
+            | Self::Amended
+            | Self::Synced => None,
         }
     }
 }
@@ -1113,6 +1124,9 @@ impl Cause {
 /// The value of key 7 of an entry of a workspace's log: an amend, among creations; an
 /// undo, among restores.
 const HOW_OTHER: u64 = 1;
+
+/// The value of key 7 of an entry of a workspace's log: a sync, among creations.
+const HOW_SYNCED: u64 = 2;
 
 impl Move {
     /// The bytes of the move.
@@ -1145,7 +1159,7 @@ impl Move {
     ///
     /// A move that made the workspace has no head before; one of created changesets, or of
     /// an amend, has a head after; a deletion has none after; a restore or an undo, and only
-    /// they, name the version they restored; key 7 is only of an amend or an undo.
+    /// they, name the version they restored; key 7 is only of an amend, a sync or an undo.
     ///
     /// # Errors
     ///
@@ -1166,6 +1180,7 @@ impl Move {
             (0, None, None) => Cause::Made,
             (1, None, None) => Cause::Created,
             (1, None, Some(HOW_OTHER)) => Cause::Amended,
+            (1, None, Some(HOW_SYNCED)) => Cause::Synced,
             (2, Some(version), None) => Cause::Restored { version },
             (2, Some(version), Some(HOW_OTHER)) => Cause::Undone { version },
             (3, None, None) => Cause::Deleted,
@@ -1175,7 +1190,7 @@ impl Move {
         };
         let consistent = match cause {
             Cause::Made => before.is_none(),
-            Cause::Created | Cause::Landed | Cause::Amended => after.is_some(),
+            Cause::Created | Cause::Landed | Cause::Amended | Cause::Synced => after.is_some(),
             Cause::Restored { .. } | Cause::Undone { .. } => true,
             Cause::Deleted => after.is_none(),
         };

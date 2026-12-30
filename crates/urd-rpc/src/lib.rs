@@ -111,6 +111,7 @@ mod landing;
 mod objects;
 mod regions;
 mod server;
+mod syncing;
 mod view;
 mod watch;
 mod wire;

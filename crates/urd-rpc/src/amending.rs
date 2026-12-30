@@ -48,28 +48,70 @@ pub(crate) fn amended_message(amended: &Amended) -> pb::AmendResponse {
     pb::AmendResponse {
         old: id_bytes(amended.old),
         new: id_bytes(amended.new),
-        rebased: amended
-            .rebased
-            .iter()
-            .map(|&(original, rebased)| pb::RebasedPair {
-                original: id_bytes(original),
-                rebased: id_bytes(rebased),
-                ..Default::default()
-            })
-            .collect(),
-        merged: amended
-            .merged
-            .iter()
-            .map(|file| pb::AmendMergedFile {
-                changeset: id_bytes(file.changeset),
-                path: file.path.as_str().to_owned(),
-                step: file.step.map_or("", urd_engine::Step::word).to_owned(),
-                ..Default::default()
-            })
-            .collect(),
+        rebased: rebased_message(&amended.rebased),
+        merged: merged_message(&amended.merged),
         workspace: buffa::MessageField::some(wire::workspace_message(&amended.workspace)),
         ..Default::default()
     }
+}
+
+/// Changesets rebased, each with what it became, for the wire.
+pub(crate) fn rebased_message(
+    pairs: &[(urd_types::id::ChangesetId, urd_types::id::ChangesetId)],
+) -> Vec<pb::RebasedPair> {
+    pairs
+        .iter()
+        .map(|&(original, rebased)| pb::RebasedPair {
+            original: id_bytes(original),
+            rebased: id_bytes(rebased),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Files a rebase merged, for the wire.
+pub(crate) fn merged_message(merged: &[AmendMergedFile]) -> Vec<pb::AmendMergedFile> {
+    merged
+        .iter()
+        .map(|file| pb::AmendMergedFile {
+            changeset: id_bytes(file.changeset),
+            path: file.path.as_str().to_owned(),
+            step: file.step.map_or("", urd_engine::Step::word).to_owned(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Changesets rebased, each with what it became, from the wire.
+pub(crate) fn rebased(
+    pairs: &[pb::RebasedPair],
+) -> Read<Vec<(urd_types::id::ChangesetId, urd_types::id::ChangesetId)>> {
+    pairs
+        .iter()
+        .map(|pair| {
+            Ok((
+                id(&pair.original, "original")?,
+                id(&pair.rebased, "rebased")?,
+            ))
+        })
+        .collect()
+}
+
+/// Files a rebase merged, from the wire.
+pub(crate) fn merged(files: &[pb::AmendMergedFile]) -> Read<Vec<AmendMergedFile>> {
+    files
+        .iter()
+        .map(|file| {
+            Ok(AmendMergedFile {
+                changeset: id(&file.changeset, "changeset")?,
+                path: wire::path(&file.path, "path")?,
+                step: match file.step.as_str() {
+                    "" => None,
+                    word => Some(step(word, "step")?),
+                },
+            })
+        })
+        .collect()
 }
 
 /// What an amend did, from the wire.
@@ -77,30 +119,8 @@ pub(crate) fn amended(message: &pb::AmendResponse) -> Read<Amended> {
     Ok(Amended {
         old: id(&message.old, "old")?,
         new: id(&message.new, "new")?,
-        rebased: message
-            .rebased
-            .iter()
-            .map(|pair| {
-                Ok((
-                    id(&pair.original, "original")?,
-                    id(&pair.rebased, "rebased")?,
-                ))
-            })
-            .collect::<Read<_>>()?,
-        merged: message
-            .merged
-            .iter()
-            .map(|file| {
-                Ok(AmendMergedFile {
-                    changeset: id(&file.changeset, "changeset")?,
-                    path: wire::path(&file.path, "path")?,
-                    step: match file.step.as_str() {
-                        "" => None,
-                        word => Some(step(word, "step")?),
-                    },
-                })
-            })
-            .collect::<Read<_>>()?,
+        rebased: rebased(&message.rebased)?,
+        merged: merged(&message.merged)?,
         workspace: wire::workspace(
             message
                 .workspace
