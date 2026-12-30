@@ -320,6 +320,14 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         }
     }
 
+    /// Tells each of `moves`, the moves of workspaces one transaction made, which made
+    /// version `version`, as [`tell_move`](Self::tell_move) does.
+    pub(crate) fn tell_moves(&self, version: u64, moves: &[(WorkspaceName, Move)]) {
+        for (name, moved) in moves {
+            self.tell_move(name, version, moved);
+        }
+    }
+
     /// The same engine, committing what it lands as `committer`: a server's identity,
     /// which its configuration names. An engine told none commits as
     /// [`default_committer`](crate::land::default_committer).
