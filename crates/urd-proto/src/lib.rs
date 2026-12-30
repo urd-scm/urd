@@ -14,9 +14,10 @@
 //!   repository stores them in: fetched one list of ids at a time, or every node of the
 //!   trees under a root in one call, looked for, and stored. A client never says what it
 //!   holds, so every answer depends on the request alone.
-//! - `urd.watch.v1.Watch`, the refs of a repository as they move: their heads as they are,
-//!   then each move, pushed by the server as it makes it, so that a reader that keeps refs
-//!   (the daemon of a machine) never asks for them again.
+//! - `urd.watch.v1.Watch`, the refs and the workspaces of a repository as they move: their
+//!   heads as they are, then each move, pushed by the server as it makes it, so that a
+//!   reader that keeps refs (the daemon of a machine) never asks for them again; and for a
+//!   workspace, from its log, every move after a version the watcher held it at.
 //! - `urd.regions.v1.Regions`, the regions of a repository: the folders whose files'
 //!   contents only their readers read, listed by any reader, changed by an admin, with the
 //!   log of every change.
@@ -52,7 +53,8 @@
 //! - `view.rs`: the service of the views and its messages, in the package `urd.view.v1`.
 //! - `objects.rs`: the service of objects and its messages, in the package
 //!   `urd.objects.v1`.
-//! - `watch.rs`: the watch of refs and its messages, in the package `urd.watch.v1`.
+//! - `watch.rs`: the watch of refs and of workspaces and its messages, in the package
+//!   `urd.watch.v1`.
 //! - `regions.rs`: the service of regions and its messages, in the package
 //!   `urd.regions.v1`.
 //! - `node.rs`: the service of a daemon's virtual working copies and its messages, in the
@@ -121,9 +123,9 @@ pub mod objects {
     }
 }
 
-/// The package `urd.watch.v1`: the refs of a repository, as they move.
+/// The package `urd.watch.v1`: the refs and the workspaces of a repository, as they move.
 pub mod watch {
-    /// The package `urd.watch.v1`: the watch of refs and its messages.
+    /// The package `urd.watch.v1`: the watch of refs and of workspaces, and its messages.
     #[allow(
         missing_docs,
         unreachable_pub,
@@ -216,7 +218,7 @@ pub const VIEW_SERVICE: &str = "urd.view.v1.View";
 /// The name of the service of objects, as it appears in the path of a call.
 pub const OBJECTS_SERVICE: &str = "urd.objects.v1.Objects";
 
-/// The name of the watch of refs, as it appears in the path of a call.
+/// The name of the watch of refs and of workspaces, as it appears in the path of a call.
 pub const WATCH_SERVICE: &str = "urd.watch.v1.Watch";
 
 /// The name of the service of regions, as it appears in the path of a call.

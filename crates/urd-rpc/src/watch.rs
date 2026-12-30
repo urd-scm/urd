@@ -1,5 +1,6 @@
 //! The watch of refs, `urd.watch.v1.Watch`: the server's side ([`RefFeed`], and the stream
-//! of each watch), and the client's ([`RemoteClient::watch_refs`]).
+//! of each watch), and the client's ([`RemoteClient::watch_refs`]). The watch of workspaces,
+//! in the same service, is [`workspaces`]'s.
 //!
 //! A watch reads the heads of the refs it names as they are, then gives each move the
 //! repository's [`RefFeed`] is told of. It takes the feed's moves **before** it reads the
@@ -36,6 +37,10 @@ use crate::RemoteClient;
 use crate::errors::{from_connect, malformed, to_connect, transport};
 use crate::server::{Handlers, Resolve};
 use crate::wire::{self, Bad, Read};
+
+mod workspaces;
+
+pub use workspaces::{MAX_WATCHED, WorkspaceEvent, WorkspaceFeed, WorkspacePart, WorkspaceWatch};
 
 /// How long a watch's stream stays silent at most: when nothing moves, it sends an empty
 /// part this often.
@@ -173,6 +178,14 @@ impl<R: Resolve> pw::Watch for Handlers<R> {
             Response::ok(Box::pin(watch.parts()) as ServiceStream<pw::RefEvents>)
         })();
         std::future::ready(answer)
+    }
+
+    fn watch_workspaces(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pw::WatchWorkspacesRequest>,
+    ) -> impl Future<Output = ServiceResult<ServiceStream<pw::WorkspaceEvents>>> + Send {
+        std::future::ready(workspaces::start(self, &ctx, &request))
     }
 }
 
