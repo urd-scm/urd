@@ -28,8 +28,38 @@ const MAX_BLOCKS: usize = 32;
 const ANSWERS: usize = 16;
 
 /// The policy every call must meet, from the facts of a token's first block alone (see the
-/// crate's documentation).
-const POLICY: &str = r#"allow if user($user), op($have), operation($need), repo($repo), resource($resource), $repo == "*" || $repo == $resource, $have == "admin" || $have == $need || ($have == "write" && $need == "read")"#;
+/// crate's documentation): a grant by hand (`repo` and `op`), or a right of a user's
+/// (`right`), that allows the call's operation on its resource; the users right of the
+/// resource, for a call that manages users; or the account of the token's user.
+///
+/// An operation allows itself and those below it; neither `users` nor `account` is below
+/// `admin`.
+const POLICY: &str = r#"allow if user($user), op($have), operation($need), repo($repo), resource($resource), ($repo == "*" || $repo == $resource), ($have == $need || ($have == "admin" && ($need == "write" || $need == "read")) || ($have == "write" && $need == "read"))
+    or user($user), right($repo, $have), operation($need), resource($resource), ($repo == "*" || $repo == $resource), ($have == $need || ($have == "admin" && ($need == "write" || $need == "read")) || ($have == "write" && $need == "read"))
+    or user($user), users($repo), operation("users"), resource($resource), ($repo == "*" || $repo == $resource)
+    or user($user), operation("account"), resource("*")"#;
+
+/// What a call needs of a token: the value of its fact `operation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    /// An operation on a repository, or on the server.
+    Op(Op),
+    /// To manage the users of a repository, or of every one: `users`.
+    Users,
+    /// To reach the account of the token's own user: `account`.
+    Account,
+}
+
+impl Need {
+    /// Its value in the fact `operation`.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Op(op) => op.as_str(),
+            Self::Users => "users",
+            Self::Account => "account",
+        }
+    }
+}
 
 /// What a call is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +116,9 @@ struct Verified {
     ids: Vec<Vec<u8>>,
     /// Who a call it allows is made by.
     caller: Caller,
+    /// The repositories its first block names in facts `users`: whose users it may manage,
+    /// as its checks allow.
+    users: Vec<String>,
     /// The expiry of its first block, in seconds since 1970.
     expires: u64,
     /// The answers of its checks in the last second it was checked in.
@@ -100,13 +133,13 @@ struct Verified {
 struct Answers {
     /// The second, since 1970.
     second: u64,
-    /// The resource and the operation of each call, and its answer.
-    calls: Vec<(Box<str>, Op, Result<(), Refusal>)>,
+    /// The resource and what each call needs, and its answer.
+    calls: Vec<(Box<str>, Need, Result<(), Refusal>)>,
 }
 
 impl Verified {
-    /// The answer kept for `call`, on `resource`, in the second `now`.
-    fn answer(&self, resource: &str, call: &Call<'_>, now: u64) -> Option<Result<(), Refusal>> {
+    /// The answer kept for a call that needs `need` of `resource`, in the second `now`.
+    fn answer(&self, resource: &str, need: Need, now: u64) -> Option<Result<(), Refusal>> {
         let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
         if answers.second != now {
             return None;
@@ -114,22 +147,20 @@ impl Verified {
         answers
             .calls
             .iter()
-            .find(|(kept, op, _)| **kept == *resource && *op == call.op)
+            .find(|(kept, kept_need, _)| **kept == *resource && *kept_need == need)
             .map(|(_, _, answer)| answer.clone())
     }
 
-    /// Keeps `answer` for `call`, on `resource`, in the second `now`: the answers of
-    /// another second are forgotten, and past [`ANSWERS`] a new one is not kept.
-    fn keep(&self, resource: &str, call: &Call<'_>, now: u64, answer: &Result<(), Refusal>) {
+    /// Keeps `answer` for a call that needs `need` of `resource`, in the second `now`: the
+    /// answers of another second are forgotten, and past [`ANSWERS`] a new one is not kept.
+    fn keep(&self, resource: &str, need: Need, now: u64, answer: &Result<(), Refusal>) {
         let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
         if answers.second != now {
             answers.second = now;
             answers.calls.clear();
         }
         if answers.calls.len() < ANSWERS {
-            answers
-                .calls
-                .push((resource.into(), call.op, answer.clone()));
+            answers.calls.push((resource.into(), need, answer.clone()));
         }
     }
 }
@@ -228,23 +259,111 @@ impl Verifier {
     /// [`Refusal::Unauthenticated`] if the token does not read, is not signed by this key,
     /// was changed, is revoked or expired; [`Refusal::Denied`] if it does not allow `call`.
     pub fn check(&self, token: &str, call: &Call<'_>, now: SystemTime) -> Result<Caller, Refusal> {
-        let verified = self.verified(token)?;
+        self.decide(token, call.target, Need::Op(call.op), now)
+    }
+
+    /// Checks the token `token` for a call that manages the users of `target`: of one
+    /// repository, or of every one ([`Target::Server`]), at the time `now`. Only the users
+    /// right allows it ([`Rights::users`](crate::Rights::users)), as the token's checks
+    /// allow: an admin's token holds no such right, and the services that manage users
+    /// check for an admin apart.
+    ///
+    /// # Errors
+    ///
+    /// As [`Verifier::check`].
+    pub fn check_users(
+        &self,
+        token: &str,
+        target: Target<'_>,
+        now: SystemTime,
+    ) -> Result<Caller, Refusal> {
+        self.decide(token, target, Need::Users, now)
+    }
+
+    /// The repositories whose users the token `token` manages at the time `now`: those of
+    /// its users right that its checks allow, in the order of their names, `*` first if it
+    /// covers every repository; none for a token without the right.
+    ///
+    /// A token narrowed to a repository keeps the right of that repository, if it holds it
+    /// by name; the right of every repository, narrowed so, is not given here, and
+    /// [`Verifier::check_users`] still allows that repository.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Unauthenticated`] if the token is not good, as [`Verifier::check`] says.
+    pub fn users_of(
+        &self,
+        token: &str,
+        now: SystemTime,
+    ) -> Result<(Caller, Vec<crate::Repos>), Refusal> {
+        let verified = self.good(token, seconds(now))?;
+        let mut names = verified.users.clone();
+        names.sort();
+        names.dedup();
+        let mut scope = Vec::new();
+        for name in names {
+            let target = if name == ALL_REPOS {
+                Target::Server
+            } else {
+                Target::Repo(&name)
+            };
+            match self.decide(token, target, Need::Users, now) {
+                Ok(_) => scope.push(if name == ALL_REPOS {
+                    crate::Repos::All
+                } else {
+                    crate::Repos::One(name.clone())
+                }),
+                Err(Refusal::Denied(_)) => {}
+                Err(refusal @ Refusal::Unauthenticated(_)) => return Err(refusal),
+            }
+        }
+        Ok((verified.caller.clone(), scope))
+    }
+
+    /// Checks the token `token` for a call on the account of its own user, at the time
+    /// `now`: their keys, as the service of users keeps them. Any good token reaches it,
+    /// but one its holder narrowed to an operation or a repository, as a token given to a
+    /// program is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Verifier::check`].
+    pub fn check_account(&self, token: &str, now: SystemTime) -> Result<Caller, Refusal> {
+        self.decide(token, Target::Server, Need::Account, now)
+    }
+
+    /// The token `text`, verified, if it is not revoked and its first block has not
+    /// expired at `now`, in seconds since 1970.
+    fn good(&self, text: &str, now: u64) -> Result<Arc<Verified>, Refusal> {
+        let verified = self.verified(text)?;
         let revoked = self.revoked();
         if verified.ids.iter().any(|id| revoked.contains(id)) {
             return Err(Refusal::Unauthenticated("the token is revoked".to_owned()));
         }
-        let now = seconds(now);
         if now > verified.expires {
             return Err(Refusal::Unauthenticated("the token has expired".to_owned()));
         }
-        let resource = match call.target {
+        Ok(verified)
+    }
+
+    /// Checks the token `token` for a call that needs `need` of `target`, at `now`.
+    fn decide(
+        &self,
+        token: &str,
+        target: Target<'_>,
+        need: Need,
+        now: SystemTime,
+    ) -> Result<Caller, Refusal> {
+        let now = seconds(now);
+        let verified = self.good(token, now)?;
+        let resource = match target {
             Target::Repo(repo) => repo,
             Target::Server => ALL_REPOS,
         };
-        if let Some(answer) = verified.answer(resource, call, now) {
+        if let Some(answer) = verified.answer(resource, need, now) {
             return answer.map(|()| verified.caller.clone());
         }
-        let answer = match self.authorize(&verified.token, resource, call, now) {
+        let answer = match self.authorize(&verified.token, resource, need, now) {
             Ok(()) => Ok(()),
             // Past a limit, which a busy machine may reach and an idle one not: never kept.
             Err(Failed::Limit(why)) => {
@@ -252,14 +371,14 @@ impl Verifier {
                     "the token's checks are past what this server runs: {why}"
                 )));
             }
-            Err(Failed::Denied) => match self.authorize(&verified.token, resource, call, 0) {
+            Err(Failed::Denied) => match self.authorize(&verified.token, resource, need, 0) {
                 // Allowed earlier, refused now: a time its holder set has passed.
                 Ok(()) => Err(Refusal::Unauthenticated("the token has expired".to_owned())),
-                Err(Failed::Limit(_)) => return Err(denied(call)),
-                Err(Failed::Denied) => Err(denied(call)),
+                Err(Failed::Limit(_)) => return Err(denied(target, need)),
+                Err(Failed::Denied) => Err(denied(target, need)),
             },
         };
-        verified.keep(resource, call, now, &answer);
+        verified.keep(resource, need, now, &answer);
         answer.map(|()| verified.caller.clone())
     }
 
@@ -294,6 +413,12 @@ impl Verifier {
                 self.run.clone(),
             )
             .map_err(|error| unauthenticated(error.to_string()))?;
+        let managed: Vec<(String,)> = authorizer
+            .query_with_limits(
+                "found($repo) <- users($repo) trusting authority",
+                self.run.clone(),
+            )
+            .map_err(|error| unauthenticated(error.to_string()))?;
         let (Some((user,)), Some((expiry,))) = (users.into_iter().next(), dates.into_iter().min())
         else {
             return Err(unauthenticated(
@@ -313,6 +438,7 @@ impl Verifier {
             ids,
             token,
             caller,
+            users: managed.into_iter().map(|(repo,)| repo).collect(),
             expires: seconds(expiry),
             answers: Mutex::default(),
         });
@@ -329,12 +455,13 @@ impl Verifier {
         Ok(verified)
     }
 
-    /// Whether `token` allows `call`, on `resource`, at `now`, in seconds since 1970.
+    /// Whether `token` allows a call that needs `need` of `resource`, at `now`, in seconds
+    /// since 1970.
     fn authorize(
         &self,
         token: &Biscuit,
         resource: &str,
-        call: &Call<'_>,
+        need: Need,
         now: u64,
     ) -> Result<(), Failed> {
         let policy = self.policy.clone().map_err(Failed::Limit)?;
@@ -342,7 +469,7 @@ impl Verifier {
             .set_limits(self.run.clone())
             .fact(fact("time", &[Term::Date(now)]))
             .and_then(|builder| builder.fact(fact("resource", &[string(resource)])))
-            .and_then(|builder| builder.fact(fact("operation", &[string(call.op.as_str())])))
+            .and_then(|builder| builder.fact(fact("operation", &[string(need.as_str())])))
             .and_then(|builder| builder.policy(policy))
             .and_then(|builder| builder.build(token));
         let mut authorizer = match built {
@@ -357,16 +484,25 @@ impl Verifier {
     }
 }
 
-/// The refusal of `call` to a good token that does not allow it.
-fn denied(call: &Call<'_>) -> Refusal {
-    Refusal::Denied(match call.target {
-        Target::Repo(repo) => {
-            format!("the token does not allow a call that {}s {repo:?}", call.op)
+/// The refusal of a call that needs `need` of `target` to a good token that does not allow
+/// it.
+fn denied(target: Target<'_>, need: Need) -> Refusal {
+    Refusal::Denied(match (need, target) {
+        (Need::Op(op), Target::Repo(repo)) => {
+            format!("the token does not allow a call that {op}s {repo:?}")
         }
-        Target::Server => format!(
-            "the token does not allow a call that needs {} of the server",
-            call.op
-        ),
+        (Need::Op(op), Target::Server) => {
+            format!("the token does not allow a call that needs {op} of the server")
+        }
+        (Need::Users, Target::Repo(repo)) => {
+            format!("the token does not manage the users of {repo:?}")
+        }
+        (Need::Users, Target::Server) => {
+            "the token does not manage the users of every repository".to_owned()
+        }
+        (Need::Account, _) => "the token is narrowed to calls of repositories: it does not reach \
+                               the account of its user"
+            .to_owned(),
     })
 }
 

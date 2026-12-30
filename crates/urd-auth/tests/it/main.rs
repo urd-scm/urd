@@ -3,5 +3,6 @@
 //! links in a fraction of the time that one program per file took.
 
 mod kept;
+mod rights;
 mod ssh;
 mod tokens;
