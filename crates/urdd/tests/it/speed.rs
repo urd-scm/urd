@@ -1035,7 +1035,7 @@ async fn commits(
 
 /// Watches the default workspace through `client` until `count` moves came, each sent on
 /// `moves` with when it came if it is given; adds a permit to `ready` once the watch is
-/// current. What came, and when.
+/// current, and one for each move. What came, and when.
 async fn watcher(
     client: RemoteClient,
     count: usize,
@@ -1056,6 +1056,7 @@ async fn watcher(
                 if let Some(moves) = &moves {
                     moves.send((entry.version, now)).unwrap();
                 }
+                ready.add_permits(1);
             }
         }
         if part.current {
@@ -1105,13 +1106,15 @@ async fn one_watcher(server: &Running, repo: &RemoteClient, at: &mut At) -> (Mad
     (made, reached)
 }
 
-/// `COMMITS` commits in a row on the default workspace of `repo` from `at`, with
-/// [`WATCHERS`] watchers on connections of [`WATCHERS_PER_CONNECTION`]: the commits; the
-/// time from each answer to the move at each watcher; and to the move at the last.
+/// `COMMITS` commits on the default workspace of `repo` from `at`, with [`WATCHERS`]
+/// watchers on connections of [`WATCHERS_PER_CONNECTION`]: in a row, or each once every
+/// watcher got the move of the last if `waited`. The commits; the time from each answer to
+/// the move at each watcher; and to the move at the last.
 async fn many_watchers(
     server: &Running,
     repo: &RemoteClient,
     at: &mut At,
+    waited: bool,
 ) -> (Made, Vec<Duration>, Vec<Duration>) {
     let ready = Arc::new(tokio::sync::Semaphore::new(0));
     let mut watchers = Vec::with_capacity(WATCHERS);
@@ -1127,7 +1130,17 @@ async fn many_watchers(
         .await
         .unwrap()
         .forget();
-    let made = commits(repo, at, COMMITS, "many").await;
+    let every = u32::try_from(WATCHERS).unwrap();
+    let made = if waited {
+        let mut made = Vec::with_capacity(COMMITS);
+        for n in 0..COMMITS {
+            made.extend(commits(repo, at, 1, &format!("waited {n}")).await);
+            ready.acquire_many(every).await.unwrap().forget();
+        }
+        made
+    } else {
+        commits(repo, at, COMMITS, "many").await
+    };
     let answers: BTreeMap<u64, Instant> = made
         .iter()
         .map(|(version, answer, _)| (*version, *answer))
@@ -1176,7 +1189,7 @@ fn a_move_reaches_its_watcher_at_once_and_a_thousand_watchers_slow_a_commit_litt
     };
     let (scratch, dir) = servers.block_on(folder_with(&config, &["mono"]));
     let server = servers.block_on(Running::start(&dir));
-    let (alone, (one, reached), (many, each, last)) = run(async {
+    let (alone, (one, reached), (many, each, last), (waited, _, _)) = run(async {
         let repo = server.client("mono");
         let now = repo
             .workspace(&common::default_workspace())
@@ -1187,8 +1200,9 @@ fn a_move_reaches_its_watcher_at_once_and_a_thousand_watchers_slow_a_commit_litt
         commits(&repo, &mut at, WARM, "warm").await;
         let alone = commits(&repo, &mut at, COMMITS, "alone").await;
         let one = one_watcher(&server, &repo, &mut at).await;
-        let many = many_watchers(&server, &repo, &mut at).await;
-        (alone, one, many)
+        let many = many_watchers(&server, &repo, &mut at, false).await;
+        let waited = many_watchers(&server, &repo, &mut at, true).await;
+        (alone, one, many, waited)
     });
     servers.block_on(server.stop());
     drop(scratch);
@@ -1222,6 +1236,10 @@ fn a_move_reaches_its_watcher_at_once_and_a_thousand_watchers_slow_a_commit_litt
         "the median commit with {WATCHERS} watchers, against none       {:+.1}%   (budget +10%: {})",
         growth * 1e2,
         verdict(growth <= 0.10)
+    );
+    println!(
+        "a commit, {WATCHERS} watchers, once they all got the last   {}",
+        tail(took(&waited))
     );
     println!(
         "a move at each of {WATCHERS} watchers, from the answer       {}",
