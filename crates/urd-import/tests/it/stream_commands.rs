@@ -71,6 +71,7 @@ async fn changes(api: &imports::MemoryApi, id: ChangesetId) -> Vec<(String, Opti
             let kind = match change {
                 FileChange::Change { kind, .. } => Some(kind),
                 FileChange::Delete => None,
+                FileChange::Conflict { .. } => panic!("a conflict at {path}"),
             };
             (path.as_str().to_owned(), kind)
         })

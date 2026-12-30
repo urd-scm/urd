@@ -129,6 +129,7 @@ pub fn apply(base: &Files, changes: &BTreeMap<RepoPath, FileChange>) -> Result<F
                     },
                 );
             }
+            FileChange::Conflict { .. } => panic!("the model of files holds no conflict"),
         }
     }
     Ok(files)
@@ -170,6 +171,9 @@ pub async fn walk<B: ObjectBackend>(store: &B, root: TreeId) -> Result<Files, Pr
                         return Err(Problem::Broken(format!("the totals of {path}")));
                     }
                     stack.push((Some(path), tree));
+                }
+                Entry::Conflict { .. } => {
+                    return Err(Problem::Broken(format!("a conflict at {path}")));
                 }
             }
         }

@@ -355,6 +355,13 @@ async fn tree_of<A: RepoApi>(
     state: &TreeState,
     git_tree: Result<Oid, NoGitTree>,
 ) -> Result<(Oid, Option<Reason>), ExportError> {
+    // Git can't hold a conflict, whatever else the tree keeps.
+    if let Err(why @ NoGitTree::Conflict { .. }) = &git_tree {
+        return Err(ExportError::NoGitTree {
+            changeset: id,
+            why: why.clone(),
+        });
+    }
     let differs = kept_differs(&state.kept, has);
     if differs.is_none() && state.refused.is_empty() {
         return match git_tree {
@@ -400,7 +407,8 @@ async fn refused_after<A: RepoApi>(
                     .on_change(path, *kind);
             }
         }
-        FileChange::Delete => {
+        // A conflict is no file of git's: refused with the changeset's git tree.
+        FileChange::Delete | FileChange::Conflict { .. } => {
             if !refused.is_empty() {
                 next.get_or_insert_with(|| (**refused).clone())
                     .on_delete(path);

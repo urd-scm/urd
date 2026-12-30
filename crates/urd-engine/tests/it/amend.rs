@@ -167,7 +167,7 @@ async fn top_files(engine: &MemEngine, at: ChangesetId) -> BTreeMap<String, Cont
         .into_iter()
         .filter_map(|(name, entry)| match entry {
             Entry::File { content, .. } => Some((name.as_str().to_owned(), content)),
-            Entry::Dir { .. } => None,
+            Entry::Dir { .. } | Entry::Conflict { .. } => None,
         })
         .collect()
 }

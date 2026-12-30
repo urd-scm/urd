@@ -94,7 +94,7 @@ fn base_info(entry: &BaseEntry) -> Option<FileInfo> {
             content,
             size,
         }),
-        BaseEntry::Dir { .. } => None,
+        BaseEntry::Dir { .. } | BaseEntry::Conflict { .. } => None,
     }
 }
 
@@ -408,6 +408,8 @@ fn removed<F>(
 ) {
     match entry {
         BaseEntry::File { .. } => change(changes, path, base_info(entry), None),
+        // A listing leaves conflicts out (`tree_listing`): never met.
+        BaseEntry::Conflict { .. } => {}
         BaseEntry::Dir { tree, .. } => jobs.push(Job::Trees {
             path: Some(path),
             before: Some(*tree),
@@ -483,6 +485,12 @@ fn compare_entries<F>(
         }
         (BaseEntry::File { .. }, base) => {
             change(changes, path, base.and_then(base_info), base_info(entry));
+        }
+        // A listing leaves conflicts out (`tree_listing`): never met.
+        (BaseEntry::Conflict { .. }, base) => {
+            if let Some(base) = base {
+                removed(path, base, jobs, changes);
+            }
         }
         (BaseEntry::Dir { tree, .. }, base) => {
             if let Some(file @ BaseEntry::File { .. }) = base {

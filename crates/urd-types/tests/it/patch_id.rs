@@ -23,7 +23,7 @@ use urd_types::changeset::{
     BuiltFileChanges, Changeset, FileChange, FileChangeRules, FileChanges, FileKind, Person,
     Timestamp,
 };
-use urd_types::id::{ChangesetId, ContentId, PatchId};
+use urd_types::id::{ChangesetId, ConflictId, ContentId, PatchId};
 use urd_types::object::Object;
 use urd_types::path::RepoPath;
 use urd_types::shard::{Fetch, NewObject, ReadError};
@@ -216,8 +216,8 @@ fn any_path() -> impl Strategy<Value = RepoPath> {
     "[a-d]{1,3}(/[a-d]{1,3}){0,2}".prop_map(|s| RepoPath::new(s).unwrap())
 }
 
-/// A change, copied from a path of the parent at a place below `parents`, or not; or a
-/// deletion.
+/// A change, copied from a path of the parent at a place below `parents`, or not; a
+/// deletion; or a conflict.
 fn any_change(parents: usize) -> impl Strategy<Value = (FileChange, usize)> {
     let kind = prop_oneof![
         Just(FileKind::Regular),
@@ -237,6 +237,10 @@ fn any_change(parents: usize) -> impl Strategy<Value = (FileChange, usize)> {
             (change, place)
         }),
         1 => Just((FileChange::Delete, 0)),
+        1 => any::<[u8; 32]>().prop_map(|h| {
+            let conflict = ConflictId::from_hash(Hash::from_bytes(h));
+            (FileChange::Conflict { conflict }, 0)
+        }),
     ]
 }
 
@@ -331,7 +335,7 @@ fn edited(changes: &Changes, parents: &[ChangesetId], at: usize, edit: &Edit) ->
     let (path, change) = match (edit, change) {
         (Edit::Dropped, _) => return changes,
         (Edit::Moved, change) => (RepoPath::new("zz/moved").unwrap(), change),
-        (_, FileChange::Delete) => (path, file(0, 0)),
+        (_, FileChange::Delete | FileChange::Conflict { .. }) => (path, file(0, 0)),
         (
             Edit::Deleted | Edit::Uncopied,
             FileChange::Change {
@@ -629,6 +633,9 @@ fn bytes32(hash: Hash) -> Vec<u8> {
 fn item(parents: &[ChangesetId], path: &RepoPath, change: &FileChange) -> Vec<u8> {
     let change = match change {
         FileChange::Delete => head(5, 0),
+        FileChange::Conflict { conflict } => {
+            [head(5, 1), head(0, 4), bytes32(conflict.hash())].concat()
+        }
         FileChange::Change {
             content,
             size,

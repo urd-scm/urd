@@ -732,6 +732,12 @@ pub(crate) fn entry_message(name: &str, entry: &Entry) -> pb::Entry {
             rollup.bytes,
             rollup,
         ),
+        Entry::Conflict { conflict } => (
+            pb::EntryKind::ENTRY_KIND_CONFLICT,
+            conflict.hash(),
+            0,
+            Rollup::default(),
+        ),
     };
     pb::Entry {
         name: name.to_owned(),
@@ -778,6 +784,17 @@ fn entry_fields(
                 bytes: size,
             },
         }),
+        buffa::EnumValue::Known(pb::EntryKind::ENTRY_KIND_CONFLICT) => {
+            if size != 0 || files != 0 || dirs != 0 {
+                return Err(Bad::new(
+                    "entry",
+                    "a conflict with a size, or files or directories inside it",
+                ));
+            }
+            Ok(Entry::Conflict {
+                conflict: self::id(id, "id")?,
+            })
+        }
         buffa::EnumValue::Unknown(value) => Err(Bad::new("kind", format!("unknown value {value}"))),
     }
 }
@@ -842,6 +859,7 @@ pub(crate) fn no_git_tree_message(why: &NoGitTree) -> pb::NoGitTree {
             ..Default::default()
         })),
         NoGitTree::Collision { path } => Why::Collision(path.clone()),
+        NoGitTree::Conflict { path } => Why::Conflict(path.as_str().to_owned()),
         NoGitTree::Clash { outside, path } => Why::Clash(Box::new(pb::GitClash {
             outside: outside.clone(),
             path: path.as_str().to_owned(),
@@ -886,6 +904,9 @@ pub(crate) fn no_git_tree(message: &pb::NoGitTree) -> Read<NoGitTree> {
                 content: id(&why.content, "content")?,
             },
             Why::Collision(path) => NoGitTree::Collision { path: path.clone() },
+            Why::Conflict(conflict) => NoGitTree::Conflict {
+                path: path(conflict, "conflict")?,
+            },
             Why::Clash(why) => NoGitTree::Clash {
                 outside: why.outside.clone(),
                 path: path(&why.path, "path")?,
@@ -1105,6 +1126,7 @@ pub(crate) fn file_change_message(change: &FileChange) -> pb::FileChange {
             ..Default::default()
         })),
         FileChange::Delete => Wire::Delete(Box::default()),
+        FileChange::Conflict { conflict } => Wire::Conflict(id_bytes(*conflict)),
     };
     pb::FileChange {
         change: Some(change),
@@ -1134,6 +1156,9 @@ pub(crate) fn file_change(message: &pb::FileChange) -> Read<FileChange> {
                     .transpose()?,
             },
             Wire::Delete(_) => FileChange::Delete,
+            Wire::Conflict(conflict) => FileChange::Conflict {
+                conflict: id(conflict, "conflict")?,
+            },
         },
     )
 }

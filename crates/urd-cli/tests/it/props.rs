@@ -194,6 +194,7 @@ async fn tree<A: RepoApi>(api: &A, head: ChangesetId) -> Files {
                 };
                 match entry {
                     Entry::Dir { .. } => todo.push(Some(path)),
+                    Entry::Conflict { .. } => panic!("a conflict at {path}"),
                     Entry::File {
                         content,
                         size,

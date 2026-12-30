@@ -76,6 +76,7 @@ fn without_copies(changes: &FileChanges) -> BTreeMap<RepoPath, FileChange> {
                     copy_from: None,
                 },
                 FileChange::Delete => FileChange::Delete,
+                FileChange::Conflict { .. } => panic!("a conflict at {path}"),
             };
             (path.clone(), change)
         })

@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 use crate::cbor::{DecodeError, Reader};
 use crate::changeset::{FileChange, FileChangeMap, FileChangePointer, FileKind, check_nesting};
-use crate::id::{ContentId, FileChangeListId, TreeId, TreeShardId};
+use crate::id::{ConflictId, ContentId, FileChangeListId, TreeId, TreeShardId};
 use crate::object::{self, ObjectError, ObjectType};
 use crate::path::{MAX_PATH_LEN, Name, RepoPath};
 use crate::schema;
@@ -314,6 +314,7 @@ impl Old for TreeMap {
         const WHAT: &str = "tree entry";
         const DIR: u64 = 3;
         const POINTER: u64 = 4;
+        const CONFLICT: u64 = 5;
         let len = schema::read_array(reader, WHAT)?;
         if len < 2 {
             return Err(ObjectError::Malformed(WHAT));
@@ -323,12 +324,19 @@ impl Old for TreeMap {
         let (shape, what) = match code {
             POINTER => (8, "tree pointer"),
             DIR => (6, WHAT),
+            CONFLICT => (3, WHAT),
             _ => (4, WHAT),
         };
         if len != shape {
             return Err(ObjectError::Malformed(what));
         }
         Ok(match code {
+            CONFLICT => Item::Entry(
+                name,
+                Entry::Conflict {
+                    conflict: ConflictId::from_hash(schema::read_hash(reader, "tree entry id")?),
+                },
+            ),
             POINTER => Item::Pointer(TreePointer {
                 first: name,
                 shard: TreeShardId::from_hash(schema::read_hash(reader, "tree pointer id")?),

@@ -254,7 +254,13 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         let tree = Tree::read_async(id, self.nodes())
             .await
             .map_err(|_| Errno::Io)?;
-        let listing: Arc<Listing> = tree.entries.into_iter().collect::<Vec<_>>().into();
+        // A working copy shows no conflict.
+        let listing: Arc<Listing> = tree
+            .entries
+            .into_iter()
+            .filter(|(_, entry)| !matches!(entry, urd_types::tree::Entry::Conflict { .. }))
+            .collect::<Vec<_>>()
+            .into();
         let mut state = self.lock();
         if state.trees.len() >= self.options.max_trees {
             state

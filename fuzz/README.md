@@ -7,6 +7,10 @@ unified diffs of `urd-text`, and the merge by syntax trees of `urd-syntax`, run 
 Each target checks properties, not only that nothing panics: the comment at the top of each
 file in `fuzz_targets/` says which.
 
+`conflict_decode` fuzzes the decoder of conflicts, the objects that keep what the sides of
+a merge hold at a path where they disagree: a conflict it takes follows their rules and is
+in canonical form, and it refuses more bytes than a conflict takes before reading them.
+
 The targets named `git_*` fuzz the readers of `urd-git`: a commit, a tag and a tree, each
 as the bytes `git cat-file` prints, the line of a person, and the stream of
 `git fast-import` (`git_stream`, which also writes back what it reads). `import_stream`

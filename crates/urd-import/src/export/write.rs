@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::iter::Peekable;
 
-use urd_engine::{MAX_PAGE, RepoApi};
+use urd_engine::{MAX_PAGE, NoGitTree, RepoApi};
 use urd_git::oid::Oid;
 use urd_git::stream::{
     Change, Command, Commit, CommitIsh, Data, DataRef, DateFormat, Feature, Mark, Modify, Path,
@@ -420,7 +420,7 @@ async fn write_page<A: RepoApi, W: Write>(
         .iter()
         .filter_map(|(_, change)| match change {
             FileChange::Change { content, .. } => Some((id, *content)),
-            FileChange::Delete => None,
+            FileChange::Delete | FileChange::Conflict { .. } => None,
         })
         .collect();
     contents.find(api, &new).await?;
@@ -442,6 +442,12 @@ async fn write_page<A: RepoApi, W: Write>(
         match change {
             FileChange::Delete => {
                 writer.command(&Command::Change(Change::Delete(target)))?;
+            }
+            FileChange::Conflict { .. } => {
+                return Err(ExportError::NoGitTree {
+                    changeset: id,
+                    why: NoGitTree::Conflict { path: path.clone() },
+                });
             }
             FileChange::Change {
                 content,

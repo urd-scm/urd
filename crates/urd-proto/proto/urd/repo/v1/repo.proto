@@ -225,6 +225,9 @@ enum EntryKind {
   ENTRY_KIND_SYMLINK = 2;
   // A directory.
   ENTRY_KIND_DIR = 3;
+  // A conflict: the sides of a merge disagree at its path. Its id is the conflict
+  // object's; it has no size.
+  ENTRY_KIND_CONFLICT = 4;
 }
 
 // An entry of a tree: a file or a directory, with its name. Its fields are all on one
@@ -283,6 +286,8 @@ message FileChange {
     FileWrite write = 1;
     // The path no longer holds a file.
     Empty delete = 2;
+    // The path holds a conflict: the id of its conflict object.
+    bytes conflict = 3;
   }
 }
 
@@ -338,6 +343,8 @@ message NoGitTree {
     GitClash clash = 3;
     // What a changeset keeps outside the tree is not known.
     KeptDamaged damaged = 4;
+    // The tree holds a conflict at this path, which no git tree can hold.
+    string conflict = 5;
   }
 }
 

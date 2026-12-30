@@ -91,6 +91,7 @@ pub async fn files<A: RepoApi>(api: &A, at: ChangesetId) -> BTreeMap<String, (Fi
                         files.insert(path.as_str().to_owned(), (*kind, bytes));
                     }
                     Entry::Dir { .. } => dirs.push(Some(path)),
+                    Entry::Conflict { .. } => panic!("a conflict at {path}"),
                 }
             }
             after = listing.entries.last().map(|(name, _)| name.clone());

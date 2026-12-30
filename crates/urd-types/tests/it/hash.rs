@@ -216,6 +216,7 @@ fn a_hash_is_blake3_in_its_domain_at_every_length() {
         Domain::Patch,
         Domain::TreeShard,
         Domain::FileChangeList,
+        Domain::Conflict,
     ];
     for len in lengths {
         let input: Vec<u8> = (0..len)

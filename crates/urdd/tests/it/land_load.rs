@@ -628,6 +628,7 @@ async fn walk<A: RepoApi>(
                     Entry::File { content, .. } => {
                         files.insert(RepoPath::new(&path).unwrap(), *content);
                     }
+                    Entry::Conflict { .. } => panic!("a conflict at {path}"),
                 }
             }
             match (listing.more, listing.entries.last()) {

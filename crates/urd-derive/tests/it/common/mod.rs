@@ -127,6 +127,7 @@ pub fn model(base: &Files, changes: &Changes) -> Result<Files, Refusal> {
                     return Err(Refusal::DeleteMissing { path: path.clone() });
                 }
             }
+            FileChange::Conflict { .. } => panic!("the model of files holds no conflict"),
             FileChange::Change {
                 content,
                 size,
@@ -258,6 +259,7 @@ pub async fn walk<B: ObjectBackend>(store: &B, id: TreeId) -> Files {
                         },
                     );
                 }
+                Entry::Conflict { .. } => panic!("a conflict at {path}"),
                 Entry::Dir { tree, rollup } => {
                     let inner = Tree::read_async(tree, StoreFetch::new(store))
                         .await

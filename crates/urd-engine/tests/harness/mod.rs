@@ -1111,7 +1111,7 @@ fn build(record: &mut Record, rng: &mut SimRng, base: Option<ChangesetId>) -> Ba
             .then(|| {
                 changes.iter().rev().find_map(|(at, change)| match change {
                     FileChange::Change { content, .. } => Some((at.clone(), *content)),
-                    FileChange::Delete => None,
+                    FileChange::Delete | FileChange::Conflict { .. } => None,
                 })
             })
             .flatten();

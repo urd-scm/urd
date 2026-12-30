@@ -233,6 +233,7 @@ impl Made {
         let entries = entries.into_iter().map(|(_, entry)| match entry {
             Entry::Dir { tree, .. } => tree.hash(),
             Entry::File { content, .. } => content.hash(),
+            Entry::Conflict { conflict } => conflict.hash(),
         });
         shards.chain(entries).collect()
     }
@@ -257,7 +258,7 @@ impl Made {
                 .map(|pointer| below(made, pointer.shard.hash(), ObjectType::TreeShard));
             let dirs = entries.iter().filter_map(|(_, entry)| match entry {
                 Entry::Dir { tree, .. } => Some(below(made, tree.hash(), ObjectType::Tree)),
-                Entry::File { .. } => None,
+                Entry::File { .. } | Entry::Conflict { .. } => None,
             });
             1 + shards.chain(dirs).max().unwrap_or(0)
         }

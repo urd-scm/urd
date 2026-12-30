@@ -159,6 +159,7 @@ async fn git_of(store: &MemObjects, tree: &Tree) -> Oid {
                     let mode = common::git_mode(*kind).to_owned();
                     leaves.insert(path.into_bytes(), (mode, info.git.unwrap()));
                 }
+                Entry::Conflict { .. } => panic!("a conflict at {path}"),
                 Entry::Dir { tree, .. } => {
                     let inner = Tree::read_async(*tree, urd_store::StoreFetch::new(store))
                         .await

@@ -380,6 +380,9 @@ pub(crate) fn node(ty: ObjectType, bytes: &[u8]) -> Result<Node, String> {
         match entry {
             Entry::Dir { tree, .. } => node.dirs.push(tree.hash()),
             Entry::File { content, size, .. } => node.files.push((content.hash(), size)),
+            // A conflict is held by a workspace's changeset alone, which no copy of
+            // objects follows.
+            Entry::Conflict { .. } => {}
         }
     }
     Ok(node)
@@ -396,6 +399,7 @@ pub(crate) fn named_node(ty: ObjectType, bytes: &[u8]) -> Result<NamedNode, Stri
         match entry {
             Entry::Dir { tree, .. } => node.dirs.push((name, tree.hash())),
             Entry::File { content, size, .. } => node.files.push((name, content.hash(), size)),
+            Entry::Conflict { .. } => {}
         }
     }
     Ok(node)

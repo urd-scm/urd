@@ -795,7 +795,7 @@ fn placed(
                 all
             }
             Place::UnderFile(file) => changes.get(file) == Some(&FileChange::Delete),
-            Place::Absent | Place::File(_) => true,
+            Place::Absent | Place::File(_) | Place::Conflict => true,
         };
         if !fits {
             changes.remove(&path);
@@ -861,8 +861,10 @@ async fn place<E: Env, O: ObjectBackend, M: MetaBackend>(
                 }));
             }
             (Some(Entry::Dir { rollup, .. }), None) => return Ok(Place::Dir(rollup.files)),
+            (Some(Entry::Conflict { .. }), None) => return Ok(Place::Conflict),
             (Some(Entry::Dir { tree, .. }), Some(_)) => dir = tree,
-            (Some(Entry::File { .. }), Some(_)) => {
+            // A conflict stands where a file would.
+            (Some(Entry::File { .. } | Entry::Conflict { .. }), Some(_)) => {
                 return Ok(match ancestor(path, depth) {
                     Some(file) => Place::UnderFile(file),
                     None => Place::Absent,

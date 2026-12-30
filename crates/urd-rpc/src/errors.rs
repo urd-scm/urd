@@ -1250,6 +1250,7 @@ fn changeset_refusal_message(why: &ChangesetRefusal) -> Option<pe::ChangesetRefu
             region: region.as_str().to_owned(),
             ..Default::default()
         })),
+        ChangesetRefusal::Conflicted { path } => W::Conflicted(path.as_str().to_owned()),
         _ => return None,
     };
     Some(pe::ChangesetRefusal {
@@ -1287,6 +1288,9 @@ fn changeset_refusal(message: &pe::ChangesetRefusal) -> Read<ChangesetRefusal> {
         W::NotWriter(not) => ChangesetRefusal::NotWriter {
             path: path(&not.path)?,
             region: wire::region(&not.region)?,
+        },
+        W::Conflicted(conflicted) => ChangesetRefusal::Conflicted {
+            path: path(conflicted)?,
         },
     })
 }

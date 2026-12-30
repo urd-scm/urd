@@ -1864,7 +1864,8 @@ async fn walk<O: ObjectBackend>(
         }
         match entry {
             Entry::Dir { tree, .. } => dir = tree,
-            Entry::File { .. } => {
+            // A conflict stands where a file would.
+            Entry::File { .. } | Entry::Conflict { .. } => {
                 walked.blocked = Some(depth);
                 break;
             }

@@ -6,6 +6,7 @@ mod build_speed;
 mod cbor;
 mod cbor_props;
 mod changeset;
+mod conflict;
 mod decode_speed;
 mod fetch;
 mod file_change_list;

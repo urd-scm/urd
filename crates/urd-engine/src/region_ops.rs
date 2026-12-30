@@ -405,8 +405,8 @@ async fn has_entry<E: Env, O: ObjectBackend, M: MetaBackend>(
                 break;
             }
             Some(Entry::Dir { tree, .. }) => dir = tree,
-            // Nothing there, or a file above the folder: nothing is in it.
-            None | Some(Entry::File { .. }) => break,
+            // Nothing there, or a file or a conflict above the folder: nothing is in it.
+            None | Some(Entry::File { .. } | Entry::Conflict { .. }) => break,
         }
     }
     for at in met {
@@ -472,7 +472,7 @@ impl Copy {
                     Some(Entry::File { content, .. }) => {
                         self.copy(engine, &from, &to, content).await?;
                     }
-                    None => {}
+                    None | Some(Entry::Conflict { .. }) => {}
                 }
             }
         }
@@ -509,6 +509,7 @@ impl Copy {
                     Entry::File { content, .. } => {
                         self.copy(engine, walk.from, walk.to, content).await?;
                     }
+                    Entry::Conflict { .. } => {}
                 }
             }
         }
@@ -593,7 +594,7 @@ async fn entry_at<E: Env, O: ObjectBackend, M: MetaBackend>(
         match entry {
             Some(entry) if depth + 1 == names.len() => return Ok(Some(entry)),
             Some(Entry::Dir { tree, .. }) => dir = tree,
-            None | Some(Entry::File { .. }) => return Ok(None),
+            None | Some(Entry::File { .. } | Entry::Conflict { .. }) => return Ok(None),
         }
     }
     Ok(None)

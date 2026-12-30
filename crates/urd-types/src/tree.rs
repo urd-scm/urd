@@ -56,6 +56,10 @@
 //! | symlink             | `[name, 2, content id, size]`                                |
 //! | directory           | `[name, 3, tree id, files, dirs, bytes]`                     |
 //! | pointer to a shard  | `[first name, 4, shard id, files, dirs, bytes, count, size]` |
+//! | conflict            | `[name, 5, conflict id]`                                     |
+//!
+//! A conflict ([`Entry::Conflict`]) counts as a file of no bytes in the totals of its
+//! directory: what it holds is in its sides (see [`conflict`](crate::conflict)).
 //!
 //! A pointer's `files`, `dirs` and `bytes` are the totals of the entries below it, summed as
 //! [`Tree::rollup`] sums them; `count` is their number, and `size` the sum of their sizes
@@ -73,7 +77,7 @@ use crate::Hash;
 use crate::cbor::Value;
 use crate::cbor::{self, DecodeError, Reader};
 use crate::changeset::FileKind;
-use crate::id::{ContentId, TreeId, TreeKind, TreeShardId, TreeShardKind};
+use crate::id::{ConflictId, ContentId, TreeId, TreeKind, TreeShardId, TreeShardKind};
 use crate::object::{Object, ObjectError, ObjectType};
 use crate::path::{self, Name, PathError, RepoPath};
 use crate::schema;
@@ -109,6 +113,12 @@ pub enum Entry {
         /// Totals over everything inside it.
         rollup: Rollup,
     },
+    /// A conflict: where a file would be, the sides of a merge disagree, and the conflict
+    /// names what each holds. Only the tree of a changeset of a workspace holds one.
+    Conflict {
+        /// The conflict.
+        conflict: ConflictId,
+    },
 }
 
 /// Totals over everything inside a directory, at any depth.
@@ -135,6 +145,11 @@ impl Rollup {
                 files: rollup.files,
                 dirs: rollup.dirs.saturating_add(1),
                 bytes: rollup.bytes,
+            },
+            Entry::Conflict { .. } => Self {
+                files: 1,
+                dirs: 0,
+                bytes: 0,
             },
         }
     }
@@ -174,6 +189,11 @@ impl Tree {
                     files: total.files.saturating_add(rollup.files),
                     dirs: total.dirs.saturating_add(1).saturating_add(rollup.dirs),
                     bytes: total.bytes.saturating_add(rollup.bytes),
+                },
+                Entry::Conflict { .. } => Rollup {
+                    files: total.files.saturating_add(1),
+                    dirs: total.dirs,
+                    bytes: total.bytes,
                 },
             })
     }
@@ -1082,7 +1102,8 @@ impl Directory {
 /// What an entry holds: a file, or a directory's tree.
 fn split(entry: Option<&Entry>) -> (Option<File>, Option<TreeId>) {
     match entry {
-        None => (None, None),
+        // A conflict holds no file: a comparison file by file passes it by.
+        None | Some(&Entry::Conflict { .. }) => (None, None),
         Some(&Entry::File {
             content,
             size,
@@ -1224,8 +1245,8 @@ impl Map for TreeMap {
     const SHARD_TYPE: ObjectType = ObjectType::TreeShard;
     const SHARD_WHAT: &'static str = "tree shard";
     const FLAT_ROOT: bool = true;
-    /// A file with a name of one byte and a size under 24: `[name, 0, id, size]`.
-    const SMALLEST_ITEM: usize = 1 + 2 + 1 + 34 + 1;
+    /// A conflict with a name of one byte: `[name, 5, id]`.
+    const SMALLEST_ITEM: usize = 1 + 2 + 1 + 34;
 
     type Key = Name;
     type Value = Entry;
@@ -1251,6 +1272,9 @@ impl Map for TreeMap {
             }
             Entry::Dir { rollup, .. } => {
                 cbor::head_len(6) + name_and_id + cbor::unsigned_len(DIR) + rollup_len(rollup)
+            }
+            Entry::Conflict { .. } => {
+                cbor::head_len(3) + name_and_id + cbor::unsigned_len(CONFLICT)
             }
         }
     }
@@ -1380,8 +1404,11 @@ const DIR: u64 = 3;
 /// The entry type of a pointer to a shard.
 const POINTER: u64 = 4;
 
+/// The entry type of a conflict.
+const CONFLICT: u64 = 5;
+
 /// Writes an entry: `[name, kind, content id, size]` for a file, `[name, 3, tree id, files,
-/// dirs, bytes]` for a directory.
+/// dirs, bytes]` for a directory, `[name, 5, conflict id]` for a conflict.
 fn write_entry(out: &mut Vec<u8>, name: &Name, entry: &Entry) {
     match *entry {
         Entry::File {
@@ -1401,6 +1428,12 @@ fn write_entry(out: &mut Vec<u8>, name: &Name, entry: &Entry) {
             cbor::write_unsigned(out, DIR);
             schema::write_hash(out, &tree.hash());
             write_rollup(out, rollup);
+        }
+        Entry::Conflict { conflict } => {
+            cbor::write_array(out, 3);
+            cbor::write_text(out, name.as_str());
+            cbor::write_unsigned(out, CONFLICT);
+            schema::write_hash(out, &conflict.hash());
         }
     }
 }
@@ -1452,6 +1485,11 @@ fn entry_value(name: &Name, entry: &Entry) -> Value {
             Value::Unsigned(rollup.dirs),
             Value::Unsigned(rollup.bytes),
         ]),
+        Entry::Conflict { conflict } => Value::Array(vec![
+            name,
+            Value::Unsigned(CONFLICT),
+            schema::hash_value(conflict.hash()),
+        ]),
     }
 }
 
@@ -1502,6 +1540,7 @@ fn read_parts<'a>(reader: &mut Reader<'a>) -> Result<(Range<usize>, &'a [u8], Pa
     let (shape, what) = match code {
         POINTER => (8, "tree pointer"),
         DIR => (6, WHAT),
+        CONFLICT => (3, WHAT),
         _ => (4, WHAT),
     };
     if len != shape {
@@ -1519,6 +1558,9 @@ fn read_parts<'a>(reader: &mut Reader<'a>) -> Result<(Range<usize>, &'a [u8], Pa
         DIR => Parts::Entry(Entry::Dir {
             tree: TreeId::from_hash(schema::read_hash(reader, "tree entry id")?),
             rollup: read_rollup(reader)?,
+        }),
+        CONFLICT => Parts::Entry(Entry::Conflict {
+            conflict: ConflictId::from_hash(schema::read_hash(reader, "tree entry id")?),
         }),
         code => {
             let kind =
@@ -1541,6 +1583,7 @@ fn read_written<'a>(reader: &mut Reader<'a>) -> Option<(Range<usize>, &'a [u8], 
     let input = reader.rest();
     let (&head, rest) = input.split_first()?;
     let shape = match head {
+        0x83 => 3,
         0x84 => 4,
         0x86 => 6,
         0x88 => 8,
@@ -1567,6 +1610,7 @@ fn read_written<'a>(reader: &mut Reader<'a>) -> Option<(Range<usize>, &'a [u8], 
     let expected = match u64::from(code) {
         POINTER => 8,
         DIR => 6,
+        CONFLICT => 3,
         0..=2 => 4,
         _ => return None,
     };
@@ -1605,6 +1649,9 @@ fn read_written<'a>(reader: &mut Reader<'a>) -> Option<(Range<usize>, &'a [u8], 
                 dirs: next()?,
                 bytes: next()?,
             },
+        }),
+        CONFLICT => Parts::Entry(Entry::Conflict {
+            conflict: ConflictId::from_hash(id),
         }),
         code => Parts::Entry(Entry::File {
             content: ContentId::from_hash(id),
@@ -1749,6 +1796,10 @@ mod tests {
                     rollup,
                 };
                 items.push((Some(dir), None));
+                let conflict = Entry::Conflict {
+                    conflict: ConflictId::from_hash(id),
+                };
+                items.push((Some(conflict), None));
                 let pointer = TreePointer {
                     first: name.clone(),
                     shard: TreeShardId::from_hash(id),
@@ -1770,7 +1821,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(read, names.len() * values.len() * 5);
+        assert_eq!(read, names.len() * values.len() * 6);
     }
 
     #[test]
@@ -1807,10 +1858,16 @@ mod tests {
         long_head.extend_from_slice(&[7; 32]);
         long_head.push(0x17);
         assert!(read_written(&mut Reader::new(&long_head)).is_none());
-        // A file's kind in an item of a directory's shape.
+        // A file's kind in an item of a directory's shape, or of a conflict's.
         let mut wrong_shape = file(b"a", &[0x17]);
         wrong_shape[0] = 0x86;
         assert!(read_written(&mut Reader::new(&wrong_shape)).is_none());
+        wrong_shape[0] = 0x83;
+        assert!(read_written(&mut Reader::new(&wrong_shape)).is_none());
+        // A conflict's kind in an item of a file's shape.
+        let mut conflict_as_file = file(b"a", &[0x17]);
+        conflict_as_file[3] = 0x05;
+        assert!(read_written(&mut Reader::new(&conflict_as_file)).is_none());
     }
 
     #[test]

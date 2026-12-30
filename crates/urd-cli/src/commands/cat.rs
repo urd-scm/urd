@@ -140,6 +140,7 @@ pub async fn cat<A: RepoApi>(
     let (content_id, size, kind) = match entry {
         None => return Err(no_such_path(id, path)),
         Some(Entry::Dir { .. }) => return Err(not_a_file(id, Some(path))),
+        Some(Entry::Conflict { .. }) => return Err(conflicted(id, path)),
         Some(Entry::File {
             content,
             size,
@@ -182,6 +183,21 @@ pub(crate) fn no_such_path(id: ChangesetId, path: &RepoPath) -> Failure {
 
 /// The failure of a path of the tree of `id` that is a directory, where a file is needed:
 /// `None` for the top.
+/// The failure of `urd cat` of a path that holds a conflict.
+fn conflicted(id: ChangesetId, path: &RepoPath) -> Failure {
+    Failure::new(
+        format!(
+            "`{path}` holds a conflict in {}, not a file: the sides of a merge disagree there",
+            short(&id)
+        ),
+        None,
+        Details::NotAFile {
+            changeset: id.to_string(),
+            path: Some(path.as_str().to_owned()),
+        },
+    )
+}
+
 fn not_a_file(id: ChangesetId, path: Option<&RepoPath>) -> Failure {
     let (what, listed) = match path {
         Some(path) => (format!("`{path}`"), format!("{}:{path}", short(&id))),

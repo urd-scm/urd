@@ -38,7 +38,8 @@ use crate::{Domain, Hash, hash::ParseHashError};
 /// level only, with the kind of object it names.
 ///
 /// Prefer the aliases ([`ContentId`], [`ChunkId`], [`ChangesetId`], [`TreeId`],
-/// [`PatchId`], [`TreeShardId`], [`FileChangeListId`]) to naming `Id<K>` directly.
+/// [`PatchId`], [`TreeShardId`], [`FileChangeListId`], [`ConflictId`]) to naming `Id<K>`
+/// directly.
 pub struct Id<K: Kind>(Hash, PhantomData<K>);
 
 impl<K: Kind> Id<K> {
@@ -177,6 +178,9 @@ kinds! {
     TreeShard => TreeShardKind, TreeShardId;
     /// Identifies a node of a long list of file changes: the list of the changes below it.
     FileChangeList => FileChangeListKind, FileChangeListId;
+    /// Identifies a conflict: what the two sides of a merge hold at a path where they
+    /// disagree, which a workspace keeps until it is resolved.
+    Conflict => ConflictKind, ConflictId;
 }
 
 /// The identity of a logical change, kept across rebases and amends: 16 random bytes,

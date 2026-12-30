@@ -245,6 +245,9 @@ fn changeset_refusals() -> Vec<ChangesetRefusal> {
         path: path("people/ada.txt"),
         region: region("hr"),
     });
+    whys.push(ChangesetRefusal::Conflicted {
+        path: path("src/lib.rs"),
+    });
     whys
 }
 

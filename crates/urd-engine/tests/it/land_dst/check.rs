@@ -1011,6 +1011,10 @@ fn apply(record: &mut Record, read: &Read, kept: &Kept) {
                 let content = match change {
                     FileChange::Change { content, .. } => Some(*content),
                     FileChange::Delete => None,
+                    FileChange::Conflict { .. } => {
+                        problems.push(format!("revision {revision} holds a conflict at {path}"));
+                        continue;
+                    }
                 };
                 if let Some(file) = merged.get(path) {
                     let bytes = read.merged.get(path).cloned().unwrap_or_default();

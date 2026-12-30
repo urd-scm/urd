@@ -6,6 +6,7 @@ mod common;
 mod scratch;
 
 mod batch;
+mod conflict;
 mod content;
 mod content_faults;
 mod content_git;
