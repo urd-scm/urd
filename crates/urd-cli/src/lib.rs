@@ -114,7 +114,7 @@
 //! | `damaged-repository` | 1 | the repository holds something wrong, or lacks a part it must have |
 //! | `empty-message` | 1 | a commit was given a message with nothing in it |
 //! | `problems` | 1 | the working copy holds what can't be tracked, so a commit can't record it |
-//! | `nothing-to-commit` | 1 | no file differs from the head |
+//! | `nothing-to-commit` | 1 | no file differs from the head; for `urd commit --amend`, no file differs and no message is given |
 //! | `changed-during-read` | 4 | a file changed while a command read it: run the command again |
 //! | `workspace-moved` | 2 | another command moved the workspace while a commit ran |
 //! | `rejected` | 3 | the repository refused what a command sent it: a changeset that breaks its rules, a region over a folder with files in history, an attestation with a note too long or the revocation of one that is not there, a land that breaks a rule of lands (a merge or a snapshot in the stack, a changeset landed already, a file or a stack too large), an attachment of more than 4 MiB, of a subject that holds 64, or of a name no attachment has or several kinds hold without `--kind`, a version of an attachment no set made or one redacted |
@@ -162,6 +162,8 @@
 //! | `merge-conflicts` | 2 | `urd revert` or `urd graft` where the head changed files the changeset changed, and the merge, by the rules that need no program, does not settle them: nothing changed, and the first 1,000 are named with why |
 //! | `no-such-parent` | 1 | `urd revert` or `urd graft` with `--parent` past the parents of the changeset |
 //! | `merge-needs-parent` | 1 | `urd graft` or `urd revert` of a merge without `--parent`, which names the parent its changes are taken against |
+//! | `not-in-stack` | 1 | `urd commit --amend --into` of a changeset that is not in the workspace's stack: not below its head, or in the ref the stack lands onto |
+//! | `rebase-conflict` | 2 | `urd commit --amend` lower in the stack, where a changeset above changed a file the amend changes and the merge does not settle it, or `--into` with changes to files that changesets above it changed: nothing changed, and each path is named with the changesets above that changed it |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -191,11 +193,14 @@
 //!   [`commands::status`]). In a virtual working copy the daemon answers it, and `--since`
 //!   gives only the files that changed since an earlier answer.
 //! - `urd commit -m <MESSAGE>...` records every change of the working copy as a changeset,
-//!   the new head (see [`commands::commit`]).
+//!   the new head (see [`commands::commit`]). With `--amend [--into REVISION]`, the
+//!   repository folds them into the head, or a changeset lower in the workspace's stack, as
+//!   a new version that keeps its change id, and rebases those above (see
+//!   [`commands::amend`]).
 //! - `urd log [REVISION]... [--exclude REVISION]...` shows the history, each changeset
 //!   before its parents (see [`commands::log`]).
 //! - `urd show [REVISION]` shows a changeset, and the patch of what it changed against its
-//!   first parent (see [`commands::show`]).
+//!   first parent; with `--versions`, the versions of its change (see [`commands::show`]).
 //! - `urd diff [--from REVISION] [--to REVISION]` shows the patch of what differs between
 //!   two changesets, or between one (`@` if absent) and the files on disk (see
 //!   [`commands::diff`]). The patch is the format `git apply` reads, and a contract (see
@@ -266,7 +271,7 @@
 //! `--materialized` asks it to mount the repository at `DIR`, whose files it fetches as they
 //! are read, into the one cache, and whose changes it keeps in its folder; it mounts them
 //! again when it starts. In one, `urd status` and `urd diff` ask the daemon, `urd commit`
-//! has it record the changes on the server, `urd sync` and `urd switch` have it move the
+//! (`--amend` too) has it record the changes on the server, `urd sync` and `urd switch` have it move the
 //! working copy with its changes, `urd unmount` ends it, `urd redirect` serves paths of it,
 //! as the output of a build, from folders of the daemon's on the local disk, and the other
 //! commands that need a repository refuse with `virtual-working-copy` (see [`mounted`]).
@@ -712,12 +717,30 @@ async fn dispatch<E: Env>(
     match line.command {
         Some(Command::Init { dir }) => reply(commands::init::run(dir, context).await),
         Some(Command::Status(args)) => reply(Box::pin(commands::status::run(&args, context)).await),
-        Some(Command::Commit { messages, paths }) => {
-            reply(commands::commit::run(&messages, &paths, context).await)
+        Some(Command::Commit {
+            messages,
+            paths,
+            amend: true,
+            into,
+            onto,
+        }) => {
+            let asked = commands::amend::Asked {
+                messages: &messages,
+                paths: &paths,
+                into: into.as_deref(),
+                onto: onto.as_ref(),
+            };
+            reply(Box::pin(commands::amend::run(asked, context)).await)
         }
+        Some(Command::Commit {
+            messages, paths, ..
+        }) => reply(commands::commit::run(&messages, &paths, context).await),
         Some(Command::Log(args)) if json => document(commands::log::document(&args, context).await),
         Some(Command::Log(args)) => {
             written(commands::log::text(&args, context, &mut Parts::new(out)).await)
+        }
+        Some(Command::Show(args)) if args.versions => {
+            reply(Box::pin(commands::show::versions(&args, context)).await)
         }
         Some(Command::Show(args)) if json => {
             document(Box::pin(commands::show::document(&args, context)).await)

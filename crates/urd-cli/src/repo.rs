@@ -1072,6 +1072,10 @@ pub(crate) fn rejected(refusal: &Refusal) -> Failure {
             )
         }
         Refusal::RefRules(why) => (ref_rules_refusal(why), None, None),
+        Refusal::Amend(why) => {
+            let (reason, changeset) = amend_refusal(why);
+            (reason, changeset.map(|id| id.to_string()), None)
+        }
         // A refusal of a later engine.
         _ => ("other", None, None),
     };
@@ -1097,6 +1101,20 @@ pub(crate) fn rejected(refusal: &Refusal) -> Failure {
         return Failure::new(
             format!("the land was refused: {why}"),
             Some(LAND_HINT.to_owned()),
+            Details::Rejected {
+                reason,
+                changeset,
+                path,
+            },
+        );
+    }
+    if let Refusal::Amend(why) = refusal {
+        return Failure::new(
+            format!("the amend was refused: {why}"),
+            Some(
+                "nothing changed: amend a changeset of the stack the repository can make again                  (`urd log` shows it), or commit on top"
+                    .to_owned(),
+            ),
             Details::Rejected {
                 reason,
                 changeset,
@@ -1142,6 +1160,21 @@ fn land_refusal(
         }
         L::Untested { .. } => ("untested", None, None),
         _ => ("other", None, None),
+    }
+}
+
+/// The word of a refusal of an amend, and the changeset it names, if any: `not-in-stack`
+/// and `conflicts` have failures of their own where the command expects them.
+fn amend_refusal(why: &urd_engine::AmendRefusal) -> (&'static str, Option<ChangesetId>) {
+    use urd_engine::AmendRefusal as A;
+    match why {
+        A::NotInStack { changeset } => ("not-in-stack", Some(*changeset)),
+        A::Conflicts { above, .. } => ("conflicts", Some(*above)),
+        A::StackHasMerge { id } => ("stack-has-merge", Some(*id)),
+        A::Snapshot { id } => ("snapshot", Some(*id)),
+        A::StackTooLong { .. } => ("stack-too-long", None),
+        A::Unsupported => ("unsupported", None),
+        _ => ("other", None),
     }
 }
 

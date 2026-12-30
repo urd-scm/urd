@@ -5,6 +5,7 @@
 //! everything, or `--limit` items when given, asked of the engine [`PERSON_PAGE`] at a
 //! time.
 
+pub mod amend;
 pub mod apply;
 pub mod attach;
 pub mod attest;

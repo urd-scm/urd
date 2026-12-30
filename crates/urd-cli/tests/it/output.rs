@@ -132,8 +132,20 @@ const STATUS_NODE: &str = concat!(
 const COMMIT_NODE: &str = concat!(
     r#"{"name":"commit","about":"Record the changes of the working copy, or of some paths, "#,
     r#"as a changeset, the new head","options":[{"long":"message","short":"m","value":"MESSAGE","#,
-    r#""required":true,"repeats":true,"global":false,"#,
-    r#""help":"The message: each -m is a paragraph"}],"arguments":[{"name":"PATH","required":false,"#,
+    r#""required":false,"repeats":true,"global":false,"#,
+    r#""help":"The message: each -m is a paragraph; with --amend, the new message, the old one "#,
+    r#"kept if none is given"},"#,
+    r#"{"long":"amend","short":null,"value":null,"required":false,"repeats":false,"global":false,"#,
+    r#""help":"Fold the changes into the head instead, as a new version of it that keeps its "#,
+    r#"change id"},"#,
+    r#"{"long":"into","short":null,"value":"REVISION","required":false,"repeats":false,"#,
+    r#""global":false,"help":"With --amend, fold them into this changeset of the workspace's "#,
+    r#"stack instead of the head: a revision, or the start of a change id; the changesets "#,
+    r#"above it are rebased onto the new version"},"#,
+    r#"{"long":"onto","short":null,"value":"REF","required":false,"repeats":false,"#,
+    r#""global":false,"help":"With --amend, the ref the stack lands onto, whose changesets are "#,
+    r#"never amended: `main` if not given, when there is one"}],"#,
+    r#""arguments":[{"name":"PATH","required":false,"#,
     r#""repeats":true,"help":"Record the changes of these files and folders only, each from the "#,
     r#"working directory: every change if none is given"}],"commands":[]}"#,
 );
@@ -154,7 +166,12 @@ const PATCH_OPTIONS: &str = concat!(
 
 const SHOW_NODE_START: &str = r#"{"name":"show","about":"Show a changeset, and what it changed against its first parent","options":["#;
 
-const SHOW_NODE_END: &str = r#"],"arguments":[{"name":"REVISION","required":false,"repeats":false,"help":"The changeset to show: @ if none is given"}],"commands":[]}"#;
+const SHOW_NODE_END: &str = concat!(
+    r#",{"long":"versions","short":null,"value":null,"required":false,"repeats":false,"#,
+    r#""global":false,"help":"Show the versions of its change instead, oldest first: the commit, "#,
+    r#"each amend, each rebase and the land, each with the version it came from"}"#,
+    r#"],"arguments":[{"name":"REVISION","required":false,"repeats":false,"help":"The changeset to show: @ if none is given"}],"commands":[]}"#,
+);
 
 const DIFF_NODE_START: &str = concat!(
     r#"{"name":"diff","about":"Show what differs between two changesets, or between one and the files on disk","options":["#,

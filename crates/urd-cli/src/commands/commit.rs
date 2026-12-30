@@ -53,6 +53,9 @@
 //! it, the daemon moves the working copy onto it. A refusal of the server leaves the
 //! working copy as it was; a daemon that stops between the two finishes the move when it
 //! starts again, once the server's head says it took the changeset.
+//!
+//! With `--amend`, the changes go into a changeset of the workspace's stack instead, as a
+//! new version of it (see [`amend`](crate::commands::amend)).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -295,7 +298,7 @@ pub(crate) fn named_paths(
 
 /// Whether the change at `path` is among those of `only`: at one of them or below; every
 /// change if `only` is empty.
-fn among(only: &[RepoPath], path: &RepoPath) -> bool {
+pub(crate) fn among(only: &[RepoPath], path: &RepoPath) -> bool {
     only.is_empty()
         || only
             .iter()
@@ -386,7 +389,7 @@ async fn of_mounted<E: Env>(
 
 /// The failure of a commit that the daemon refused as `refused`, in the working copy at
 /// `location` on `head`, for a call in `cwd`.
-fn refusal(
+pub(crate) fn refusal(
     refused: &pn::Refused,
     head: Option<ChangesetId>,
     location: &Location,
@@ -642,7 +645,7 @@ fn change_id<E: Env>(env: &E) -> Result<ChangeId, Failure> {
 
 /// The refusal of the first of `changes` in a region the user doesn't write, as `access`
 /// says, if any: `denied`, naming the region.
-fn not_written(changes: &[Change], access: &RegionAccess) -> Option<Failure> {
+pub(crate) fn not_written(changes: &[Change], access: &RegionAccess) -> Option<Failure> {
     if access.is_empty() {
         return None;
     }
@@ -684,7 +687,7 @@ fn not_written(changes: &[Change], access: &RegionAccess) -> Option<Failure> {
 /// their ids: see step 5 of the [module documentation](self). The regions say where each
 /// path's contents go. `links` says whether the system makes links in the working copy,
 /// as for its status.
-async fn put_contents<E: Env, A: RepoApi>(
+pub(crate) async fn put_contents<E: Env, A: RepoApi>(
     env: &E,
     api: &A,
     location: &Location,
@@ -856,7 +859,7 @@ pub(crate) fn read_failure(
 }
 
 /// The failure of a status that found problems.
-fn problems(status: &urd_wc::Status, location: &Location, cwd: &Path) -> Failure {
+pub(crate) fn problems(status: &urd_wc::Status, location: &Location, cwd: &Path) -> Failure {
     let count = status.problems.len();
     let mut hint: String = status
         .problems

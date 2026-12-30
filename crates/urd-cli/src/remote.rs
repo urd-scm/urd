@@ -1165,6 +1165,50 @@ impl<E: Env> RepoApi for Remote<E> {
         self.inner.client.graft(call).await
     }
 
+    async fn amend(&self, mut call: urd_engine::Amend) -> Result<urd_engine::Amended, Error> {
+        let checkout = self.checkout();
+        let Follows::Workspace(name) = &checkout.follows else {
+            return self.inner.client.amend(call).await;
+        };
+        if call.workspace != WorkspaceName::default_workspace() {
+            return self.inner.client.amend(call).await;
+        }
+        if checkout.version != call.expected {
+            return Err(Error::Moved {
+                now: Some(Workspace {
+                    head: checkout.base,
+                    version: checkout.version,
+                }),
+            });
+        }
+        call.workspace = name.clone();
+        let amended = self.inner.client.amend(call).await?;
+        if amended.changed() {
+            // The files are those of the new head already: only the checkout moves.
+            let moved = Checkout {
+                base: amended.workspace.head,
+                version: amended.workspace.version,
+                ..checkout
+            };
+            self.set_checkout(moved)
+                .await
+                .map_err(|failure| checkout_failure(&failure))?;
+        }
+        Ok(amended)
+    }
+
+    async fn change_versions(
+        &self,
+        change: urd_types::id::ChangeId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::VersionsPage, Error> {
+        self.inner
+            .client
+            .change_versions(change, after, limit)
+            .await
+    }
+
     async fn set_attachment(
         &self,
         subject: &urd_engine::AttachSubject,
