@@ -900,6 +900,33 @@ impl crate::File for RealFile {
     }
 }
 
+/// The connections a listening socket of [`RealNet`] holds before they are accepted, as the
+/// system allows (on Linux, at most `net.core.somaxconn`, 4,096 by default). Many clients
+/// connecting at once wait there for the server to take them in. Past it, Linux drops the
+/// handshakes it cannot queue, and answers some connections the client had already taken
+/// as made with a reset: with the 128 that the standard library and tokio give, a thousand
+/// clients connecting at once see some of their first calls cut.
+const LISTEN_BACKLOG: u32 = 4096;
+
+/// A socket listening on `address`, with a queue of [`LISTEN_BACKLOG`].
+#[allow(
+    clippy::disallowed_types,
+    reason = "the real network is where tokio's TCP is called"
+)]
+fn listen(address: SocketAddr) -> io::Result<RealListener> {
+    let socket = match address {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    // As tokio binds: a port a server just left is bound again at once, but not on Windows,
+    // where that would let another program take over a port in use.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    let inner = socket.listen(LISTEN_BACKLOG)?;
+    Ok(RealListener { inner })
+}
+
 /// The real network: tokio's TCP.
 #[derive(Clone, Debug)]
 pub struct RealNet {
@@ -936,9 +963,9 @@ impl Net for RealNet {
     type Listener = RealListener;
     type Stream = tokio::net::TcpStream;
 
-    async fn bind(&self, port: u16) -> io::Result<RealListener> {
-        let inner = tokio::net::TcpListener::bind(SocketAddr::new(self.listen_ip, port)).await?;
-        Ok(RealListener { inner })
+    fn bind(&self, port: u16) -> impl Future<Output = io::Result<RealListener>> + Send {
+        // A bind does not wait.
+        std::future::ready(listen(SocketAddr::new(self.listen_ip, port)))
     }
 
     async fn connect(&self, host: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
