@@ -5,8 +5,10 @@
 //! [`object`]), the objects of history ([`path`], [`changeset`], [`tree`]), the disagreements
 //! a workspace keeps as data ([`conflict`]), how large
 //! directories and long lists of file changes are cut into objects ([`shard`]), and how
-//! objects are framed on disk and on the wire ([`frame`]).
+//! objects are framed on disk and on the wire ([`frame`]); and who did a piece of work beside
+//! its person, when an agent did it ([`agent`]).
 
+pub mod agent;
 pub mod cbor;
 pub mod changeset;
 pub mod conflict;
