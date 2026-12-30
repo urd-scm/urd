@@ -10,7 +10,7 @@ use urd_store::{Namespace, RegionId};
 use urd_text::Settled;
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileKind, Person, Timestamp};
-use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
+use urd_types::id::{ChangeId, ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::Change;
 use urd_types::tree::{Entry, File};
@@ -1050,7 +1050,10 @@ pub trait RepoApi: Send + Sync {
     /// Puts the head of the workspace `name` back to that of the entry of its log of
     /// version `version`, if the workspace is at version `expected`, as a new version: one
     /// transaction, which puts the workspace and appends the entry of the restore. Nothing
-    /// is lost: the restore is itself an entry of the log, which a restore can undo.
+    /// is lost: the restore is itself an entry of the log, which a restore can undo. A
+    /// restore of the version the last entry moved from undoes that entry, and its entry
+    /// says so ([`Cause::Undone`](crate::state::Cause::Undone)); any other is a
+    /// [`Cause::Restored`](crate::state::Cause::Restored).
     ///
     /// # Errors
     ///
@@ -1855,6 +1858,95 @@ pub trait RepoApi: Send + Sync {
     /// parent the call does not name.
     fn graft(&self, call: Graft) -> impl Future<Output = Result<Applied, Error>> + Send;
 
+    /// Makes a new version of the changeset of the stack of the workspace of `call`, if the
+    /// workspace is at the version it expects: the changeset with the files the call edits,
+    /// or the message it gives, its change id kept; and the changesets above it, each
+    /// rebased onto the one below, its change id kept too. The workspace moves to the new
+    /// version, or the last changeset rebased, in one transaction. See [`Amend`] for what
+    /// the call holds, and [the crate documentation](crate#amending) for how it is made.
+    ///
+    /// The changeset is on the workspace's first-parent chain, at most
+    /// [`MAX_STACK`](crate::MAX_STACK) from its head, and not in the ref `call.onto`, if the
+    /// call names one: what the ref holds is not amended, as a land onto it would not take
+    /// it. The new version keeps the changeset's parents,
+    /// author, author time, change id, provenance and extra data; its committer is the
+    /// call's, else the caller ([`caller`](Self::caller)), and its commit time the
+    /// repository's; a signature, which covered the old version, is dropped. The edits are
+    /// of the changeset's own tree: each path holds what its edit says. The changesets
+    /// above are rebased path by path, as a land rebases a stack onto what landed: a path
+    /// that the new version changed, and that a changeset above changes too, is merged as
+    /// a land merges a file both sides changed (with the merger of the engine, if it has
+    /// one, [`Engine::with_merger`](crate::Engine::with_merger)); a file that does not
+    /// settle refuses the whole amend, naming the paths, and nothing moves.
+    ///
+    /// Each changeset is created as [`create_changesets`](Self::create_changesets) creates
+    /// one, through the same checks: so a path, of the edits or of a changeset rebased,
+    /// that the caller does not write, contents named that are not there, a deletion of a
+    /// file that is not there, are refused as they would be there. The transaction that
+    /// moves the workspace appends the entry of its log ([`Cause::Amended`]) and records
+    /// each version made under its change id ([`change_versions`](Self::change_versions)).
+    ///
+    /// Edits that leave the changeset's files as they are, with no message or the same
+    /// one, change nothing: the answer is the workspace as it is ([`Amended::changed`]).
+    ///
+    /// **Not answered when sent twice**: a call whose answer was lost finds the workspace
+    /// moved, as a restore does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RefMoved`] with none if `call.onto` names no ref;
+    /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_ITEMS`] edits;
+    /// [`Refusal::TooManyBytes`](crate::Refusal::TooManyBytes) past [`MAX_INLINE_BYTES`] of
+    /// contents given inline; [`Error::Moved`] if the workspace is not at the version
+    /// expected; [`Refusal::Amend`](crate::Refusal::Amend) for a changeset not of the
+    /// stack, a stack with a merge, a snapshot or too long, and the paths that do not
+    /// settle; [`Refusal::CopyFromMissing`](crate::Refusal::CopyFromMissing) for a copy of
+    /// a path that is not a file of the changeset; the refusals of
+    /// [`create_changesets`](Self::create_changesets), [`Error::Failed`] and
+    /// [`Error::Damaged`]. The default refuses every amend
+    /// ([`AmendRefusal::Unsupported`](crate::AmendRefusal::Unsupported)).
+    ///
+    /// [`Cause::Amended`]: crate::state::Cause::Amended
+    fn amend(&self, call: Amend) -> impl Future<Output = Result<Amended, Error>> + Send {
+        let _ = call;
+        std::future::ready(Err(Error::Refused(Refusal::Amend(Box::new(
+            crate::AmendRefusal::Unsupported,
+        )))))
+    }
+
+    /// A page of the versions of the change `change`, oldest first: each changeset the
+    /// repository made of it, with why, from which version, when and by whom
+    /// ([`ChangeVersion`]); at most `limit`, cut to [`MAX_PAGE`]; and whether more follow.
+    /// With `after` none, the page starts with the first version, the changeset its author
+    /// made, which the first version recorded names; with a revision, it starts after the
+    /// version of that revision ([`ChangeVersion::revision`]).
+    ///
+    /// A change none of whose changesets was amended, rebased or landed has no recorded
+    /// version: the page is empty. One scan of the metadata store, and the read of the
+    /// first version's changeset.
+    ///
+    /// The default reads nothing, and answers an empty page: an implementation that keeps
+    /// no versions.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Error::Failed`] if the store fails, [`Error::Damaged`] if an entry does not
+    /// decode.
+    fn change_versions(
+        &self,
+        change: ChangeId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> impl Future<Output = Result<VersionsPage, Error>> + Send {
+        let _ = (change, after);
+        std::future::ready(if limit == 0 {
+            Err(Error::Refused(Refusal::ZeroLimit))
+        } else {
+            Ok(VersionsPage::default())
+        })
+    }
+
     /// Sets the attachment of `subject` of the kind `kind` named `name` to the contents
     /// `content`, for the caller, and gives it as the repository keeps it
     /// ([`Attachment`](crate::Attachment)), with its new version.
@@ -2221,6 +2313,124 @@ pub struct Committed {
     pub version: u64,
     /// What the land the call asked for did; none if it asked for none.
     pub landed: Option<crate::Landed>,
+}
+
+/// What [`RepoApi::amend`] is given: the changeset of a workspace's stack to make a new
+/// version of, and what changes in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Amend {
+    /// The workspace whose stack holds the changeset.
+    pub workspace: WorkspaceName,
+    /// The version the workspace must be at.
+    pub expected: u64,
+    /// The ref whose history is not amended: the changeset must be one the ref lacks, as
+    /// the stack a land onto it would take. None protects nothing: any changeset of the
+    /// workspace's first-parent chain is amended, in a repository with no ref to keep.
+    pub onto: Option<RefName>,
+    /// The changeset to amend: one of the stack, its head or one below.
+    pub target: ChangesetId,
+    /// The edits, by path, of the files of the changeset's own tree: each path holds what
+    /// its edit says, as [`CommitFiles`] edits the head's. A copy is of a file of the
+    /// changeset's tree.
+    pub edits: BTreeMap<RepoPath, Edit>,
+    /// The new message; none keeps the changeset's.
+    pub message: Option<String>,
+    /// The committer of the new version and of the changesets rebased; the caller if none,
+    /// as [`RepoApi::caller`] names it, with no email.
+    pub committer: Option<Person>,
+}
+
+/// What [`RepoApi::amend`] did.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Amended {
+    /// The changeset amended, as it was.
+    pub old: ChangesetId,
+    /// Its new version: the same changeset when nothing changed.
+    pub new: ChangesetId,
+    /// Each changeset above it, oldest first, with the changeset it became.
+    pub rebased: Vec<(ChangesetId, ChangesetId)>,
+    /// The files the rebase merged, the new version and a changeset above having changed
+    /// them, in the order of the stack, then of paths.
+    pub merged: Vec<AmendMergedFile>,
+    /// The workspace after the amend: at the new version, or the last changeset rebased.
+    pub workspace: Workspace,
+}
+
+impl Amended {
+    /// Whether the amend made a new version: false when the edits left the changeset as it
+    /// was, and nothing moved.
+    pub fn changed(&self) -> bool {
+        self.old != self.new
+    }
+}
+
+/// A file the rebase of an amend merged: changed by the new version, and by a changeset
+/// above it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AmendMergedFile {
+    /// The changeset rebased that holds the merge: the last one above that changes the
+    /// path, as it became.
+    pub changeset: ChangesetId,
+    /// Its path.
+    pub path: RepoPath,
+    /// The highest step of the ladder that settled it; `None` when the merge by lines
+    /// settled it alone, or a side's whole file was taken.
+    pub step: Option<urd_text::Step>,
+}
+
+/// Why a version of a change was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum VersionCause {
+    /// Its author made it: the first version.
+    Commit,
+    /// An amend made it, of the version before ([`RepoApi::amend`]).
+    Amend,
+    /// An amend of a changeset below it rebased it onto the new version.
+    Rebase,
+    /// A land made it, of the version that landed ([`RepoApi::land`]): rebased onto the
+    /// ref, or the same changeset, landed as it was.
+    Land,
+}
+
+impl VersionCause {
+    /// The cause as a word: `commit`, `amend`, `rebase`, `land`.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Amend => "amend",
+            Self::Rebase => "rebase",
+            Self::Land => "land",
+        }
+    }
+}
+
+/// One version of a change ([`RepoApi::change_versions`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChangeVersion {
+    /// The changeset.
+    pub changeset: ChangesetId,
+    /// Why it was made.
+    pub cause: VersionCause,
+    /// The version it was made from; none for the first.
+    pub from: Option<ChangesetId>,
+    /// When it was made, in milliseconds since the Unix epoch: for the first version, the
+    /// time its changeset says it was committed, or written.
+    pub millis: i64,
+    /// Who made it: the user the engine acted for; for the first version, which no call of
+    /// the repository recorded, none (its changeset names its author).
+    pub by: Option<String>,
+    /// The revision of the transaction that recorded it; 0 for the first version.
+    pub revision: u64,
+}
+
+/// A page of the versions of a change, oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VersionsPage {
+    /// The versions, each after the one it was made from.
+    pub versions: Vec<ChangeVersion>,
+    /// Whether later versions follow the last one: the next page starts after its revision.
+    pub more: bool,
 }
 
 /// A file a revert or a graft merged: changed since on the workspace's side too.

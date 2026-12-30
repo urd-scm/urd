@@ -17,17 +17,18 @@ use urd_engine::state::{
     tag_key, workspace_key,
 };
 use urd_engine::state::{
-    CopyJob, REGION_COPY_PREFIX, WITHDRAWN_PREFIX, region_copy_key, withdrawn_key,
+    CopyJob, REGION_COPY_PREFIX, RecordedVersion, VersionsEntry, WITHDRAWN_PREFIX, region_copy_key,
+    versions_prefix, withdrawn_key,
 };
 use urd_engine::{
     Annotation, InvalidWorkspaceName, Moves, RefName, RefRules, SourceId, SourceName, Tag, Tagger,
-    WorkspaceName,
+    VersionCause, WorkspaceName,
 };
 use urd_store::RegionId;
 use urd_types::Hash;
 use urd_types::cbor;
 use urd_types::changeset::{Person, Timestamp};
-use urd_types::id::{ChangesetId, ContentId};
+use urd_types::id::{ChangeId, ChangesetId, ContentId};
 
 fn id(byte: u8) -> ChangesetId {
     ChangesetId::from_hash(Hash::from_bytes([byte; 32]))
@@ -396,6 +397,115 @@ fn the_bytes_of_a_landed_move_are_frozen() {
     assert_eq!(Move::decode(b"k", &landed_bytes), Ok(landed));
 }
 
+#[test]
+fn the_bytes_of_an_amended_and_an_undone_move_are_frozen() {
+    // The cause 1 of a creation, and the cause 2 of a restore, each with 1 at key 7: an amend
+    // and an undo. A version that reads no key 7 refuses them, as it refuses any key it
+    // does not know.
+    let amended = Move {
+        before: Some(id(2)),
+        after: Some(id(3)),
+        millis: 0,
+        cause: Cause::Amended,
+        by: None,
+        previous: Some(4),
+    };
+    let amended_bytes = [
+        &[0xa6, 0x00][..],
+        &id_bytes(2),
+        &[0x01],
+        &id_bytes(3),
+        &[0x02, 0x00, 0x03, 0x01, 0x05, 0x04, 0x07, 0x01],
+    ]
+    .concat();
+    assert_eq!(amended.encode(), amended_bytes);
+    assert_eq!(Move::decode(b"k", &amended_bytes), Ok(amended));
+    let undone = Move {
+        before: Some(id(3)),
+        after: Some(id(2)),
+        millis: 0,
+        cause: Cause::Undone { version: 4 },
+        by: None,
+        previous: Some(5),
+    };
+    let undone_bytes = [
+        &[0xa7, 0x00][..],
+        &id_bytes(3),
+        &[0x01],
+        &id_bytes(2),
+        &[0x02, 0x00, 0x03, 0x02, 0x05, 0x05, 0x06, 0x04, 0x07, 0x01],
+    ]
+    .concat();
+    assert_eq!(undone.encode(), undone_bytes);
+    assert_eq!(Move::decode(b"k", &undone_bytes), Ok(undone));
+}
+
+#[test]
+fn the_versions_of_a_change_are_kept_under_its_id_and_decode_strictly() {
+    let change = ChangeId::from_bytes([7; 16]);
+    assert_eq!(
+        versions_prefix(change),
+        [&b"changever/"[..], &[7; 16]].concat()
+    );
+    let entry = VersionsEntry {
+        versions: vec![
+            RecordedVersion {
+                changeset: id(2),
+                cause: VersionCause::Amend,
+                from: id(1),
+                by: Some("ada".to_owned()),
+            },
+            RecordedVersion {
+                changeset: id(3),
+                cause: VersionCause::Land,
+                from: id(2),
+                by: None,
+            },
+        ],
+        millis: 5,
+    };
+    // {0: [{0: id 2, 1: 1, 2: id 1, 3: "ada"}, {0: id 3, 1: 3, 2: id 2}], 1: 5}
+    let bytes = [
+        &[0xa2, 0x00, 0x82, 0xa4, 0x00][..],
+        &id_bytes(2),
+        &[0x01, 0x01, 0x02],
+        &id_bytes(1),
+        &[0x03, 0x63, b'a', b'd', b'a', 0xa3, 0x00],
+        &id_bytes(3),
+        &[0x01, 0x03, 0x02],
+        &id_bytes(2),
+        &[0x01, 0x05],
+    ]
+    .concat();
+    assert_eq!(entry.encode(), bytes);
+    assert_eq!(VersionsEntry::decode(b"k", &bytes), Ok(entry));
+    // No version; a cause no entry records (0, a commit; 4, unknown).
+    assert_eq!(
+        VersionsEntry::decode(b"k", &[0xa2, 0x00, 0x80, 0x01, 0x05]),
+        Err(StateError {
+            key: b"k".to_vec(),
+            problem: StateProblem::NotCanonical
+        })
+    );
+    for cause in [0x00, 0x04] {
+        let bytes = [
+            &[0xa2, 0x00, 0x81, 0xa3, 0x00][..],
+            &id_bytes(2),
+            &[0x01, cause, 0x02],
+            &id_bytes(1),
+            &[0x01, 0x05],
+        ]
+        .concat();
+        assert_eq!(
+            VersionsEntry::decode(b"k", &bytes),
+            Err(StateError {
+                key: b"k".to_vec(),
+                problem: StateProblem::UnknownCause(u64::from(cause))
+            })
+        );
+    }
+}
+
 fn wrong(key: &[u8], problem: StateProblem) -> Result<(), StateError> {
     Err(StateError {
         key: key.to_vec(),
@@ -481,11 +591,23 @@ fn a_move_decodes_strictly_and_names_its_key() {
         moved(&[0xa2, 0x02, 0x00, 0x03, 0x04]),
         wrong(key, StateProblem::Inconsistent)
     );
-    // {2: 0, 3: 0, 7: 0}: an unknown field.
+    // {2: 0, 3: 0, 8: 0}: an unknown field.
     assert_eq!(
-        moved(&[0xa3, 0x02, 0x00, 0x03, 0x00, 0x07, 0x00]),
-        wrong(key, StateProblem::UnknownField(7))
+        moved(&[0xa3, 0x02, 0x00, 0x03, 0x00, 0x08, 0x00]),
+        wrong(key, StateProblem::UnknownField(8))
     );
+    // {2: 0, 3: 0, 7: 1}: a making that says how; {2: 0, 3: 1, 7: 2}: a creation that says
+    // how in a way this version does not know; {2: 0, 3: 1, 7: 1}: an amend with no head
+    // after; {2: 0, 3: 2, 6: 1, 7: 2}: a restore that says how in a way this version does
+    // not know.
+    for bytes in [
+        &[0xa3, 0x02, 0x00, 0x03, 0x00, 0x07, 0x01][..],
+        &[0xa3, 0x02, 0x00, 0x03, 0x01, 0x07, 0x02],
+        &[0xa3, 0x02, 0x00, 0x03, 0x01, 0x07, 0x01],
+        &[0xa4, 0x02, 0x00, 0x03, 0x02, 0x06, 0x01, 0x07, 0x02],
+    ] {
+        assert_eq!(moved(bytes), wrong(key, StateProblem::Inconsistent));
+    }
     // {2: 0, 3: 0, 4: 0}: who moved it, not a text; {2: 0, 3: 1, 5: "a"}: a version before,
     // not one; {2: 0, 3: 2, 6: -1}: a version restored, not one.
     assert_eq!(

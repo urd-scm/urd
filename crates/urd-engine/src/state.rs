@@ -37,6 +37,7 @@
 //! | `known/<ref>`, the byte 0, then 32 bytes ([`known_key`]) | a resolution the ref keeps ([`KnownResolution`]) |
 //! | `knownseq/<ref>`, the byte 0, then 8 bytes ([`known_order_key`]) | a place in the order of the ref's resolutions ([`KnownOrder`]) |
 //! | `knownn/<ref>` ([`known_count_key`]) | the count of the ref's resolutions ([`KnownCount`]) |
+//! | `changever/`, the 16 bytes of a change id, then 8 bytes ([`versions_prefix`]) | the versions of the change one transaction made ([`VersionsEntry`]) |
 //!
 //! A workspace's name has no `/` (see [`WorkspaceName`]), so the keys of one workspace
 //! never start with those of another: `wslog/a/` is not a prefix of `wslog/a.b/`. The keys
@@ -146,6 +147,7 @@ use urd_types::path::RepoPath;
 use crate::regions::is_user_name;
 
 mod known;
+mod versions;
 
 use crate::{
     Annotation, Approvals, AttachSubject, Attachment, AttachmentAction, AttachmentKind,
@@ -160,6 +162,7 @@ pub use known::{
     encode_known_count, encode_land_conflicts, known_count_key, known_hash, known_key,
     known_order_key, known_order_prefix, known_prefix, land_conflicts_key,
 };
+pub use versions::{RecordedVersion, VERSIONS_PREFIX, VersionsEntry, versions_prefix};
 
 /// The key of the format of the engine's state.
 pub const FORMAT_KEY: &[u8] = b"engine/format";
@@ -1015,14 +1018,17 @@ pub fn decode_head(key: &[u8], bytes: &[u8]) -> Result<Option<ChangesetId>, Stat
 /// One move of the head of a workspace: an entry of its log.
 ///
 /// Its bytes are the map `{0: before, 1: after, 2: time, 3: cause, 4: by, 5: previous, 6:
-/// restored}`: the heads before and after the move, each the 32 bytes of an id and left out
-/// when there was none; the time of the move, in milliseconds since the Unix epoch (an
-/// integer, negative before it); the cause, `0` for [`Cause::Made`], `1` for
-/// [`Cause::Created`], `2` for [`Cause::Restored`], `3` for [`Cause::Deleted`] and `4` for
-/// [`Cause::Landed`]; who moved
+/// restored, 7: how}`: the heads before and after the move, each the 32 bytes of an id and
+/// left out when there was none; the time of the move, in milliseconds since the Unix epoch
+/// (an integer, negative before it); the cause, `0` for [`Cause::Made`], `1` for
+/// [`Cause::Created`] and [`Cause::Amended`], `2` for [`Cause::Restored`] and
+/// [`Cause::Undone`], `3` for [`Cause::Deleted`] and `4` for [`Cause::Landed`]; who moved
 /// it, a text, left out when the engine acted for no one; the version of the workspace
-/// before the move, left out when there was none; and for a restore, the version whose head
-/// it restored. A move written before owners were kept has none of the last three.
+/// before the move, left out when there was none; for a restore or an undo, the version
+/// whose head it restored; and how the move did what its cause says, `1` for an amend
+/// among creations and for an undo among restores, left out otherwise. A move written
+/// before owners were kept has none of the keys from 4; one written before amends and
+/// undos has no key 7, and reads as a creation or a restore.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Move {
     /// The head before the move.
@@ -1061,19 +1067,52 @@ pub enum Cause {
     /// the workspace's base. The entry of the ref's log of the same transaction says what
     /// landed.
     Landed,
+    /// A changeset of its stack was amended ([`RepoApi::amend`](crate::RepoApi::amend)): a
+    /// new version of it made, and those above it rebased onto it; the head after is the
+    /// new version, or the last changeset rebased.
+    Amended,
+    /// Its head was put back to that of the version before the last move of its log: that
+    /// move undone, by a restore of the version it moved from.
+    Undone {
+        /// The version of the entry whose head it is.
+        version: u64,
+    },
 }
 
 impl Cause {
     const fn code(self) -> u64 {
         match self {
             Self::Made => 0,
-            Self::Created => 1,
-            Self::Restored { .. } => 2,
+            Self::Created | Self::Amended => 1,
+            Self::Restored { .. } | Self::Undone { .. } => 2,
             Self::Deleted => 3,
             Self::Landed => 4,
         }
     }
+
+    /// The key 7 of the entry: how a creation or a restore moved the head, when it was not
+    /// the plain one.
+    const fn how(self) -> Option<u64> {
+        match self {
+            Self::Amended | Self::Undone { .. } => Some(HOW_OTHER),
+            Self::Made | Self::Created | Self::Restored { .. } | Self::Deleted | Self::Landed => {
+                None
+            }
+        }
+    }
+
+    /// The version a restore or an undo put the head back to.
+    pub const fn restored(self) -> Option<u64> {
+        match self {
+            Self::Restored { version } | Self::Undone { version } => Some(version),
+            Self::Made | Self::Created | Self::Deleted | Self::Landed | Self::Amended => None,
+        }
+    }
 }
+
+/// The value of key 7 of an entry of a workspace's log: an amend, among creations; an
+/// undo, among restores.
+const HOW_OTHER: u64 = 1;
 
 impl Move {
     /// The bytes of the move.
@@ -1093,17 +1132,20 @@ impl Move {
         if let Some(previous) = self.previous {
             fields.push((5, Value::Unsigned(previous)));
         }
-        if let Cause::Restored { version } = self.cause {
+        if let Some(version) = self.cause.restored() {
             fields.push((6, Value::Unsigned(version)));
+        }
+        if let Some(how) = self.cause.how() {
+            fields.push((7, Value::Unsigned(how)));
         }
         encode(&Value::Map(fields))
     }
 
     /// The move whose bytes are `bytes`, at `key`: the reverse of [`encode`](Self::encode).
     ///
-    /// A move that made the workspace has no head before; one of created changesets has a
-    /// head after; a deletion has none after; a restore, and only a restore, names the
-    /// version it restored.
+    /// A move that made the workspace has no head before; one of created changesets, or of
+    /// an amend, has a head after; a deletion has none after; a restore or an undo, and only
+    /// they, name the version they restored; key 7 is only of an amend or an undo.
     ///
     /// # Errors
     ///
@@ -1118,20 +1160,23 @@ impl Move {
         let by = fields.text(4)?;
         let previous = fields.optional_unsigned(5)?;
         let restored = fields.optional_unsigned(6)?;
+        let how = fields.optional_unsigned(7)?;
         fields.finish()?;
-        let cause = match (code, restored) {
-            (0, None) => Cause::Made,
-            (1, None) => Cause::Created,
-            (2, Some(version)) => Cause::Restored { version },
-            (3, None) => Cause::Deleted,
-            (4, None) => Cause::Landed,
-            (0..=4, _) => return Err(fields.error(StateProblem::Inconsistent)),
-            (code, _) => return Err(fields.error(StateProblem::UnknownCause(code))),
+        let cause = match (code, restored, how) {
+            (0, None, None) => Cause::Made,
+            (1, None, None) => Cause::Created,
+            (1, None, Some(HOW_OTHER)) => Cause::Amended,
+            (2, Some(version), None) => Cause::Restored { version },
+            (2, Some(version), Some(HOW_OTHER)) => Cause::Undone { version },
+            (3, None, None) => Cause::Deleted,
+            (4, None, None) => Cause::Landed,
+            (0..=4, _, _) => return Err(fields.error(StateProblem::Inconsistent)),
+            (code, _, _) => return Err(fields.error(StateProblem::UnknownCause(code))),
         };
         let consistent = match cause {
             Cause::Made => before.is_none(),
-            Cause::Created | Cause::Landed => after.is_some(),
-            Cause::Restored { .. } => true,
+            Cause::Created | Cause::Landed | Cause::Amended => after.is_some(),
+            Cause::Restored { .. } | Cause::Undone { .. } => true,
             Cause::Deleted => after.is_none(),
         };
         if !consistent {

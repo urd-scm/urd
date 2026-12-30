@@ -496,7 +496,8 @@ pub async fn show<E: Env>(
 pub struct LogEntryDoc {
     /// The version.
     pub version: u64,
-    /// Why the head moved: `made`, `created`, `restored`, `deleted` or `landed`.
+    /// Why the head moved: `made`, `created`, `restored`, `deleted`, `landed`, `amended` or
+    /// `undone`.
     pub cause: &'static str,
     /// The head before, if any.
     pub before: Option<String>,
@@ -506,7 +507,7 @@ pub struct LogEntryDoc {
     pub by: Option<String>,
     /// When, in milliseconds since the Unix epoch.
     pub millis: i64,
-    /// For a restore, the version whose head it put back.
+    /// For a restore or an undo, the version whose head it put back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restored: Option<u64>,
 }
@@ -529,6 +530,8 @@ impl LogEntryDoc {
             Cause::Restored { version } => ("restored", Some(*version)),
             Cause::Deleted => ("deleted", None),
             Cause::Landed => ("landed", None),
+            Cause::Amended => ("amended", None),
+            Cause::Undone { version } => ("undone", Some(*version)),
         };
         Self {
             version: entry.version,
@@ -629,7 +632,7 @@ pub async fn log_text<E: Env>(
                 for entry in &page.entries {
                     let doc = LogEntryDoc::of(entry);
                     let what = match doc.restored {
-                        Some(version) => format!("restored {version}"),
+                        Some(version) => format!("{} {version}", doc.cause),
                         None => doc.cause.to_owned(),
                     };
                     let _ = writeln!(
@@ -697,7 +700,8 @@ pub enum WatchedDoc {
         workspace: String,
         /// The version it made.
         version: u64,
-        /// Why the head moved: `made`, `created`, `restored`, `deleted` or `landed`.
+        /// Why the head moved: `made`, `created`, `restored`, `deleted`, `landed`, `amended`
+        /// or `undone`.
         cause: &'static str,
         /// The head before, if any.
         before: Option<String>,
@@ -707,7 +711,7 @@ pub enum WatchedDoc {
         by: Option<String>,
         /// When, in milliseconds since the Unix epoch.
         millis: i64,
-        /// For a restore, the version whose head it put back.
+        /// For a restore or an undo, the version whose head it put back.
         #[serde(skip_serializing_if = "Option::is_none")]
         restored: Option<u64>,
     },
@@ -787,7 +791,7 @@ impl WatchedDoc {
                 ..
             } => {
                 let what = match restored {
-                    Some(version) => format!("restored {version}"),
+                    Some(version) => format!("{cause} {version}"),
                     None => (*cause).to_owned(),
                 };
                 format!(

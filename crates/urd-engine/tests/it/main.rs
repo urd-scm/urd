@@ -7,6 +7,7 @@ mod common;
 #[path = "../harness/mod.rs"]
 mod harness;
 
+mod amend;
 mod attachment_history;
 mod attachment_history_crash;
 mod attachment_history_model;

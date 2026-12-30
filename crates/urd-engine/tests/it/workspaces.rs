@@ -350,7 +350,8 @@ fn a_restore_puts_the_head_back_as_a_new_version_on_the_version_read() {
                     before: Some(two),
                     after: Some(one),
                     millis: log[0].moved.millis,
-                    cause: Cause::Restored { version: v1 },
+                    // The version the last move came from: an undo of it.
+                    cause: Cause::Undone { version: v1 },
                     by: Some("ada".to_owned()),
                     previous: Some(v2),
                 },
@@ -471,7 +472,7 @@ fn the_moves_of_a_name_are_read_after_a_version_oldest_first_across_its_lives() 
                 Cause::Made,
                 Cause::Created,
                 Cause::Created,
-                Cause::Restored { version: v1 },
+                Cause::Undone { version: v1 },
                 Cause::Deleted,
                 Cause::Made,
             ]
@@ -573,7 +574,7 @@ fn each_move_of_a_workspace_is_told_once_after_its_transaction_by_every_way_it_m
                 Cause::Made,
                 Cause::Created,
                 Cause::Created,
-                Cause::Restored { version: v1 },
+                Cause::Undone { version: v1 },
                 Cause::Landed,
                 Cause::Deleted,
             ]
@@ -636,6 +637,15 @@ impl Model {
     fn push(&mut self, version: u64, after: Option<ChangesetId>, cause: Cause) {
         let before = self.head();
         self.log.push((version, before, after, cause));
+    }
+
+    /// The cause of a restore of `target`: an undo where it is the version the last move
+    /// came from.
+    fn restore(&self, target: u64) -> Cause {
+        match self.log.len().checked_sub(2).map(|place| self.log[place].0) {
+            Some(previous) if previous == target => Cause::Undone { version: target },
+            _ => Cause::Restored { version: target },
+        }
     }
 }
 
@@ -714,7 +724,8 @@ async fn check(ops: Vec<Op>) {
                         .unwrap();
                     let at = model.log.iter().find(|entry| entry.0 == target).unwrap().2;
                     assert_eq!(info.head, at);
-                    model.push(info.version, at, Cause::Restored { version: target });
+                    assert_eq!(model.restore(target), Cause::Undone { version: target });
+                    model.push(info.version, at, model.restore(target));
                     if let Some(back) = undone.take() {
                         assert_eq!(model.head(), back, "an undo of an undo gives the head back");
                     } else {
@@ -734,7 +745,7 @@ async fn check(ops: Vec<Op>) {
                     .await
                     .unwrap();
                 assert_eq!(info.head, at);
-                model.push(info.version, at, Cause::Restored { version: target });
+                model.push(info.version, at, model.restore(target));
             }
             Op::StaleRestore(place) => {
                 if model.log.len() > 1 {

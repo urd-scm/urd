@@ -569,6 +569,8 @@ fn move_event(name: &WorkspaceName, entry: &LogEntry) -> pw::WorkspaceEvent {
         Cause::Restored { version } => (pw::Cause::CAUSE_RESTORED, Some(version)),
         Cause::Deleted => (pw::Cause::CAUSE_DELETED, None),
         Cause::Landed => (pw::Cause::CAUSE_LANDED, None),
+        Cause::Amended => (pw::Cause::CAUSE_AMENDED, None),
+        Cause::Undone { version } => (pw::Cause::CAUSE_UNDONE, Some(version)),
     };
     pw::WorkspaceEvent {
         name: name.as_str().to_owned(),
@@ -622,6 +624,10 @@ fn move_entry(message: &pw::__buffa::view::WorkspaceMoveView<'_>) -> Read<LogEnt
         }
         (buffa::EnumValue::Known(pw::Cause::CAUSE_DELETED), None) => Cause::Deleted,
         (buffa::EnumValue::Known(pw::Cause::CAUSE_LANDED), None) => Cause::Landed,
+        (buffa::EnumValue::Known(pw::Cause::CAUSE_AMENDED), None) => Cause::Amended,
+        (buffa::EnumValue::Known(pw::Cause::CAUSE_UNDONE), Some(version)) => {
+            Cause::Undone { version }
+        }
         (buffa::EnumValue::Known(pw::Cause::CAUSE_UNSPECIFIED), _) => {
             return Err(Bad::missing("cause"));
         }
@@ -631,7 +637,7 @@ fn move_entry(message: &pw::__buffa::view::WorkspaceMoveView<'_>) -> Read<LogEnt
         (buffa::EnumValue::Known(_), _) => {
             return Err(Bad::new(
                 "restored",
-                "given with a cause other than a restore, or missing",
+                "given with a cause other than a restore or an undo, or missing",
             ));
         }
     };
