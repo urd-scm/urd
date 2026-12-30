@@ -10,7 +10,9 @@
 //!
 //! A land whose stack and the ref both changed a file goes back to its caller, which merges
 //! the file outside the batch and queues the land again (see [`urd_engine::Lander`]): a
-//! slow merge holds back no other land of the ref.
+//! slow merge holds back no other land of the ref. Queued again, it goes into the next
+//! batch before the lands that wait, which came while it merged and would change its files
+//! again ([`LandMember::came_back`]).
 //!
 //! A batch's writes are held back for a barrier, as every write of the server's (see
 //! [`durable`](crate::durable)): once it landed, the task waits for the barrier that makes
@@ -20,7 +22,7 @@
 //! The queues are not bounded here: each land that waits is a call in flight, and the
 //! server bounds those.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{mpsc, oneshot};
@@ -132,27 +134,26 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Shared<E, O, M> {
         onto: RefName,
         mut taken: mpsc::UnboundedReceiver<Waiting<E, O, M>>,
     ) {
+        // What waits, out of the queue: so that a land back from merging is taken first.
+        let mut waiting = VecDeque::new();
         loop {
-            let mut batch = Vec::new();
-            while batch.len() < shared.batch {
-                match taken.try_recv() {
-                    Ok(waiting) => batch.push(waiting),
-                    Err(_) => break,
-                }
+            while let Ok(one) = taken.try_recv() {
+                waiting.push_back(one);
             }
-            if batch.is_empty() {
+            if waiting.is_empty() {
                 let mut queues = lock(&shared.queues);
                 // A land queued after the last look, before the lock.
-                let Ok(waiting) = taken.try_recv() else {
+                let Ok(one) = taken.try_recv() else {
                     queues.remove(&onto);
                     return;
                 };
-                batch.push(waiting);
+                waiting.push_back(one);
             }
+            let batch = next_batch(&mut waiting, shared.batch, |one| one.member.came_back());
             *lock(&shared.sizes).entry(batch.len()).or_default() += 1;
             let (members, answers): (Vec<_>, Vec<_>) = batch
                 .into_iter()
-                .map(|waiting| (waiting.member, waiting.answer))
+                .map(|one| (one.member, one.answer))
                 .unzip();
             // Any member's engine lands the batch: they differ only in whom they act for,
             // and each member is checked by its own.
@@ -172,6 +173,28 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Shared<E, O, M> {
     }
 }
 
+/// Takes the next batch from `queued`, at most `size`: first those that `first` says go
+/// first, then the others, each in their order.
+fn next_batch<T>(queued: &mut VecDeque<T>, size: usize, first: impl Fn(&T) -> bool) -> Vec<T> {
+    let mut batch = Vec::with_capacity(size.min(queued.len()));
+    let mut rest = VecDeque::with_capacity(queued.len());
+    for waiting in queued.drain(..) {
+        if batch.len() < size && first(&waiting) {
+            batch.push(waiting);
+        } else {
+            rest.push_back(waiting);
+        }
+    }
+    while batch.len() < size {
+        let Some(waiting) = rest.pop_front() else {
+            break;
+        };
+        batch.push(waiting);
+    }
+    *queued = rest;
+    batch
+}
+
 /// The value `mutex` guards: a task that panicked with the lock held left it whole, as
 /// every change under it is one step.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -180,7 +203,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
     use std::path::Path;
 
     use urd_engine::{
@@ -286,6 +309,19 @@ mod tests {
         })
         .unwrap();
         sim.run().unwrap();
+    }
+
+    #[test]
+    fn a_batch_takes_the_lands_back_from_merging_first_then_the_others_in_their_order() {
+        let back = |n: &u32| [12, 14].contains(n);
+        let mut waiting: VecDeque<u32> = (10..15).collect();
+        assert_eq!(next_batch(&mut waiting, 3, back), [12, 14, 10]);
+        assert_eq!(waiting, [11, 13]);
+        assert_eq!(next_batch(&mut waiting, 3, back), [11, 13]);
+        assert!(waiting.is_empty());
+        let mut waiting: VecDeque<u32> = (10..15).collect();
+        assert_eq!(next_batch(&mut waiting, 1, back), [12]);
+        assert_eq!(waiting, [10, 11, 13, 14]);
     }
 
     #[test]
