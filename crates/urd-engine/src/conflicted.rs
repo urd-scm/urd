@@ -24,8 +24,9 @@ use urd_meta::MetaBackend;
 use urd_store::{ObjectBackend, ObjectBackendExt};
 use urd_types::cbor::{self, Value};
 use urd_types::hash::Hash;
-use urd_types::id::{ChangesetId, ContentId};
+use urd_types::id::{ChangesetId, ConflictId, ContentId};
 use urd_types::path::RepoPath;
+use urd_types::tree::Entry;
 
 use crate::engine::Engine;
 use crate::error::{Damage, Error};
@@ -210,6 +211,28 @@ pub(crate) async fn conflicted<E: Env, O: ObjectBackend, M: MetaBackend>(
             _ => Err(damaged(id)),
         },
     }
+}
+
+/// The conflicts the tree of `id` holds, each path with its conflict object, in the order of
+/// paths: none if its record names none of its own. See
+/// [`RepoApi::conflicts`](crate::RepoApi::conflicts).
+pub(crate) async fn conflicts<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    id: ChangesetId,
+) -> Result<Vec<(RepoPath, ConflictId)>, Error> {
+    let root = engine.tree_at(id).await?;
+    let Some(Marker::Paths(paths)) = read(engine, id).await? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::with_capacity(paths.len());
+    for path in paths {
+        match engine.lookup(root, &path).await? {
+            Some(Entry::Conflict { conflict }) => found.push((path, conflict)),
+            // The record names the conflicts of the tree, by the rule of the records.
+            _ => return Err(damaged(id)),
+        }
+    }
+    Ok(found)
 }
 
 /// The record of changeset `id`'s conflicts is not as a creation writes it.

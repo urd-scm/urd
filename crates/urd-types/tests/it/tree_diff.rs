@@ -1428,3 +1428,129 @@ fn the_future_of_a_comparison_of_trees_is_send_when_the_store_is() {
     let mut comparison = tree::diff_files_async(None, Some(stored.id), Store::of(&stored.objects));
     is_send(&comparison.next());
 }
+
+// Conflicts.
+
+fn conflict_entry(byte: u8) -> Entry {
+    Entry::Conflict {
+        conflict: urd_types::id::ConflictId::from_hash(Hash::from_bytes([byte; 32])),
+    }
+}
+
+fn leaf(entry: Entry) -> tree::Leaf {
+    match entry {
+        Entry::File {
+            content,
+            size,
+            kind,
+        } => tree::Leaf::File(File {
+            content,
+            size,
+            kind,
+        }),
+        Entry::Conflict { conflict } => tree::Leaf::Conflict(conflict),
+        Entry::Dir { .. } => panic!("a directory is no leaf"),
+    }
+}
+
+/// A directory of `entries`, stored into `objects`: its entry.
+fn dir_of(entries: Vec<(&str, Entry)>, objects: &mut Objects) -> Entry {
+    let tree = Tree {
+        entries: entries.into_iter().map(|(n, e)| (name(n), e)).collect(),
+    };
+    let rollup = tree.rollup();
+    let id = tree.build(|object| {
+        objects.insert(object.hash, object.bytes);
+    });
+    Entry::Dir { tree: id, rollup }
+}
+
+#[test]
+fn a_comparison_of_leaves_gives_conflicts_where_one_of_files_passes_them_by() {
+    let mut objects = Objects::new();
+    let before_dir = dir_of(vec![("y", nth_entry(7))], &mut objects);
+    let after_dir = dir_of(
+        vec![("x", conflict_entry(9)), ("y", nth_entry(7))],
+        &mut objects,
+    );
+    let g_dir = dir_of(vec![("z", conflict_entry(10))], &mut objects);
+    let Entry::Dir { tree: before, .. } = dir_of(
+        vec![
+            ("a", nth_entry(1)),
+            ("b", conflict_entry(1)),
+            ("c", conflict_entry(2)),
+            ("dir", before_dir),
+            ("e", conflict_entry(4)),
+            ("f", conflict_entry(5)),
+            ("g", nth_entry(2)),
+        ],
+        &mut objects,
+    ) else {
+        unreachable!()
+    };
+    let Entry::Dir { tree: after, .. } = dir_of(
+        vec![
+            ("a", conflict_entry(6)),
+            ("b", nth_entry(3)),
+            ("c", conflict_entry(3)),
+            ("d", conflict_entry(8)),
+            ("dir", after_dir),
+            ("f", conflict_entry(5)),
+            ("g", g_dir),
+        ],
+        &mut objects,
+    ) else {
+        unreachable!()
+    };
+
+    let mut leaves = Vec::new();
+    let mut comparison = tree::diff_leaves_async(Some(before), Some(after), Store::of(&objects));
+    while let Some(item) = run(comparison.next()).0 {
+        leaves.push(item.unwrap());
+    }
+    let changed = |b, a| Change::Changed {
+        before: leaf(b),
+        after: leaf(a),
+    };
+    assert_eq!(
+        leaves,
+        vec![
+            (path("a"), changed(nth_entry(1), conflict_entry(6))),
+            (path("b"), changed(conflict_entry(1), nth_entry(3))),
+            (path("c"), changed(conflict_entry(2), conflict_entry(3))),
+            (path("d"), Change::Added(leaf(conflict_entry(8)))),
+            (path("dir/x"), Change::Added(leaf(conflict_entry(9)))),
+            (path("e"), Change::Removed(leaf(conflict_entry(4)))),
+            (path("g"), Change::Removed(leaf(nth_entry(2)))),
+            (path("g/z"), Change::Added(leaf(conflict_entry(10)))),
+        ]
+    );
+
+    // File by file, a conflict is no file.
+    let files: Vec<_> = tree::diff_files(Some(before), Some(after), |hash| {
+        objects.get(&hash).cloned()
+    })
+    .map(Result::unwrap)
+    .collect();
+    let file = |entry| match leaf(entry) {
+        tree::Leaf::File(file) => file,
+        tree::Leaf::Conflict(_) => unreachable!(),
+    };
+    assert_eq!(
+        files,
+        vec![
+            (path("a"), Change::Removed(file(nth_entry(1)))),
+            (path("b"), Change::Added(file(nth_entry(3)))),
+            (path("g"), Change::Removed(file(nth_entry(2)))),
+        ]
+    );
+
+    // From a path on, as a page that starts after it.
+    let mut comparison =
+        tree::diff_leaves_after_async(Some(before), Some(after), &path("d"), Store::of(&objects));
+    let mut rest = Vec::new();
+    while let Some(item) = run(comparison.next()).0 {
+        rest.push(item.unwrap().0);
+    }
+    assert_eq!(rest, [path("dir/x"), path("e"), path("g"), path("g/z")]);
+}

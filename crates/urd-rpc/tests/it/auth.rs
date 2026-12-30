@@ -351,7 +351,7 @@ fn the_rules_of_a_ref_are_an_admins_to_set() {
         .iter()
         .filter(|(service, _, _)| *service == urd_proto::SERVICE)
         .count();
-    assert_eq!(repo, 50);
+    assert_eq!(repo, 52);
     let rules = CLASSES
         .iter()
         .find(|(service, name, _)| *service == urd_proto::SERVICE && *name == "SetRefRules")

@@ -14,7 +14,7 @@ use urd_types::changeset::{Changeset, FileChange, FileKind, Person, Timestamp};
 use urd_types::id::{ChangeId, ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::Change;
-use urd_types::tree::{Entry, File};
+use urd_types::tree::{Entry, File, Leaf};
 
 use crate::{
     Error, RefName, Refusal, Region, RegionAccess, RegionLogPage, RegionMap, SourceId,
@@ -496,6 +496,11 @@ pub struct FilesPage {
     /// The files, in the order of paths: each added, removed, or changed, with what each
     /// side holds there.
     pub files: Vec<(RepoPath, Change<File>)>,
+    /// The paths of the page where either tree holds a conflict, in the order of paths,
+    /// each with what both trees hold there: so that a conflicted path is marked, never
+    /// passed by. A file replaced by a conflict, or a conflict by a file, is in both lists:
+    /// in `files` as the file removed or added.
+    pub conflicted: Vec<(RepoPath, Change<Leaf>)>,
     /// Whether more files follow the last one: the next page starts after its path.
     pub more: bool,
 }
@@ -1345,7 +1350,9 @@ pub trait RepoApi: Send + Sync {
     ///
     /// [`Refusal::TagTooLarge`](crate::Refusal::TagTooLarge) past the largest value;
     /// [`Refusal::UnknownChangeset`](crate::Refusal::UnknownChangeset) if its changeset is
-    /// not known; [`Refusal::TagExists`](crate::Refusal::TagExists) with what is there if
+    /// not known; [`Refusal::Conflicted`](crate::Refusal::Conflicted) if its tree, or an
+    /// ancestor's, holds conflicts, as a ref refuses it;
+    /// [`Refusal::TagExists`](crate::Refusal::TagExists) with what is there if
     /// it is there with another value; [`Refusal::TagClash`](crate::Refusal::TagClash)
     /// naming the other tag if one is named as a directory of `name` or below it;
     /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if something stored is
@@ -1667,7 +1674,9 @@ pub trait RepoApi: Send + Sync {
     /// and whether more follow. `None` stands for a tree of no file: from `None`, every
     /// file is added. A file is changed when its contents, its size or its kind differ; a
     /// path that is a file on one side and a directory on the other gives the file, added
-    /// or removed, and the files below it.
+    /// or removed, and the files below it. A path where either tree holds a conflict is in
+    /// [`FilesPage::conflicted`], with what each holds: those up to the page's last file,
+    /// and after it on the last page; only files count toward `limit`.
     ///
     /// It reads the nodes of the two trees where they differ, in proportion to the files
     /// that differ and to the depth of the trees, and one node per level to find the place
@@ -2080,6 +2089,25 @@ pub trait RepoApi: Send + Sync {
     ) -> impl Future<Output = Result<Option<urd_types::conflict::Conflict>, Error>> + Send {
         let _ = (ns, id);
         std::future::ready(Ok(None))
+    }
+
+    /// The conflicts the tree of `at` holds: each path where the sides of a merge disagree,
+    /// with its conflict object, in the order of paths; none for a changeset of a ref. One
+    /// read of the record of the changeset's conflicts, then one lookup a path.
+    ///
+    /// The default holds none: an implementation that keeps no conflicts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unknown`] for a changeset the repository does not know; [`Error::Failed`]
+    /// if the store fails, [`Error::Damaged`] if the record or the tree does not decode.
+    fn conflicts(
+        &self,
+        at: ChangesetId,
+    ) -> impl Future<Output = Result<Vec<(RepoPath, urd_types::id::ConflictId)>, Error>> + Send
+    {
+        let _ = at;
+        std::future::ready(Ok(Vec::new()))
     }
 
     /// A page of the versions of the change `change`, oldest first: each changeset the

@@ -296,6 +296,7 @@ fn the_files_that_differ_between_two_changesets() {
             page,
             FilesPage {
                 files: all.clone(),
+                conflicted: Vec::new(),
                 more: false
             }
         );

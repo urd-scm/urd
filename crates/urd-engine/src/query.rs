@@ -16,7 +16,7 @@ use urd_types::changeset::{Changeset, FileChanges, file_changes_after_async, fil
 use urd_types::id::{ChangesetId, IdPrefix};
 use urd_types::path::RepoPath;
 use urd_types::shard::{DiffError, FetchError};
-use urd_types::tree;
+use urd_types::tree::{self, Leaf};
 
 use crate::engine::{Engine, Known};
 use crate::join::join_all;
@@ -286,12 +286,12 @@ pub(crate) async fn changed_files<E: Env, O: ObjectBackend, M: MetaBackend>(
     };
     let fetch = StoreFetch::new(&engine.objects);
     let mut diff = match after {
-        None => tree::diff_files_async(before, after_tree, fetch),
-        Some(path) => tree::diff_files_after_async(before, after_tree, path, fetch),
+        None => tree::diff_leaves_async(before, after_tree, fetch),
+        Some(path) => tree::diff_leaves_after_async(before, after_tree, path, fetch),
     };
     let mut page = FilesPage::default();
     while let Some(next) = diff.next().await {
-        let file = next.map_err(|error| {
+        let (path, change) = next.map_err(|error| {
             let error = match error {
                 DiffError::Fetch(error) => return Error::objects(error),
                 DiffError::Read { side, error } => DiffError::Read { side, error },
@@ -307,7 +307,15 @@ pub(crate) async fn changed_files<E: Env, O: ObjectBackend, M: MetaBackend>(
             page.more = true;
             break;
         }
-        page.files.push(file);
+        let conflicted = change.before().and_then(Leaf::conflict).is_some()
+            || change.after().and_then(Leaf::conflict).is_some();
+        let file = tree::file_change(&change);
+        if conflicted {
+            page.conflicted.push((path.clone(), change));
+        }
+        if let Some(file) = file {
+            page.files.push((path, file));
+        }
     }
     Ok(page)
 }

@@ -681,6 +681,39 @@ impl<E: Env> RepoApi for Remote<E> {
         Ok(read)
     }
 
+    async fn read_conflict_in(
+        &self,
+        ns: &Namespace,
+        id: urd_types::id::ConflictId,
+    ) -> Result<Option<urd_types::conflict::Conflict>, Error> {
+        use urd_types::object::Object as _;
+        if let Some((ObjectType::Conflict, bytes)) = self.cached(ns, id.hash()).await?
+            && let Ok(conflict) = urd_types::conflict::Conflict::from_bytes(&bytes)
+        {
+            return Ok(Some(conflict));
+        }
+        let read = self
+            .read(|client| async move { client.read_conflict_in(ns, id).await })
+            .await?;
+        if let Some(conflict) = &read {
+            self.keep_object(
+                ns.clone(),
+                (ObjectType::Conflict, id.hash()),
+                conflict.to_bytes(),
+                None,
+            );
+        }
+        Ok(read)
+    }
+
+    async fn conflicts(
+        &self,
+        at: ChangesetId,
+    ) -> Result<Vec<(RepoPath, urd_types::id::ConflictId)>, Error> {
+        self.read(|client| async move { client.conflicts(at).await })
+            .await
+    }
+
     async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
         self.inner.client.content_infos(ids).await
     }

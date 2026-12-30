@@ -392,7 +392,8 @@ pub struct ExpandRequest {
     )]
     pub depth: ::core::option::Option<u32>,
     /// Also the contents of the files, in the directories expanded, whose size is at most this
-    /// many bytes; absent for no contents.
+    /// many bytes; absent for no contents. The object of a conflict an entry names comes as
+    /// the contents of a file of no bytes, in the namespace of its path.
     ///
     /// Field 3: `contents_up_to`
     #[serde(
@@ -1833,7 +1834,8 @@ pub mod __buffa {
             /// Field 2: `depth`
             pub depth: ::core::option::Option<u32>,
             /// Also the contents of the files, in the directories expanded, whose size is at most this
-            /// many bytes; absent for no contents.
+            /// many bytes; absent for no contents. The object of a conflict an entry names comes as
+            /// the contents of a file of no bytes, in the namespace of its path.
             ///
             /// Field 3: `contents_up_to`
             pub contents_up_to: ::core::option::Option<u64>,
@@ -2154,7 +2156,8 @@ pub mod __buffa {
                 self.0.reborrow().depth
             }
             /// Also the contents of the files, in the directories expanded, whose size is at most this
-            /// many bytes; absent for no contents.
+            /// many bytes; absent for no contents. The object of a conflict an entry names comes as
+            /// the contents of a file of no bytes, in the namespace of its path.
             ///
             /// Field 3: `contents_up_to`
             #[must_use]

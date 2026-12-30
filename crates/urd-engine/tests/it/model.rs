@@ -1128,7 +1128,11 @@ async fn check_files(
             let page = found.unwrap();
             assert_eq!(
                 page,
-                FilesPage { files, more },
+                FilesPage {
+                    files,
+                    conflicted: Vec::new(),
+                    more,
+                },
                 "{from:?} to {to:?} after {after:?}"
             );
             if more {
@@ -1177,7 +1181,11 @@ async fn check_paged_files(
         given += files.len();
         assert_eq!(
             page,
-            FilesPage { files, more },
+            FilesPage {
+                files,
+                conflicted: Vec::new(),
+                more,
+            },
             "{from:?} to {to:?} after {after:?}"
         );
         if !page.more {

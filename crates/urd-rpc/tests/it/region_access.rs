@@ -78,6 +78,8 @@ struct Checked {
     env: RealEnv,
     key: RootKey,
     engine: Arc<MemEngine<RealEnv>>,
+    /// The store of objects of its repository.
+    objects: MemObjects,
     /// The metadata store of its repository.
     meta: MemMeta,
     head: ChangesetId,
@@ -147,13 +149,14 @@ impl Checked {
         )));
         let acting = Acting {
             engine: Arc::clone(&engine),
-            objects,
+            objects: objects.clone(),
         };
         let server = Server::with_router(&env, urd_rpc::router_with(acting, &options)).await;
         Self {
             env,
             key,
             engine,
+            objects,
             meta,
             head,
             version: created.version,
@@ -559,6 +562,51 @@ fn the_contents_of_a_region_are_read_over_the_wire_by_its_readers_alone() {
             [false, false]
         );
         assert_eq!(bob.objects().has(&[of("README")]).await.unwrap(), [true]);
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn a_conflict_of_a_region_is_read_over_the_wire_by_its_readers_alone() {
+    run(async {
+        use urd_store::ObjectBackendExt as _;
+        let checked = Checked::start().await;
+        let file = |bytes: &[u8]| urd_types::tree::File {
+            content: ContentId::of(bytes),
+            size: bytes.len() as u64,
+            kind: urd_types::changeset::FileKind::Regular,
+        };
+        let conflict = urd_types::conflict::Conflict::new(
+            urd_types::conflict::Kind::AddedTwice,
+            None,
+            Some(file(b"ours\n")),
+            Some(file(b"theirs\n")),
+        );
+        let id = checked
+            .objects
+            .put_object_in(&ns("hr"), &conflict)
+            .await
+            .unwrap();
+        let (ada, bob, root) = (
+            checked.client("ada", Op::Read),
+            checked.client("bob", Op::Read),
+            checked.client("root", Op::Admin),
+        );
+        assert_eq!(
+            ada.read_conflict_in(&ns("hr"), id).await.unwrap(),
+            Some(conflict)
+        );
+        // Not in the public namespace, whoever asks.
+        assert_eq!(
+            ada.read_conflict_in(&Namespace::Public, id).await.unwrap(),
+            None
+        );
+        for client in [&bob, &root] {
+            assert_eq!(
+                refused(client.read_conflict_in(&ns("hr"), id).await),
+                not_reader("hr")
+            );
+        }
         checked.server.stop().await;
     });
 }

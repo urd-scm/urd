@@ -26,7 +26,8 @@ use std::ops::Bound;
 use urd_env::Env;
 use urd_meta::{Cond, KeyRange, MetaBackend, Outcome, Txn, Write};
 use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, RegionId, StoreFetch};
-use urd_types::id::{ChangesetId, ContentId, TreeId};
+use urd_types::conflict::Conflict;
+use urd_types::id::{ChangesetId, ConflictId, ContentId, TreeId};
 use urd_types::path::RepoPath;
 use urd_types::tree::{self, Entry};
 
@@ -245,6 +246,13 @@ async fn copy_contents<E: Env, O: ObjectBackend, M: MetaBackend>(
             walk.contents(engine, root, &mut found).await?;
             for content in found.drain(..) {
                 copier.copy(engine, content).await?;
+            }
+            for conflict in walk.conflicts.drain(..) {
+                engine
+                    .objects
+                    .put_object_in(&copier.to, &conflict)
+                    .await
+                    .map_err(Error::objects)?;
             }
             job.changesets += 1;
             job.after = Some(changeset);
@@ -554,6 +562,8 @@ impl Walks {
                 let root = engine.tree_of(changeset).await?;
                 walk.contents(engine, root, &mut found).await?;
                 wanted.extend(found.drain(..));
+                // Copied already: only the files they name are withdrawn.
+                walk.conflicts.clear();
             }
         }
         Ok(Self {
@@ -608,6 +618,13 @@ pub(crate) struct FolderWalk {
     dirs: BTreeSet<TreeId>,
     /// The directories walked at their paths, when a region is inside it.
     at: BTreeSet<(TreeId, RepoPath)>,
+    /// The namespace the folder fell in before the region, where its conflicts are read.
+    from: Namespace,
+    /// The conflicts met, each once: the contents they name are found with the others, and
+    /// the objects themselves are the caller's to take.
+    pub(crate) conflicts: Vec<Conflict>,
+    /// The ids of the conflicts met.
+    met: BTreeSet<ConflictId>,
 }
 
 impl FolderWalk {
@@ -621,7 +638,28 @@ impl FolderWalk {
             above: BTreeSet::new(),
             dirs: BTreeSet::new(),
             at: BTreeSet::new(),
+            from: regions.around(&region.id),
+            conflicts: Vec::new(),
+            met: BTreeSet::new(),
         }
+    }
+
+    /// Adds to `found` the files the conflict `id` names, and keeps the conflict, read where
+    /// the folder's files were, if it was not met before.
+    async fn conflict<E: Env, O: ObjectBackend, M: MetaBackend>(
+        &mut self,
+        engine: &Engine<E, O, M>,
+        id: ConflictId,
+        found: &mut Vec<ContentId>,
+    ) -> Result<(), Error> {
+        if !self.met.insert(id) {
+            return Ok(());
+        }
+        if let Some(conflict) = conflict_in(engine, &self.from, id).await? {
+            found.extend(named_files(&conflict));
+            self.conflicts.push(conflict);
+        }
+        Ok(())
     }
 
     /// Adds to `found` the contents of the folder in the tree `root` that were not met in
@@ -651,8 +689,8 @@ impl FolderWalk {
         match entry {
             Some(Entry::File { content, .. }) => found.push(content),
             Some(Entry::Dir { tree, .. }) => self.walk(engine, tree, found).await?,
-            // A conflict holds no contents of its own.
-            None | Some(Entry::Conflict { .. }) => {}
+            Some(Entry::Conflict { conflict }) => self.conflict(engine, conflict, found).await?,
+            None => {}
         }
         Ok(())
     }
@@ -688,7 +726,7 @@ impl FolderWalk {
                 match entry {
                     Entry::Dir { tree, .. } => dirs.push((tree, inner)),
                     Entry::File { content, .. } => found.push(content),
-                    Entry::Conflict { .. } => {}
+                    Entry::Conflict { conflict } => self.conflict(engine, conflict, found).await?,
                 }
             }
         }
@@ -761,7 +799,26 @@ impl PublicWalk {
                             dirs.push((tree, None));
                         }
                     }
-                    (Entry::Conflict { .. }, _) => {}
+                    (Entry::Conflict { conflict }, inner) => {
+                        let public = match inner {
+                            None => true,
+                            Some(inner) => RepoPath::new(&inner)
+                                .is_ok_and(|path| self.regions.namespace_of(&path).is_public()),
+                        };
+                        if !public {
+                            continue;
+                        }
+                        // The files a public conflict names are used by a public path.
+                        if let Some(conflict) =
+                            conflict_in(engine, &Namespace::Public, conflict).await?
+                        {
+                            for content in named_files(&conflict) {
+                                if wanted.contains(&content) {
+                                    used.insert(content);
+                                }
+                            }
+                        }
+                    }
                     (Entry::File { content, .. }, inner) => {
                         let public = match inner {
                             None => true,
@@ -777,6 +834,34 @@ impl PublicWalk {
         }
         Ok(())
     }
+}
+
+/// The conflict `id` of a path whose files were in the namespace `from`: read there, or in
+/// the public namespace where a region around it, copying too, lacks it yet; `None` if it
+/// is held in neither.
+pub(crate) async fn conflict_in<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    from: &Namespace,
+    id: ConflictId,
+) -> Result<Option<Conflict>, Error> {
+    let objects = &engine.objects;
+    let mut found = objects
+        .get_object_in(from, id)
+        .await
+        .map_err(Error::objects)?;
+    if found.is_none() && !from.is_public() {
+        found = objects.get_object(id).await.map_err(Error::objects)?;
+    }
+    Ok(found)
+}
+
+/// The contents of the files `conflict` names: its base's and its sides'.
+pub(crate) fn named_files(conflict: &Conflict) -> impl Iterator<Item = ContentId> + '_ {
+    conflict
+        .base
+        .iter()
+        .chain(conflict.sides.iter().flatten())
+        .map(|file| file.content)
 }
 
 /// The path of the entry `name` of the directory at `dir`, `""` for the root.

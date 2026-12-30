@@ -28,7 +28,7 @@ use urd_types::id::{ChangesetId, Id, IdPrefix, Kind};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::Change;
-use urd_types::tree::{Entry, File, Rollup};
+use urd_types::tree::{Entry, File, Leaf, Rollup};
 
 /// A value read from the wire that is not one: which, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1331,8 +1331,58 @@ pub(crate) fn files_message(page: &FilesPage) -> pb::ChangedFilesResponse {
             })
             .collect(),
         more: page.more,
+        conflicted: page
+            .conflicted
+            .iter()
+            .map(|(path, change)| pb::ConflictedPath {
+                path: path.as_str().to_owned(),
+                before: change
+                    .before()
+                    .map_or_else(buffa::MessageField::none, |leaf| {
+                        buffa::MessageField::some(leaf_message(leaf))
+                    }),
+                after: change
+                    .after()
+                    .map_or_else(buffa::MessageField::none, |leaf| {
+                        buffa::MessageField::some(leaf_message(leaf))
+                    }),
+                ..Default::default()
+            })
+            .collect(),
         ..Default::default()
     }
+}
+
+/// A leaf of a tree, for the wire.
+fn leaf_message(leaf: &Leaf) -> pb::Leaf {
+    pb::Leaf {
+        leaf: Some(match leaf {
+            Leaf::File(file) => pb::leaf::Leaf::File(Box::new(file_message(file))),
+            Leaf::Conflict(conflict) => pb::leaf::Leaf::Conflict(id_bytes(*conflict)),
+        }),
+        ..Default::default()
+    }
+}
+
+/// A leaf of a tree, from the wire.
+fn leaf(message: &pb::Leaf) -> Read<Leaf> {
+    match message.leaf.as_ref().ok_or_else(|| Bad::missing("leaf"))? {
+        pb::leaf::Leaf::File(file) => Ok(Leaf::File(self::file(file)?)),
+        pb::leaf::Leaf::Conflict(conflict) => Ok(Leaf::Conflict(id(conflict, "conflict")?)),
+    }
+}
+
+/// A path where a tree holds a conflict, from the wire: what both trees hold there.
+fn conflicted_path(message: &pb::ConflictedPath) -> Read<(RepoPath, Change<Leaf>)> {
+    let before = message.before.as_option().map(leaf).transpose()?;
+    let after = message.after.as_option().map(leaf).transpose()?;
+    let change = match (before, after) {
+        (Some(before), Some(after)) => Change::Changed { before, after },
+        (Some(before), None) => Change::Removed(before),
+        (None, Some(after)) => Change::Added(after),
+        (None, None) => return Err(Bad::missing("before")),
+    };
+    Ok((path(&message.path, "path")?, change))
 }
 
 /// A page of files that differ, from the wire.
@@ -1353,8 +1403,14 @@ pub(crate) fn files(message: &pb::ChangedFilesResponse) -> Read<FilesPage> {
             Ok((path(&item.path, "path")?, change))
         })
         .collect::<Read<_>>()?;
+    let conflicted = message
+        .conflicted
+        .iter()
+        .map(conflicted_path)
+        .collect::<Read<_>>()?;
     Ok(FilesPage {
         files,
+        conflicted,
         more: message.more,
     })
 }

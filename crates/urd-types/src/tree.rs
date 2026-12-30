@@ -903,6 +903,33 @@ pub struct File {
     pub kind: FileKind,
 }
 
+/// What a tree holds at a path that is not a directory: a file, or a conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Leaf {
+    /// A file.
+    File(File),
+    /// A conflict: the sides of a merge disagree there (see [`Entry::Conflict`]).
+    Conflict(ConflictId),
+}
+
+impl Leaf {
+    /// The file it is, if it is one.
+    pub const fn file(&self) -> Option<File> {
+        match *self {
+            Self::File(file) => Some(file),
+            Self::Conflict(_) => None,
+        }
+    }
+
+    /// The conflict it is, if it is one.
+    pub const fn conflict(&self) -> Option<ConflictId> {
+        match *self {
+            Self::Conflict(conflict) => Some(conflict),
+            Self::File(_) => None,
+        }
+    }
+}
+
 /// What differs between the trees `before` and `after`, to any depth, read with `read`: one
 /// item per path whose file differs or is on one side only, in the order of paths. `None` is
 /// the tree with no entry.
@@ -1018,12 +1045,50 @@ pub(crate) fn diff_files_starting<F: Fetch>(
     start: Option<&RepoPath>,
     fetch: F,
 ) -> AsyncFileDiff<F> {
+    AsyncFileDiff {
+        leaves: diff_leaves_starting(params, before, after, start, fetch),
+    }
+}
+
+/// What differs between the trees `before` and `after`, to any depth, leaf by leaf, read
+/// from a store that may wait: as [`diff_files_async`], with the conflicts too. One item
+/// per path whose [`Leaf`] differs or is on one side only, in the order of paths: a file
+/// replaced by a conflict, or a conflict by a file, is a leaf changed; a conflict added or
+/// removed is a leaf added or removed. It reads the objects [`diff_files_async`] reads.
+pub fn diff_leaves_async<F: Fetch>(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    fetch: F,
+) -> AsyncLeafDiff<F> {
+    diff_leaves_starting(Params::of(MapKind::Tree), before, after, None, fetch)
+}
+
+/// What differs between the trees `before` and `after` after the path `path`, leaf by
+/// leaf: the items of [`diff_leaves_async`] whose path comes after `path`, as
+/// [`diff_files_after_async`] finds them.
+pub fn diff_leaves_after_async<F: Fetch>(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    path: &RepoPath,
+    fetch: F,
+) -> AsyncLeafDiff<F> {
+    diff_leaves_starting(Params::of(MapKind::Tree), before, after, Some(path), fetch)
+}
+
+/// [`diff_leaves_async`] with the constants `params`, after `start` if any.
+fn diff_leaves_starting<F: Fetch>(
+    params: Params,
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    start: Option<&RepoPath>,
+    fetch: F,
+) -> AsyncLeafDiff<F> {
     let place: Vec<Name> = start.map_or_else(Vec::new, |path| {
         path.components().map(component_name).collect()
     });
     let at = place.first().map(|name| (0, name));
     let top = Directory::new(params, Ok(None), before, after, at);
-    AsyncFileDiff {
+    AsyncLeafDiff {
         params,
         fetch,
         place,
@@ -1041,8 +1106,14 @@ fn component_name(component: &str) -> Name {
     }
 }
 
-/// The comparison of [`diff_files_async`] and [`diff_files_after_async`].
+/// The comparison of [`diff_files_async`] and [`diff_files_after_async`]: that of the
+/// leaves, with the conflicts left out.
 pub struct AsyncFileDiff<F> {
+    leaves: AsyncLeafDiff<F>,
+}
+
+/// The comparison of [`diff_leaves_async`] and [`diff_leaves_after_async`].
+pub struct AsyncLeafDiff<F> {
     params: Params,
     fetch: F,
     /// The names of the path the comparison starts after, from the top; none if it starts at
@@ -1099,24 +1170,40 @@ impl Directory {
     }
 }
 
-/// What an entry holds: a file, or a directory's tree.
-fn split(entry: Option<&Entry>) -> (Option<File>, Option<TreeId>) {
+/// What an entry holds: a leaf (a file or a conflict), or a directory's tree.
+fn split(entry: Option<&Entry>) -> (Option<Leaf>, Option<TreeId>) {
     match entry {
-        // A conflict holds no file: a comparison file by file passes it by.
-        None | Some(&Entry::Conflict { .. }) => (None, None),
+        None => (None, None),
+        Some(&Entry::Conflict { conflict }) => (Some(Leaf::Conflict(conflict)), None),
         Some(&Entry::File {
             content,
             size,
             kind,
         }) => (
-            Some(File {
+            Some(Leaf::File(File {
                 content,
                 size,
                 kind,
-            }),
+            })),
             None,
         ),
         Some(&Entry::Dir { tree, .. }) => (None, Some(tree)),
+    }
+}
+
+/// A change of leaves as a change of files: a conflict holds no file, so a comparison file
+/// by file passes it by. `None` if no side holds a file.
+pub fn file_change(change: &Change<Leaf>) -> Option<Change<File>> {
+    let (before, after) = match change {
+        Change::Added(after) => (None, after.file()),
+        Change::Removed(before) => (before.file(), None),
+        Change::Changed { before, after } => (before.file(), after.file()),
+    };
+    match (before, after) {
+        (Some(before), Some(after)) => Some(Change::Changed { before, after }),
+        (Some(before), None) => Some(Change::Removed(before)),
+        (None, Some(after)) => Some(Change::Added(after)),
+        (None, None) => None,
     }
 }
 
@@ -1126,8 +1213,7 @@ impl<F> AsyncFileDiff<F> {
     /// directory above, and so on; before any item, the whole tree, or all of it after the
     /// place of a comparison that starts after a path. What is skipped is not read.
     pub fn skip_directory(&mut self) {
-        self.below = None;
-        self.stack.pop();
+        self.leaves.skip_directory();
     }
 }
 
@@ -1142,6 +1228,36 @@ impl<F: Fetch> AsyncFileDiff<F> {
     /// [`DiffError::Path`] for a file whose path is longer than
     /// [`MAX_PATH_LEN`](crate::path::MAX_PATH_LEN).
     pub async fn next(&mut self) -> Option<Result<(RepoPath, Change<File>), DiffError<F::Error>>> {
+        loop {
+            match self.leaves.next().await? {
+                Ok((path, change)) => {
+                    if let Some(change) = file_change(&change) {
+                        return Some(Ok((path, change)));
+                    }
+                }
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
+}
+
+impl<F> AsyncLeafDiff<F> {
+    /// Gives no more leaves of the directory that holds the last leaf given, as
+    /// [`AsyncFileDiff::skip_directory`] gives no more files.
+    pub fn skip_directory(&mut self) {
+        self.below = None;
+        self.stack.pop();
+    }
+}
+
+impl<F: Fetch> AsyncLeafDiff<F> {
+    /// The next path whose leaf differs, and what each side holds there; `None` at the end.
+    /// After an error, `None`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`AsyncFileDiff::next`].
+    pub async fn next(&mut self) -> Option<Result<(RepoPath, Change<Leaf>), DiffError<F::Error>>> {
         if self.done {
             return None;
         }
@@ -1152,7 +1268,7 @@ impl<F: Fetch> AsyncFileDiff<F> {
         step.transpose()
     }
 
-    async fn step(&mut self) -> Result<Option<(RepoPath, Change<File>)>, DiffError<F::Error>> {
+    async fn step(&mut self) -> Result<Option<(RepoPath, Change<Leaf>)>, DiffError<F::Error>> {
         loop {
             if let Some(directory) = self.below.take() {
                 self.stack.push(directory);
@@ -1174,7 +1290,7 @@ impl<F: Fetch> AsyncFileDiff<F> {
             let path = directory.child(name);
             let (before_file, before_dir) = split(change.before());
             let (after_file, after_dir) = split(change.after());
-            // The two entries differ, so two files differ.
+            // The two entries differ, so two leaves differ.
             let file = match (before_file, after_file) {
                 (Some(before), Some(after)) => Some(Change::Changed { before, after }),
                 (Some(before), None) => Some(Change::Removed(before)),

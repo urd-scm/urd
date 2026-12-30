@@ -602,6 +602,8 @@ handlers! {
     file_changes: FileChangesRequest => FileChangesResponse,
     changed_files: ChangedFilesRequest => ChangedFilesResponse,
     change_versions: ChangeVersionsRequest => ChangeVersionsResponse,
+    read_conflict: ReadConflictRequest => ReadConflictResponse,
+    conflicts: ConflictsRequest => ConflictsResponse,
     ;
     caller: CallerRequest => CallerResponse,
     make_workspace: MakeWorkspaceRequest => MakeWorkspaceResponse,
@@ -1437,5 +1439,39 @@ mod calls {
             .await
             .map_err(failed)?;
         Ok(wire::files_message(&page))
+    }
+
+    pub(super) async fn read_conflict<A: RepoApi>(
+        repo: &A,
+        request: pb::ReadConflictRequest,
+    ) -> Answer<pb::ReadConflictResponse> {
+        let ns = wire::namespace(request.region.as_deref())?;
+        let conflict = repo
+            .read_conflict_in(&ns, id(&request.id, "id")?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::ReadConflictResponse {
+            conflict: conflict.map(|conflict| urd_types::object::Object::to_bytes(&conflict)),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn conflicts<A: RepoApi>(
+        repo: &A,
+        request: pb::ConflictsRequest,
+    ) -> Answer<pb::ConflictsResponse> {
+        let at = id(&request.changeset, "changeset")?;
+        let conflicts = repo.conflicts(at).await.map_err(failed)?;
+        Ok(pb::ConflictsResponse {
+            conflicts: conflicts
+                .into_iter()
+                .map(|(path, conflict)| pb::ConflictAt {
+                    path: path.as_str().to_owned(),
+                    conflict: conflict.hash().as_bytes().to_vec(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
     }
 }

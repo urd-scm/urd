@@ -22,6 +22,10 @@
 //! line. Two sides that hold the same bytes have no hunk, whatever their kinds. A link's
 //! contents are its target, as stored, and are diffed as text.
 //!
+//! **Conflicts.** A workspace's changeset may hold conflicts in its tree: a page names
+//! each path where either side holds one ([`Page::conflicted`]), with the conflict's id;
+//! a file on the other side is in the files too, as removed or added.
+//!
 //! **Renames and copies.** The trees know nothing of them; a changeset may record, for a
 //! file it writes, the path in a parent it was copied or moved from. Compared with its
 //! first parent, a file added that the changeset records so is renamed if the source is
@@ -38,7 +42,7 @@ use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind};
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::path::RepoPath;
 use urd_types::shard::Change;
-use urd_types::tree::{Entry, File};
+use urd_types::tree::{Entry, File, Leaf};
 
 use crate::paths::before;
 
@@ -316,6 +320,10 @@ pub struct Page {
     pub to: ChangesetId,
     /// The files, in the order of paths.
     pub files: Vec<FileDiff>,
+    /// The paths of the page where either tree holds a conflict, in the order of paths,
+    /// with what each tree holds there: never skipped. A file a conflict took the place of,
+    /// or that took a conflict's, is in [`files`](Self::files) too, removed or added.
+    pub conflicted: Vec<(RepoPath, Change<Leaf>)>,
     /// Whether more files follow the last one: the next page starts after its path.
     pub more: bool,
 }
@@ -422,6 +430,7 @@ pub async fn page<A: RepoApi>(api: &A, asked: &Asked<'_>) -> Result<Page, DiffEr
         from,
         to,
         files,
+        conflicted: found.conflicted,
         more: found.more,
     })
 }

@@ -481,3 +481,227 @@ fn a_conflicted_changeset_is_known_with_its_conflicts_across_batches() {
             .unwrap();
     });
 }
+
+#[test]
+fn a_tag_refuses_a_conflicted_changeset_and_its_descendants() {
+    common::run(async {
+        let (repo, root, version) = repository().await;
+        let conflict = both_changed(b"a\n", b"ours\n", b"theirs\n");
+        repo.objects.put_object(&conflict).await.unwrap();
+        let first = changeset(&[root], changes([("a", conflicted(&conflict))]), 1);
+        let (_, first_id) = encoded(&first);
+        let resolved = changeset(&[first_id], changes([("a", write(b"fixed\n"))]), 2);
+        let (ids, _) = create(&repo, version, vec![first, resolved]).await;
+        let tag = |changeset| urd_engine::Tag {
+            changeset,
+            annotation: None,
+        };
+        let name = RefName::new("v1").unwrap();
+        for id in ids {
+            assert_eq!(
+                refusal(repo.engine.make_tag(&name, tag(id)).await),
+                Refusal::Conflicted {
+                    changeset: first_id,
+                    paths: vec![path("a")],
+                }
+            );
+        }
+        assert_eq!(repo.engine.tag(&name).await.unwrap(), None);
+        repo.engine.make_tag(&name, tag(root)).await.unwrap();
+    });
+}
+
+#[test]
+fn the_conflicts_of_a_tree_are_listed_with_their_objects() {
+    common::run(async {
+        let (repo, root, version) = repository().await;
+        let one = both_changed(b"a\n", b"ours\n", b"theirs\n");
+        let two = both_changed(b"b\n", b"ours\n", b"theirs\n");
+        repo.objects.put_object(&one).await.unwrap();
+        repo.objects.put_object(&two).await.unwrap();
+        let first = changeset(
+            &[root],
+            changes([("a", conflicted(&one)), ("d/e", conflicted(&two))]),
+            1,
+        );
+        let (_, first_id) = encoded(&first);
+        let kept = changeset(&[first_id], changes([("b", write(b"fixed\n"))]), 2);
+        let (_, kept_id) = encoded(&kept);
+        let resolved = changeset(
+            &[kept_id],
+            changes([("a", write(b"fixed\n")), ("d/e", FileChange::Delete)]),
+            3,
+        );
+        let (ids, _) = create(&repo, version, vec![first, kept, resolved]).await;
+
+        let both = vec![(path("a"), one.id()), (path("d/e"), two.id())];
+        assert_eq!(repo.engine.conflicts(first_id).await.unwrap(), both);
+        assert_eq!(repo.engine.conflicts(kept_id).await.unwrap(), both);
+        assert_eq!(repo.engine.conflicts(ids[2]).await.unwrap(), []);
+        assert_eq!(repo.engine.conflicts(root).await.unwrap(), []);
+        let unknown = ChangesetId::from_hash(urd_types::Hash::from_bytes([7; 32]));
+        assert!(matches!(
+            repo.engine.conflicts(unknown).await,
+            Err(urd_engine::Error::Unknown(id)) if id == unknown
+        ));
+    });
+}
+
+#[test]
+fn a_comparison_of_trees_marks_the_paths_conflicts_hold() {
+    common::run(async {
+        let (repo, root, version) = repository().await;
+        let conflict = both_changed(b"a\n", b"ours\n", b"theirs\n");
+        repo.objects.put_object(&conflict).await.unwrap();
+        let first = changeset(&[root], changes([("a", conflicted(&conflict))]), 1);
+        let (_, first_id) = encoded(&first);
+        let resolved = changeset(
+            &[first_id],
+            changes([("a", write(b"fixed\n")), ("b", write(b"fixed\n"))]),
+            2,
+        );
+        let (ids, _) = create(&repo, version, vec![first, resolved]).await;
+        let leaf = |bytes: &[u8]| urd_types::tree::Leaf::File(file_of(bytes));
+        let held = urd_types::tree::Leaf::Conflict(conflict.id());
+
+        let page = repo
+            .engine
+            .changed_files(Some(root), Some(first_id), None, 10)
+            .await
+            .unwrap();
+        // File by file, the file went; the conflict that took its place is marked.
+        assert_eq!(
+            page.files,
+            [(
+                path("a"),
+                urd_types::shard::Change::Removed(file_of(b"a\n"))
+            )]
+        );
+        assert_eq!(
+            page.conflicted,
+            [(
+                path("a"),
+                urd_types::shard::Change::Changed {
+                    before: leaf(b"a\n"),
+                    after: held,
+                }
+            )]
+        );
+
+        let page = repo
+            .engine
+            .changed_files(Some(first_id), Some(ids[1]), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.files.len(), 2);
+        assert_eq!(
+            page.conflicted,
+            [(
+                path("a"),
+                urd_types::shard::Change::Changed {
+                    before: held,
+                    after: leaf(b"fixed\n"),
+                }
+            )]
+        );
+        // A page of one path: the conflicted path counts once.
+        let page = repo
+            .engine
+            .changed_files(Some(first_id), Some(ids[1]), None, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.files.len(), 1);
+        assert_eq!(page.conflicted.len(), 1);
+        assert!(page.more);
+        let page = repo
+            .engine
+            .changed_files(Some(first_id), Some(ids[1]), Some(&path("a")), 1)
+            .await
+            .unwrap();
+        assert_eq!(page.files[0].0, path("b"));
+        assert_eq!(page.conflicted, []);
+        assert!(!page.more);
+    });
+}
+
+/// A conflict at `people/x`, in the namespace `ns`, of contents put there: the changeset
+/// that holds it, made on `root` in the workspace `w` at `version`.
+async fn conflict_in_people(
+    repo: &Repo,
+    ns: &Namespace,
+    root: ChangesetId,
+    version: u64,
+) -> (Conflict, ChangesetId) {
+    repo.engine
+        .put_contents_in(ns, vec![b"x-ours\n".to_vec(), b"x-theirs\n".to_vec()])
+        .await
+        .unwrap();
+    let conflict = Conflict::new(
+        Kind::AddedTwice,
+        None,
+        Some(file_of(b"x-ours\n")),
+        Some(file_of(b"x-theirs\n")),
+    );
+    repo.objects.put_object_in(ns, &conflict).await.unwrap();
+    let made = changeset(&[root], changes([("people/x", conflicted(&conflict))]), 1);
+    let (ids, _) = create(repo, version, vec![made]).await;
+    (conflict, ids[0])
+}
+
+#[test]
+fn a_region_declared_over_a_conflict_copies_its_object_and_its_files() {
+    common::run(async {
+        let (repo, root, version) = repository().await;
+        let (conflict, _) = conflict_in_people(&repo, &Namespace::Public, root, version).await;
+        let hr = RegionId::new("hr").unwrap();
+        let region = Region::new(hr.clone(), path("people")).reading(["ada"]);
+        repo.engine.set_region(&region).await.unwrap();
+        repo.engine.copy_regions().await.unwrap();
+
+        let ns = Namespace::Region(hr);
+        let ada = repo.engine.clone().checked_for("ada");
+        assert_eq!(
+            ada.read_conflict_in(&ns, conflict.id()).await.unwrap(),
+            Some(conflict.clone())
+        );
+        for side in [b"x-ours\n".as_slice(), b"x-theirs\n"] {
+            assert_eq!(
+                ada.read_content_in(&ns, ContentId::of(side)).await.unwrap(),
+                Some(side.to_vec())
+            );
+        }
+    });
+}
+
+#[test]
+fn a_region_removed_copies_its_conflicts_out_with_their_files() {
+    common::run(async {
+        let (repo, root, version) = repository().await;
+        let hr = RegionId::new("hr").unwrap();
+        let region = Region::new(hr.clone(), path("people"));
+        repo.engine.set_region(&region).await.unwrap();
+        let ns = Namespace::Region(hr.clone());
+        let (conflict, _) = conflict_in_people(&repo, &ns, root, version).await;
+        assert_eq!(
+            repo.engine
+                .read_conflict_in(&Namespace::Public, conflict.id())
+                .await
+                .unwrap(),
+            None
+        );
+        repo.engine.remove_region(&hr).await.unwrap();
+        assert_eq!(
+            repo.engine
+                .read_conflict_in(&Namespace::Public, conflict.id())
+                .await
+                .unwrap(),
+            Some(conflict)
+        );
+        for side in [b"x-ours\n".as_slice(), b"x-theirs\n"] {
+            assert_eq!(
+                repo.engine.read_content(ContentId::of(side)).await.unwrap(),
+                Some(side.to_vec())
+            );
+        }
+    });
+}

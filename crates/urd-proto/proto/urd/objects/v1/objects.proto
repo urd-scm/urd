@@ -86,7 +86,8 @@ message ExpandRequest {
   // level.
   optional uint32 depth = 2;
   // Also the contents of the files, in the directories expanded, whose size is at most this
-  // many bytes; absent for no contents.
+  // many bytes; absent for no contents. The object of a conflict an entry names comes as
+  // the contents of a file of no bytes, in the namespace of its path.
   optional uint64 contents_up_to = 3;
   // The regions whose contents are expanded too: the contents of a file in a region are
   // read from the region's namespace, and only if it is listed here; those of a region not

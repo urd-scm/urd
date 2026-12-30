@@ -7,13 +7,14 @@ use std::ops::Bound;
 use urd_env::Env;
 use urd_meta::{Cond, KeyRange, MetaBackend, Outcome, Txn, Write, append_key};
 use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, RegionId, StoreFetch};
-use urd_types::id::{ChangesetId, ContentId, TreeId};
+use urd_types::conflict::Conflict;
+use urd_types::id::{ChangesetId, ConflictId, ContentId, TreeId};
 use urd_types::path::RepoPath;
 use urd_types::tree::{self, Entry};
 
 use crate::engine::{Engine, tree_error};
 use crate::query::page_limit;
-use crate::region_copy::Changesets;
+use crate::region_copy::{Changesets, named_files};
 use crate::state::{
     CopyJob, KNOWN_KEY, REGION_LOG_PREFIX, REGIONS_KEY, decode_region_change, encode_region_change,
     encode_regions, region_copy_key,
@@ -427,6 +428,8 @@ struct Copy {
     dirs: BTreeSet<TreeId>,
     /// The contents copied, or found missing in the region.
     contents: BTreeSet<ContentId>,
+    /// The conflicts copied, or found missing in the region.
+    conflicts: BTreeSet<ConflictId>,
     /// The contents waiting to be put, with their bytes.
     waiting: Vec<Vec<u8>>,
     /// The bytes of the contents waiting.
@@ -472,7 +475,10 @@ impl Copy {
                     Some(Entry::File { content, .. }) => {
                         self.copy(engine, &from, &to, content).await?;
                     }
-                    None | Some(Entry::Conflict { .. }) => {}
+                    Some(Entry::Conflict { conflict }) => {
+                        self.copy_conflict(engine, &from, &to, conflict).await?;
+                    }
+                    None => {}
                 }
             }
         }
@@ -509,10 +515,43 @@ impl Copy {
                     Entry::File { content, .. } => {
                         self.copy(engine, walk.from, walk.to, content).await?;
                     }
-                    Entry::Conflict { .. } => {}
+                    Entry::Conflict { conflict } => {
+                        self.copy_conflict(engine, walk.from, walk.to, conflict)
+                            .await?;
+                    }
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Copies the conflict `id` from `from` to `to`, with the files it names.
+    async fn copy_conflict<E: Env, O: ObjectBackend, M: MetaBackend>(
+        &mut self,
+        engine: &Engine<E, O, M>,
+        from: &Namespace,
+        to: &Namespace,
+        id: ConflictId,
+    ) -> Result<(), Error> {
+        if !self.conflicts.insert(id) {
+            return Ok(());
+        }
+        let objects = &engine.objects;
+        let Some(conflict) = objects
+            .get_object_in::<Conflict>(from, id)
+            .await
+            .map_err(Error::objects)?
+        else {
+            // Never put in the region: nothing to copy.
+            return Ok(());
+        };
+        for content in named_files(&conflict) {
+            self.copy(engine, from, to, content).await?;
+        }
+        objects
+            .put_object_in(to, &conflict)
+            .await
+            .map_err(Error::objects)?;
         Ok(())
     }
 
