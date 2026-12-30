@@ -53,6 +53,15 @@ fn report_identity() {
     out.flush().unwrap();
 }
 
+/// The name the test harness knows the test `name` of this file by: its path in the test
+/// program, whose modules the files are.
+fn test_path(name: &str) -> String {
+    let module = module_path!()
+        .split_once("::")
+        .map_or("", |(_, module)| module);
+    format!("{module}::{name}")
+}
+
 /// What another process, this test binary running [`report_identity`], sees of `path`.
 #[allow(
     clippy::disallowed_methods,
@@ -60,7 +69,12 @@ fn report_identity() {
 )]
 fn seen_in_another_process(path: &Path) -> Vec<String> {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "report_identity", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            &test_path("report_identity"),
+            "--ignored",
+            "--nocapture",
+        ])
         .env("URD_ENV_ID_PATH", path)
         .output()
         .unwrap();
