@@ -30,6 +30,7 @@ use urd_engine::{
 };
 use urd_meta::MemMeta;
 use urd_store::{MemObjects, RegionId};
+use urd_types::agent::{Agent, AgentId, Model as AgentModel};
 use urd_types::changeset::{Changeset, FileChange, FileKind, Person};
 use urd_types::id::{ChangeId, ChangesetId, ContentId};
 use urd_types::tree::Entry;
@@ -143,6 +144,7 @@ fn amend(name: &str, expected: u64, target: ChangesetId, edits: Vec<(&str, Edit)
             .collect(),
         message: None,
         committer: None,
+        agent: None,
     }
 }
 
@@ -531,6 +533,7 @@ fn what_the_ref_holds_is_not_amended() {
                 onto: main_ref(),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
             .unwrap();
@@ -683,6 +686,7 @@ fn the_versions_of_a_change_list_its_commit_amends_and_land_in_order() {
                 onto: main_ref(),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
             .unwrap();
@@ -790,6 +794,9 @@ fn one_approval() -> RefRules {
             kind: AttestationKind::new("approval").unwrap(),
             paths: Vec::new(),
             approvers: Vec::new(),
+            refuse_self: false,
+            by: Vec::new(),
+            counting: urd_engine::Counting::PerIdentity,
         })),
         ..RefRules::default()
     }
@@ -817,6 +824,7 @@ fn an_amend_of_the_message_keeps_the_approvals_and_one_of_the_contents_does_not(
                 &AttestationKind::new("approval").unwrap(),
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -840,6 +848,7 @@ fn an_amend_of_the_message_keeps_the_approvals_and_one_of_the_contents_does_not(
             onto: main_ref(),
             squash: false,
             message: None,
+            agent: None,
         };
         match carol.land(landing(changed.workspace.version)).await {
             Err(Error::Refused(Refusal::Land(why))) => match *why {
@@ -1183,4 +1192,46 @@ async fn stacked(
         .await
         .unwrap();
     (does, created)
+}
+
+#[test]
+fn an_amend_by_an_agent_takes_its_provenance_and_one_without_keeps_the_changesets() {
+    run(async {
+        let (repo, root) = repository(&[("a", b"a\n")]).await;
+        let engine = repo.engine.clone().acting_for("carol");
+        let (ids, version) = stack(
+            &engine,
+            "w",
+            root,
+            vec![vec![("b", b"b\n")], vec![("c", b"c\n")]],
+            10,
+        )
+        .await;
+        let helper = Agent {
+            model: AgentModel::new("acme,large,2.1").unwrap(),
+            id: Some(AgentId::new("7f3a").unwrap()),
+            program: None,
+        };
+        // The lower one, amended by an agent: its new version names it; the one above,
+        // rebased, keeps its own (none).
+        let mut call = amend("w", version, ids[0], vec![("b", put(b"b2\n"))]);
+        call.agent = Some(Box::new(helper.clone()));
+        let amended = engine.amend(call).await.unwrap();
+        let new = read(&engine, amended.new).await;
+        assert_eq!(new.provenance, Some(helper.provenance()));
+        let above = read(&engine, amended.workspace.head.unwrap()).await;
+        assert_eq!(above.provenance, None);
+
+        // Amended again by the person, with no agent: the agent's provenance stays.
+        let call = amend(
+            "w",
+            amended.workspace.version,
+            amended.new,
+            vec![("b", put(b"b3\n"))],
+        );
+        let again = engine.amend(call).await.unwrap();
+        let newer = read(&engine, again.new).await;
+        assert_eq!(newer.provenance, Some(helper.provenance()));
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
 }

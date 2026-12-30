@@ -707,6 +707,7 @@ async fn apply<A: RepoApi>(repo: &A, op: &Op, known: &Known) -> (String, Vec<Cha
                 onto: name(*onto),
                 squash: *squash,
                 message: message.then(|| "landed as one".to_owned()),
+                agent: None,
             };
             let answer = repo.land(request).await;
             if let Ok(landed) = &answer {

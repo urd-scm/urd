@@ -20,15 +20,16 @@ use common::{MemEngine, Server, changeset, content, encoded, path, run, write};
 use urd_auth::{Grant, Op, Repos, RootKey, Token, Verifier};
 use urd_engine::state::{RefLogEntry, ref_log_prefix};
 use urd_engine::{
-    About, Approvals, AttestationKind, Engine, Error, LandRefusal, LandRequest, Moves, RefName,
-    RefRules, RefRulesRefusal, Refusal, RepoApi, Subject, Tested, TransportKind, Unapproved,
-    WorkspaceName,
+    About, Approvals, AttestationKind, Engine, Error, LandRefusal, LandRequest, Moves, NotCounted,
+    RefName, RefRules, RefRulesRefusal, Refusal, RepoApi, Subject, Tested, TransportKind,
+    Unapproved, Uncounted, WorkspaceName,
 };
 use urd_env::{Env, RealEnv};
 use urd_meta::{KeyRange, MemMeta, MetaBackend};
 use urd_rpc::{Guard, RemoteClient, Resolve, ServiceOptions};
 use urd_store::MemObjects;
-use urd_types::id::ChangesetId;
+use urd_types::agent::{Agent, AgentId, Model};
+use urd_types::id::{ChangesetId, TreeId};
 
 /// The repository `mono`, served to each caller as an engine that acts for them.
 struct Acting {
@@ -176,6 +177,9 @@ fn all_rules() -> RefRules {
             kind: kind("review"),
             paths: vec![path("api/v1"), path("src")],
             approvers: vec!["bob".to_owned(), "cleo".to_owned()],
+            refuse_self: false,
+            by: Vec::new(),
+            counting: urd_engine::Counting::PerIdentity,
         })),
         strict: true,
         squash: true,
@@ -212,6 +216,7 @@ fn land(name: &str, expected: u64, squash: bool) -> LandRequest {
         onto: main(),
         squash,
         message: None,
+        agent: None,
     }
 }
 
@@ -280,6 +285,9 @@ fn rules_are_set_by_an_admin_alone_and_come_back_as_the_repository_keeps_them() 
                 kind: kind("approval"),
                 paths: Vec::new(),
                 approvers: Vec::new(),
+                refuse_self: false,
+                by: Vec::new(),
+                counting: urd_engine::Counting::PerIdentity,
             })),
             ..RefRules::default()
         };
@@ -322,6 +330,57 @@ fn rules_are_set_by_an_admin_alone_and_come_back_as_the_repository_keeps_them() 
     });
 }
 
+/// Approves `id` through `rita`, a reader: the land of `w` at `version` through `ada` is
+/// still refused, and the refusal says why her approval did not count.
+async fn uncounted_reader(ada: &RemoteClient, rita: &RemoteClient, id: ChangesetId, version: u64) {
+    rita.attest(id, About::Change, &kind("approval"), None, None, None)
+        .await
+        .unwrap();
+    let Refusal::Land(why) = refused(ada.land(land("w", version, true)).await) else {
+        panic!("not a refusal of a land");
+    };
+    let LandRefusal::Unapproved { changesets, .. } = *why else {
+        panic!("not unapproved: {why:?}");
+    };
+    assert_eq!(changesets[0].approvals, 0);
+    assert_eq!(
+        changesets[0].uncounted,
+        [Uncounted {
+            by: "rita".to_owned(),
+            agent: None,
+            why: NotCounted::NotWriter,
+        }]
+    );
+}
+
+/// Lands the workspace `w` at `version` through `ada`, by an agent of hers, onto `main`,
+/// whose tree is then `tree`: the ref's log names the agent beside her.
+async fn lands_by_an_agent(checked: &Checked, ada: &RemoteClient, version: u64, tree: TreeId) {
+    let agent = Agent {
+        model: Model::new("acme,large,2.1").unwrap(),
+        id: Some(AgentId::new("run-7").unwrap()),
+        program: None,
+    };
+    let request = LandRequest {
+        agent: Some(Box::new(agent.clone())),
+        ..land("w", version, true)
+    };
+    let landed = ada.land(request).await.unwrap();
+    assert_eq!(ada.root_tree(landed.after.head).await.unwrap(), tree);
+    let log = checked
+        .meta
+        .scan(KeyRange::prefix(&ref_log_prefix(&main())), usize::MAX)
+        .await
+        .unwrap()
+        .value;
+    let (key, entry) = log.last().unwrap();
+    let RefLogEntry::Land(lands) = RefLogEntry::decode(key, &entry.value).unwrap() else {
+        panic!("not lands");
+    };
+    assert_eq!(lands.lands[0].by.as_deref(), Some("ada"));
+    assert_eq!(lands.lands[0].agent, Some(agent));
+}
+
 #[test]
 fn the_lands_the_rules_refuse_come_back_as_the_engine_refuses_them() {
     run(async {
@@ -337,12 +396,7 @@ fn the_lands_the_rules_refuse_come_back_as_the_engine_refuses_them() {
                 kind: kind("ci"),
                 by: vec!["ci-bot".to_owned()],
             })),
-            approvals: Some(Box::new(Approvals {
-                count: 1,
-                kind: kind("approval"),
-                paths: Vec::new(),
-                approvers: Vec::new(),
-            })),
+            approvals: Some(Box::new(Approvals::new(1, kind("approval")))),
             squash: true,
             ..RefRules::default()
         };
@@ -372,19 +426,13 @@ fn the_lands_the_rules_refuse_come_back_as_the_engine_refuses_them() {
                     patch,
                     approvals: 0,
                     needed: 1,
+                    uncounted: Vec::new(),
                 }],
             }))
         );
-        // A reader's approval does not count; a writer's does.
-        rita.attest(id, About::Change, &kind("approval"), None, None)
-            .await
-            .unwrap();
-        assert!(matches!(
-            refused(ada.land(land("w", version, true)).await),
-            Refusal::Land(why) if matches!(&*why, LandRefusal::Unapproved { changesets, .. }
-                if changesets[0].approvals == 0)
-        ));
-        bob.attest(id, About::Change, &kind("approval"), None, None)
+        // A reader's approval does not count, and the refusal says so; a writer's does.
+        uncounted_reader(&ada, &rita, id, version).await;
+        bob.attest(id, About::Change, &kind("approval"), None, None, None)
             .await
             .unwrap();
         // Untested: the tree it would move to, which CI reads by its id.
@@ -404,20 +452,24 @@ fn the_lands_the_rules_refuse_come_back_as_the_engine_refuses_them() {
         assert_eq!(names, ["README", "src"]);
         // Attested by its id, then revoked: still untested; attested again: it lands.
         let attested = ci
-            .attest_tree(tree, &kind("ci"), Some("green"), None)
+            .attest_tree(tree, &kind("ci"), Some("green"), None, None)
             .await
             .unwrap();
         assert_eq!(attested.subject, Subject::Tree(tree));
         assert_eq!(attested.by, "ci-bot");
-        let revoked = ci.revoke_tree(tree, &kind("ci"), "ci-bot").await.unwrap();
+        let revoked = ci
+            .revoke_tree(tree, &kind("ci"), "ci-bot", None)
+            .await
+            .unwrap();
         assert!(revoked.revoked.is_some());
         assert!(matches!(
             refused(ada.land(land("w", version, true)).await),
             Refusal::Land(why) if matches!(*why, LandRefusal::Untested { .. })
         ));
-        ci.attest_tree(tree, &kind("ci"), None, None).await.unwrap();
-        let landed = ada.land(land("w", version, true)).await.unwrap();
-        assert_eq!(ada.root_tree(landed.after.head).await.unwrap(), tree);
+        ci.attest_tree(tree, &kind("ci"), None, None, None)
+            .await
+            .unwrap();
+        lands_by_an_agent(&checked, &ada, version, tree).await;
         checked.server.stop().await;
     });
 }

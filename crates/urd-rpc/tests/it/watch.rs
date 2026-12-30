@@ -336,6 +336,22 @@ fn a_change_of_the_rules_of_a_ref_comes_to_its_watch_with_every_rule() {
                 kind: urd_engine::AttestationKind::approval(),
                 paths: vec![path("src")],
                 approvers: vec!["bob".to_owned()],
+                refuse_self: true,
+                by: vec![
+                    urd_engine::ApproveBy {
+                        user: None,
+                        approver: urd_engine::Approver::Either,
+                        models: vec![
+                            urd_types::agent::ModelPattern::new("example,base,1.0+").unwrap(),
+                        ],
+                    },
+                    urd_engine::ApproveBy {
+                        user: Some("bob".to_owned()),
+                        approver: urd_engine::Approver::Person,
+                        models: Vec::new(),
+                    },
+                ],
+                counting: urd_engine::Counting::PerPerson,
             })),
             strict: true,
             squash: true,

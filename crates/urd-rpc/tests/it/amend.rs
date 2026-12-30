@@ -82,6 +82,7 @@ fn an_amend_through_a_server_answers_what_the_engine_made() {
                 edits: BTreeMap::from([(path("a"), edit)]),
                 message: Some("one, again".to_owned()),
                 committer: None,
+                agent: None,
             })
             .await
             .unwrap();
@@ -125,6 +126,7 @@ fn an_amend_through_a_server_answers_what_the_engine_made() {
                 edits: BTreeMap::new(),
                 message: Some("no".to_owned()),
                 committer: None,
+                agent: None,
             })
             .await
             .unwrap_err();
@@ -141,6 +143,7 @@ fn an_amend_through_a_server_answers_what_the_engine_made() {
                 edits: BTreeMap::new(),
                 message: Some("late".to_owned()),
                 committer: None,
+                agent: None,
             })
             .await
             .unwrap_err();

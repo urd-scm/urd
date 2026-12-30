@@ -22,6 +22,12 @@ pub(crate) fn request_message(call: Amend) -> pb::AmendRequest {
         edits: wire::edits_message(call.edits),
         message: call.message,
         committer: wire::maybe_person_message(call.committer.as_ref()),
+        agent: call
+            .agent
+            .as_ref()
+            .map_or_else(buffa::MessageField::none, |agent| {
+                buffa::MessageField::some(wire::agent_message(agent))
+            }),
         ..Default::default()
     }
 }
@@ -38,6 +44,7 @@ pub(crate) fn request(message: pb::AmendRequest) -> Read<Amend> {
             .transpose()?,
         target: id(&message.target, "target")?,
         committer: wire::maybe_person(&message.committer),
+        agent: wire::agent(message.agent.as_option(), "agent")?.map(Box::new),
         message: message.message,
         edits: wire::edits(message.edits)?,
     })

@@ -113,6 +113,7 @@ impl Setup {
                 onto: main_ref(),
                 squash: false,
                 message: None,
+                agent: None,
             },
             head,
         }

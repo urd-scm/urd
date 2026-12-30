@@ -38,6 +38,7 @@ use urd_node::Control;
 use urd_node::commands::{Allowed, REGENERATE_LIMIT};
 use urd_proto::node::v1 as pn;
 use urd_types::Hash;
+use urd_types::agent::Agent;
 use urd_types::id::{ChangesetId, TreeId};
 
 use crate::checkout::Follows;
@@ -474,6 +475,23 @@ pub async fn held(control: &Control, mounted: &Mounted) -> Result<Held, Failure>
             )
         })?;
     held_of(found, &location)
+}
+
+/// The field of the agent of a request to the daemon: absent for none.
+pub fn agent_field(
+    agent: Option<&Agent>,
+) -> buffa::MessageField<pn::Agent, buffa::Inline<pn::Agent>> {
+    agent.map_or_else(buffa::MessageField::none, |agent| {
+        buffa::MessageField::some(pn::Agent {
+            model: agent.model.as_str().to_owned(),
+            id: agent.id.as_ref().map(|id| id.as_str().to_owned()),
+            program: agent
+                .program
+                .as_ref()
+                .map(|program| program.as_str().to_owned()),
+            ..Default::default()
+        })
+    })
 }
 
 /// What the daemon's message `workspace` says of the working copy at `location`.

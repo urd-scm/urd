@@ -343,6 +343,293 @@ impl ::buffa::Enumeration for Moves {
         &[Self::MOVES_FORWARD, Self::MOVES_ANYWHERE]
     }
 }
+/// Whose approvals count.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum Approver {
+    /// The person's, or an agent's working for them: the default.
+    APPROVER_EITHER = 0i32,
+    /// The person's alone.
+    APPROVER_PERSON = 1i32,
+    /// An agent's alone.
+    APPROVER_AGENT = 2i32,
+}
+impl Approver {
+    ///Idiomatic alias for [`Self::APPROVER_EITHER`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Either: Self = Self::APPROVER_EITHER;
+    ///Idiomatic alias for [`Self::APPROVER_PERSON`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Person: Self = Self::APPROVER_PERSON;
+    ///Idiomatic alias for [`Self::APPROVER_AGENT`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Agent: Self = Self::APPROVER_AGENT;
+}
+impl ::core::default::Default for Approver {
+    fn default() -> Self {
+        Self::APPROVER_EITHER
+    }
+}
+impl ::serde::Serialize for Approver {
+    fn serialize<S: ::serde::Serializer>(
+        &self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        s.serialize_str(::buffa::Enumeration::proto_name(self))
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for Approver {
+    fn deserialize<D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        struct _V;
+        impl ::serde::de::Visitor<'_> for _V {
+            type Value = Approver;
+            fn expecting(
+                &self,
+                f: &mut ::core::fmt::Formatter<'_>,
+            ) -> ::core::fmt::Result {
+                f.write_str(
+                    concat!("a string, integer, or null for ", stringify!(Approver)),
+                )
+            }
+            fn visit_str<E: ::serde::de::Error>(
+                self,
+                v: &str,
+            ) -> ::core::result::Result<Approver, E> {
+                <Approver as ::buffa::Enumeration>::from_proto_name(v)
+                    .ok_or_else(|| { ::serde::de::Error::unknown_variant(v, &[]) })
+            }
+            fn visit_i64<E: ::serde::de::Error>(
+                self,
+                v: i64,
+            ) -> ::core::result::Result<Approver, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <Approver as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_u64<E: ::serde::de::Error>(
+                self,
+                v: u64,
+            ) -> ::core::result::Result<Approver, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <Approver as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_unit<E: ::serde::de::Error>(
+                self,
+            ) -> ::core::result::Result<Approver, E> {
+                ::core::result::Result::Ok(::core::default::Default::default())
+            }
+        }
+        d.deserialize_any(_V)
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for Approver {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+impl ::buffa::Enumeration for Approver {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::APPROVER_EITHER),
+            1i32 => ::core::option::Option::Some(Self::APPROVER_PERSON),
+            2i32 => ::core::option::Option::Some(Self::APPROVER_AGENT),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::APPROVER_EITHER => "APPROVER_EITHER",
+            Self::APPROVER_PERSON => "APPROVER_PERSON",
+            Self::APPROVER_AGENT => "APPROVER_AGENT",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "APPROVER_EITHER" => ::core::option::Option::Some(Self::APPROVER_EITHER),
+            "APPROVER_PERSON" => ::core::option::Option::Some(Self::APPROVER_PERSON),
+            "APPROVER_AGENT" => ::core::option::Option::Some(Self::APPROVER_AGENT),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[Self::APPROVER_EITHER, Self::APPROVER_PERSON, Self::APPROVER_AGENT]
+    }
+}
+/// How approvals are counted.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum Counting {
+    /// Once per identity: the person, and each model and id of their agents, the same model
+    /// without an id being one. The default.
+    COUNTING_PER_IDENTITY = 0i32,
+    /// Once per person, whoever of the person and their agents gave it.
+    COUNTING_PER_PERSON = 1i32,
+}
+impl Counting {
+    ///Idiomatic alias for [`Self::COUNTING_PER_IDENTITY`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const PerIdentity: Self = Self::COUNTING_PER_IDENTITY;
+    ///Idiomatic alias for [`Self::COUNTING_PER_PERSON`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const PerPerson: Self = Self::COUNTING_PER_PERSON;
+}
+impl ::core::default::Default for Counting {
+    fn default() -> Self {
+        Self::COUNTING_PER_IDENTITY
+    }
+}
+impl ::serde::Serialize for Counting {
+    fn serialize<S: ::serde::Serializer>(
+        &self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        s.serialize_str(::buffa::Enumeration::proto_name(self))
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for Counting {
+    fn deserialize<D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        struct _V;
+        impl ::serde::de::Visitor<'_> for _V {
+            type Value = Counting;
+            fn expecting(
+                &self,
+                f: &mut ::core::fmt::Formatter<'_>,
+            ) -> ::core::fmt::Result {
+                f.write_str(
+                    concat!("a string, integer, or null for ", stringify!(Counting)),
+                )
+            }
+            fn visit_str<E: ::serde::de::Error>(
+                self,
+                v: &str,
+            ) -> ::core::result::Result<Counting, E> {
+                <Counting as ::buffa::Enumeration>::from_proto_name(v)
+                    .ok_or_else(|| { ::serde::de::Error::unknown_variant(v, &[]) })
+            }
+            fn visit_i64<E: ::serde::de::Error>(
+                self,
+                v: i64,
+            ) -> ::core::result::Result<Counting, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <Counting as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_u64<E: ::serde::de::Error>(
+                self,
+                v: u64,
+            ) -> ::core::result::Result<Counting, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <Counting as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_unit<E: ::serde::de::Error>(
+                self,
+            ) -> ::core::result::Result<Counting, E> {
+                ::core::result::Result::Ok(::core::default::Default::default())
+            }
+        }
+        d.deserialize_any(_V)
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for Counting {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+impl ::buffa::Enumeration for Counting {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::COUNTING_PER_IDENTITY),
+            1i32 => ::core::option::Option::Some(Self::COUNTING_PER_PERSON),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::COUNTING_PER_IDENTITY => "COUNTING_PER_IDENTITY",
+            Self::COUNTING_PER_PERSON => "COUNTING_PER_PERSON",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "COUNTING_PER_IDENTITY" => {
+                ::core::option::Option::Some(Self::COUNTING_PER_IDENTITY)
+            }
+            "COUNTING_PER_PERSON" => {
+                ::core::option::Option::Some(Self::COUNTING_PER_PERSON)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[Self::COUNTING_PER_IDENTITY, Self::COUNTING_PER_PERSON]
+    }
+}
 /// The kind of a file.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -2116,9 +2403,10 @@ pub const __REF_RULES_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::
     is_wkt: false,
 };
 /// The rule of approvals of a ref: each changeset of a stack that changes a path under one of
-/// `paths` (any path, if none) needs `count` attestations of the kind `kind` of its change,
-/// holding, by as many users other than its author who wrote the repository when they made
-/// them, and among `approvers` if it names some.
+/// `paths` (any path, if none) needs `count` attestations of the kind `kind` of its change
+/// that count: holding, by users who wrote the repository when they made them, among
+/// `approvers` if it names some, of the changeset's own people only if `refuse_self` is
+/// false, as `by` says of persons and agents, counted as `counting` says.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -2160,6 +2448,36 @@ pub struct ApprovalRule {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub approvers: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    /// Whether the approvals of the changeset's own people (its author, the workspace's
+    /// owner, who lands it, and their agents) are refused: they count if not.
+    ///
+    /// Field 5: `refuse_self`
+    #[serde(
+        rename = "refuseSelf",
+        alias = "refuse_self",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub refuse_self: bool,
+    /// Who may approve, for everyone and per user: the entry for everyone first, without a
+    /// user, then by user, each once, at most 64 users. None: either, of any model.
+    ///
+    /// Field 6: `by`
+    #[serde(
+        rename = "by",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub by: ::buffa::alloc::vec::Vec<ApproveBy>,
+    /// How the approvals are counted.
+    ///
+    /// Field 7: `counting`
+    #[serde(
+        rename = "counting",
+        with = "::buffa::json_helpers::proto_enum",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_default_enum_value"
+    )]
+    pub counting: ::buffa::EnumValue<Counting>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -2171,6 +2489,9 @@ impl ::core::fmt::Debug for ApprovalRule {
             .field("kind", &self.kind)
             .field("paths", &self.paths)
             .field("approvers", &self.approvers)
+            .field("refuse_self", &self.refuse_self)
+            .field("by", &self.by)
+            .field("counting", &self.counting)
             .finish()
     }
 }
@@ -2197,7 +2518,7 @@ impl ::buffa::Message for ApprovalRule {
     /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
     /// points reject, never a silently wrapped size.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
@@ -2213,12 +2534,29 @@ impl ::buffa::Message for ApprovalRule {
         for v in &self.approvers {
             size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
         }
+        if self.refuse_self {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        for v in &self.by {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        {
+            let val = self.counting.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -2234,6 +2572,23 @@ impl ::buffa::Message for ApprovalRule {
         }
         for v in &self.approvers {
             ::buffa::types::put_string_field(4u32, v, buf);
+        }
+        if self.refuse_self {
+            ::buffa::types::put_bool_field(5u32, self.refuse_self, buf);
+        }
+        for v in &self.by {
+            ::buffa::types::put_len_delimited_header(
+                6u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        {
+            let val = self.counting.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(7u32, val, buf);
+            }
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2284,6 +2639,34 @@ impl ::buffa::Message for ApprovalRule {
                 )?;
                 self.approvers.push(__elem);
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.refuse_self = ::buffa::types::decode_bool(buf)?;
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.by.push(elem);
+            }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.counting = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2296,6 +2679,9 @@ impl ::buffa::Message for ApprovalRule {
         self.kind.clear();
         self.paths.clear();
         self.approvers.clear();
+        self.refuse_self = false;
+        self.by.clear();
+        self.counting = ::buffa::EnumValue::from(0);
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -2326,6 +2712,404 @@ pub const __APPROVAL_RULE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buf
     type_url: "type.googleapis.com/urd.repo.v1.ApprovalRule",
     to_json: ::buffa::type_registry::any_to_json::<ApprovalRule>,
     from_json: ::buffa::type_registry::any_from_json::<ApprovalRule>,
+    is_wkt: false,
+};
+/// Who may approve, for one user or for everyone: an entry of `ApprovalRule.by`.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct ApproveBy {
+    /// The user it is for; absent for everyone, a user's entry winning over it.
+    ///
+    /// Field 1: `user`
+    #[serde(rename = "user", skip_serializing_if = "::core::option::Option::is_none")]
+    pub user: ::core::option::Option<::buffa::alloc::string::String>,
+    /// Whose approvals count.
+    ///
+    /// Field 2: `approver`
+    #[serde(
+        rename = "approver",
+        with = "::buffa::json_helpers::proto_enum",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_default_enum_value"
+    )]
+    pub approver: ::buffa::EnumValue<Approver>,
+    /// The models an agent's approval must be of, one of them matching, each
+    /// `provider,family,version`, followed by `+` for that version or a later one of its
+    /// provider and family: any model if none. At most 16, in their order, each once; none
+    /// with `APPROVER_PERSON`.
+    ///
+    /// Field 3: `models`
+    #[serde(
+        rename = "models",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub models: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for ApproveBy {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("ApproveBy")
+            .field("user", &self.user)
+            .field("approver", &self.approver)
+            .field("models", &self.models)
+            .finish()
+    }
+}
+impl ApproveBy {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.ApproveBy";
+}
+impl ApproveBy {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::user`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_user(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.user = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(ApproveBy);
+impl ::buffa::MessageName for ApproveBy {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "ApproveBy";
+    const FULL_NAME: &'static str = "urd.repo.v1.ApproveBy";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.ApproveBy";
+}
+impl ::buffa::Message for ApproveBy {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let Some(ref v) = self.user {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        {
+            let val = self.approver.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        for v in &self.models {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let Some(ref v) = self.user {
+            ::buffa::types::put_string_field(1u32, v, buf);
+        }
+        {
+            let val = self.approver.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(2u32, val, buf);
+            }
+        }
+        for v in &self.models {
+            ::buffa::types::put_string_field(3u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.user.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.approver = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.models.push(__elem);
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.user = ::core::option::Option::None;
+        self.approver = ::buffa::EnumValue::from(0);
+        self.models.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for ApproveBy {
+    const PROTO_FQN: &'static str = "urd.repo.v1.ApproveBy";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for ApproveBy {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __APPROVE_BY_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.repo.v1.ApproveBy",
+    to_json: ::buffa::type_registry::any_to_json::<ApproveBy>,
+    from_json: ::buffa::type_registry::any_from_json::<ApproveBy>,
+    is_wkt: false,
+};
+/// An agent working for a user, with the user's token, as it names itself: declared, never
+/// proven, and checked for its form alone.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct Agent {
+    /// Its model, exactly `provider,family,version`, as `acme,large,2.1`.
+    ///
+    /// Field 1: `model`
+    #[serde(
+        rename = "model",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub model: ::buffa::alloc::string::String,
+    /// Its id, which tells two agents of one user apart; absent if it gave none.
+    ///
+    /// Field 2: `id`
+    #[serde(rename = "id", skip_serializing_if = "::core::option::Option::is_none")]
+    pub id: ::core::option::Option<::buffa::alloc::string::String>,
+    /// Its program with its version, as `acme-cli/3.1`; absent if it gave none.
+    ///
+    /// Field 3: `program`
+    #[serde(rename = "program", skip_serializing_if = "::core::option::Option::is_none")]
+    pub program: ::core::option::Option<::buffa::alloc::string::String>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for Agent {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("Agent")
+            .field("model", &self.model)
+            .field("id", &self.id)
+            .field("program", &self.program)
+            .finish()
+    }
+}
+impl Agent {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Agent";
+}
+impl Agent {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::id`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_id(mut self, value: impl Into<::buffa::alloc::string::String>) -> Self {
+        self.id = Some(value.into());
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::program`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_program(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.program = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(Agent);
+impl ::buffa::MessageName for Agent {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "Agent";
+    const FULL_NAME: &'static str = "urd.repo.v1.Agent";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Agent";
+}
+impl ::buffa::Message for Agent {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.model.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.model) as u64;
+        }
+        if let Some(ref v) = self.id {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        if let Some(ref v) = self.program {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.model.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.model, buf);
+        }
+        if let Some(ref v) = self.id {
+            ::buffa::types::put_string_field(2u32, v, buf);
+        }
+        if let Some(ref v) = self.program {
+            ::buffa::types::put_string_field(3u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.model, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.id.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.program.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.model.clear();
+        self.id = ::core::option::Option::None;
+        self.program = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for Agent {
+    const PROTO_FQN: &'static str = "urd.repo.v1.Agent";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for Agent {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __AGENT_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.repo.v1.Agent",
+    to_json: ::buffa::type_registry::any_to_json::<Agent>,
+    from_json: ::buffa::type_registry::any_from_json::<Agent>,
     is_wkt: false,
 };
 /// A ref: its head, its rules, and its version.
@@ -23266,6 +24050,15 @@ pub struct LandRequest {
     /// Field 5: `message`
     #[serde(rename = "message", skip_serializing_if = "::core::option::Option::is_none")]
     pub message: ::core::option::Option<::buffa::alloc::string::String>,
+    /// The agent that lands it for the caller, as it names itself: kept with the land in the
+    /// ref's log. The changesets landed keep their own provenance.
+    ///
+    /// Field 6: `agent`
+    #[serde(
+        rename = "agent",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub agent: ::buffa::MessageField<Agent, ::buffa::Inline<Agent>>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -23278,6 +24071,7 @@ impl ::core::fmt::Debug for LandRequest {
             .field("onto", &self.onto)
             .field("squash", &self.squash)
             .field("message", &self.message)
+            .field("agent", &self.agent)
             .finish()
     }
 }
@@ -23316,7 +24110,7 @@ impl ::buffa::Message for LandRequest {
     /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
     /// points reject, never a silently wrapped size.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
@@ -23335,12 +24129,20 @@ impl ::buffa::Message for LandRequest {
         if let Some(ref v) = self.message {
             size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
         }
+        if self.agent.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.agent.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -23359,6 +24161,14 @@ impl ::buffa::Message for LandRequest {
         }
         if let Some(ref v) = self.message {
             ::buffa::types::put_string_field(5u32, v, buf);
+        }
+        if self.agent.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                6u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.agent.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -23411,6 +24221,17 @@ impl ::buffa::Message for LandRequest {
                     buf,
                 )?;
             }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.agent.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -23424,6 +24245,7 @@ impl ::buffa::Message for LandRequest {
         self.onto.clear();
         self.squash = false;
         self.message = ::core::option::Option::None;
+        self.agent = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -26926,6 +27748,15 @@ pub struct AmendRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
     )]
     pub committer: ::buffa::MessageField<Person, ::buffa::Inline<Person>>,
+    /// The agent that amends it for the caller: the new version's provenance names it.
+    /// Absent keeps the changeset's provenance.
+    ///
+    /// Field 8: `agent`
+    #[serde(
+        rename = "agent",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub agent: ::buffa::MessageField<Agent, ::buffa::Inline<Agent>>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -26940,6 +27771,7 @@ impl ::core::fmt::Debug for AmendRequest {
             .field("edits", &self.edits)
             .field("message", &self.message)
             .field("committer", &self.committer)
+            .field("agent", &self.agent)
             .finish()
     }
 }
@@ -27023,6 +27855,14 @@ impl ::buffa::Message for AmendRequest {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.agent.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.agent.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -27063,6 +27903,14 @@ impl ::buffa::Message for AmendRequest {
                 buf,
             );
             self.committer.write_to(__cache, buf);
+        }
+        if self.agent.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                8u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.agent.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -27141,6 +27989,17 @@ impl ::buffa::Message for AmendRequest {
                     ctx,
                 )?;
             }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.agent.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -27156,6 +28015,7 @@ impl ::buffa::Message for AmendRequest {
         self.edits.clear();
         self.message = ::core::option::Option::None;
         self.committer = ::buffa::MessageField::none();
+        self.agent = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -31610,9 +32470,10 @@ pub mod __buffa {
             }
         }
         /// The rule of approvals of a ref: each changeset of a stack that changes a path under one of
-        /// `paths` (any path, if none) needs `count` attestations of the kind `kind` of its change,
-        /// holding, by as many users other than its author who wrote the repository when they made
-        /// them, and among `approvers` if it names some.
+        /// `paths` (any path, if none) needs `count` attestations of the kind `kind` of its change
+        /// that count: holding, by users who wrote the repository when they made them, among
+        /// `approvers` if it names some, of the changeset's own people only if `refuse_self` is
+        /// false, as `by` says of persons and agents, counted as `counting` says.
         #[derive(Clone, Debug, Default)]
         pub struct ApprovalRuleView<'a> {
             /// How many: 1 to 64.
@@ -31632,6 +32493,23 @@ pub mod __buffa {
             ///
             /// Field 4: `approvers`
             pub approvers: ::buffa::RepeatedView<'a, &'a str>,
+            /// Whether the approvals of the changeset's own people (its author, the workspace's
+            /// owner, who lands it, and their agents) are refused: they count if not.
+            ///
+            /// Field 5: `refuse_self`
+            pub refuse_self: bool,
+            /// Who may approve, for everyone and per user: the entry for everyone first, without a
+            /// user, then by user, each once, at most 64 users. None: either, of any model.
+            ///
+            /// Field 6: `by`
+            pub by: ::buffa::RepeatedView<
+                'a,
+                super::super::__buffa::view::ApproveByView<'a>,
+            >,
+            /// How the approvals are counted.
+            ///
+            /// Field 7: `counting`
+            pub counting: ::buffa::EnumValue<super::super::Counting>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for ApprovalRuleView<'a> {
@@ -31684,6 +32562,22 @@ pub mod __buffa {
                         )?;
                         view.kind = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.refuse_self = ::buffa::types::decode_bool(&mut cur)?;
+                    }
+                    7u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.counting = ::buffa::EnumValue::from(
+                            ::buffa::types::decode_int32(&mut cur)?,
+                        );
+                    }
                     3u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -31705,6 +32599,26 @@ pub mod __buffa {
                             ::buffa::__private::element_footprint(&__elem),
                         )?;
                         view.approvers.push(__elem);
+                    }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::core::mem::size_of::<
+                                super::super::__buffa::view::ApproveByView,
+                            >(),
+                        )?;
+                        view.by
+                            .push(
+                                <super::super::__buffa::view::ApproveByView as ::buffa::MessageView>::decode_view_ctx(
+                                    sub,
+                                    __sub_ctx,
+                                )?,
+                            );
                     }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
@@ -31739,6 +32653,13 @@ pub mod __buffa {
                     kind: self.kind.to_string(),
                     paths: self.paths.iter().map(|s| s.to_string()).collect(),
                     approvers: self.approvers.iter().map(|s| s.to_string()).collect(),
+                    refuse_self: self.refuse_self,
+                    by: self
+                        .by
+                        .iter()
+                        .map(|v| v.to_owned_from_source(__buffa_src))
+                        .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+                    counting: self.counting,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -31749,7 +32670,7 @@ pub mod __buffa {
         }
         impl<'a> ::buffa::ViewEncode<'a> for ApprovalRuleView<'a> {
             #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
                 #[allow(unused_imports)]
                 use ::buffa::Enumeration as _;
                 let mut size = 0u64;
@@ -31765,13 +32686,30 @@ pub mod __buffa {
                 for v in &self.approvers {
                     size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
                 }
+                if self.refuse_self {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
+                for v in &self.by {
+                    let __slot = __cache.reserve();
+                    let inner_size = v.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                {
+                    let val = self.counting.to_i32();
+                    if val != 0 {
+                        size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+                    }
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
             #[allow(clippy::needless_borrow)]
             fn write_to(
                 &self,
-                _cache: &mut ::buffa::SizeCache,
+                __cache: &mut ::buffa::SizeCache,
                 buf: &mut impl ::buffa::EncodeSink,
             ) {
                 #[allow(unused_imports)]
@@ -31787,6 +32725,23 @@ pub mod __buffa {
                 }
                 for v in &self.approvers {
                     ::buffa::types::put_string_field(4u32, v, buf);
+                }
+                if self.refuse_self {
+                    ::buffa::types::put_bool_field(5u32, self.refuse_self, buf);
+                }
+                for v in &self.by {
+                    ::buffa::types::put_len_delimited_header(
+                        6u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    v.write_to(__cache, buf);
+                }
+                {
+                    let val = self.counting.to_i32();
+                    if val != 0 {
+                        ::buffa::types::put_int32_field(7u32, val, buf);
+                    }
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -31824,6 +32779,17 @@ pub mod __buffa {
                 }
                 if !self.approvers.is_empty() {
                     __map.serialize_entry("approvers", &*self.approvers)?;
+                }
+                if self.refuse_self {
+                    __map.serialize_entry("refuseSelf", &self.refuse_self)?;
+                }
+                if !self.by.is_empty() {
+                    __map.serialize_entry("by", &*self.by)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_default_enum_value(
+                    &self.counting,
+                ) {
+                    __map.serialize_entry("counting", &self.counting)?;
                 }
                 __map.end()
             }
@@ -31947,6 +32913,34 @@ pub mod __buffa {
             pub fn approvers(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
                 &self.0.reborrow().approvers
             }
+            /// Whether the approvals of the changeset's own people (its author, the workspace's
+            /// owner, who lands it, and their agents) are refused: they count if not.
+            ///
+            /// Field 5: `refuse_self`
+            #[must_use]
+            pub fn refuse_self(&self) -> bool {
+                self.0.reborrow().refuse_self
+            }
+            /// Who may approve, for everyone and per user: the entry for everyone first, without a
+            /// user, then by user, each once, at most 64 users. None: either, of any model.
+            ///
+            /// Field 6: `by`
+            #[must_use]
+            pub fn by(
+                &self,
+            ) -> &::buffa::RepeatedView<
+                '_,
+                super::super::__buffa::view::ApproveByView<'_>,
+            > {
+                &self.0.reborrow().by
+            }
+            /// How the approvals are counted.
+            ///
+            /// Field 7: `counting`
+            #[must_use]
+            pub fn counting(&self) -> ::buffa::EnumValue<super::super::Counting> {
+                self.0.reborrow().counting
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<ApprovalRuleView<'static>>>
         for ApprovalRuleOwnedView {
@@ -31971,6 +32965,662 @@ pub mod __buffa {
             type ViewHandle = ApprovalRuleOwnedView;
         }
         impl ::serde::Serialize for ApprovalRuleOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        /// Who may approve, for one user or for everyone: an entry of `ApprovalRule.by`.
+        #[derive(Clone, Debug, Default)]
+        pub struct ApproveByView<'a> {
+            /// The user it is for; absent for everyone, a user's entry winning over it.
+            ///
+            /// Field 1: `user`
+            pub user: ::core::option::Option<&'a str>,
+            /// Whose approvals count.
+            ///
+            /// Field 2: `approver`
+            pub approver: ::buffa::EnumValue<super::super::Approver>,
+            /// The models an agent's approval must be of, one of them matching, each
+            /// `provider,family,version`, followed by `+` for that version or a later one of its
+            /// provider and family: any model if none. At most 16, in their order, each once; none
+            /// with `APPROVER_PERSON`.
+            ///
+            /// Field 3: `models`
+            pub models: ::buffa::RepeatedView<'a, &'a str>,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for ApproveByView<'a> {
+            type Owned = super::super::ApproveBy;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.user = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.approver = ::buffa::EnumValue::from(
+                            ::buffa::types::decode_int32(&mut cur)?,
+                        );
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::buffa::__private::element_footprint(&__elem),
+                        )?;
+                        view.models.push(__elem);
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<super::super::ApproveBy, ::buffa::DecodeError> {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<super::super::ApproveBy, ::buffa::DecodeError> {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::ApproveBy {
+                    user: self.user.map(|s| s.to_string()),
+                    approver: self.approver,
+                    models: self.models.iter().map(|s| s.to_string()).collect(),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for ApproveByView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if let Some(ref v) = self.user {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                {
+                    let val = self.approver.to_i32();
+                    if val != 0 {
+                        size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+                    }
+                }
+                for v in &self.models {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if let Some(ref v) = self.user {
+                    ::buffa::types::put_string_field(1u32, v, buf);
+                }
+                {
+                    let val = self.approver.to_i32();
+                    if val != 0 {
+                        ::buffa::types::put_int32_field(2u32, val, buf);
+                    }
+                }
+                for v in &self.models {
+                    ::buffa::types::put_string_field(3u32, v, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for ApproveByView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if let ::core::option::Option::Some(__v) = self.user {
+                    __map.serialize_entry("user", __v)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_default_enum_value(
+                    &self.approver,
+                ) {
+                    __map.serialize_entry("approver", &self.approver)?;
+                }
+                if !self.models.is_empty() {
+                    __map.serialize_entry("models", &*self.models)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for ApproveByView<'a> {
+            const PACKAGE: &'static str = "urd.repo.v1";
+            const NAME: &'static str = "ApproveBy";
+            const FULL_NAME: &'static str = "urd.repo.v1.ApproveBy";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.ApproveBy";
+        }
+        ::buffa::impl_default_view_instance!(ApproveByView);
+        ::buffa::impl_view_reborrow!(ApproveByView);
+        /** Self-contained, `'static` owned view of a `ApproveBy` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`ApproveByView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`ApproveByView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct ApproveByOwnedView(::buffa::OwnedView<ApproveByView<'static>>);
+        impl ApproveByOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    ApproveByOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    ApproveByOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::ApproveBy,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    ApproveByOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`ApproveByView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &ApproveByView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::ApproveBy {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The user it is for; absent for everyone, a user's entry winning over it.
+            ///
+            /// Field 1: `user`
+            #[must_use]
+            pub fn user(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().user
+            }
+            /// Whose approvals count.
+            ///
+            /// Field 2: `approver`
+            #[must_use]
+            pub fn approver(&self) -> ::buffa::EnumValue<super::super::Approver> {
+                self.0.reborrow().approver
+            }
+            /// The models an agent's approval must be of, one of them matching, each
+            /// `provider,family,version`, followed by `+` for that version or a later one of its
+            /// provider and family: any model if none. At most 16, in their order, each once; none
+            /// with `APPROVER_PERSON`.
+            ///
+            /// Field 3: `models`
+            #[must_use]
+            pub fn models(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+                &self.0.reborrow().models
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<ApproveByView<'static>>>
+        for ApproveByOwnedView {
+            fn from(inner: ::buffa::OwnedView<ApproveByView<'static>>) -> Self {
+                ApproveByOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<ApproveByOwnedView>
+        for ::buffa::OwnedView<ApproveByView<'static>> {
+            fn from(wrapper: ApproveByOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<ApproveByView<'static>>>
+        for ApproveByOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<ApproveByView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::ApproveBy {
+            type View<'a> = ApproveByView<'a>;
+            type ViewHandle = ApproveByOwnedView;
+        }
+        impl ::serde::Serialize for ApproveByOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        /// An agent working for a user, with the user's token, as it names itself: declared, never
+        /// proven, and checked for its form alone.
+        #[derive(Clone, Debug, Default)]
+        pub struct AgentView<'a> {
+            /// Its model, exactly `provider,family,version`, as `acme,large,2.1`.
+            ///
+            /// Field 1: `model`
+            pub model: &'a str,
+            /// Its id, which tells two agents of one user apart; absent if it gave none.
+            ///
+            /// Field 2: `id`
+            pub id: ::core::option::Option<&'a str>,
+            /// Its program with its version, as `acme-cli/3.1`; absent if it gave none.
+            ///
+            /// Field 3: `program`
+            pub program: ::core::option::Option<&'a str>,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for AgentView<'a> {
+            type Owned = super::super::Agent;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.model = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.id = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.program = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<super::super::Agent, ::buffa::DecodeError> {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<super::super::Agent, ::buffa::DecodeError> {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::Agent {
+                    model: self.model.to_string(),
+                    id: self.id.map(|s| s.to_string()),
+                    program: self.program.map(|s| s.to_string()),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for AgentView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.model.is_empty() {
+                    size
+                        += 1u64 + ::buffa::types::string_encoded_len(&self.model) as u64;
+                }
+                if let Some(ref v) = self.id {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                if let Some(ref v) = self.program {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.model.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.model, buf);
+                }
+                if let Some(ref v) = self.id {
+                    ::buffa::types::put_string_field(2u32, v, buf);
+                }
+                if let Some(ref v) = self.program {
+                    ::buffa::types::put_string_field(3u32, v, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for AgentView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.model) {
+                    __map.serialize_entry("model", self.model)?;
+                }
+                if let ::core::option::Option::Some(__v) = self.id {
+                    __map.serialize_entry("id", __v)?;
+                }
+                if let ::core::option::Option::Some(__v) = self.program {
+                    __map.serialize_entry("program", __v)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for AgentView<'a> {
+            const PACKAGE: &'static str = "urd.repo.v1";
+            const NAME: &'static str = "Agent";
+            const FULL_NAME: &'static str = "urd.repo.v1.Agent";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Agent";
+        }
+        ::buffa::impl_default_view_instance!(AgentView);
+        ::buffa::impl_view_reborrow!(AgentView);
+        /** Self-contained, `'static` owned view of a `Agent` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`AgentView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`AgentView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct AgentOwnedView(::buffa::OwnedView<AgentView<'static>>);
+        impl AgentOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    AgentOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    AgentOwnedView(::buffa::OwnedView::decode_with_options(bytes, opts)?),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::Agent,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    AgentOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`AgentView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &AgentView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::Agent {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// Its model, exactly `provider,family,version`, as `acme,large,2.1`.
+            ///
+            /// Field 1: `model`
+            #[must_use]
+            pub fn model(&self) -> &'_ str {
+                self.0.reborrow().model
+            }
+            /// Its id, which tells two agents of one user apart; absent if it gave none.
+            ///
+            /// Field 2: `id`
+            #[must_use]
+            pub fn id(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().id
+            }
+            /// Its program with its version, as `acme-cli/3.1`; absent if it gave none.
+            ///
+            /// Field 3: `program`
+            #[must_use]
+            pub fn program(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().program
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<AgentView<'static>>>
+        for AgentOwnedView {
+            fn from(inner: ::buffa::OwnedView<AgentView<'static>>) -> Self {
+                AgentOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<AgentOwnedView>
+        for ::buffa::OwnedView<AgentView<'static>> {
+            fn from(wrapper: AgentOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<AgentView<'static>>>
+        for AgentOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<AgentView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::Agent {
+            type View<'a> = AgentView<'a>;
+            type ViewHandle = AgentOwnedView;
+        }
+        impl ::serde::Serialize for AgentOwnedView {
             fn serialize<__S: ::serde::Serializer>(
                 &self,
                 __s: __S,
@@ -70785,6 +72435,13 @@ pub mod __buffa {
             ///
             /// Field 5: `message`
             pub message: ::core::option::Option<&'a str>,
+            /// The agent that lands it for the caller, as it names itself: kept with the land in the
+            /// ref's log. The changesets landed keep their own provenance.
+            ///
+            /// Field 6: `agent`
+            pub agent: ::buffa::MessageFieldView<
+                super::super::__buffa::view::AgentView<'a>,
+            >,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for LandRequestView<'a> {
@@ -70858,6 +72515,31 @@ pub mod __buffa {
                         )?;
                         view.message = Some(::buffa::types::borrow_str(&mut cur)?);
                     }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.agent.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.agent = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::AgentView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -70892,6 +72574,15 @@ pub mod __buffa {
                     onto: self.onto.to_string(),
                     squash: self.squash,
                     message: self.message.map(|s| s.to_string()),
+                    agent: match self.agent.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Agent,
+                                ::buffa::Inline<super::super::Agent>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -70902,7 +72593,7 @@ pub mod __buffa {
         }
         impl<'a> ::buffa::ViewEncode<'a> for LandRequestView<'a> {
             #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
                 #[allow(unused_imports)]
                 use ::buffa::Enumeration as _;
                 let mut size = 0u64;
@@ -70925,13 +72616,21 @@ pub mod __buffa {
                 if let Some(ref v) = self.message {
                     size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
                 }
+                if self.agent.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.agent.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
             #[allow(clippy::needless_borrow)]
             fn write_to(
                 &self,
-                _cache: &mut ::buffa::SizeCache,
+                __cache: &mut ::buffa::SizeCache,
                 buf: &mut impl ::buffa::EncodeSink,
             ) {
                 #[allow(unused_imports)]
@@ -70950,6 +72649,14 @@ pub mod __buffa {
                 }
                 if let Some(ref v) = self.message {
                     ::buffa::types::put_string_field(5u32, v, buf);
+                }
+                if self.agent.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        6u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.agent.write_to(__cache, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -70990,6 +72697,11 @@ pub mod __buffa {
                 }
                 if let ::core::option::Option::Some(__v) = self.message {
                     __map.serialize_entry("message", __v)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.agent.as_option() {
+                        __map.serialize_entry("agent", __v)?;
+                    }
                 }
                 __map.end()
             }
@@ -71118,6 +72830,16 @@ pub mod __buffa {
             #[must_use]
             pub fn message(&self) -> ::core::option::Option<&'_ str> {
                 self.0.reborrow().message
+            }
+            /// The agent that lands it for the caller, as it names itself: kept with the land in the
+            /// ref's log. The changesets landed keep their own provenance.
+            ///
+            /// Field 6: `agent`
+            #[must_use]
+            pub fn agent(
+                &self,
+            ) -> &::buffa::MessageFieldView<super::super::__buffa::view::AgentView<'_>> {
+                &self.0.reborrow().agent
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<LandRequestView<'static>>>
@@ -76909,6 +78631,13 @@ pub mod __buffa {
             pub committer: ::buffa::MessageFieldView<
                 super::super::__buffa::view::PersonView<'a>,
             >,
+            /// The agent that amends it for the caller: the new version's provenance names it.
+            /// Absent keeps the changeset's provenance.
+            ///
+            /// Field 8: `agent`
+            pub agent: ::buffa::MessageFieldView<
+                super::super::__buffa::view::AgentView<'a>,
+            >,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for AmendRequestView<'a> {
@@ -77007,6 +78736,31 @@ pub mod __buffa {
                             }
                         }
                     }
+                    8u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.agent.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.agent = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::AgentView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
                     5u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -77075,6 +78829,15 @@ pub mod __buffa {
                         }
                         None => ::buffa::MessageField::none(),
                     },
+                    agent: match self.agent.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Agent,
+                                ::buffa::Inline<super::super::Agent>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -77125,6 +78888,14 @@ pub mod __buffa {
                         += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                             + inner_size as u64;
                 }
+                if self.agent.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.agent.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -77166,6 +78937,14 @@ pub mod __buffa {
                         buf,
                     );
                     self.committer.write_to(__cache, buf);
+                }
+                if self.agent.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        8u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.agent.write_to(__cache, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -77218,6 +78997,11 @@ pub mod __buffa {
                     if let ::core::option::Option::Some(__v) = self.committer.as_option()
                     {
                         __map.serialize_entry("committer", __v)?;
+                    }
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.agent.as_option() {
+                        __map.serialize_entry("agent", __v)?;
                     }
                 }
                 __map.end()
@@ -77371,6 +79155,16 @@ pub mod __buffa {
                 super::super::__buffa::view::PersonView<'_>,
             > {
                 &self.0.reborrow().committer
+            }
+            /// The agent that amends it for the caller: the new version's provenance names it.
+            /// Absent keeps the changeset's provenance.
+            ///
+            /// Field 8: `agent`
+            #[must_use]
+            pub fn agent(
+                &self,
+            ) -> &::buffa::MessageFieldView<super::super::__buffa::view::AgentView<'_>> {
+                &self.0.reborrow().agent
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<AmendRequestView<'static>>>
@@ -81904,6 +83698,14 @@ pub use self::__buffa::view::RefRulesOwnedView;
 pub use self::__buffa::view::ApprovalRuleView;
 #[doc(inline)]
 pub use self::__buffa::view::ApprovalRuleOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::ApproveByView;
+#[doc(inline)]
+pub use self::__buffa::view::ApproveByOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AgentView;
+#[doc(inline)]
+pub use self::__buffa::view::AgentOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::RefView;
 #[doc(inline)]

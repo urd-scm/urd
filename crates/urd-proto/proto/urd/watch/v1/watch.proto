@@ -98,8 +98,8 @@ message RefState {
 
 // The rule of approvals of a ref, as `urd.repo.v1.ApprovalRule` holds it: each changeset of
 // a stack that changes a path under one of `paths` (any path, if none) needs `count`
-// attestations of the kind `kind` of its change, by as many writers other than its author,
-// among `approvers` if it names some.
+// attestations of the kind `kind` of its change that count, by writers among `approvers`
+// if it names some, as its other fields say.
 message ApprovalRule {
   // How many: 1 to 64.
   uint32 count = 1;
@@ -109,6 +109,46 @@ message ApprovalRule {
   repeated string paths = 3;
   // The users whose approvals count, at most 64: none for any writer.
   repeated string approvers = 4;
+  // Whether the approvals of the changeset's own people (its author, the workspace's
+  // owner, who lands it, and their agents) are refused: they count if not.
+  bool refuse_self = 5;
+  // Who may approve, for everyone and per user: the entry for everyone first, without a
+  // user, then by user, each once, at most 64 users. None: either, of any model.
+  repeated ApproveBy by = 6;
+  // How the approvals are counted.
+  Counting counting = 7;
+}
+
+// Who may approve, for one user or for everyone: an entry of `ApprovalRule.by`, as `urd.repo.v1.ApproveBy` holds it.
+message ApproveBy {
+  // The user it is for; absent for everyone, a user's entry winning over it.
+  optional string user = 1;
+  // Whose approvals count.
+  Approver approver = 2;
+  // The models an agent's approval must be of, one of them matching, each
+  // `provider,family,version`, followed by `+` for that version or a later one of its
+  // provider and family: any model if none. At most 16, in their order, each once; none
+  // with `APPROVER_PERSON`.
+  repeated string models = 3;
+}
+
+// Whose approvals count.
+enum Approver {
+  // The person's, or an agent's working for them: the default.
+  APPROVER_EITHER = 0;
+  // The person's alone.
+  APPROVER_PERSON = 1;
+  // An agent's alone.
+  APPROVER_AGENT = 2;
+}
+
+// How approvals are counted.
+enum Counting {
+  // Once per identity: the person, and each model and id of their agents, the same model
+  // without an id being one. The default.
+  COUNTING_PER_IDENTITY = 0;
+  // Once per person, whoever of the person and their agents gave it.
+  COUNTING_PER_PERSON = 1;
 }
 
 // The workspaces to watch.

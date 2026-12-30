@@ -10,7 +10,9 @@
 //! 1. **The message**, if `-m` is given, as `urd commit` takes it: the new message of the
 //!    changeset amended. Without one, it keeps its own.
 //! 2. **Who.** The identity of the configuration (`no-identity` if missing): the committer
-//!    of the new versions. The author, the author's time and the change id stay.
+//!    of the new versions. The author, the author's time and the change id stay. An agent
+//!    that amends for the user, named as `urd commit` takes it, becomes the provenance of
+//!    the new version; without one, the changeset keeps its own.
 //! 3. **The workspace.** The working copy must follow one (`not-a-workspace` otherwise).
 //! 4. **The status**, as `urd commit` takes it, with paths naming the changes folded in.
 //!    A problem in it is `problems`; no change, without `-m`, is `nothing-to-commit`
@@ -58,12 +60,14 @@ use urd_engine::{
 };
 use urd_env::Env;
 use urd_proto::node::v1 as pn;
+use urd_types::agent::Agent;
 use urd_types::changeset::Person;
 use urd_types::id::ChangesetId;
 use urd_types::path::RepoPath;
 use urd_wc::Change;
 
 use crate::checkout::Follows;
+use crate::cli::ProvenanceArgs;
 use crate::commands::commit::{
     self, among, message_of, moved, named_paths, not_written, problems, put_contents, short,
 };
@@ -103,6 +107,8 @@ pub struct Asked<'a> {
     pub into: Option<&'a str>,
     /// The ref the stack lands onto, if given.
     pub onto: Option<&'a RefName>,
+    /// The agent that amends for the user, as the line names it.
+    pub provenance: &'a ProvenanceArgs,
 }
 
 /// A changeset rebased by an amend below it, as the document writes it.
@@ -218,8 +224,9 @@ pub async fn run<E: Env>(asked: Asked<'_>, context: &mut Context<E>) -> Result<A
         Some(message_of(asked.messages)?)
     };
     let committer = context.identity().await?;
+    let agent = crate::agent::agent(asked.provenance, context.vars())?;
     if let Some(mounted) = context.mounted().await? {
-        let what = (message, committer);
+        let what = (message, committer, agent);
         return Box::pin(of_mounted(context, &mounted, what, asked)).await;
     }
     let location = context.repository().await?;
@@ -236,6 +243,7 @@ pub async fn run<E: Env>(asked: Asked<'_>, context: &mut Context<E>) -> Result<A
                 name,
                 message,
                 committer,
+                agent,
                 only,
             };
             let kept = (&location, context.cwd(), &rules);
@@ -282,6 +290,8 @@ struct What {
     message: Option<String>,
     /// The committer of the new versions.
     committer: Person,
+    /// The agent that amends for the committer, if one does.
+    agent: Option<Agent>,
     /// The paths whose changes are folded in: every change if empty.
     only: Vec<RepoPath>,
 }
@@ -336,6 +346,7 @@ async fn amend<E: Env, A: RepoApi>(
         edits: edits(&status.changes),
         message: what.message,
         committer: Some(what.committer),
+        agent: what.agent.map(Box::new),
     };
     let amended = api.amend(call).await.map_err(|error| {
         let at = (target, onto.as_ref());
@@ -698,7 +709,7 @@ pub(crate) fn failure(
 async fn of_mounted<E: Env>(
     context: &mut Context<E>,
     mounted: &Mounted,
-    (message, committer): (Option<String>, Person),
+    (message, committer, agent): (Option<String>, Person, Option<Agent>),
     asked: Asked<'_>,
 ) -> Result<Amended, Failure> {
     let location = Location::of_top(mounted.top.clone());
@@ -729,6 +740,7 @@ async fn of_mounted<E: Env>(
             target.hash().as_bytes().to_vec()
         },
         onto: onto.as_ref().map(ToString::to_string),
+        agent: mounted::agent_field(agent.as_ref()),
         ..Default::default()
     };
     let answer = match control.commit(request).await {

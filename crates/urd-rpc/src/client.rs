@@ -1477,8 +1477,10 @@ impl RepoApi for RemoteClient {
         kind: &urd_engine::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
-        self.attest_remotely(of, about, kind, note, expires).await
+        self.attest_remotely(of, about, kind, (note, expires), agent)
+            .await
     }
 
     async fn attestations(&self, of: ChangesetId) -> Result<urd_engine::Attestations, Error> {
@@ -1491,8 +1493,9 @@ impl RepoApi for RemoteClient {
         about: urd_engine::About,
         kind: &urd_engine::AttestationKind,
         by: &str,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
-        self.revoke_remotely(of, about, kind, by).await
+        self.revoke_remotely(of, about, kind, by, agent).await
     }
 
     async fn attest_tree(
@@ -1501,8 +1504,10 @@ impl RepoApi for RemoteClient {
         kind: &urd_engine::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
-        self.attest_tree_remotely(tree, kind, note, expires).await
+        self.attest_tree_remotely(tree, kind, (note, expires), agent)
+            .await
     }
 
     async fn revoke_tree(
@@ -1510,8 +1515,9 @@ impl RepoApi for RemoteClient {
         tree: TreeId,
         kind: &urd_engine::AttestationKind,
         by: &str,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
-        self.revoke_tree_remotely(tree, kind, by).await
+        self.revoke_tree_remotely(tree, kind, by, agent).await
     }
 
     async fn attestation_log(
@@ -1525,7 +1531,11 @@ impl RepoApi for RemoteClient {
     async fn land(&self, request: LandRequest) -> Result<Landed, Error> {
         let request = crate::landing::request_message(&request);
         let answer = self
-            .call(self.client.land_with_options(request, self.options()))
+            // On the heap: the call's future holds its request, and the agent in it, several
+            // times over, and a caller may wait on many at once.
+            .call(Box::pin(
+                self.client.land_with_options(request, self.options()),
+            ))
             .await?
             .into_owned();
         self::answer(crate::landing::landed(&answer))
@@ -1598,7 +1608,11 @@ impl RepoApi for RemoteClient {
     async fn amend(&self, call: urd_engine::Amend) -> Result<urd_engine::Amended, Error> {
         let request = crate::amending::request_message(call);
         let answer = self
-            .call(self.client.amend_with_options(request, self.options()))
+            // On the heap: the call's future holds its request, and the agent in it, several
+            // times over, and a caller may wait on many at once.
+            .call(Box::pin(
+                self.client.amend_with_options(request, self.options()),
+            ))
             .await?
             .into_owned();
         self::answer(crate::amending::amended(&answer))

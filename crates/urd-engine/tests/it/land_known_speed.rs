@@ -130,6 +130,7 @@ fn remembering_a_refusal_of_ten_files_costs_the_refusal_little() {
                     onto: main.clone(),
                     squash: false,
                     message: None,
+                    agent: None,
                 });
             }
             let mut order = [

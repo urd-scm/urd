@@ -245,7 +245,22 @@ message RefRulesRefused {
     // A rule that names a user whose name breaks the rules of a user: the name. Its code is
     // `invalid_argument`.
     string bad_user = 7;
+    // A rule of who approves with two entries for one user, or for everyone. Its code is
+    // `invalid_argument`.
+    ApproveByEntry twice_in_approve_by = 8;
+    // An entry of a rule of who approves with more models than the most: how many, and the
+    // most. Its code is `invalid_argument`.
+    TooManyItems too_many_models = 9;
+    // An entry of a rule of who approves that takes the person's approvals alone and names
+    // models. Its code is `invalid_argument`.
+    ApproveByEntry models_for_person = 10;
   }
+}
+
+// The entry of a rule of who approves that a refusal names.
+message ApproveByEntry {
+  // The user it is for; absent for everyone.
+  optional string user = 1;
 }
 
 // A call on attachments that breaks a rule of attachments.
@@ -607,6 +622,9 @@ message ChangesetRefusal {
     // It holds a conflict whose object is not where the repository keeps the path's
     // contents.
     MissingConflict missing_conflict = 13;
+    // Its provenance names a model, and the model, the session or the agent is not one an
+    // agent may give.
+    BadProvenance bad_provenance = 14;
   }
 }
 
@@ -616,6 +634,53 @@ message MissingConflict {
   string path = 1;
   // The conflict it names.
   bytes conflict = 2;
+}
+
+// A provenance whose model, session or agent is not one an agent may give: which part, and
+// what is wrong with it.
+message BadProvenance {
+  // The part.
+  AgentPart part = 1;
+  // What is wrong with it.
+  AgentProblem problem = 2;
+  // With `AGENT_PROBLEM_CHAR`, the character it holds, as its code point.
+  uint32 character = 3;
+}
+
+// A part of an agent's identity.
+enum AgentPart {
+  // Not given: never sent.
+  AGENT_PART_UNSPECIFIED = 0;
+  // The model as a whole.
+  AGENT_PART_MODEL = 1;
+  // The model's provider, its first part.
+  AGENT_PART_PROVIDER = 2;
+  // The model's family, its second part.
+  AGENT_PART_FAMILY = 3;
+  // The model's version, its third part.
+  AGENT_PART_VERSION = 4;
+  // The agent's id: the provenance's session.
+  AGENT_PART_ID = 5;
+  // The agent's program: the provenance's agent.
+  AGENT_PART_PROGRAM = 6;
+}
+
+// What is wrong with a part of an agent's identity.
+enum AgentProblem {
+  // Not given: never sent.
+  AGENT_PROBLEM_UNSPECIFIED = 0;
+  // The part is not there: the model has fewer than three parts.
+  AGENT_PROBLEM_MISSING = 1;
+  // The part is empty.
+  AGENT_PROBLEM_EMPTY = 2;
+  // The part is longer than it may be.
+  AGENT_PROBLEM_TOO_LONG = 3;
+  // The part holds a character it may not: `character`.
+  AGENT_PROBLEM_CHAR = 4;
+  // The model has more than three parts.
+  AGENT_PROBLEM_TOO_MANY_PARTS = 5;
+  // The version does not start with numbers separated by dots.
+  AGENT_PROBLEM_VERSION = 6;
 }
 
 // A changeset changes a path that its maker does not write.
@@ -1445,10 +1510,47 @@ message UnapprovedChangeset {
   bytes id = 1;
   // The 32 bytes of its patch id: what its approvals are of.
   bytes patch = 2;
-  // The approvals that count, holding, by users other than its author.
+  // The approvals that count, as the rule counts them.
   uint32 approvals = 3;
   // How many it needs.
   uint32 needed = 4;
+  // The approvals given that did not count, with why: the first 16, by user, then by
+  // agent.
+  repeated Uncounted uncounted = 5;
+}
+
+// An approval given that did not count.
+message Uncounted {
+  // Its author.
+  string by = 1;
+  // The agent that made it for its author; absent for the author's own.
+  Agent agent = 2;
+  // Why it did not count.
+  NotCounted why = 3;
+}
+
+// Why an approval did not count.
+enum NotCounted {
+  // Not given: never sent.
+  NOT_COUNTED_UNSPECIFIED = 0;
+  // It was revoked.
+  NOT_COUNTED_REVOKED = 1;
+  // It expired.
+  NOT_COUNTED_EXPIRED = 2;
+  // Its author did not write the repository when they made it.
+  NOT_COUNTED_NOT_WRITER = 3;
+  // The rule names approvers, and not its author.
+  NOT_COUNTED_NOT_APPROVER = 4;
+  // It is by one of the changeset's own people, or their agent, whom the rule refuses.
+  NOT_COUNTED_OWN = 5;
+  // It is the person's, and the rule takes an agent's alone for them.
+  NOT_COUNTED_PERSON_REFUSED = 6;
+  // It is an agent's, and the rule takes the person's alone for its author.
+  NOT_COUNTED_AGENT_REFUSED = 7;
+  // It is an agent's of a model the rule does not take.
+  NOT_COUNTED_MODEL_REFUSED = 8;
+  // The rule counts once per person, and its author counted already.
+  NOT_COUNTED_SAME_PERSON = 9;
 }
 
 // A land onto a ref that needs an attestation of the tree it moves to.

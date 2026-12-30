@@ -17,13 +17,17 @@ use common::{
     Clock, EPOCH_MILLIS, MemEngine, Repo, changes, changeset, content, default_ws, encoded, path,
     put_all, refusal, run, write, ws,
 };
-use urd_engine::state::{LANDED_PREFIX, REF_PREFIX, RefLogEntry, RefRulesChange, ref_log_prefix};
+use urd_engine::state::{
+    LANDED_PREFIX, REF_PREFIX, RefLogEntry, RefRulesChange, decode_ref, encode_ref, ref_log_prefix,
+};
 use urd_engine::{
-    About, Approvals, AttestationKind, Conflict, ConflictKind, Engine, Error, LandRefusal,
-    LandRequest, Landed, MAX_APPROVAL_PATHS, MAX_APPROVALS, MAX_RULE_USERS, Moves, NoSyntax, Ref,
-    RefName, RefRules, RefRulesRefusal, Refusal, RepoApi, Tested, Unapproved,
+    About, Approvals, ApproveBy, Approver, AttestationKind, Conflict, ConflictKind, Counting,
+    Engine, Error, LandRefusal, LandRequest, Landed, MAX_APPROVAL_PATHS, MAX_APPROVALS,
+    MAX_RULE_MODELS, MAX_RULE_USERS, Moves, NoSyntax, NotCounted, Ref, RefName, RefRules,
+    RefRulesRefusal, Refusal, RepoApi, Tested, Unapproved,
 };
 use urd_meta::{KeyRange, MetaBackend};
+use urd_types::agent::{Agent, AgentId, Model, ModelPattern};
 use urd_types::changeset::{Changeset, FileChange, Person};
 use urd_types::id::{ChangeId, ChangesetId, ContentId, PatchId, TreeId};
 
@@ -169,6 +173,7 @@ fn request(name: &str, expected: u64) -> LandRequest {
         onto: main_ref(),
         squash: false,
         message: None,
+        agent: None,
     }
 }
 
@@ -225,7 +230,7 @@ async fn approve(repo: &Repo, id: ChangesetId, user: &str) {
     repo.engine
         .clone()
         .acting_for(user)
-        .attest(id, About::Change, &kind("approval"), None, None)
+        .attest(id, About::Change, &kind("approval"), None, None, None)
         .await
         .unwrap();
 }
@@ -235,7 +240,7 @@ async fn attest_tree(repo: &Repo, tree: TreeId, user: &str, which: &str, expires
     repo.engine
         .clone()
         .acting_for(user)
-        .attest_tree(tree, &kind(which), None, expires)
+        .attest_tree(tree, &kind(which), None, expires, None)
         .await
         .unwrap();
 }
@@ -269,6 +274,9 @@ fn approved_by(count: u32, paths: &[&str], approvers: &[&str]) -> RefRules {
             kind: kind("approval"),
             paths: paths.iter().map(|text| path(text)).collect(),
             approvers: approvers.iter().map(|user| (*user).to_owned()).collect(),
+            refuse_self: false,
+            by: Vec::new(),
+            counting: Counting::PerIdentity,
         })),
         ..RefRules::default()
     }
@@ -282,7 +290,7 @@ async fn approve_as_reader(repo: &Repo, id: ChangesetId, user: &str) {
         .clone()
         .acting_for(user)
         .writing(false)
-        .attest(id, About::Change, &kind("approval"), None, None)
+        .attest(id, About::Change, &kind("approval"), None, None, None)
         .await
         .unwrap();
     assert!(!made.writer);
@@ -324,6 +332,9 @@ fn rules_of_lands_are_kept_in_the_ref_and_read_with_it() {
                 kind: kind("review"),
                 paths: vec![path("src"), path("api/v1"), path("src")],
                 approvers: vec!["cleo".to_owned(), "bob".to_owned(), "bob".to_owned()],
+                refuse_self: false,
+                by: Vec::new(),
+                counting: Counting::PerIdentity,
             })),
             strict: true,
             squash: true,
@@ -340,6 +351,9 @@ fn rules_of_lands_are_kept_in_the_ref_and_read_with_it() {
                 kind: kind("review"),
                 paths: vec![path("api/v1"), path("src")],
                 approvers: vec!["bob".to_owned(), "cleo".to_owned()],
+                refuse_self: false,
+                by: Vec::new(),
+                counting: Counting::PerIdentity,
             })),
             ..all.clone()
         };
@@ -703,10 +717,11 @@ fn strict_refuses_a_file_both_changed_even_where_the_merger_would_settle_it() {
 }
 
 #[test]
-fn approvals_count_once_per_user_other_than_the_author_and_only_while_they_hold() {
+fn approvals_count_once_per_user_other_than_the_author_if_refused_and_only_while_they_hold() {
     run(async {
         let (repo, root) = repository().await;
-        set_rules(&repo.engine, approvals(2, &[])).await;
+        let refused = approvals_of(2, true, Vec::new(), Counting::PerIdentity);
+        set_rules(&repo.engine, refused).await;
         // The workspace is carol's, the stack written by Ada, and dave lands it.
         let carol = repo.engine.clone().acting_for("carol");
         let (ids, version) = stack(
@@ -719,13 +734,16 @@ fn approvals_count_once_per_user_other_than_the_author_and_only_while_they_hold(
         .await;
         let dave = repo.engine.clone().acting_for("dave");
         let patch = patch_id(&repo.engine, ids[0]).await;
-        let lacking = |approvals| {
-            vec![Unapproved {
-                id: ids[0],
-                patch,
-                approvals,
-                needed: 2,
-            }]
+        let lacking = |approvals| (ids[0], patch, approvals, 2);
+        let unapproved = |result| {
+            let found = unapproved(result);
+            assert_eq!(found.len(), 1);
+            (
+                found[0].id,
+                found[0].patch,
+                found[0].approvals,
+                found[0].needed,
+            )
         };
         assert_eq!(
             unapproved(dave.land(request("w", version)).await),
@@ -757,6 +775,7 @@ fn approvals_count_once_per_user_other_than_the_author_and_only_while_they_hold(
                 &kind("approval"),
                 None,
                 Some(LAND_MILLIS),
+                None,
             )
             .await
             .unwrap();
@@ -764,13 +783,13 @@ fn approvals_count_once_per_user_other_than_the_author_and_only_while_they_hold(
         repo.engine
             .clone()
             .acting_for("frank")
-            .revoke(ids[0], About::Change, &kind("approval"), "frank")
+            .revoke(ids[0], About::Change, &kind("approval"), "frank", None)
             .await
             .unwrap();
         repo.engine
             .clone()
             .acting_for("gina")
-            .attest(ids[0], About::Change, &kind("review"), None, None)
+            .attest(ids[0], About::Change, &kind("review"), None, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -809,6 +828,11 @@ fn approvals_count_only_by_users_who_write_the_repository() {
                 patch,
                 approvals: 0,
                 needed: 1,
+                uncounted: vec![urd_engine::Uncounted {
+                    by: "rita".to_owned(),
+                    agent: None,
+                    why: NotCounted::NotWriter,
+                }],
             }]
         );
         // The same user's, once they write: it counts.
@@ -1031,7 +1055,7 @@ fn a_tree_is_tested_only_by_the_users_the_rule_names() {
             .clone()
             .acting_for("rita")
             .writing(false)
-            .attest_tree(tree, &kind("ci"), None, None)
+            .attest_tree(tree, &kind("ci"), None, None, None)
             .await
             .unwrap();
         assert!(!made.writer);
@@ -1101,7 +1125,7 @@ fn a_revoked_or_expired_attestation_of_the_tree_does_not_count() {
         repo.engine
             .clone()
             .acting_for("ci-bot")
-            .revoke_tree(tree, &kind("ci"), "ci-bot")
+            .revoke_tree(tree, &kind("ci"), "ci-bot", None)
             .await
             .unwrap();
         assert_eq!(untested(engine.land(request("w", version)).await), tree);
@@ -1134,7 +1158,7 @@ fn a_fast_forward_onto_a_tested_ref_needs_the_tree_of_the_stack_head_attested() 
         repo.engine
             .clone()
             .acting_for("ci-bot")
-            .attest(ids[1], About::Tree, &kind("ci"), None, None)
+            .attest(ids[1], About::Tree, &kind("ci"), None, None, None)
             .await
             .unwrap();
         let landed = engine.land(request("w", version)).await.unwrap();
@@ -1348,5 +1372,482 @@ fn a_land_while_a_change_of_the_rules_is_about_to_be_written_wins_and_the_change
         assert_eq!(now.rules, RefRules::default());
         assert!(matches!(set, Err(Error::RefMoved { now: Some(found) }) if found == now));
         check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Agents beside their person, and the approvals of a changeset's own people.
+
+/// An agent of `model`, with the id `id` if given.
+fn agent(model: &str, id: Option<&str>) -> Agent {
+    Agent {
+        model: Model::new(model).unwrap(),
+        id: id.map(|id| AgentId::new(id).unwrap()),
+        program: None,
+    }
+}
+
+/// Approves the change of `id` as `user`, with `agent` if given.
+async fn approve_with(repo: &Repo, id: ChangesetId, user: &str, agent: Option<&Agent>) {
+    repo.engine
+        .clone()
+        .acting_for(user)
+        .attest(id, About::Change, &kind("approval"), None, None, agent)
+        .await
+        .unwrap();
+}
+
+/// What a rule of who approves says for `user` (everyone, if none).
+fn by(user: Option<&str>, approver: Approver, models: &[&str]) -> ApproveBy {
+    ApproveBy {
+        user: user.map(str::to_owned),
+        approver,
+        models: models
+            .iter()
+            .map(|text| ModelPattern::new(text).unwrap())
+            .collect(),
+    }
+}
+
+/// The rule of `count` approvals of every changeset, with the rest as given.
+fn approvals_of(count: u32, refuse_self: bool, by: Vec<ApproveBy>, counting: Counting) -> RefRules {
+    RefRules {
+        approvals: Some(Box::new(Approvals {
+            refuse_self,
+            by,
+            counting,
+            ..Approvals::new(count, kind("approval"))
+        })),
+        ..RefRules::default()
+    }
+}
+
+/// A stack of one changeset on `root`, written by Ada, in the workspace `name` of carol:
+/// its id and the workspace's version.
+async fn carols(repo: &Repo, root: ChangesetId, name: &str, millis: i64) -> (ChangesetId, u64) {
+    let carol = repo.engine.clone().acting_for("carol");
+    let (ids, version) = stack(
+        &carol,
+        name,
+        root,
+        vec![vec![(
+            "a",
+            write(&content(u64::try_from(millis - EPOCH_MILLIS).unwrap())),
+        )]],
+        millis,
+    )
+    .await;
+    (ids[0], version)
+}
+
+/// An agent as its model and its id, if it has one.
+type AgentText = (String, Option<String>);
+
+/// What did not count, as (who, which agent's model and id, why).
+fn whys(found: &Unapproved) -> Vec<(String, Option<AgentText>, NotCounted)> {
+    found
+        .uncounted
+        .iter()
+        .map(|one| {
+            let agent = one.agent.as_ref().map(|agent| {
+                (
+                    agent.model.to_string(),
+                    agent.id.as_ref().map(ToString::to_string),
+                )
+            });
+            (one.by.clone(), agent, one.why)
+        })
+        .collect()
+}
+
+#[test]
+fn approvals_by_the_changesets_own_people_count_by_default_and_not_once_refused() {
+    run(async {
+        let (repo, root) = repository().await;
+        set_rules(&repo.engine, approvals(1, &[])).await;
+        let carol = repo.engine.clone().acting_for("carol");
+        // The owner, who lands it, approves her own stack: it counts, and it lands.
+        let (one, version) = carols(&repo, root, "own", EPOCH_MILLIS + 10).await;
+        approve(&repo, one, "carol").await;
+        carol.land(request("own", version)).await.unwrap();
+
+        // Refused by the rule: the author by name or email, the owner and the lander, and
+        // their agents, count for none.
+        let refused = approvals_of(1, true, Vec::new(), Counting::PerIdentity);
+        set_rules(&repo.engine, refused).await;
+        let main = main_now(&repo.engine).await.head;
+        let (two, version) = carols(&repo, main, "refused", EPOCH_MILLIS + 20).await;
+        let helper = agent("acme,large,2.1", None);
+        for user in ["Ada", "ada@example.com", "carol"] {
+            approve_with(&repo, two, user, None).await;
+            approve_with(&repo, two, user, Some(&helper)).await;
+        }
+        let found = unapproved(carol.land(request("refused", version)).await);
+        assert_eq!(found[0].approvals, 0);
+        let model = || Some(("acme,large,2.1".to_owned(), None));
+        assert_eq!(
+            whys(&found[0]),
+            vec![
+                ("Ada".to_owned(), None, NotCounted::Own),
+                ("Ada".to_owned(), model(), NotCounted::Own),
+                ("ada@example.com".to_owned(), None, NotCounted::Own),
+                ("ada@example.com".to_owned(), model(), NotCounted::Own),
+                ("carol".to_owned(), None, NotCounted::Own),
+                ("carol".to_owned(), model(), NotCounted::Own),
+            ]
+        );
+        approve(&repo, two, "bob").await;
+        carol.land(request("refused", version)).await.unwrap();
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
+fn a_rule_says_per_user_or_for_everyone_whether_the_person_or_an_agent_approves() {
+    run(async {
+        let (repo, root) = repository().await;
+        // Agents for everyone; bob as a person alone; cleo either.
+        let rules = approvals_of(
+            1,
+            false,
+            vec![
+                by(None, Approver::Agent, &[]),
+                by(Some("bob"), Approver::Person, &[]),
+                by(Some("cleo"), Approver::Either, &[]),
+            ],
+            Counting::PerIdentity,
+        );
+        set_rules(&repo.engine, rules).await;
+        let carol = repo.engine.clone().acting_for("carol");
+        let helper = agent("acme,large,2.1", Some("x"));
+        let (one, version) = carols(&repo, root, "w", EPOCH_MILLIS + 10).await;
+        approve_with(&repo, one, "erin", None).await;
+        approve_with(&repo, one, "bob", Some(&helper)).await;
+        let found = unapproved(carol.land(request("w", version)).await);
+        let with = || Some(("acme,large,2.1".to_owned(), Some("x".to_owned())));
+        assert_eq!(
+            whys(&found[0]),
+            vec![
+                ("bob".to_owned(), with(), NotCounted::AgentRefused),
+                ("erin".to_owned(), None, NotCounted::PersonRefused),
+            ]
+        );
+        // Erin's agent counts.
+        approve_with(&repo, one, "erin", Some(&helper)).await;
+        let landed = carol.land(request("w", version)).await.unwrap();
+        assert_eq!(landed.landed.len(), 1);
+
+        // Bob as a person counts; cleo as either.
+        let main = main_now(&repo.engine).await.head;
+        let (two, version) = carols(&repo, main, "w2", EPOCH_MILLIS + 20).await;
+        approve_with(&repo, two, "bob", None).await;
+        carol.land(request("w2", version)).await.unwrap();
+        let main = main_now(&repo.engine).await.head;
+        let (three, version) = carols(&repo, main, "w3", EPOCH_MILLIS + 30).await;
+        approve_with(&repo, three, "cleo", None).await;
+        carol.land(request("w3", version)).await.unwrap();
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
+fn a_list_of_models_takes_those_of_their_family_from_their_version() {
+    run(async {
+        let (repo, root) = repository().await;
+        // Agents of acme,large from 5.6 or acme,small from 2, for everyone; persons too.
+        let models = ["acme,large,5.6+", "acme,small,2+"];
+        let rules = approvals_of(
+            1,
+            false,
+            vec![by(None, Approver::Either, &models)],
+            Counting::PerIdentity,
+        );
+        set_rules(&repo.engine, rules).await;
+        let carol = repo.engine.clone().acting_for("carol");
+        let (one, version) = carols(&repo, root, "w", EPOCH_MILLIS + 10).await;
+        for (user, model) in [
+            ("erin", "acme,large,5.5"),
+            ("frank", "other,large,9"),
+            ("gina", "acme,small,1.9"),
+            ("hana", "acme,medium,9"),
+        ] {
+            approve_with(&repo, one, user, Some(&agent(model, None))).await;
+        }
+        let found = unapproved(carol.land(request("w", version)).await);
+        assert_eq!(found[0].approvals, 0);
+        assert!(
+            found[0]
+                .uncounted
+                .iter()
+                .all(|one| one.why == NotCounted::ModelRefused),
+            "{found:?}"
+        );
+        assert_eq!(found[0].uncounted.len(), 4);
+        // 5.10 is later than 5.6.
+        approve_with(&repo, one, "ivan", Some(&agent("acme,large,5.10", None))).await;
+        carol.land(request("w", version)).await.unwrap();
+        // A person, with `either`, counts whatever the models.
+        let main = main_now(&repo.engine).await.head;
+        let (two, version) = carols(&repo, main, "w2", EPOCH_MILLIS + 20).await;
+        approve_with(&repo, two, "erin", None).await;
+        carol.land(request("w2", version)).await.unwrap();
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
+fn approvals_count_per_identity_by_default_and_per_person_if_the_rule_says_so() {
+    run(async {
+        let (repo, root) = repository().await;
+        set_rules(&repo.engine, approvals(10, &[])).await;
+        let carol = repo.engine.clone().acting_for("carol");
+        let (one, version) = carols(&repo, root, "w", EPOCH_MILLIS + 10).await;
+        let counted = || async { unapproved(carol.land(request("w", version)).await)[0].approvals };
+        let model = "acme,large,2.1";
+        // The person, and their agent: two.
+        approve_with(&repo, one, "erin", None).await;
+        approve_with(&repo, one, "erin", Some(&agent(model, None))).await;
+        assert_eq!(counted().await, 2);
+        // The same model with no id again: nothing tells the two apart, still two.
+        approve_with(&repo, one, "erin", Some(&agent(model, None))).await;
+        assert_eq!(counted().await, 2);
+        // With an id, then another: one more each.
+        approve_with(&repo, one, "erin", Some(&agent(model, Some("a")))).await;
+        assert_eq!(counted().await, 3);
+        approve_with(&repo, one, "erin", Some(&agent(model, Some("b")))).await;
+        assert_eq!(counted().await, 4);
+        // Another family: one more.
+        approve_with(&repo, one, "erin", Some(&agent("acme,small,1", None))).await;
+        assert_eq!(counted().await, 5);
+
+        // One per person: erin once, whoever gave it; the others said why.
+        let per_person = approvals_of(10, false, Vec::new(), Counting::PerPerson);
+        set_rules(&repo.engine, per_person).await;
+        let found = unapproved(carol.land(request("w", version)).await);
+        assert_eq!(found[0].approvals, 1);
+        assert_eq!(found[0].uncounted.len(), 4);
+        assert!(
+            found[0]
+                .uncounted
+                .iter()
+                .all(|one| one.why == NotCounted::SamePerson && one.by == "erin")
+        );
+        approve_with(&repo, one, "frank", Some(&agent(model, None))).await;
+        assert_eq!(counted().await, 2);
+    });
+}
+
+#[test]
+fn an_unapproved_refusal_says_which_approvals_did_not_count_and_why() {
+    run(async {
+        let (repo, root) = repository().await;
+        let rules = RefRules {
+            approvals: Some(Box::new(Approvals {
+                approvers: ["bob", "erin", "frank", "rita"].map(str::to_owned).to_vec(),
+                ..Approvals::new(2, kind("approval"))
+            })),
+            ..RefRules::default()
+        };
+        set_rules(&repo.engine, rules).await;
+        let carol = repo.engine.clone().acting_for("carol");
+        let (one, version) = carols(&repo, root, "w", EPOCH_MILLIS + 10).await;
+        // Bob's counts. Erin's expired, frank's revoked, rita's a reader's, zoe not an
+        // approver.
+        approve(&repo, one, "bob").await;
+        repo.engine
+            .clone()
+            .acting_for("erin")
+            .attest(
+                one,
+                About::Change,
+                &kind("approval"),
+                None,
+                Some(LAND_MILLIS),
+                None,
+            )
+            .await
+            .unwrap();
+        approve(&repo, one, "frank").await;
+        repo.engine
+            .clone()
+            .acting_for("frank")
+            .revoke(one, About::Change, &kind("approval"), "frank", None)
+            .await
+            .unwrap();
+        approve_as_reader(&repo, one, "rita").await;
+        approve(&repo, one, "zoe").await;
+        let found = unapproved(carol.land(request("w", version)).await);
+        assert_eq!(found[0].approvals, 1);
+        assert_eq!(found[0].needed, 2);
+        assert_eq!(
+            whys(&found[0]),
+            vec![
+                ("erin".to_owned(), None, NotCounted::Expired),
+                ("frank".to_owned(), None, NotCounted::Revoked),
+                ("rita".to_owned(), None, NotCounted::NotWriter),
+                ("zoe".to_owned(), None, NotCounted::NotApprover),
+            ]
+        );
+        // The refusal's text says it too.
+        let text = LandRefusal::Unapproved {
+            kind: kind("approval"),
+            changesets: found,
+        }
+        .to_string();
+        assert!(text.contains("zoe"), "{text}");
+        assert!(text.contains("expired"), "{text}");
+    });
+}
+
+#[test]
+fn rules_of_who_approves_are_kept_in_their_order_and_read_back() {
+    run(async {
+        let (repo, root) = repository().await;
+        let given = approvals_of(
+            2,
+            true,
+            vec![
+                by(
+                    Some("zoe"),
+                    Approver::Agent,
+                    &["acme,small,2+", "acme,large,5.6+"],
+                ),
+                by(None, Approver::Person, &[]),
+                by(Some("bob"), Approver::Either, &["acme,large,1"]),
+            ],
+            Counting::PerPerson,
+        );
+        let made = repo
+            .engine
+            .make_ref(&RefName::new("release").unwrap(), root, given)
+            .await
+            .unwrap();
+        let kept = made.rules.approvals.as_ref().unwrap();
+        assert!(kept.refuse_self);
+        assert_eq!(kept.counting, Counting::PerPerson);
+        assert_eq!(
+            kept.by,
+            vec![
+                by(None, Approver::Person, &[]),
+                by(Some("bob"), Approver::Either, &["acme,large,1"]),
+                by(
+                    Some("zoe"),
+                    Approver::Agent,
+                    &["acme,large,5.6+", "acme,small,2+"]
+                ),
+            ]
+        );
+        assert_eq!(
+            repo.engine
+                .reference(&RefName::new("release").unwrap())
+                .await
+                .unwrap()
+                .unwrap(),
+            made
+        );
+        // The same, in its bytes.
+        let bytes = encode_ref(made.head, &made.rules);
+        assert_eq!(decode_ref(b"ref/release", &bytes).unwrap().1, made.rules);
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
+fn a_rule_of_approvals_written_before_agents_reads_with_the_defaults() {
+    // `{0: forward, 2: {0: 1, 1: "approval"}}`, as a ref with one approval was written.
+    let head = ChangesetId::from_hash(urd_types::Hash::from_bytes([1; 32]));
+    let old = RefRules {
+        approvals: Some(Box::new(Approvals {
+            count: 1,
+            kind: kind("approval"),
+            paths: Vec::new(),
+            approvers: Vec::new(),
+            refuse_self: false,
+            by: Vec::new(),
+            counting: Counting::PerIdentity,
+        })),
+        ..RefRules::default()
+    };
+    let bytes = encode_ref(head, &old);
+    let mut written = vec![0xa2, 0x00, 0x58, 0x20];
+    written.extend_from_slice(&[1; 32]);
+    written.extend_from_slice(&[0x01, 0xa2, 0x00, 0x00, 0x02, 0xa2, 0x00, 0x01, 0x01]);
+    written.extend_from_slice(&[0x68]);
+    written.extend_from_slice(b"approval");
+    assert_eq!(bytes, written);
+    let (_, read) = decode_ref(b"ref/main", &written).unwrap();
+    assert_eq!(read, old);
+    assert_eq!(Approvals::new(1, kind("approval")), *old.approvals.unwrap());
+}
+
+#[test]
+fn rules_of_who_approves_that_break_a_bound_are_refused() {
+    run(async {
+        let (repo, root) = repository().await;
+        let engine = &repo.engine;
+        let refused = |rules: RefRules| async move {
+            let name = RefName::new("other").unwrap();
+            refusal(engine.make_ref(&name, root, rules).await)
+        };
+        let rules = |by: Vec<ApproveBy>| approvals_of(1, false, by, Counting::PerIdentity);
+        let many: Vec<String> = (0..=MAX_RULE_USERS).map(|n| format!("u{n}")).collect();
+        assert_eq!(
+            refused(rules(
+                many.iter()
+                    .map(|user| by(Some(user), Approver::Agent, &[]))
+                    .collect()
+            ))
+            .await,
+            Refusal::RefRules(RefRulesRefusal::TooManyUsers {
+                count: MAX_RULE_USERS + 1,
+                max: MAX_RULE_USERS,
+            })
+        );
+        let models: Vec<String> = (0..=MAX_RULE_MODELS)
+            .map(|n| format!("acme,large,{n}+"))
+            .collect();
+        let models: Vec<&str> = models.iter().map(String::as_str).collect();
+        assert_eq!(
+            refused(rules(vec![by(None, Approver::Agent, &models)])).await,
+            Refusal::RefRules(RefRulesRefusal::TooManyModels {
+                count: MAX_RULE_MODELS + 1,
+                max: MAX_RULE_MODELS,
+            })
+        );
+        assert_eq!(
+            refused(rules(vec![by(
+                Some("bob"),
+                Approver::Person,
+                &["acme,large,1+"]
+            )]))
+            .await,
+            Refusal::RefRules(RefRulesRefusal::ModelsForPerson {
+                user: Some("bob".to_owned())
+            })
+        );
+        assert_eq!(
+            refused(rules(vec![
+                by(Some("bob"), Approver::Person, &[]),
+                by(Some("bob"), Approver::Agent, &[]),
+            ]))
+            .await,
+            Refusal::RefRules(RefRulesRefusal::TwiceInApproveBy {
+                user: Some("bob".to_owned())
+            })
+        );
+        assert_eq!(
+            refused(rules(vec![by(Some("a,b"), Approver::Agent, &[])])).await,
+            Refusal::RefRules(RefRulesRefusal::BadUser {
+                user: "a,b".to_owned()
+            })
+        );
+        // As many as may be, each with as many models: kept.
+        let users: Vec<ApproveBy> = many[..MAX_RULE_USERS]
+            .iter()
+            .map(|user| by(Some(user), Approver::Agent, &models[..MAX_RULE_MODELS]))
+            .collect();
+        let name = RefName::new("many").unwrap();
+        let made = engine.make_ref(&name, root, rules(users)).await.unwrap();
+        assert_eq!(made.rules.approvals.unwrap().by.len(), MAX_RULE_USERS);
     });
 }

@@ -55,7 +55,7 @@ fn full(parents: &[ChangesetId], base: &Files, files: &Files) -> (ChangesetId, V
     changeset.change_id = Some(ChangeId::from_bytes([0x01; 16]));
     changeset.provenance = Some(Provenance {
         agent: "an-agent/1.0".to_owned(),
-        model: Some("a-model".to_owned()),
+        model: Some("example,base,1.0".to_owned()),
         session: None,
         on_behalf_of: Some(Person {
             name: "Grace".to_owned(),
@@ -86,7 +86,7 @@ fn full_entry(id: ChangesetId, parents: &[ChangesetId]) -> String {
          \"committer\":{{\"name\":\"Server\",\"email\":\"server@example.com\"}},\
          \"commit_time\":{{\"millis\":{},\"offset_minutes\":-300}},\
          \"change_id\":\"{}\",\"message\":\"Title\\n\\nA body,\\non two lines.\",\
-         \"provenance\":{{\"agent\":\"an-agent/1.0\",\"model\":\"a-model\",\"session\":null,\
+         \"provenance\":{{\"agent\":\"an-agent/1.0\",\"model\":\"example,base,1.0\",\"session\":null,\
          \"on_behalf_of\":{{\"name\":\"Grace\",\"email\":\"grace@example.com\"}},\
          \"transcript\":\"{}\",\"extra\":{{\"note\":\"00ff\"}}}},\
          \"snapshot\":false,\"extra\":{{\"import.git.sha1\":\"abcd\"}},\
@@ -287,7 +287,8 @@ fn what_a_person_reads_of_a_changeset() {
         Ran {
             exit: Exit::Ok,
             out: format!(
-                "changeset {}\nauthor    Ada \"the first\" Lovelace <ada@example.com>\n\
+                "changeset {}\nauthor    Ada \"the first\" Lovelace <ada@example.com>, with \
+                 example,base,1.0 (an-agent/1.0)\n\
                  date      2026-12-08 18:33:11 +0530\n\n    Title\n\n    A body,\n    \
                  on two lines.\n\n",
                 &id.to_string()[..12]

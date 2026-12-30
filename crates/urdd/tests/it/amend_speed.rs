@@ -119,6 +119,7 @@ fn amend(
         edits,
         message: None,
         committer: None,
+        agent: None,
     }
 }
 

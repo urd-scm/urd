@@ -16,8 +16,9 @@ use crate::state::{
     ref_log_prefix, tag_key,
 };
 use crate::{
-    Damage, Error, MAX_APPROVAL_PATHS, MAX_APPROVALS, MAX_RULE_USERS, Moves, Ref, RefName,
-    RefRules, RefRulesRefusal, RefsPage, Refusal, Tag, TagChangesetsPage, TagsPage,
+    ApproveBy, Approver, Damage, Error, MAX_APPROVAL_PATHS, MAX_APPROVALS, MAX_RULE_MODELS,
+    MAX_RULE_USERS, Moves, Ref, RefName, RefRules, RefRulesRefusal, RefsPage, Refusal, Tag,
+    TagChangesetsPage, TagsPage,
 };
 
 /// The keys of one set of names, refs or tags: of a name, and of a directory of names.
@@ -354,10 +355,51 @@ fn kept(mut rules: RefRules) -> Result<RefRules, Error> {
                 max: MAX_APPROVAL_PATHS,
             });
         }
+        kept_approve_by(&mut approvals.by)?;
     }
     // Bounded so, with kinds, paths and users bounded, the ref's value stays far below the
     // largest value of the store.
     Ok(rules)
+}
+
+/// `by`, the entries of a rule of who approves, the one for everyone first, then by user,
+/// each with its models in their order, each once; or the refusal of a user's name that
+/// breaks the rules of a user, a user named twice, more than [`MAX_RULE_USERS`] users, more
+/// than [`MAX_RULE_MODELS`] models in an entry, or models for a person.
+fn kept_approve_by(by: &mut [ApproveBy]) -> Result<(), Error> {
+    let refused = |why| Err(Error::Refused(Refusal::RefRules(why)));
+    for entry in by.iter_mut() {
+        if let Some(user) = entry.user.as_ref().filter(|user| !is_user_name(user)) {
+            return refused(RefRulesRefusal::BadUser { user: user.clone() });
+        }
+        entry.models.sort();
+        entry.models.dedup();
+        if entry.models.len() > MAX_RULE_MODELS {
+            return refused(RefRulesRefusal::TooManyModels {
+                count: entry.models.len(),
+                max: MAX_RULE_MODELS,
+            });
+        }
+        if entry.approver == Approver::Person && !entry.models.is_empty() {
+            return refused(RefRulesRefusal::ModelsForPerson {
+                user: entry.user.clone(),
+            });
+        }
+    }
+    by.sort_by(|a, b| a.user.cmp(&b.user));
+    if let Some(twice) = by.windows(2).find(|pair| pair[0].user == pair[1].user) {
+        return refused(RefRulesRefusal::TwiceInApproveBy {
+            user: twice[0].user.clone(),
+        });
+    }
+    let users = by.iter().filter(|entry| entry.user.is_some()).count();
+    if users > MAX_RULE_USERS {
+        return refused(RefRulesRefusal::TooManyUsers {
+            count: users,
+            max: MAX_RULE_USERS,
+        });
+    }
+    Ok(())
 }
 
 /// `users`, the users a rule names, in their order, each once; or the refusal of a name

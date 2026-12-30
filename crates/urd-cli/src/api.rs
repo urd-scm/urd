@@ -561,10 +561,11 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         kind: &urd_engine::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
         match self {
-            Self::Local(api, _) => api.attest(of, about, kind, note, expires).await,
-            Self::Remote(api) => Box::pin(api.attest(of, about, kind, note, expires)).await,
+            Self::Local(api, _) => api.attest(of, about, kind, note, expires, agent).await,
+            Self::Remote(api) => Box::pin(api.attest(of, about, kind, note, expires, agent)).await,
         }
     }
 
@@ -581,10 +582,11 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         kind: &urd_engine::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
         match self {
-            Self::Local(api, _) => api.attest_tree(tree, kind, note, expires).await,
-            Self::Remote(api) => Box::pin(api.attest_tree(tree, kind, note, expires)).await,
+            Self::Local(api, _) => api.attest_tree(tree, kind, note, expires, agent).await,
+            Self::Remote(api) => Box::pin(api.attest_tree(tree, kind, note, expires, agent)).await,
         }
     }
 
@@ -593,10 +595,11 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         tree: TreeId,
         kind: &urd_engine::AttestationKind,
         by: &str,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
         match self {
-            Self::Local(api, _) => api.revoke_tree(tree, kind, by).await,
-            Self::Remote(api) => Box::pin(api.revoke_tree(tree, kind, by)).await,
+            Self::Local(api, _) => api.revoke_tree(tree, kind, by, agent).await,
+            Self::Remote(api) => Box::pin(api.revoke_tree(tree, kind, by, agent)).await,
         }
     }
 
@@ -606,10 +609,11 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         about: urd_engine::About,
         kind: &urd_engine::AttestationKind,
         by: &str,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
         match self {
-            Self::Local(api, _) => api.revoke(of, about, kind, by).await,
-            Self::Remote(api) => Box::pin(api.revoke(of, about, kind, by)).await,
+            Self::Local(api, _) => api.revoke(of, about, kind, by, agent).await,
+            Self::Remote(api) => Box::pin(api.revoke(of, about, kind, by, agent)).await,
         }
     }
 

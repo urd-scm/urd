@@ -8,6 +8,7 @@ use urd_derive::{ContentError, DeriveError};
 use urd_meta::MetaError;
 use urd_store::{RegionId, StoreError};
 use urd_types::Hash;
+use urd_types::agent::AgentError;
 use urd_types::id::{ChangesetId, ConflictId, ContentId, FileChangeListId, TreeId};
 use urd_types::object::ObjectError;
 use urd_types::path::RepoPath;
@@ -517,6 +518,26 @@ pub enum RefRulesRefusal {
         /// The name.
         user: String,
     },
+    /// A rule of who approves ([`Approvals::by`](crate::Approvals::by)) with two entries
+    /// for one user, or two for everyone.
+    TwiceInApproveBy {
+        /// The user: none for everyone.
+        user: Option<String>,
+    },
+    /// An entry of a rule of who approves with more models than
+    /// [`MAX_RULE_MODELS`](crate::MAX_RULE_MODELS).
+    TooManyModels {
+        /// How many it names, each once.
+        count: usize,
+        /// The most it may.
+        max: usize,
+    },
+    /// An entry of a rule of who approves that takes the person's approvals alone, and names
+    /// models, which only an agent's have.
+    ModelsForPerson {
+        /// The user: none for everyone.
+        user: Option<String>,
+    },
 }
 
 impl fmt::Display for RefRulesRefusal {
@@ -546,11 +567,31 @@ impl fmt::Display for RefRulesRefusal {
                 "a rule names the user {user:?}, which breaks the rules of a user: 1 to 255 \
                  bytes, no comma, no control character"
             ),
+            Self::TwiceInApproveBy { user } => write!(
+                f,
+                "a rule of who approves says twice who approves for {}",
+                for_whom(user.as_deref())
+            ),
+            Self::TooManyModels { count, max } => write!(
+                f,
+                "a rule of who approves names {count} models for one entry, more than {max}"
+            ),
+            Self::ModelsForPerson { user } => write!(
+                f,
+                "a rule of who approves takes the person's approvals alone for {}, and names \
+                 models, which only an agent's have",
+                for_whom(user.as_deref())
+            ),
         }
     }
 }
 
 impl StdError for RefRulesRefusal {}
+
+/// `user`, or everyone, for a message about an entry of a rule of who approves.
+fn for_whom(user: Option<&str>) -> String {
+    user.map_or_else(|| "everyone".to_owned(), |user| format!("{user:?}"))
+}
 
 /// A file that a revert or a graft does not settle.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -731,6 +772,10 @@ pub enum ChangesetRefusal {
         /// The conflict it names.
         conflict: ConflictId,
     },
+    /// Its provenance names a model, and the model, the session or the agent is not what an
+    /// agent may give (see [`urd_types::agent`]): the error names the part. A provenance
+    /// that names no model is not checked.
+    BadProvenance(AgentError),
 }
 
 /// A store that failed or is busy. The call may or may not have happened in part (see
@@ -1292,6 +1337,7 @@ impl fmt::Display for ChangesetRefusal {
                 "`{path}` is copied from `{from}` in {parent}, which is not a file there"
             ),
             Self::Tree(refusal) => refusal.fmt(f),
+            Self::BadProvenance(error) => write!(f, "its provenance is refused: {error}"),
         }
     }
 }

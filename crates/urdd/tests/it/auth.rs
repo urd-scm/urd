@@ -136,7 +136,7 @@ fn an_attestation_records_whether_its_token_writes_the_repository() {
                 .unwrap();
             let client = server.bare_client("mono").with_token(&token);
             let made = client
-                .attest(head, About::Change, &approval, None, None)
+                .attest(head, About::Change, &approval, None, None, None)
                 .await
                 .unwrap();
             marks.push((made.by, made.writer));

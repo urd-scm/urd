@@ -9,8 +9,11 @@ use std::path::PathBuf;
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
-use urd_engine::{AttachmentKind, AttachmentName, AttestationKind, RefName, WorkspaceName};
+use urd_engine::{
+    Approver, AttachmentKind, AttachmentName, AttestationKind, Counting, RefName, WorkspaceName,
+};
 use urd_store::RegionId;
+use urd_types::agent::ModelPattern;
 use urd_types::id::TreeId;
 use urd_types::path::RepoPath;
 
@@ -92,6 +95,9 @@ pub enum Command {
         /// directory: every change if none is given
         #[arg(value_name = "PATH")]
         paths: Vec<PathBuf>,
+        /// The agent that records it for the user
+        #[command(flatten)]
+        provenance: ProvenanceArgs,
     },
     /// Show the history: changesets and their ancestors, each before its parents
     Log(LogArgs),
@@ -378,11 +384,20 @@ it. --tested: the tree the ref would move to needs an attestation of the kind (c
 --ci-kind) by one of the users --ci-by names, so CI attests the tree a refused land names,
 then the same land lands. --approvals N: each changeset of the stack that changes a path
 under an --approval-path (any path if none) needs N attestations of the kind (approval if
-no --approval-kind) of its change, by users who write the repository other than its
-author, among the --approver users if given, and no file is merged on the server.
---strict: a file both the stack and the ref changed is refused, never merged. --squash:
-lands must be squashed. --no-... turns a rule off; options not given leave their rule as
-it is.
+no --approval-kind) of its change, by users who write the repository, among the
+--approver users if given, and no file is merged on the server. --strict: a file both the
+stack and the ref changed is refused, never merged. --squash: lands must be squashed.
+--no-... turns a rule off; options not given leave their rule as it is.
+
+The approvals of a changeset's own people count: its author, the owner of its workspace
+and its lander, with their agents. --self-refused refuses them, as every rule of approvals
+did before this option: a rule set then counts them now, until it is set again with it.
+--approve-by says whose approvals count, the person's, an agent's or either, for everyone
+or as USER=WHO for one user, whose entry wins; --approve-model the models an agent's
+approval must be of (provider,family,version, a + after it for that version or a later
+one of the same provider and family), for everyone or as USER=MODEL. Approvals count once
+per identity: the person, and each agent by its model and id, an agent without an id
+once; --approval-counting per-person counts each user once, whoever of them approved.
 
 On a server, the rules are set with a token that administers the repository. Each change
 is logged with who made it, when, and the rules before and after.
@@ -390,6 +405,8 @@ is logged with who made it, when, and the rules before and after.
 Examples:
   urd ref rules main
   urd ref rules main --tested --ci-by ci-bot --approvals 1 --approval-path src
+  urd ref rules main --approvals 2 --approve-by agent --approve-model acme,large,2.1+
+  urd ref rules main --self-refused --approve-by bob=person
   urd ref rules main --no-approvals --squash";
 
 /// The arguments of `urd ref rules`: the ref, and the rules to change.
@@ -426,8 +443,8 @@ pub struct RefRulesArgs {
     /// Lands need no attestation of a tree
     #[arg(long)]
     pub no_tested: bool,
-    /// Each changeset that changes a covered path needs N approvals by other users who write
-    /// the repository
+    /// Each changeset that changes a covered path needs N approvals by users who write the
+    /// repository
     #[arg(
         long,
         value_name = "N",
@@ -466,6 +483,47 @@ pub struct RefRulesArgs {
     /// Lands need no approvals
     #[arg(long)]
     pub no_approvals: bool,
+    /// The approvals of a changeset's own people (its author, its workspace's owner, its
+    /// lander, their agents) do not count
+    #[arg(long, conflicts_with_all = ["no_self_refused", "no_approvals"])]
+    pub self_refused: bool,
+    /// The approvals of a changeset's own people count: the default
+    #[arg(long, conflicts_with = "no_approvals")]
+    pub no_self_refused: bool,
+    /// Whose approvals count: person, agent or either, for everyone, or USER=WHO for one
+    /// user; given again, the entries add up, and with --approve-model replace those set
+    /// before
+    #[arg(
+        long,
+        value_name = "[USER=]WHO",
+        value_parser = approve_by,
+        action = ArgAction::Append,
+        conflicts_with_all = ["no_approve_by", "no_approvals"]
+    )]
+    pub approve_by: Vec<(Option<String>, Approver)>,
+    /// A model whose agents' approvals count, provider,family,version, a + after it for
+    /// that version or a later one: for everyone, or USER=MODEL for one user; given again,
+    /// the models add up
+    #[arg(
+        long,
+        value_name = "[USER=]MODEL",
+        value_parser = approve_model,
+        action = ArgAction::Append,
+        conflicts_with_all = ["no_approve_by", "no_approvals"]
+    )]
+    pub approve_model: Vec<(Option<String>, ModelPattern)>,
+    /// Anyone who writes approves, the person or an agent of any model: the default
+    #[arg(long, conflicts_with = "no_approvals")]
+    pub no_approve_by: bool,
+    /// How approvals count: per-identity (the person and each agent once; the default) or
+    /// per-person (each user once)
+    #[arg(
+        long,
+        value_name = "HOW",
+        value_parser = counting,
+        conflicts_with = "no_approvals"
+    )]
+    pub approval_counting: Option<Counting>,
     /// A file both the stack and the ref changed is refused, never merged
     #[arg(long, conflicts_with = "no_strict")]
     pub strict: bool,
@@ -481,6 +539,16 @@ pub struct RefRulesArgs {
 }
 
 impl RefRulesArgs {
+    /// Whether the line changes who approves, or how approvals count.
+    pub fn touches_who(&self) -> bool {
+        self.self_refused
+            || self.no_self_refused
+            || !self.approve_by.is_empty()
+            || !self.approve_model.is_empty()
+            || self.no_approve_by
+            || self.approval_counting.is_some()
+    }
+
     /// Whether the line changes any rule: if not, the command shows them.
     pub fn changes(&self) -> bool {
         self.tested
@@ -492,6 +560,7 @@ impl RefRulesArgs {
             || !self.approval_path.is_empty()
             || !self.approver.is_empty()
             || self.no_approvals
+            || self.touches_who()
             || self.strict
             || self.no_strict
             || self.squash
@@ -854,6 +923,27 @@ pub struct LandArgs {
     /// its plans alone if not given
     #[arg(long)]
     pub keep_attachments: bool,
+    /// The agent that lands it for the user: the ref's log names it; the changesets landed
+    /// keep their own provenance
+    #[command(flatten)]
+    pub provenance: ProvenanceArgs,
+}
+
+/// Who does a command's work beside the user: an agent working for them, with their token.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct ProvenanceArgs {
+    /// An agent doing this for the user gives its model, exactly provider,family,version, as
+    /// acme,large,2.1, each time: declared, not proven. `URD_PROVENANCE` if not given
+    #[arg(long, value_name = "MODEL")]
+    pub provenance: Option<String>,
+    /// With a model, the agent's id, which tells two agents of one user apart.
+    /// `URD_AGENT_ID` if not given
+    #[arg(long, value_name = "ID")]
+    pub agent_id: Option<String>,
+    /// With a model, the agent's program and its version, as acme-cli/3.1.
+    /// `URD_AGENT_PROGRAM` if not given
+    #[arg(long, value_name = "PROGRAM")]
+    pub agent_program: Option<String>,
 }
 
 /// The arguments of `urd import`.
@@ -1157,6 +1247,44 @@ fn user_name(text: &str) -> Result<String, String> {
     }
 }
 
+/// Who may approve, as `--approve-by` gives it: `person`, `agent` or `either`, after
+/// `USER=` for one user.
+fn approve_by(text: &str) -> Result<(Option<String>, Approver), String> {
+    let (user, word) = for_user(text)?;
+    let approver = match word {
+        "person" => Approver::Person,
+        "agent" => Approver::Agent,
+        "either" => Approver::Either,
+        _ => return Err(format!("not person, agent or either: {word:?}")),
+    };
+    Ok((user, approver))
+}
+
+/// A model whose agents' approvals count, as `--approve-model` gives it: a pattern, after
+/// `USER=` for one user.
+fn approve_model(text: &str) -> Result<(Option<String>, ModelPattern), String> {
+    let (user, pattern) = for_user(text)?;
+    let pattern = ModelPattern::new(pattern).map_err(|error| error.to_string())?;
+    Ok((user, pattern))
+}
+
+/// The user `text` names before its last `=`, if it names one, and what follows it.
+fn for_user(text: &str) -> Result<(Option<String>, &str), String> {
+    match text.rsplit_once('=') {
+        None => Ok((None, text)),
+        Some((user, rest)) => Ok((Some(user_name(user)?), rest)),
+    }
+}
+
+/// How approvals count, as `--approval-counting` gives it.
+fn counting(text: &str) -> Result<Counting, String> {
+    match text {
+        "per-identity" => Ok(Counting::PerIdentity),
+        "per-person" => Ok(Counting::PerPerson),
+        _ => Err(format!("not per-identity or per-person: {text:?}")),
+    }
+}
+
 /// The definition of the command line, as the parser reads it.
 pub fn command() -> clap::Command {
     Cli::command()
@@ -1322,6 +1450,10 @@ tree by its id, as a land refused for want of one names it. Its author is the
 user of the token on a server, the configured name in a local repository. The same author
 attesting the same kind of the same change or tree again replaces the attestation.
 
+An agent attesting for its user gives its model with --provenance: the user and each of
+their agents, by its model and id, keep one attestation each, and a ref's rule of approvals
+says whose count. --revoke with --provenance revokes that agent's attestation.
+
 --expires takes a span from now (30m, 12h, 7d, 2w) or a time: 2027-01-31 for the start of
 that day in UTC, or 2027-01-31T12:00:00+01:00. Past it, the attestation is listed as
 expired.
@@ -1372,6 +1504,10 @@ pub struct AttestArgs {
     /// With --revoke, the author of the attestation, if not the caller
     #[arg(long, value_name = "USER", requires = "revoke")]
     pub by: Option<String>,
+    /// The agent that attests for the user; with --revoke, the agent whose attestation is
+    /// revoked, by its model and id
+    #[command(flatten)]
+    pub provenance: ProvenanceArgs,
 }
 
 /// The arguments of `urd attestations`.

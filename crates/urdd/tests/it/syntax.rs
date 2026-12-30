@@ -121,6 +121,7 @@ async fn overlapping<A: RepoApi>(engine: &A, files: usize) -> Vec<LandRequest> {
             onto: main_ref(),
             squash: false,
             message: None,
+            agent: None,
         });
     }
     requests

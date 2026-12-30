@@ -250,6 +250,7 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
                     name: "Ada Lovelace".to_owned(),
                     email: "ada@example.com".to_owned(),
                 },
+                agent: None,
                 offset: Some(0),
                 only: Vec::new(),
             };
@@ -567,6 +568,7 @@ async fn commit_with_spy<E: Env>(
             name: "Ada Lovelace".to_owned(),
             email: "ada@example.com".to_owned(),
         },
+        agent: None,
         offset: Some(0),
         only: Vec::new(),
     };

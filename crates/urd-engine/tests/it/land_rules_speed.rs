@@ -1,14 +1,17 @@
 //! What the rules of lands cost a land on a server, over `urd-local` with every write
 //! durable: a history of 2,000 files, then 100 changesets that each write 10 of them; two
 //! refs at its head, one with no rules, one with every rule on (a tested tree, one
-//! approval, strict, squash). Each run makes a stack of 10 changesets, each writing one
-//! file of its own, at a base 100 behind or more, in three workspaces: the same changes in
-//! each, by changesets of their own, since a changeset lands once; every changeset of the
-//! ruled workspace approved by another user. Each stack first lands once where it is not
-//! measured, so that both measured lands find their rebased objects stored: onto a third
+//! approval, strict, squash), and a third with every rule on and every option of who
+//! approves too (the changeset's own people refused, who approves for everyone and for one
+//! user with lists of models, counted per person). Each run makes a stack of 10
+//! changesets, each writing one file of its own, at a base 100 behind or more, in four
+//! workspaces: the same changes in each, by changesets of their own, since a changeset
+//! lands once; every changeset of the ruled workspaces approved by another user, and for
+//! the third ref by that user's agents as well. Each stack first lands once where it is not
+//! measured, so that the measured lands find their rebased objects stored: onto a fourth
 //! ref, first moved to the head of the ref without rules, for that ref; refused for want of
-//! an attestation of its tree, which is then attested, for the ref with them. Then each
-//! lands, squashed, onto its ref, timed.
+//! an attestation of its tree, which is then attested, for the refs with them (the two land
+//! the same tree). Then each lands, squashed, onto its ref, timed.
 //! A measurement, run by hand in release:
 //!
 //! ```text
@@ -39,13 +42,14 @@ use tokio::time::Instant;
 
 use common::{build_changes, changeset, encoded, path};
 use urd_engine::{
-    About, Approvals, AttestationKind, Engine, Error, LandRefusal, LandRequest, Moves, RefName,
-    RefRules, Refusal, RepoApi, Tested, WorkspaceName,
+    About, Approvals, ApproveBy, Approver, AttestationKind, Counting, Engine, Error, LandRefusal,
+    LandRequest, Moves, RefName, RefRules, Refusal, RepoApi, Tested, WorkspaceName,
 };
 use urd_env::RealEnv;
 use urd_local::{Local, Options};
 use urd_meta::MetaBackend;
 use urd_store::ObjectBackend;
+use urd_types::agent::{Agent, AgentId, Model, ModelPattern};
 use urd_types::changeset::{FileChange, FileKind};
 use urd_types::id::{ChangesetId, ContentId};
 
@@ -131,7 +135,7 @@ where
 async fn stack<E, O, M>(
     engine: &Engine<E, O, M>,
     run: usize,
-    names: [&str; 3],
+    names: [&str; 4],
     base: ChangesetId,
 ) -> (Vec<Vec<ChangesetId>>, Vec<u64>)
 where
@@ -173,6 +177,42 @@ fn request(workspace: &str, expected: u64, onto: &str) -> LandRequest {
         onto: name(onto),
         squash: true,
         message: None,
+        agent: None,
+    }
+}
+
+/// The rule of approvals with every option of who approves on: one approval, the
+/// changeset's own people refused, agents alone for everyone, of two models, and for `bob`
+/// the person or an agent of one model or later, counted once per person.
+fn every_option() -> Approvals {
+    Approvals {
+        refuse_self: true,
+        by: vec![
+            ApproveBy {
+                user: None,
+                approver: Approver::Agent,
+                models: vec![
+                    ModelPattern::new("acme,large,2.0+").unwrap(),
+                    ModelPattern::new("example,base,1.0").unwrap(),
+                ],
+            },
+            ApproveBy {
+                user: Some("bob".to_owned()),
+                approver: Approver::Either,
+                models: vec![ModelPattern::new("acme,large,2.1+").unwrap()],
+            },
+        ],
+        counting: Counting::PerPerson,
+        ..Approvals::new(1, kind("approval"))
+    }
+}
+
+/// An agent of the model `model`, with the id `id` if given.
+fn agent(model: &str, id: Option<&str>) -> Agent {
+    Agent {
+        model: Model::new(model).unwrap(),
+        id: id.map(|id| AgentId::new(id).unwrap()),
+        program: None,
     }
 }
 
@@ -196,13 +236,13 @@ fn median(mut times: Vec<Duration>) -> Duration {
 }
 
 /// Lands, unmeasured, the stack of the workspaces `names` at `versions` through `lander`:
-/// the third onto the ref `scratch`, first moved to the head of `plain`, and the second
+/// the fourth onto the ref `scratch`, first moved to the head of `plain`, and the second
 /// onto `ruled`, refused for want of an attestation of its tree, which `ci` then attests.
 async fn probe<E, O, M>(
     engine: &Engine<E, O, M>,
     lander: &Engine<E, O, M>,
     ci: &Engine<E, O, M>,
-    names: [&str; 3],
+    names: [&str; 4],
     versions: &[u64],
 ) where
     E: urd_env::Env,
@@ -216,18 +256,118 @@ async fn probe<E, O, M>(
         .await
         .unwrap();
     lander
-        .land(request(names[2], versions[2], "scratch"))
+        .land(request(names[3], versions[3], "scratch"))
         .await
         .unwrap();
     match lander.land(request(names[1], versions[1], "ruled")).await {
         Err(Error::Refused(Refusal::Land(why))) => match *why {
             LandRefusal::Untested { tree, .. } => {
-                ci.attest_tree(tree, &kind("ci"), None, None).await.unwrap();
+                ci.attest_tree(tree, &kind("ci"), None, None, None)
+                    .await
+                    .unwrap();
             }
             other => panic!("not untested: {other:?}"),
         },
         other => panic!("not refused: {other:?}"),
     }
+}
+
+/// Makes the refs of the trial at `head`: `plain` with no rules, `ruled` with every rule,
+/// `agents` with every rule and every option of who approves, and `scratch`, which moves
+/// anywhere.
+async fn make_refs<E, O, M>(engine: &Engine<E, O, M>, head: ChangesetId)
+where
+    E: urd_env::Env,
+    O: ObjectBackend,
+    M: MetaBackend,
+{
+    let every = RefRules {
+        moves: Moves::Forward,
+        tested: Some(Box::new(Tested {
+            kind: kind("ci"),
+            by: vec!["ci".to_owned()],
+        })),
+        approvals: Some(Box::new(Approvals::new(1, kind("approval")))),
+        strict: true,
+        squash: true,
+    };
+    let anywhere = RefRules {
+        moves: Moves::Anywhere,
+        ..RefRules::default()
+    };
+    engine
+        .make_ref(&name("plain"), head, RefRules::default())
+        .await
+        .unwrap();
+    let agents = RefRules {
+        approvals: Some(Box::new(every_option())),
+        ..every.clone()
+    };
+    engine.make_ref(&name("ruled"), head, every).await.unwrap();
+    engine
+        .make_ref(&name("agents"), head, agents)
+        .await
+        .unwrap();
+    engine
+        .make_ref(&name("scratch"), head, anywhere)
+        .await
+        .unwrap();
+}
+
+/// Approves the stacks of `ids`: the second's by `bob`, a person; the third's by `bob`, by
+/// two agents of his, and by an agent of `lander`, whose own the rule refuses.
+async fn approve<E, O, M>(bob: &Engine<E, O, M>, lander: &Engine<E, O, M>, ids: &[Vec<ChangesetId>])
+where
+    E: urd_env::Env,
+    O: ObjectBackend,
+    M: MetaBackend,
+{
+    let (large, base_model) = (
+        agent("acme,large,2.1", None),
+        agent("example,base,1.0", Some("7")),
+    );
+    for id in &ids[1] {
+        bob.attest(*id, About::Change, &kind("approval"), None, None, None)
+            .await
+            .unwrap();
+    }
+    for id in &ids[2] {
+        for by in [None, Some(&large), Some(&base_model)] {
+            bob.attest(*id, About::Change, &kind("approval"), None, None, by)
+                .await
+                .unwrap();
+        }
+        lander
+            .attest(
+                *id,
+                About::Change,
+                &kind("approval"),
+                None,
+                None,
+                Some(&large),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Prints the medians of the lands onto each ref, and what the rules cost.
+fn report(plain: &[Duration], ruled: &[Duration], agents: &[Duration], head: ChangesetId) {
+    let (plain_median, ruled_median) = (median(plain.to_vec()), median(ruled.to_vec()));
+    let agents_median = median(agents.to_vec());
+    println!("no rules: median {plain_median:?} of {plain:?}");
+    println!("every rule: median {ruled_median:?} of {ruled:?}");
+    println!("every rule and every option of who approves: median {agents_median:?} of {agents:?}");
+    println!(
+        "summary: every option of who approves costs {:?} more a land of {STACK} \
+         changesets ({agents_median:?} against {ruled_median:?})",
+        agents_median.saturating_sub(ruled_median)
+    );
+    println!(
+        "summary: every rule costs {:?} more a land of {STACK} changesets ({ruled_median:?} \
+         against {plain_median:?}), the ref at {head}",
+        ruled_median.saturating_sub(plain_median)
+    );
 }
 
 #[test]
@@ -257,44 +397,23 @@ fn every_rule_on_costs_a_land_of_ten_changesets_little() {
         let mut seed = 0x2545_f491_4f6c_dd1d;
         let base = grow(&engine, None, 1, &mut seed).await;
         let mut head = grow(&engine, Some(base), BEHIND, &mut seed).await;
-        let every = RefRules {
-            moves: Moves::Forward,
-            tested: Some(Box::new(Tested {
-                kind: kind("ci"),
-                by: vec!["ci".to_owned()],
-            })),
-            approvals: Some(Box::new(Approvals {
-                count: 1,
-                kind: kind("approval"),
-                paths: Vec::new(),
-                approvers: Vec::new(),
-            })),
-            strict: true,
-            squash: true,
-        };
-        let anywhere = RefRules {
-            moves: Moves::Anywhere,
-            ..RefRules::default()
-        };
-        engine
-            .make_ref(&name("plain"), head, RefRules::default())
-            .await
-            .unwrap();
-        engine.make_ref(&name("ruled"), head, every).await.unwrap();
-        engine
-            .make_ref(&name("scratch"), head, anywhere)
-            .await
-            .unwrap();
-        let (mut plain, mut ruled) = (Vec::new(), Vec::new());
+        make_refs(&engine, head).await;
+        let (mut plain, mut ruled, mut agents) = (Vec::new(), Vec::new(), Vec::new());
         for run in 0..runs() {
-            let names = [format!("p{run}"), format!("r{run}"), format!("s{run}")];
-            let names = [names[0].as_str(), names[1].as_str(), names[2].as_str()];
+            let names = [
+                format!("p{run}"),
+                format!("r{run}"),
+                format!("a{run}"),
+                format!("s{run}"),
+            ];
+            let names = [
+                names[0].as_str(),
+                names[1].as_str(),
+                names[2].as_str(),
+                names[3].as_str(),
+            ];
             let (ids, versions) = stack(&engine, run, names, base).await;
-            for id in &ids[1] {
-                bob.attest(*id, About::Change, &kind("approval"), None, None)
-                    .await
-                    .unwrap();
-            }
+            approve(&bob, &lander, &ids).await;
             probe(&engine, &lander, &ci, names, &versions).await;
             let start = Instant::now();
             lander
@@ -308,6 +427,12 @@ fn every_rule_on_costs_a_land_of_ten_changesets_little() {
                 .await
                 .unwrap();
             ruled.push(start.elapsed());
+            let start = Instant::now();
+            lander
+                .land(request(names[2], versions[2], "agents"))
+                .await
+                .unwrap();
+            agents.push(start.elapsed());
             head = engine
                 .reference(&name("plain"))
                 .await
@@ -315,14 +440,7 @@ fn every_rule_on_costs_a_land_of_ten_changesets_little() {
                 .unwrap()
                 .head;
         }
-        let (plain_median, ruled_median) = (median(plain.clone()), median(ruled.clone()));
-        println!("no rules: median {plain_median:?} of {plain:?}");
-        println!("every rule: median {ruled_median:?} of {ruled:?}");
-        println!(
-            "summary: every rule costs {:?} more a land of {STACK} changesets ({ruled_median:?} \
-             against {plain_median:?}), the ref at {head}",
-            ruled_median.saturating_sub(plain_median)
-        );
+        report(&plain, &ruled, &agents, head);
     });
     std::fs::remove_dir_all(&dir).unwrap();
 }

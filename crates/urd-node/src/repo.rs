@@ -613,8 +613,13 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         kind: &urd_engine::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
-        self.written(self.upstream.attest(of, about, kind, note, expires).await)
+        self.written(
+            self.upstream
+                .attest(of, about, kind, note, expires, agent)
+                .await,
+        )
     }
 
     async fn attestations(&self, of: ChangesetId) -> Result<urd_engine::Attestations, Error> {
@@ -627,8 +632,13 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         kind: &urd_engine::AttestationKind,
         note: Option<&str>,
         expires: Option<i64>,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
-        self.written(self.upstream.attest_tree(tree, kind, note, expires).await)
+        self.written(
+            self.upstream
+                .attest_tree(tree, kind, note, expires, agent)
+                .await,
+        )
     }
 
     async fn revoke_tree(
@@ -636,8 +646,9 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         tree: TreeId,
         kind: &urd_engine::AttestationKind,
         by: &str,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
-        self.written(self.upstream.revoke_tree(tree, kind, by).await)
+        self.written(self.upstream.revoke_tree(tree, kind, by, agent).await)
     }
 
     async fn revoke(
@@ -646,8 +657,9 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         about: urd_engine::About,
         kind: &urd_engine::AttestationKind,
         by: &str,
+        agent: Option<&urd_types::agent::Agent>,
     ) -> Result<urd_engine::Attestation, Error> {
-        self.written(self.upstream.revoke(of, about, kind, by).await)
+        self.written(self.upstream.revoke(of, about, kind, by, agent).await)
     }
 
     async fn attestation_log(

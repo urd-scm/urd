@@ -1051,6 +1051,9 @@ message LandRequest {
   bool squash = 4;
   // The message of the squashed changeset; absent to join the stack's messages.
   optional string message = 5;
+  // The agent that lands it for the caller, as it names itself: kept with the land in the
+  // ref's log. The changesets landed keep their own provenance.
+  Agent agent = 6;
 }
 
 // A changeset of a stack, and the changeset it became.
@@ -1252,6 +1255,9 @@ message AmendRequest {
   optional string message = 6;
   // The committer of the versions made; absent for the caller.
   Person committer = 7;
+  // The agent that amends it for the caller: the new version's provenance names it.
+  // Absent keeps the changeset's provenance.
+  Agent agent = 8;
 }
 
 // A changeset above the one amended, and the changeset it became.

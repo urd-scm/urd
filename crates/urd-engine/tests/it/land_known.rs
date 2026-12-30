@@ -260,6 +260,7 @@ impl<E: Env, O: ObjectBackend + Clone, M: MetaBackend + Clone> World<E, O, M> {
                 onto: name(onto),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
     }

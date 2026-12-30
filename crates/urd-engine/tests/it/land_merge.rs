@@ -163,6 +163,7 @@ fn request(name: &str, expected: u64) -> LandRequest {
         onto: main_ref(),
         squash: false,
         message: None,
+        agent: None,
     }
 }
 
@@ -985,6 +986,7 @@ fn the_files_a_land_merged_are_kept_in_its_entry_and_decode_only_as_written() {
             pairs: vec![(id(2), id(3))],
             squashed: false,
             merged: vec![merged("a", Some(Step::Syntax)), merged("b", None)],
+            agent: None,
         }],
     };
     let bytes = land.encode();

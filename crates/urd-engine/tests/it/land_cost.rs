@@ -216,6 +216,7 @@ impl Setup {
             onto: self.main.clone(),
             squash: false,
             message: None,
+            agent: None,
         }
     }
 
@@ -462,6 +463,7 @@ async fn made_at(
         onto: RefName::new("main").unwrap(),
         squash: false,
         message: None,
+        agent: None,
     }
 }
 

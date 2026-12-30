@@ -1,10 +1,11 @@
 //! The changeset that records changes of a working copy: built the same from the same
 //! changes, wherever they were found (a status of the files on disk, or the changes a
 //! virtual working copy kept), so that the same changes on the same parents, with the same
-//! message, author, time and change id, make the same changeset, and the same id.
+//! message, author, time, change id and provenance, make the same changeset, and the same
+//! id.
 
 use urd_types::changeset::{
-    BuiltFileChanges, Changeset, FileChange, FileChangesBuilder, Person, Timestamp,
+    BuiltFileChanges, Changeset, FileChange, FileChangesBuilder, Person, Provenance, Timestamp,
 };
 use urd_types::id::{ChangeId, ChangesetId};
 use urd_types::path::RepoPath;
@@ -24,6 +25,9 @@ pub struct Record {
     pub time: Timestamp,
     /// The logical change it is a version of.
     pub change_id: ChangeId,
+    /// Who or what wrote it beside its author, as an agent working for them: `None` for
+    /// the author alone.
+    pub provenance: Option<Provenance>,
 }
 
 /// The file changes that record `changes`, given in the order of paths, built on `parents`,
@@ -76,6 +80,7 @@ pub fn changeset(parents: &[ChangesetId], built: BuiltFileChanges, record: Recor
     changeset.message = record.message;
     changeset.file_changes = built.file_changes;
     changeset.change_id = Some(record.change_id);
+    changeset.provenance = record.provenance;
     changeset
 }
 
@@ -139,6 +144,7 @@ mod tests {
                 offset_minutes: 60,
             },
             change_id: ChangeId::from_bytes([3; ChangeId::LEN]),
+            provenance: None,
         };
         let bytes = || {
             let built = file_changes(&parents, &changes, |_| unreachable!()).unwrap();

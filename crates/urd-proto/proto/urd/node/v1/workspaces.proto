@@ -235,7 +235,22 @@ message CommitRequest {
   bytes into = 10;
   // For an amend, the ref whose history is not amended; absent for none.
   optional string onto = 11;
+  // The agent that records it for the user, as it names itself: the changeset's
+  // provenance names it. Absent for none: an amend then keeps the changeset's.
+  Agent agent = 12;
 }
+
+// An agent working for a user, with the user's token, as it names itself: declared, never
+// proven, and checked for its form alone.
+message Agent {
+  // Its model, exactly `provider,family,version`, as `acme,large,2.1`.
+  string model = 1;
+  // Its id, which tells two agents of one user apart; absent if it gave none.
+  optional string id = 2;
+  // Its program with its version, as `acme-cli/3.1`; absent if it gave none.
+  optional string program = 3;
+}
+
 
 // Why a call changed nothing, where the daemon refused before the server was asked.
 enum Refusal {

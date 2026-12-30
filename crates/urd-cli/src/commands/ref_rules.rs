@@ -12,9 +12,19 @@
 //! - `--approvals N [--approval-kind KIND] [--approval-path PATH]... [--approver USER]...`:
 //!   each changeset of the stack that changes a path under one of the paths (any path if
 //!   none) needs `N` attestations of the kind (`approval` if absent) of its change, by users
-//!   who wrote the repository when they made them, other than its author, among the
-//!   approvers if given, and no file is merged on the server; `--no-approvals` turns it off.
-//!   The kind, the paths or the approvers alone change those of the rule the ref has.
+//!   who wrote the repository when they made them, among the approvers if given, and no
+//!   file is merged on the server; `--no-approvals` turns it off. The kind, the paths or the
+//!   approvers alone change those of the rule the ref has.
+//! - `--self-refused`: the approvals of the changeset's own people (its author, its
+//!   workspace's owner, its lander, and their agents) do not count; `--no-self-refused`,
+//!   the default, counts them.
+//! - `--approve-by [USER=]person|agent|either`... and `--approve-model [USER=]MODEL[+]`...:
+//!   whose approvals count, for everyone or for one user, and the models an agent's must
+//!   be of (`+` for that version or a later one of its provider and family). Given, they
+//!   replace the entries of the rule; `--no-approve-by` removes them all. Models for a
+//!   person's approvals alone are `usage`.
+//! - `--approval-counting per-identity|per-person`: approvals count once per identity (the
+//!   person, and each agent by its model and id), the default, or once per user.
 //! - `--strict`: a file both the stack and the ref changed is refused, never merged;
 //!   `--no-strict` turns it off.
 //! - `--squash`: lands must be squashed; `--no-squash` turns it off.
@@ -26,12 +36,13 @@
 //! The answer is the document `urd.ref-rules.v1`: the ref, its changeset, how it moves, its
 //! rules (an absent rule is off), and what was done: `shown`, `set` or `unchanged`.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use serde::Serialize;
 use urd_engine::{
-    Approvals, AttestationKind, Error, Ref, RefName, RefRules, RefRulesRefusal, Refusal, RepoApi,
-    Tested,
+    Approvals, ApproveBy, Approver, AttestationKind, Counting, Error, Ref, RefName, RefRules,
+    RefRulesRefusal, Refusal, RepoApi, Tested,
 };
 use urd_env::Env;
 
@@ -85,6 +96,81 @@ pub struct ApprovalsEntry {
     pub paths: Vec<String>,
     /// The users whose approvals count; any user who writes the repository if none.
     pub approvers: Vec<String>,
+    /// Whether the approvals of the changeset's own people are refused.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub refuse_self: bool,
+    /// Who may approve, for everyone (no user) and per user; anyone, of any model, if none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub by: Vec<ApproveByEntry>,
+    /// How approvals count: `per-person`; absent for `per-identity`, the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counting: Option<&'static str>,
+}
+
+/// An entry of who may approve, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ApproveByEntry {
+    /// The user it is for; absent for everyone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Whose approvals count: `person`, `agent` or `either`.
+    pub approver: &'static str,
+    /// The models an agent's approval must be of, `+` for that version or a later one; any
+    /// if none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
+impl ApproveByEntry {
+    /// The entry of `by`.
+    fn of(by: &ApproveBy) -> Self {
+        Self {
+            user: by.user.clone(),
+            approver: approver_word(by.approver),
+            models: by.models.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// The entry as a line for a person: who it is for, then whose approvals count, of
+    /// which models.
+    fn line(&self) -> String {
+        let whose = match self.approver {
+            "person" => "the person's alone",
+            "agent" => "an agent's alone",
+            _ => "the person's or an agent's",
+        };
+        let mut line = format!("{}: {whose}", self.user.as_deref().unwrap_or("anyone"));
+        if !self.models.is_empty() {
+            let models: Vec<String> = self
+                .models
+                .iter()
+                .map(|model| match model.strip_suffix('+') {
+                    Some(model) => format!("{model} or later"),
+                    None => model.clone(),
+                })
+                .collect();
+            line.push_str(", of ");
+            line.push_str(&models.join(", or "));
+        }
+        line
+    }
+
+    /// The entry as a marker of `urd refs`: `approve-by:[USER=]WHO`.
+    fn marker(&self) -> String {
+        match &self.user {
+            Some(user) => format!("approve-by:{user}={}", self.approver),
+            None => format!("approve-by:{}", self.approver),
+        }
+    }
+}
+
+/// The word of `approver`.
+fn approver_word(approver: Approver) -> &'static str {
+    match approver {
+        Approver::Person => "person",
+        Approver::Agent => "agent",
+        Approver::Either => "either",
+    }
 }
 
 impl RulesEntry {
@@ -104,6 +190,12 @@ impl RulesEntry {
                     .map(|path| path.as_str().to_owned())
                     .collect(),
                 approvers: approvals.approvers.clone(),
+                refuse_self: approvals.refuse_self,
+                by: approvals.by.iter().map(ApproveByEntry::of).collect(),
+                counting: match approvals.counting {
+                    Counting::PerPerson => Some("per-person"),
+                    Counting::PerIdentity => None,
+                },
             }),
             strict: rules.strict,
             squash: rules.squash,
@@ -116,7 +208,8 @@ impl RulesEntry {
     }
 
     /// The short markers of the rules that are on, as `urd refs` writes them:
-    /// `tested:USER,...`, `approvals:N`, `approvers:USER,...`, `strict`, `squash`.
+    /// `tested:USER,...`, `approvals:N`, `approvers:USER,...`, `self-refused`,
+    /// `approve-by:[USER=]WHO`..., `per-person`, `strict`, `squash`.
     pub fn markers(&self) -> Vec<String> {
         let mut markers = Vec::new();
         if let Some(tested) = &self.tested {
@@ -126,6 +219,13 @@ impl RulesEntry {
             markers.push(format!("approvals:{}", approvals.count));
             if !approvals.approvers.is_empty() {
                 markers.push(format!("approvers:{}", approvals.approvers.join(",")));
+            }
+            if approvals.refuse_self {
+                markers.push("self-refused".to_owned());
+            }
+            markers.extend(approvals.by.iter().map(ApproveByEntry::marker));
+            if let Some(counting) = approvals.counting {
+                markers.push(counting.to_owned());
             }
         }
         if self.strict {
@@ -197,12 +297,26 @@ impl Answer for RefRulesAnswer {
             } else {
                 format!(" among {}", approvals.approvers.join(", "))
             };
+            let other = if approvals.refuse_self {
+                " other than its own people"
+            } else {
+                ""
+            };
             writeln!(
                 out,
-                "  approvals  each changeset {paths} needs {} {} by writers other than its \
-                 author{among}, and no file is merged on the server",
+                "  approvals  each changeset {paths} needs {} {} by writers{other}{among}, and \
+                 no file is merged on the server",
                 approvals.count, approvals.kind
             )?;
+            for by in &approvals.by {
+                writeln!(out, "  who        {}", by.line())?;
+            }
+            if approvals.counting.is_some() {
+                writeln!(
+                    out,
+                    "  counted    once per person, whoever of them and their agents approved"
+                )?;
+            }
         }
         if rules.strict {
             writeln!(
@@ -330,15 +444,11 @@ fn changed(rules: &RefRules, args: &RefRulesArgs) -> Result<RefRules, Failure> {
         || args.approval_kind.is_some()
         || !args.approval_path.is_empty()
         || !args.approver.is_empty()
+        || args.touches_who()
     {
         let mut approvals = match (rules.approvals.take(), args.approvals) {
             (Some(approvals), _) => approvals,
-            (None, Some(count)) => Box::new(Approvals {
-                count,
-                kind: AttestationKind::approval(),
-                paths: Vec::new(),
-                approvers: Vec::new(),
-            }),
+            (None, Some(count)) => Box::new(Approvals::new(count, AttestationKind::approval())),
             (None, None) => return Err(no_count()),
         };
         if let Some(count) = args.approvals {
@@ -353,6 +463,7 @@ fn changed(rules: &RefRules, args: &RefRulesArgs) -> Result<RefRules, Failure> {
         if !args.approver.is_empty() {
             approvals.approvers.clone_from(&args.approver);
         }
+        who(&mut approvals, args)?;
         rules.approvals = Some(approvals);
     }
     if args.strict || args.no_strict {
@@ -362,6 +473,83 @@ fn changed(rules: &RefRules, args: &RefRulesArgs) -> Result<RefRules, Failure> {
         rules.squash = args.squash;
     }
     Ok(rules)
+}
+
+/// The rule of approvals `approvals` with the changes of `args` to who approves and how
+/// approvals count.
+///
+/// # Errors
+///
+/// `usage` for models of a user whose entry takes the person's approvals alone, and for
+/// two words of who approves for one user.
+fn who(approvals: &mut Approvals, args: &RefRulesArgs) -> Result<(), Failure> {
+    if args.self_refused || args.no_self_refused {
+        approvals.refuse_self = args.self_refused;
+    }
+    if let Some(counting) = args.approval_counting {
+        approvals.counting = counting;
+    }
+    if args.no_approve_by {
+        approvals.by.clear();
+    } else if !args.approve_by.is_empty() || !args.approve_model.is_empty() {
+        let mut entries: BTreeMap<Option<String>, ApproveBy> = BTreeMap::new();
+        let empty = |user: &Option<String>, approver| ApproveBy {
+            user: user.clone(),
+            approver,
+            models: Vec::new(),
+        };
+        for (user, approver) in &args.approve_by {
+            if entries
+                .insert(user.clone(), empty(user, *approver))
+                .is_some()
+            {
+                return Err(who_usage(
+                    "--approve-by",
+                    format!("--approve-by names {} twice", for_whom(user.as_deref())),
+                ));
+            }
+        }
+        for (user, model) in &args.approve_model {
+            let found = entries
+                .entry(user.clone())
+                .or_insert_with(|| empty(user, Approver::Either));
+            if found.approver == Approver::Person {
+                return Err(who_usage(
+                    "--approve-model",
+                    format!(
+                        "models for {}, whose approvals count as the person's alone",
+                        for_whom(user.as_deref())
+                    ),
+                ));
+            }
+            found.models.push(model.clone());
+        }
+        approvals.by = entries.into_values().collect();
+    }
+    Ok(())
+}
+
+/// Who an entry of who approves is for, for a person.
+fn for_whom(user: Option<&str>) -> String {
+    user.map_or_else(|| "everyone".to_owned(), |user| format!("the user {user}"))
+}
+
+/// The `usage` failure of the option `argument` of who approves.
+fn who_usage(argument: &str, message: String) -> Failure {
+    Failure::new(
+        message,
+        Some(
+            "give each user's word once, as `--approve-by bob=agent`, and models with agent \
+             or either"
+                .to_owned(),
+        ),
+        Details::Usage {
+            problem: "invalid-value",
+            argument: Some(argument.to_owned()),
+            value: None,
+            suggestions: Vec::new(),
+        },
+    )
 }
 
 /// The failure of a rule of a tested tree that names no user whose attestations count.
@@ -382,8 +570,8 @@ fn no_testers() -> Failure {
 /// rule of approvals.
 fn no_count() -> Failure {
     Failure::new(
-        "the ref has no rule of approvals: --approval-kind, --approval-path and --approver \
-         change one",
+        "the ref has no rule of approvals: --approval-kind, --approval-path, --approver and \
+         the options of who approves change one",
         Some("give the count too, as `--approvals 1`".to_owned()),
         Details::Usage {
             problem: "missing-argument",
@@ -430,6 +618,12 @@ mod tests {
             no_strict: false,
             squash: false,
             no_squash: false,
+            self_refused: false,
+            no_self_refused: false,
+            approve_by: Vec::new(),
+            approve_model: Vec::new(),
+            no_approve_by: false,
+            approval_counting: None,
         }
     }
 
@@ -512,10 +706,8 @@ mod tests {
                 by: vec!["ci-bot".to_owned(), "ci-mac".to_owned()],
             })),
             approvals: Some(Box::new(Approvals {
-                count: 2,
-                kind: AttestationKind::approval(),
-                paths: Vec::new(),
                 approvers: vec!["bob".to_owned(), "cleo".to_owned()],
+                ..Approvals::new(2, AttestationKind::approval())
             })),
             strict: true,
             squash: true,

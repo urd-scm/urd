@@ -29,6 +29,7 @@ use urd_env::{Env, Net, RealEnv};
 use urd_meta::MemMeta;
 use urd_rpc::{Guard, RemoteClient, Resolve, ServiceOptions};
 use urd_store::MemObjects;
+use urd_types::agent::{Agent, AgentId, AgentProgram, Model};
 use urd_types::id::ChangesetId;
 
 /// The repository `mono`, served to each caller as an engine that acts for them, and knows
@@ -188,6 +189,7 @@ fn an_attestation_over_the_wire_is_the_token_users() {
                 &AttestationKind::approval(),
                 Some("looks right"),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -195,7 +197,7 @@ fn an_attestation_over_the_wire_is_the_token_users() {
         assert_eq!(made.note.as_deref(), Some("looks right"));
         let ci = checked.client("ci", Op::Write);
         let passed = ci
-            .attest(head, About::Tree, &kind("ci/linux"), None, None)
+            .attest(head, About::Tree, &kind("ci/linux"), None, None, None)
             .await
             .unwrap();
         assert_eq!(passed.by, "ci");
@@ -232,6 +234,72 @@ fn an_attestation_over_the_wire_is_the_token_users() {
 }
 
 #[test]
+fn an_agents_attestation_crosses_the_wire_with_its_agent_and_keeps_its_own_place() {
+    run(async {
+        let checked = Checked::start().await;
+        let head = checked.head;
+        let approval = AttestationKind::approval();
+        let ada = checked.client("ada", Op::Write);
+        let agent = Agent {
+            model: Model::new("acme,large,2.1-rc").unwrap(),
+            id: Some(AgentId::new("run-7").unwrap()),
+            program: Some(AgentProgram::new("acme-cli/3.1").unwrap()),
+        };
+        let person = ada
+            .attest(head, About::Change, &approval, None, None, None)
+            .await
+            .unwrap();
+        let made = ada
+            .attest(head, About::Change, &approval, None, None, Some(&agent))
+            .await
+            .unwrap();
+        assert_eq!(made.by, "ada");
+        assert_eq!(made.agent.as_ref(), Some(&agent));
+        let tree = ada
+            .attest_tree(
+                checked.engine.root_tree(head).await.unwrap(),
+                &kind("ci"),
+                None,
+                None,
+                Some(&agent),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tree.agent.as_ref(), Some(&agent));
+        // Kept as answered, beside the person's.
+        let kept = checked.engine.attestations(head).await.unwrap();
+        assert_eq!(kept.of_change, [person.clone(), made.clone()]);
+        assert_eq!(
+            timeless(&ada.attestations(head).await.unwrap()),
+            timeless(&kept)
+        );
+        // Revoked by its model and id, whatever program the call names: the person's stays.
+        let named = Agent {
+            program: None,
+            ..agent.clone()
+        };
+        let revoked = ada
+            .revoke(head, About::Change, &approval, "ada", Some(&named))
+            .await
+            .unwrap();
+        assert_eq!(revoked.agent.as_ref(), Some(&agent));
+        let kept = checked.engine.attestations(head).await.unwrap();
+        assert!(kept.of_change[0].revoked.is_none());
+        assert!(kept.of_change[1].revoked.is_some());
+        // A model that breaks its form, in a request, is a bad request.
+        let token = checked.token("ada", "mono", Op::Write);
+        let body = format!(
+            r#"{{"changeset":"{}","kind":"approval","agent":{{"model":"acme,large"}}}}"#,
+            base64(head.hash().as_bytes())
+        );
+        let answer = call_json(&checked, "Attest", &body, token.as_str()).await;
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        assert!(answer.contains("no version"), "{answer}");
+        checked.server.stop().await;
+    });
+}
+
+#[test]
 fn an_attestation_over_the_wire_says_whether_its_token_writes_the_repository() {
     run(async {
         let checked = Checked::start().await;
@@ -241,7 +309,7 @@ fn an_attestation_over_the_wire_says_whether_its_token_writes_the_repository() {
         for (user, op) in [("rita", Op::Read), ("bob", Op::Write), ("root", Op::Admin)] {
             let made = checked
                 .client(user, op)
-                .attest(head, About::Change, &approval, None, None)
+                .attest(head, About::Change, &approval, None, None, None)
                 .await
                 .unwrap();
             marks.push((made.by.clone(), made.writer));
@@ -301,13 +369,20 @@ fn a_token_that_reads_attests_lists_reads_the_log_and_revokes_its_own() {
                 &AttestationKind::approval(),
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
         let listed = ada.attestations(head).await.unwrap();
         assert_eq!(listed.of_change, std::slice::from_ref(&made));
         let revoked = ada
-            .revoke(head, About::Change, &AttestationKind::approval(), "ada")
+            .revoke(
+                head,
+                About::Change,
+                &AttestationKind::approval(),
+                "ada",
+                None,
+            )
             .await
             .unwrap();
         let by = revoked.revoked.as_ref().map(|r| r.by.as_str());
@@ -327,12 +402,15 @@ fn an_attestation_is_revoked_by_its_author_or_an_admin_alone() {
         let head = checked.head;
         let approval = AttestationKind::approval();
         let ada = checked.client("ada", Op::Read);
-        ada.attest(head, About::Change, &approval, None, None)
+        ada.attest(head, About::Change, &approval, None, None, None)
             .await
             .unwrap();
         // A writer is no admin: another's attestation is not theirs to revoke.
         let paul = checked.client("paul", Op::Write);
-        let refusal = attestation_refused(paul.revoke(head, About::Change, &approval, "ada").await);
+        let refusal = attestation_refused(
+            paul.revoke(head, About::Change, &approval, "ada", None)
+                .await,
+        );
         assert_eq!(
             refusal,
             AttestationRefusal::NotAuthor {
@@ -344,14 +422,18 @@ fn an_attestation_is_revoked_by_its_author_or_an_admin_alone() {
         // An admin revokes any, and is named as who did.
         let grace = checked.client("grace", Op::Admin);
         let revoked = grace
-            .revoke(head, About::Change, &approval, "ada")
+            .revoke(head, About::Change, &approval, "ada", None)
             .await
             .unwrap();
         assert_eq!(revoked.by, "ada");
         let by = revoked.revoked.as_ref().map(|r| r.by.as_str());
         assert_eq!(by, Some("grace"));
         // An attestation that is not there is missing, to an admin as to its author.
-        let refusal = attestation_refused(grace.revoke(head, About::Tree, &approval, "ada").await);
+        let refusal = attestation_refused(
+            grace
+                .revoke(head, About::Tree, &approval, "ada", None)
+                .await,
+        );
         assert!(
             matches!(refusal, AttestationRefusal::Missing { ref by, .. } if by == "ada"),
             "{refusal:?}"
@@ -370,7 +452,7 @@ fn a_call_without_a_token_that_reads_the_repository_attests_nothing() {
         assert_eq!(
             transport(
                 anonymous
-                    .attest(head, About::Change, &approval, None, None)
+                    .attest(head, About::Change, &approval, None, None, None)
                     .await
             ),
             TransportKind::Unauthenticated
@@ -383,7 +465,7 @@ fn a_call_without_a_token_that_reads_the_repository_attests_nothing() {
         assert_eq!(
             transport(
                 elsewhere
-                    .attest(head, About::Change, &approval, None, None)
+                    .attest(head, About::Change, &approval, None, None, None)
                     .await
             ),
             TransportKind::Denied
@@ -399,7 +481,7 @@ fn a_call_without_a_token_that_reads_the_repository_attests_nothing() {
         assert_eq!(
             transport(
                 elsewhere
-                    .revoke(head, About::Change, &approval, "ada")
+                    .revoke(head, About::Change, &approval, "ada", None)
                     .await
             ),
             TransportKind::Denied
@@ -430,6 +512,7 @@ fn the_answers_and_refusals_over_the_wire_are_the_engines() {
                 &approval,
                 Some("fine"),
                 Some(4_102_444_800_000),
+                None,
             )
             .await
             .unwrap();
@@ -440,13 +523,13 @@ fn the_answers_and_refusals_over_the_wire_are_the_engines() {
         );
         assert_eq!(listed.of_change, [made]);
         remote
-            .attest(head, About::Tree, &kind("ci/linux"), None, Some(1))
+            .attest(head, About::Tree, &kind("ci/linux"), None, Some(1), None)
             .await
             .unwrap();
         let listed = remote.attestations(head).await.unwrap();
         assert!(listed.of_tree[0].is_expired_at(listed.now));
         remote
-            .revoke(head, About::Tree, &kind("ci/linux"), "ada")
+            .revoke(head, About::Tree, &kind("ci/linux"), "ada", None)
             .await
             .unwrap();
         // The log, page by page, as the engine's.
@@ -467,27 +550,35 @@ fn the_answers_and_refusals_over_the_wire_are_the_engines() {
         let calls: Vec<(Result<Attestation, Error>, Result<Attestation, Error>)> = vec![
             (
                 remote
-                    .attest(unknown, About::Change, &approval, None, None)
+                    .attest(unknown, About::Change, &approval, None, None, None)
                     .await,
                 local
-                    .attest(unknown, About::Change, &approval, None, None)
+                    .attest(unknown, About::Change, &approval, None, None, None)
                     .await,
             ),
             (
                 remote
-                    .attest(head, About::Change, &approval, Some(&long), None)
+                    .attest(head, About::Change, &approval, Some(&long), None, None)
                     .await,
                 local
-                    .attest(head, About::Change, &approval, Some(&long), None)
+                    .attest(head, About::Change, &approval, Some(&long), None, None)
                     .await,
             ),
             (
-                remote.revoke(head, About::Change, &approval, "grace").await,
-                local.revoke(head, About::Change, &approval, "grace").await,
+                remote
+                    .revoke(head, About::Change, &approval, "grace", None)
+                    .await,
+                local
+                    .revoke(head, About::Change, &approval, "grace", None)
+                    .await,
             ),
             (
-                remote.revoke(unknown, About::Tree, &approval, "ada").await,
-                local.revoke(unknown, About::Tree, &approval, "ada").await,
+                remote
+                    .revoke(unknown, About::Tree, &approval, "ada", None)
+                    .await,
+                local
+                    .revoke(unknown, About::Tree, &approval, "ada", None)
+                    .await,
             ),
         ];
         for (remote, local) in calls {
@@ -520,13 +611,17 @@ fn a_server_whose_repository_acts_for_no_one_attests_nothing() {
         assert_eq!(
             attestation_refused(
                 remote
-                    .attest(head, About::Change, &approval, None, None)
+                    .attest(head, About::Change, &approval, None, None, None)
                     .await
             ),
             AttestationRefusal::NoUser
         );
         assert_eq!(
-            attestation_refused(remote.revoke(head, About::Change, &approval, "ada").await),
+            attestation_refused(
+                remote
+                    .revoke(head, About::Change, &approval, "ada", None)
+                    .await
+            ),
             AttestationRefusal::NoUser
         );
         server.stop().await;

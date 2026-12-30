@@ -86,6 +86,7 @@ fn a_land_through_a_server_is_told_to_the_watch_of_its_ref_and_answers_what_land
                 onto: name("main"),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
             .unwrap();
@@ -98,6 +99,7 @@ fn a_land_through_a_server_is_told_to_the_watch_of_its_ref_and_answers_what_land
                 onto: name("main"),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
             .unwrap();
@@ -134,6 +136,7 @@ fn a_land_through_a_server_is_told_to_the_watch_of_its_ref_and_answers_what_land
                 onto: name("main"),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
             .unwrap();
@@ -165,6 +168,7 @@ fn a_land_the_repository_refuses_comes_back_as_the_same_refusal() {
                 onto: name("main"),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
             .unwrap();
@@ -175,6 +179,7 @@ fn a_land_the_repository_refuses_comes_back_as_the_same_refusal() {
                 onto: name("main"),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
             .unwrap_err();
@@ -206,6 +211,7 @@ fn a_land_the_repository_refuses_comes_back_as_the_same_refusal() {
                 onto: name("nowhere"),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
             .unwrap_err();
@@ -220,6 +226,7 @@ fn a_land_the_repository_refuses_comes_back_as_the_same_refusal() {
                 onto: name("main"),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
             .unwrap_err();
@@ -261,6 +268,7 @@ fn onto_main(name: &str, expected: u64) -> LandRequest {
         onto: RefName::new("main").unwrap(),
         squash: false,
         message: None,
+        agent: None,
     }
 }
 

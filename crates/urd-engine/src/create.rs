@@ -10,6 +10,7 @@ use urd_derive::{
 use urd_env::Env;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
 use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
+use urd_types::agent::Agent;
 use urd_types::changeset::{
     Changeset, FileChange, FileChanges, check_file_changes_async, file_changes_async,
 };
@@ -329,6 +330,10 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
 
         if changeset.snapshot {
             return Err(refuse(ChangesetRefusal::Snapshot));
+        }
+        if let Some(provenance) = &changeset.provenance {
+            Agent::from_provenance(provenance)
+                .map_err(|error| refuse(ChangesetRefusal::BadProvenance(error)))?;
         }
 
         if let FileChanges::Sharded(top) = changeset.file_changes {

@@ -547,6 +547,7 @@ fn each_move_of_a_workspace_is_told_once_after_its_transaction_by_every_way_it_m
                 onto: main.clone(),
                 squash: false,
                 message: None,
+                agent: None,
             })
             .await
             .unwrap();

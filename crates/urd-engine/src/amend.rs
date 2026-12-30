@@ -88,6 +88,9 @@ async fn attempt<E: Env, O: ObjectBackend, M: MetaBackend>(
     made.parents = parent.into_iter().collect();
     made.message.clone_from(message);
     made.committer = Some(committer.clone());
+    if let Some(agent) = &call.agent {
+        made.provenance = Some(agent.provenance());
+    }
     made.commit_time = Some(Timestamp {
         millis,
         offset_minutes: 0,

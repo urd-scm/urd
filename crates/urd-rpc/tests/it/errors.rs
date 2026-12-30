@@ -30,15 +30,16 @@ use urd_engine::state::{StateError, StateProblem};
 use urd_engine::{AmendRefusal, MergeConflict, MergeConflictKind, Step};
 use urd_engine::{
     AttestationKind, AttestationRefusal, ChangesetRefusal, Conflict, ConflictKind, Damage, Error,
-    Failure, LandRefusal, Moves, Oid, Ref, RefName, RefRules, RefRulesRefusal, Refusal,
+    Failure, LandRefusal, Moves, NotCounted, Oid, Ref, RefName, RefRules, RefRulesRefusal, Refusal,
     RegionRefusal, RepoApi, SourceId, SourceName, Subject, Tag, Transport, TransportKind,
-    Unapproved, Workspace, WorkspaceName,
+    Unapproved, Uncounted, Workspace, WorkspaceName,
 };
 use urd_env::RealEnv;
 use urd_meta::{InvalidTxn, MetaError, Part};
 use urd_rpc::RemoteCause;
 use urd_store::StoreError;
 use urd_types::Hash;
+use urd_types::agent::{Agent, AgentError, AgentId, AgentPart, AgentProblem, Model};
 use urd_types::cbor::DecodeError;
 use urd_types::changeset::ChangesetError;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, PatchId, TreeId};
@@ -252,7 +253,46 @@ fn changeset_refusals() -> Vec<ChangesetRefusal> {
         path: path("src/lib.rs"),
         conflict: urd_types::id::ConflictId::from_hash(hash(46)),
     });
+    whys.extend(
+        agent_errors()
+            .into_iter()
+            .map(ChangesetRefusal::BadProvenance),
+    );
     whys
+}
+
+/// Each part of an agent's identity with each problem it may have.
+fn agent_errors() -> Vec<AgentError> {
+    let parts = [
+        AgentPart::Model,
+        AgentPart::Provider,
+        AgentPart::Family,
+        AgentPart::Version,
+        AgentPart::Id,
+        AgentPart::Program,
+    ];
+    let problems = [
+        AgentProblem::Missing,
+        AgentProblem::Empty,
+        AgentProblem::TooLong,
+        AgentProblem::Char('A'),
+        AgentProblem::Char('\u{e9}'),
+        AgentProblem::TooManyParts,
+        AgentProblem::Version,
+    ];
+    parts
+        .into_iter()
+        .flat_map(|part| problems.map(|problem| AgentError { part, problem }))
+        .collect()
+}
+
+/// An agent of the model `model`, with the id `id` if given.
+fn agent(model: &str, id: Option<&str>) -> Agent {
+    Agent {
+        model: Model::new(model).unwrap(),
+        id: id.map(|id| AgentId::new(id).unwrap()),
+        program: None,
+    }
 }
 
 #[allow(clippy::too_many_lines, reason = "a list of every refusal of a land")]
@@ -377,12 +417,36 @@ fn rule_refusals() -> Vec<LandRefusal> {
                     patch: PatchId::from_hash(hash(41)),
                     approvals: 0,
                     needed: 2,
+                    uncounted: [
+                        NotCounted::Revoked,
+                        NotCounted::Expired,
+                        NotCounted::NotWriter,
+                        NotCounted::NotApprover,
+                        NotCounted::Own,
+                        NotCounted::PersonRefused,
+                        NotCounted::AgentRefused,
+                        NotCounted::ModelRefused,
+                        NotCounted::SamePerson,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, why)| Uncounted {
+                        by: format!("user-{n}"),
+                        agent: match n % 3 {
+                            0 => None,
+                            1 => Some(agent("acme,large,2.1", None)),
+                            _ => Some(agent("example,base,1.0-rc", Some("run-7"))),
+                        },
+                        why,
+                    })
+                    .collect(),
                 },
                 Unapproved {
                     id: changeset(42),
                     patch: PatchId::from_hash(hash(43)),
                     approvals: 1,
                     needed: 2,
+                    uncounted: Vec::new(),
                 },
             ],
         },
@@ -407,6 +471,15 @@ fn ref_rules_refusals() -> Vec<RefRulesRefusal> {
         RefRulesRefusal::TooManyUsers { count: 65, max: 64 },
         RefRulesRefusal::BadUser {
             user: "a,b".to_owned(),
+        },
+        RefRulesRefusal::TwiceInApproveBy { user: None },
+        RefRulesRefusal::TwiceInApproveBy {
+            user: Some("bob".to_owned()),
+        },
+        RefRulesRefusal::TooManyModels { count: 17, max: 16 },
+        RefRulesRefusal::ModelsForPerson { user: None },
+        RefRulesRefusal::ModelsForPerson {
+            user: Some("cleo".to_owned()),
         },
     ]
 }
@@ -1250,14 +1323,19 @@ fn the_code_of_refused_rules_of_a_ref_says_what_is_wrong() {
     use connectrpc::ErrorCode;
     let code =
         |why: RefRulesRefusal| urd_rpc::connect_error(&Error::Refused(Refusal::RefRules(why))).code;
-    // Not kept: a server of an earlier version; a bound broken, no user or a bad one: of
-    // what the call holds; a move of a ref kept for lands: what the repository holds says
-    // no.
+    // Not kept: a server of an earlier version; a bound broken, no user or a bad one, who
+    // approves said twice for one user or with models for a person: of what the call
+    // holds; a move of a ref kept for lands: what the repository holds says no.
     let expected = [
         ErrorCode::Unimplemented,
         ErrorCode::InvalidArgument,
         ErrorCode::InvalidArgument,
         ErrorCode::FailedPrecondition,
+        ErrorCode::InvalidArgument,
+        ErrorCode::InvalidArgument,
+        ErrorCode::InvalidArgument,
+        ErrorCode::InvalidArgument,
+        ErrorCode::InvalidArgument,
         ErrorCode::InvalidArgument,
         ErrorCode::InvalidArgument,
         ErrorCode::InvalidArgument,

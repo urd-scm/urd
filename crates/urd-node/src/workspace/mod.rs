@@ -1542,6 +1542,7 @@ impl<E: Env> Workspaces<E> {
                 name: request.author_name.clone(),
                 email: request.author_email.clone(),
             }),
+            agent: commit::agent(&request)?.map(Box::new),
         };
         let amended = client
             .amend(call)

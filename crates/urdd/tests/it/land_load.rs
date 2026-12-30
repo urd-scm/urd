@@ -412,6 +412,7 @@ async fn make_stacks(
                 onto: main_ref(),
                 squash: false,
                 message: None,
+                agent: None,
             },
             file: (RepoPath::new(&path).unwrap(), bytes),
             line,

@@ -206,6 +206,7 @@ where
         onto: RefName::new("main").unwrap(),
         squash: false,
         message: None,
+        agent: None,
     }
 }
 

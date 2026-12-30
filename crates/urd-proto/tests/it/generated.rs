@@ -148,6 +148,7 @@ const SHARED: &[&str] = &[
     "Moves",
     "Conflict",
     "ConflictKind",
+    "Agent",
 ];
 
 /// The code of the errors, generated into `out`.

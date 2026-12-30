@@ -14,6 +14,7 @@ use urd_env::{Env, FileOf};
 use urd_proto::node::v1 as pn;
 use urd_rpc::RemoteClient;
 use urd_store::Namespace;
+use urd_types::agent::{Agent, AgentError, AgentId, AgentProgram, Model};
 use urd_types::changeset::{Person, Timestamp};
 use urd_types::id::{ChangeId, ChangesetId, ContentId};
 use urd_types::object::{Object as _, ObjectType};
@@ -76,6 +77,37 @@ pub(super) fn upstream(error: &Error) -> connectrpc::ConnectError {
     urd_rpc::connect_error(error)
 }
 
+/// The agent that records the commit of `request` for its user, as it names itself: `None`
+/// for none.
+///
+/// # Errors
+///
+/// An agent whose model, id or program breaks its rules, as `invalid_argument`.
+pub(super) fn agent(
+    request: &pn::CommitRequest,
+) -> Result<Option<Agent>, connectrpc::ConnectError> {
+    let Some(agent) = request.agent.as_option() else {
+        return Ok(None);
+    };
+    let bad =
+        |error: AgentError| connectrpc::ConnectError::invalid_argument(format!("agent: {error}"));
+    Ok(Some(Agent {
+        model: Model::new(&agent.model).map_err(bad)?,
+        id: agent
+            .id
+            .as_deref()
+            .map(AgentId::new)
+            .transpose()
+            .map_err(bad)?,
+        program: agent
+            .program
+            .as_deref()
+            .map(AgentProgram::new)
+            .transpose()
+            .map_err(bad)?,
+    }))
+}
+
 /// Takes the changes of `vfs` at `paths` (every change if none), from its status: sends
 /// their contents that `client`'s server lacks, each in the namespace of its path, and the
 /// nodes of their list if it is sharded; and builds the changeset on `parent` that records
@@ -125,6 +157,7 @@ pub(super) async fn prepare<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
             })?,
         },
         change_id,
+        provenance: agent(request)?.map(|agent| agent.provenance()),
     };
     let bytes = urd_wc::commit::changeset(&parents, built, record).to_bytes();
     let count =
