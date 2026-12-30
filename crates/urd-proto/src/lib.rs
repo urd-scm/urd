@@ -29,6 +29,11 @@
 //! - `urd.attach.v1.Attachments`, the attachments of a repository: named contents tied to
 //!   the repository, a workspace or a change by its change id, set, read, listed, removed
 //!   and redacted, with the log of every one.
+//! - `urd.auth.v1.Auth`, signing in to a server with an SSH key: a challenge, signed with
+//!   the key as `ssh-keygen -Y sign` signs, for a token of the user's rights.
+//! - `urd.users.v1.Users`, the users of a server: their SSH keys and what each may do on
+//!   each repository, shown and changed by an admin, by a holder of the users right of some
+//!   repositories, or by a user for its own keys.
 //!
 //! They say what goes over the wire and nothing of how a repository answers: the crate that
 //! serves a repository converts between these messages and the repository's own values,
@@ -63,11 +68,14 @@
 //!   `urd.attest.v1`.
 //! - `attach.rs`: the service of attachments and its messages, in the package
 //!   `urd.attach.v1`.
+//! - `auth.rs`: the service of signing in and its messages, in the package `urd.auth.v1`.
+//! - `users.rs`: the service of users and its messages, in the package `urd.users.v1`.
 //!
 //! The first two are of the package `urd.repo.v1`: the first is [`v1`], the second
 //! [`v1::error`]. The third is [`view::v1`], the fourth [`objects::v1`], the fifth
 //! [`watch::v1`], the sixth [`regions::v1`], the seventh [`node::v1`], the eighth
-//! [`attest::v1`], the ninth [`attach::v1`].
+//! [`attest::v1`], the ninth [`attach::v1`], the tenth [`auth::v1`], the eleventh
+//! [`users::v1`].
 
 /// The package `urd.repo.v1`: the service and its messages.
 #[allow(
@@ -209,6 +217,40 @@ pub mod attach {
     }
 }
 
+/// The package `urd.auth.v1`: signing in with an SSH key.
+pub mod auth {
+    /// The package `urd.auth.v1`: the service of signing in and its messages.
+    #[allow(
+        missing_docs,
+        unreachable_pub,
+        unused_qualifications,
+        non_camel_case_types,
+        clippy::all,
+        clippy::pedantic,
+        reason = "generated code"
+    )]
+    pub mod v1 {
+        include!("generated/auth.rs");
+    }
+}
+
+/// The package `urd.users.v1`: the users of a server.
+pub mod users {
+    /// The package `urd.users.v1`: the service of users and its messages.
+    #[allow(
+        missing_docs,
+        unreachable_pub,
+        unused_qualifications,
+        non_camel_case_types,
+        clippy::all,
+        clippy::pedantic,
+        reason = "generated code"
+    )]
+    pub mod v1 {
+        include!("generated/users.rs");
+    }
+}
+
 /// The name of the service, as it appears in the path of a call.
 pub const SERVICE: &str = "urd.repo.v1.Repo";
 
@@ -233,6 +275,12 @@ pub const ATTEST_SERVICE: &str = "urd.attest.v1.Attestations";
 
 /// The name of the service of attachments, as it appears in the path of a call.
 pub const ATTACH_SERVICE: &str = "urd.attach.v1.Attachments";
+
+/// The name of the service of signing in, as it appears in the path of a call.
+pub const AUTH_SERVICE: &str = "urd.auth.v1.Auth";
+
+/// The name of the service of users, as it appears in the path of a call.
+pub const USERS_SERVICE: &str = "urd.users.v1.Users";
 
 /// The full name of the message every failed call carries as the detail of its error.
 pub const ERROR_DETAIL: &str = "urd.repo.v1.RepoError";

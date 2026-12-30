@@ -1,0 +1,154 @@
+// The users of a server: their SSH keys, which sign in (`urd.auth.v1.Auth`), and what each
+// may do, which a sign-in's token carries.
+//
+// The calls are of the server, not of a repository: `POST https://host/urd.users.v1.Users/List`.
+// Each needs a token, and what it allows depends on who calls:
+//
+// - a token that administers the server (`admin` of every repository) does everything;
+// - a token with the users right of some repositories (`users`) makes users, adds and
+//   removes their keys, and grants them `read` or `write` on those repositories, never more:
+//   it sees of each user only the grants of those repositories and the keys whose scope is
+//   within them, and the keys it adds carry those repositories as their scope;
+// - any other token of a user who signed in shows its own user and adds a key to it, with
+//   the proof that the user holds a key already on its list.
+//
+// A key has a scope: the repositories a token of a sign-in with it reaches, `*` for every
+// one. A sign-in's token holds the user's grants within its key's scope. A key an admin
+// adds has the scope `*`; one a holder of the users right adds, the repositories of that
+// right; one a user adds with a proof, the scope of the key of the proof.
+//
+// A user is named by 1 to 64 bytes of `a-z`, `0-9`, `.`, `_` and `-`, starting with a
+// letter or a digit. A repository is named as in the URL of its calls, `*` for every one.
+// An operation is `read`, `write` or `admin`. A refused call fails with
+// `permission_denied`; one that names no user the caller sees, with `not_found`.
+
+syntax = "proto3";
+
+package urd.users.v1;
+
+// The users of a server.
+service Users {
+  // One user, as the caller sees it.
+  rpc Show(ShowRequest) returns (ShowResponse);
+  // The names of the users, in increasing order. Needs `admin` or `users`.
+  rpc List(ListRequest) returns (ListResponse);
+  // Makes a user, with no key and no grant. Needs `admin` or `users`.
+  rpc Add(AddRequest) returns (AddResponse);
+  // Adds a key to a user. Needs `admin` or `users`, or the user's own token with a proof.
+  rpc AddKey(AddKeyRequest) returns (AddKeyResponse);
+  // Removes a key from a user. Needs `admin`, or `users` for a key within its scope.
+  rpc RemoveKey(RemoveKeyRequest) returns (RemoveKeyResponse);
+  // Sets what a user may do on a repository. Needs `admin` or `users`.
+  rpc Grant(GrantRequest) returns (GrantResponse);
+}
+
+// A key of a user.
+message Key {
+  // The public key, as a line of `authorized_keys`: its type, its base64, and its comment
+  // if it has one.
+  string public_key = 1;
+  // Its fingerprint, as `ssh-keygen -l` prints it.
+  string fingerprint = 2;
+  // The repositories a sign-in with it reaches, in increasing order; `*` for every one.
+  repeated string scope = 3;
+  // Who added it: the user of the token of the call, or `urdd` for the server's own
+  // commands.
+  string added_by = 4;
+  // When, in milliseconds since the Unix epoch, by the server's clock.
+  int64 added = 5;
+}
+
+// The most a user may do on a repository, or on every one.
+message Grant {
+  // The repository, or `*`.
+  string repo = 1;
+  // `read`, `write` or `admin`.
+  string op = 2;
+}
+
+// A user, as the caller sees it.
+message User {
+  // Its name.
+  string name = 1;
+  // What it may do, by repository, in increasing order of the repositories.
+  repeated Grant grants = 2;
+  // The repositories whose users it manages, in increasing order; `*` for every one.
+  repeated string users = 3;
+  // Its keys, in the order they were added.
+  repeated Key keys = 4;
+}
+
+message ShowRequest {
+  // The user; empty for the caller's own.
+  string name = 1;
+}
+
+message ShowResponse {
+  User user = 1;
+}
+
+message ListRequest {}
+
+message ListResponse {
+  // The names, in increasing order.
+  repeated string names = 1;
+}
+
+message AddRequest {
+  // The new user's name. A user of that name already there fails with `already_exists`.
+  string name = 1;
+}
+
+message AddResponse {
+  User user = 1;
+}
+
+// The proof that the caller holds a key of a user: a challenge of `urd.auth.v1.Auth`,
+// given for the user and that key, signed as a sign-in signs it. It is used up as a
+// sign-in uses it.
+message Proof {
+  bytes challenge = 1;
+  // The armored SSH signature.
+  string signature = 2;
+}
+
+message AddKeyRequest {
+  // The user; empty for the caller's own.
+  string name = 1;
+  // The key, as a line of `authorized_keys`. A key the user holds already fails with
+  // `already_exists`.
+  string public_key = 2;
+  // The proof, needed of a caller with neither `admin` nor `users`, ignored otherwise.
+  Proof proof = 3;
+}
+
+message AddKeyResponse {
+  // The key, as the server keeps it.
+  Key key = 1;
+}
+
+message RemoveKeyRequest {
+  // The user.
+  string name = 1;
+  // The fingerprint of the key.
+  string fingerprint = 2;
+}
+
+message RemoveKeyResponse {}
+
+message GrantRequest {
+  // The user.
+  string name = 1;
+  // The repository, or `*`.
+  string repo = 2;
+  // `read`, `write` or `admin`, which replaces what the user may do there; `users`, which
+  // adds the users right of the repository; or `none`, which takes away both. A holder of
+  // the users right gives `read`, `write` and `none` alone, on the repositories of its
+  // right, and changes neither an `admin` grant nor a users right.
+  string op = 3;
+}
+
+message GrantResponse {
+  // The user, as the caller sees it after the change.
+  User user = 1;
+}

@@ -1,0 +1,82 @@
+// Signing in to a server with an SSH key: the server gives a challenge, the client signs
+// it with the key, as `ssh-keygen -Y sign -n urd-login` signs, and the server gives a token
+// of the user's rights for that signature.
+//
+// The calls are of the server, not of a repository: a challenge of `https://host` is asked
+// with `POST https://host/urd.auth.v1.Auth/Challenge`. Neither needs a token. The server
+// answers a bounded number of them a second, and refuses the others with
+// `resource_exhausted`.
+//
+// The bytes signed are four lines joined by `\n`, with none after the last:
+//
+//     urd-login v1
+//     <the address of the server, as the answer of Challenge names it>
+//     <the user>
+//     <the challenge, as 64 lowercase hex digits>
+//
+// The address is the host of the URL the client called, and its port if the URL names
+// one, in lower case. A client signs only an address it called: a signature for one server
+// does not sign in to another. The signature is the armored text of an SSH signature
+// (`-----BEGIN SSH SIGNATURE-----`), in the namespace `urd-login`, of the hash `sha512` or
+// `sha256`, by a key of one of the types `ssh-ed25519`, `ecdsa-sha2-nistp256`,
+// `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`; the signature of a
+// hardware key counts only if the user's presence was checked. Another type is refused
+// with `invalid_argument`, and a message that starts with `unsupported-key`.
+//
+// A challenge is good for one use and 60 seconds, for the user, the key and the address it
+// was given for. A server answers a challenge for any user and any key it reads, whether
+// the user exists and holds the key or not: only the signature tells. A sign-in whose
+// signature does not read, or is of another namespace, is refused with `invalid_argument`;
+// any other that fails, with `unauthenticated`, after a short wait: the same answer whether
+// the signature is wrong, the user does not exist or does not hold the key.
+
+syntax = "proto3";
+
+package urd.auth.v1;
+
+// Signing in with an SSH key.
+service Auth {
+  // A challenge to sign, for a user and the key that signs.
+  rpc Challenge(ChallengeRequest) returns (ChallengeResponse);
+  // A token, for a challenge signed by a key of the user.
+  rpc SignIn(SignInRequest) returns (SignInResponse);
+}
+
+message ChallengeRequest {
+  // The user: 1 to 64 bytes of `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or a
+  // digit.
+  string user = 1;
+  // The public key that signs, as a line of `authorized_keys`: its type, its base64, and
+  // a comment, which is not looked at.
+  string public_key = 2;
+}
+
+message ChallengeResponse {
+  // 32 random bytes.
+  bytes challenge = 1;
+  // The address of the server the bytes signed name, as the server read it of the call.
+  string address = 2;
+  // When it expires, in milliseconds since the Unix epoch, by the server's clock.
+  int64 expires = 3;
+}
+
+message SignInRequest {
+  // The user the challenge was given for.
+  string user = 1;
+  // The challenge, as the answer of Challenge gave it.
+  bytes challenge = 2;
+  // The armored SSH signature of the bytes signed.
+  string signature = 3;
+}
+
+message SignInResponse {
+  // The token of the user's rights, as the list of users of the server holds them when it
+  // is minted, narrowed to the scope of the key: a bearer token, for the header
+  // `authorization`.
+  string token = 1;
+  // When it expires, in milliseconds since the Unix epoch, by the server's clock.
+  int64 expires = 2;
+  // The fingerprint of the key that signed, as `ssh-keygen -l` prints it: `SHA256:` then
+  // the base64 of the SHA-256 of its blob, without padding.
+  string fingerprint = 3;
+}
