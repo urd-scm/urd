@@ -1259,10 +1259,9 @@ impl<E: Env> ObjectBackend for Local<E> {
         }
     }
 
-    /// One transaction for many, "if every key is absent, put every value", of at most
-    /// [`RECORDS_AT_ONCE`] records and [`RECORD_BYTES_AT_ONCE`] bytes, each key once, in
-    /// their order; a transaction that finds a key taken sets its records one at a time, as
-    /// `set_record` does, until one fails.
+    /// One transaction for many, "if every key is absent, put every value", of at most 512
+    /// records and 3 MiB, each key once, in their order; a transaction that finds a key
+    /// taken sets its records one at a time, as `set_record` does, until one fails.
     async fn set_records(
         &self,
         records: Vec<(Vec<u8>, Vec<u8>)>,
