@@ -65,7 +65,7 @@ use urd_types::path::RepoPath;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
-use urd_derive::{GraphRecord, RootTree, mapping_key};
+use urd_derive::{GraphRecord, RootTree, info_key, mapping_key};
 use urd_env::Env;
 use urd_meta::{Cond, Entry as MetaEntry, KeyRange, MetaBackend, Outcome, Txn, Write, append_key};
 use urd_store::{MAX_RECORDS_READ, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
@@ -864,7 +864,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     } = read;
     let overlay = Overlay::new(engine.objects.clone(), engine.landing.kept.clone());
     let lands = engine.over(overlay.clone());
-    let found = found_all(&lands, members, pending, &head, workspaces).await?;
+    let found = found_all(&lands, members, pending, &head, &regions, workspaces).await?;
     let millis = engine.millis();
     let mut tip = head.head;
     let mut ops = BATCH_OPS;
@@ -1034,12 +1034,14 @@ struct Stack {
 
 /// Finds the stack of each member `pending` from its workspace as read, over the round's
 /// engine `lands`; then reads together what the stacks need: the trees of their tops and
-/// of their bases, and the land records of their changesets.
+/// of their bases, the infos of the public contents they name (`regions` say which are),
+/// the land records of their changesets, and their own trees down the paths they change.
 async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
     lands: &Engine<E, Overlay<O>, M>,
     members: &[LandMember<E, O, M>],
     pending: &[usize],
     head: &Ref,
+    regions: &RegionMap,
     workspaces: Vec<Result<Option<(WorkspaceRecord, u64)>, Error>>,
 ) -> Result<Vec<Ahead>, Error> {
     // The head's and the tops' graph records and trees in one read, and the tops at once:
@@ -1051,7 +1053,7 @@ async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
         .collect();
     let mut ids = vec![head.head];
     ids.extend(&tops);
-    read_ahead(lands, &ids, true).await?;
+    read_ahead(lands, &ids, true, Vec::new()).await?;
     for read in join_all(tops.iter().map(|top| lands.objects.get(top.hash()))).await {
         read.map_err(Error::objects)?;
     }
@@ -1068,7 +1070,12 @@ async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
             Err(error) => Ahead::answer(Err(error)),
         });
     }
-    // The bases' trees in one read, and every land record in another.
+    // A stack too long for any round's transaction waits, unread: so the reads are bounded.
+    let fits = |stack: &Stack| {
+        let len = stack.stacked.len();
+        member_ops(len, len) <= MAX_OPS - BATCH_OPS
+    };
+    // The bases' trees and the contents' infos in one read, every land record in another.
     let bases: Vec<ChangesetId> = found
         .iter()
         .filter_map(|found| match found {
@@ -1076,12 +1083,22 @@ async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
             Ahead::Answer(_) => None,
         })
         .collect();
-    read_ahead(lands, &bases, false).await?;
-    // A stack too long for any round's transaction waits, unread: so the read is bounded.
-    let fits = |stack: &Stack| {
-        let len = stack.stacked.len();
-        member_ops(len, len) <= MAX_OPS - BATCH_OPS
-    };
+    let infos: BTreeSet<Vec<u8>> = found
+        .iter()
+        .filter_map(|found| match found {
+            Ahead::Stack(stack) if fits(stack) => Some(stack.stacked.iter()),
+            Ahead::Stack(_) | Ahead::Answer(_) => None,
+        })
+        .flatten()
+        .flat_map(|stacked| &stacked.changes)
+        .filter_map(|(path, change)| match change {
+            FileChange::Change { content, .. } if regions.namespace_of(path).is_public() => {
+                Some(info_key(*content))
+            }
+            _ => None,
+        })
+        .collect();
+    read_ahead(lands, &bases, false, infos.into_iter().collect()).await?;
     let keys: Vec<Vec<u8>> = found
         .iter()
         .filter_map(|found| match found {
@@ -1106,21 +1123,53 @@ async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
             stack.landed = landed.by_ref().take(stack.stacked.len()).collect();
         }
     }
+    // The stacks' own trees, down the paths they change, read at once for all of them: the
+    // checks walk them one member after another, from memory then. A store that fails
+    // fails the round, as any of its reads would; a tree damaged is walked again by its
+    // member's check, which answers that member alone.
+    let walks = found.iter().filter_map(|found| match found {
+        Ahead::Stack(stack) if fits(stack) => Some(walk_stack(lands, stack)),
+        Ahead::Stack(_) | Ahead::Answer(_) => None,
+    });
+    for walked in join_all(walks).await {
+        if let Err(error @ Error::Failed(_)) = walked {
+            return Err(error);
+        }
+    }
     Ok(found)
 }
 
-/// Reads together the trees of the changesets `ids`, and their graph records if `graph`,
-/// into the round's store, which keeps them for the round.
+/// Walks the tree of the top of `stack` down each path the stack changes or copies from,
+/// through the round's store, which keeps what it reads.
+async fn walk_stack<E: Env, O: ObjectBackend, M: MetaBackend>(
+    lands: &Engine<E, Overlay<O>, M>,
+    stack: &Stack,
+) -> Result<(), Error> {
+    let Ok((last, sources)) = bounded(&stack.stacked, lands.landing.limits) else {
+        return Ok(());
+    };
+    let tree = lands.tree_of(stack.top).await?;
+    let mut nodes = Nodes::new(&lands.objects);
+    for path in last.keys().chain(&sources) {
+        walk(&mut nodes, Some(tree), path).await?;
+    }
+    Ok(())
+}
+
+/// Reads together the trees of the changesets `ids`, their graph records if `graph`, and
+/// the records of keys `more`, into the round's store, which keeps them for the round.
 async fn read_ahead<E: Env, O: ObjectBackend, M: MetaBackend>(
     lands: &Engine<E, Overlay<O>, M>,
     ids: &[ChangesetId],
     graph: bool,
+    more: Vec<Vec<u8>>,
 ) -> Result<(), Error> {
     let ids: BTreeSet<ChangesetId> = ids.iter().copied().collect();
     let mut keys: Vec<Vec<u8>> = ids.iter().map(|&id| mapping_key::<RootTree>(id)).collect();
     if graph {
         keys.extend(ids.iter().map(|&id| mapping_key::<GraphRecord>(id)));
     }
+    keys.extend(more);
     for part in keys.chunks(MAX_RECORDS_READ) {
         lands.objects.records(part).await.map_err(Error::objects)?;
     }
