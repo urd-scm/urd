@@ -18,7 +18,7 @@
     reason = "a test, which panics on a failure"
 )]
 
-mod support;
+use crate::support;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

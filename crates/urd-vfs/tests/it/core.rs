@@ -9,7 +9,7 @@
     reason = "a test, which panics on a failure"
 )]
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::future::Future;

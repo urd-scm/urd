@@ -8,7 +8,7 @@
     reason = "a test, which panics on a failure"
 )]
 
-mod support;
+use crate::support;
 
 use support::{BaseItem, Place, build_base, runtime};
 use urd_vfs::{MemSource, OpenFlags, Options, ROOT, RequestFs, SetAttr};
