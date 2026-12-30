@@ -5,6 +5,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod amend_speed;
 mod attach_speed;
 mod attest_speed;
 mod auth;
