@@ -76,6 +76,9 @@ urd-syntax = { path = "../urd-syntax" }
 # The check that the generated code is that of the definitions (see `urd-proto`).
 buffa-build.workspace = true
 connectrpc-build.workspace = true
+# SSH keys made from a seed, and their signatures, for the tests of signing in.
+ed25519-dalek.workspace = true
+sha2.workspace = true
 protox.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 # A local command on a repository a server holds.
