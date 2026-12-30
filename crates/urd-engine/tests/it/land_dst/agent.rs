@@ -413,14 +413,22 @@ async fn work<M: MetaBackend>(
         lock(record).agents[agent].workspace = None;
         return Ok(());
     };
-    // A stack it committed before a power cut took the answer: it lands it now.
+    // A stack it committed before a power cut took the answer, or the settling that followed
+    // its refusal: it lands it now. Refused for clashes, it may land this time, settled by
+    // what the ref learned since.
     {
         let mut record = lock(record);
-        if record
+        let again = record
             .stacks
             .get(&base)
-            .is_some_and(|stack| stack.agent == agent)
-        {
+            .filter(|stack| stack.agent == agent)
+            .map(|stack| (stack.meant, stack.ids.clone()));
+        if let Some((meant, ids)) = again {
+            if meant == Meant::Land {
+                for id in &ids {
+                    record.refused.remove(id);
+                }
+            }
             record.agents[agent].landing = Some(Landing {
                 request: request(name, now.version, false),
                 top: base,
@@ -900,6 +908,8 @@ fn act(
     let mut planted = None;
     let mut moved = None;
     let mut unknown = false;
+    // Whether a copy's fate is unknown: it may have landed.
+    let mut maybe_landed = false;
     for answer in answers {
         match answer {
             Ok(_) => {}
@@ -921,7 +931,10 @@ fn act(
                 }
             },
             Err(Error::Moved { now }) => moved = Some(*now),
-            Err(Error::Failed(_) | Error::Refused(Refusal::ChangedDuringCall)) => unknown = true,
+            Err(Error::Failed(_) | Error::Refused(Refusal::ChangedDuringCall)) => {
+                unknown = true;
+                maybe_landed = true;
+            }
             Err(error) => {
                 let what = format!("agent {agent}'s land of {} failed: {error}", landing.top);
                 record.violation(what);
@@ -931,17 +944,37 @@ fn act(
     let state_landing = &mut record.agents[agent].landing;
     if let Some(&first) = landed.first() {
         *state_landing = None;
-        if landed.iter().any(|other| *other != first) {
+        // Copies answered at different times: each answer that the stack is on the ref
+        // already names the ref as it was then.
+        let same = |other: &Landed| {
+            if other.up_to_date() && first.up_to_date() {
+                other.workspace == first.workspace
+            } else {
+                other == first
+            }
+        };
+        if !landed.iter().all(|other| same(other)) {
             let what =
                 format!("agent {agent}'s copies of one land were answered differently: {landed:?}");
             record.violation(what);
         }
-        if !conflicts.is_empty() || planted.is_some() {
+        if planted.is_some() {
             let what = format!(
                 "agent {agent}'s land of {} was answered landed and refused: {answers:?}",
                 landing.top
             );
             record.violation(what);
+        }
+        // One copy refused for clashes, a later one landed: settled by a resolution the ref
+        // learned in between, or onto a head that no longer clashes. The refusal was true
+        // when it was made.
+        if let Some(&conflicts) = conflicts.first() {
+            record.stats.refused_then_landed += 1;
+            record.answers.push(Answer::Refused {
+                top: landing.top,
+                conflicts: conflicts.clone(),
+                theirs: Vec::new(),
+            });
         }
         if first.up_to_date() {
             // Its stack is on the ref already: landed before a power cut took the answer.
@@ -963,7 +996,10 @@ fn act(
     } else if let Some(&conflicts) = conflicts.first() {
         *state_landing = None;
         record.stats.refused += 1;
-        record.refused.extend(stack.ids.iter().copied());
+        // Refused for good, unless a copy whose fate is unknown landed after the refusal.
+        if !maybe_landed {
+            record.refused.extend(stack.ids.iter().copied());
+        }
         if stack.meant != Meant::Land {
             let what = format!(
                 "agent {agent}'s stack of {} holds a {:?}, and was refused for clashes",
