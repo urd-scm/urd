@@ -930,9 +930,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     let (txn, told) = transaction(onto, &head, regions_version, members, &landing, millis);
     match engine.meta.txn(txn).await.map_err(Error::meta)? {
         Outcome::Committed { revision } => {
-            for (name, moved) in &told {
-                engine.tell_move(name, revision, moved);
-            }
+            engine.tell_moves(revision, &told);
             done.answered
                 .extend(committed(landing, head, tip, revision));
         }

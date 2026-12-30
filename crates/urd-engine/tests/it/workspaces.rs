@@ -51,7 +51,7 @@ async fn moves_after(
             .workspace_moves(name, after, limit)
             .await
             .unwrap()
-            .expect("an engine reads its logs by version");
+            .unwrap();
         assert!(page.entries.len() <= limit);
         entries.extend(page.entries.iter().cloned());
         match page.entries.last() {
@@ -501,7 +501,7 @@ fn the_moves_of_a_name_are_read_after_a_version_oldest_first_across_its_lives() 
             .unwrap();
         assert_eq!(page, MovesPage::default());
         // A name with no log; a page of 0; a page past the bound, cut to it.
-        assert!(moves_after(&ada, &ws("never"), 0, 10).await.is_empty());
+        assert_eq!(moves_after(&ada, &ws("never"), 0, 10).await, []);
         assert_eq!(
             refusal(ada.workspace_moves(&ws("w"), 0, 0).await),
             Refusal::ZeroLimit
