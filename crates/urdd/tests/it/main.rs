@@ -17,6 +17,7 @@ mod generated;
 mod land_load;
 mod limits;
 mod login;
+mod login_speed;
 mod process;
 mod regions;
 mod serve;
