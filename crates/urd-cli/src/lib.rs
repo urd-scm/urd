@@ -639,6 +639,9 @@ async fn dispatch_ws<E: Env>(
                 written(ws::log_text(&args, context, &mut Parts::new(out)).await)
             }
         }
+        WsCommand::Watch { names } => {
+            written(Box::pin(ws::watch(&names, json, context, &mut Parts::new(out))).await)
+        }
         WsCommand::Delete { name } => reply(ws::delete(&name, context).await),
     }
 }
