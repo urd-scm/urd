@@ -769,6 +769,7 @@ pub(crate) async fn land_batch<E: Env, O: ObjectBackend, M: MetaBackend>(
 }
 
 /// What a round of a batch did.
+#[derive(Default)]
 struct Round {
     /// The members answered, or sent back to merge, by their places.
     answered: Vec<(usize, LandOutcome)>,
@@ -870,11 +871,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     members: &[LandMember<E, O, M>],
     pending: &[usize],
 ) -> Result<Round, Error> {
-    let mut done = Round {
-        answered: Vec::new(),
-        later: Vec::new(),
-        lost: false,
-    };
+    let mut done = Round::default();
     let Some(read) = read_round(engine, onto, members, pending).await? else {
         done.answered = pending
             .iter()
