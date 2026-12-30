@@ -2,6 +2,7 @@
 //! answers, a scratch directory on the real disk, and runs inside the simulation.
 
 #![allow(dead_code, reason = "each test crate uses a part of the support")]
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
 use std::cell::RefCell;
 use std::fmt::Write as _;

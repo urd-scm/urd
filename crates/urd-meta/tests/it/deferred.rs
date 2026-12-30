@@ -10,7 +10,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod support;
+use crate::support;
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -706,8 +706,8 @@ fn the_pages_written_and_replaced_while_held_back_are_reused_at_once() {
 
 /// The growth of the file over 10,000 transactions held back, then a barrier: 10,000 values
 /// of 2,000 bytes put, then replaced once each, four times, one transaction each, held back
-/// or not. A measurement, run by hand: `cargo test --release -p urd-meta --test deferred
-/// -- --ignored --nocapture`.
+/// or not. A measurement, run by hand: `cargo test --release -p urd-meta --test it --
+/// --ignored --nocapture deferred::`.
 #[test]
 #[ignore = "a measurement, run by hand"]
 fn the_growth_of_the_file_over_ten_thousand_transactions_held_back() {

@@ -33,6 +33,11 @@
 //!   the reopen finds there.
 
 #![allow(dead_code, reason = "each test crate uses a part of the harness")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
 
 use std::collections::BTreeMap;
 use std::future::Future;
