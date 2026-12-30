@@ -7,7 +7,10 @@
 //! network, so the same server runs on the real network and in the simulation. Each
 //! connection runs on a task of its own, its calls in parallel as the engine allows; one
 //! the server closes while its client still sends lingers a moment, so that its answer is
-//! not lost to a reset (see [`linger`](crate::linger)).
+//! not lost to a reset (see [`linger`](crate::linger)). Past the connections it serves at
+//! once ([`Limits::connections`](crate::Limits::connections)), a new one waits in the
+//! listening socket's queue until one ends; the log says so, and says when a connection
+//! could not be accepted, at most once a minute each.
 //!
 //! How the server stops is described on [`Server`].
 
@@ -50,6 +53,10 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// How long the server waits after a failure to accept a connection.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
+
+/// How often, at most, the log says that the connections are at their limit, or that one
+/// could not be accepted.
+const SAID_EVERY: Duration = Duration::from_secs(60);
 
 /// What a server is told at its start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -348,15 +355,16 @@ impl<E: Env> Server<E> {
         // never gives a permit wakes every waiter once closed.
         let winding = Arc::new(Semaphore::new(0));
         let mut connections = JoinSet::new();
+        let mut accepting_repos = Accepting::new(limits.connections);
         tokio::pin!(stop);
         loop {
             tokio::select! {
                 biased;
                 () = &mut stop => break,
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
-                accepted = listener.accept() => match accepted {
+                (slot, accepted) = accepting_repos.next(&listener) => match accepted {
                     Ok((stream, peer)) => {
-                        connections.spawn(connection(
+                        let serving = connection(
                             stream,
                             peer,
                             repos_router.clone(),
@@ -364,9 +372,17 @@ impl<E: Env> Server<E> {
                             config.clone(),
                             per_connection,
                             Arc::clone(&winding),
-                        ));
+                        );
+                        // The slot is the connection's until it ends.
+                        connections.spawn(async move {
+                            serving.await;
+                            drop(slot);
+                        });
                     }
-                    Err(_) => tokio::time::sleep(ACCEPT_PAUSE).await,
+                    Err(error) => {
+                        accepting_repos.failed(&error);
+                        tokio::time::sleep(ACCEPT_PAUSE).await;
+                    }
                 },
                 accepted = admin.accept() => match accepted {
                     Ok((stream, peer)) => {
@@ -398,6 +414,76 @@ impl<E: Env> Server<E> {
         tracing::info!("stopped");
         Ok(())
     }
+}
+
+/// What the server's loop knows of the connections of its repositories' listener: the slots
+/// of those it serves at once, and when its log last said they were all taken, and that a
+/// connection could not be accepted.
+struct Accepting {
+    slots: Arc<Semaphore>,
+    limit: u32,
+    full_said: Option<tokio::time::Instant>,
+    failed_said: Option<tokio::time::Instant>,
+}
+
+impl Accepting {
+    /// Up to `limit` connections at once.
+    fn new(limit: u32) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(limit as usize)),
+            limit,
+            full_said: None,
+            failed_said: None,
+        }
+    }
+
+    /// The next connection of `listener`, once a slot is free, and the slot it takes:
+    /// until then, connections wait in the listening socket's queue.
+    async fn next<L: Listener>(
+        &mut self,
+        listener: &L,
+    ) -> (
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        std::io::Result<(L::Stream, SocketAddr)>,
+    ) {
+        let mut slot = Arc::clone(&self.slots).try_acquire_owned().ok();
+        if slot.is_none() {
+            if said_now(&mut self.full_said) {
+                tracing::warn!(
+                    limit = self.limit,
+                    "the server serves as many connections as it may (limits.connections): \
+                     new ones wait to be accepted until one ends"
+                );
+            }
+            // The semaphore is never closed.
+            slot = Arc::clone(&self.slots).acquire_owned().await.ok();
+        }
+        (slot, listener.accept().await)
+    }
+
+    /// Says in the log that a connection could not be accepted for `error`, unless it said
+    /// so less than [`SAID_EVERY`] ago.
+    fn failed(&mut self, error: &std::io::Error) {
+        if said_now(&mut self.failed_said) {
+            tracing::warn!(
+                %error,
+                "a connection could not be accepted: trying again every {} ms; past the limit \
+                 of open files, raise it or lower limits.connections",
+                ACCEPT_PAUSE.as_millis()
+            );
+        }
+    }
+}
+
+/// Whether to say now what was last said at `last`, at most every [`SAID_EVERY`]: if so,
+/// marks it said now.
+fn said_now(last: &mut Option<tokio::time::Instant>) -> bool {
+    let now = tokio::time::Instant::now();
+    if last.is_some_and(|last| now.duration_since(last) < SAID_EVERY) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 /// Asks each connection of `connections` to end once its calls in flight are answered, and

@@ -394,6 +394,7 @@ fn a_configuration_is_read_whole_or_refused() {
             key: "/etc/urdd/key \"x\" \\ é.pem".into(),
         }),
         limits: urdd::Limits {
+            connections: 9,
             calls: 7,
             calls_per_connection: 3,
             request_bytes: 1 << 30,
@@ -422,6 +423,7 @@ fn a_configuration_is_read_whole_or_refused() {
         ("listn = \"127.0.0.1:1\"", "listn"),
         ("[limits]\ncals = 3", "limits.cals"),
         ("[limits]\ncalls = 0", "limits.calls"),
+        ("[limits]\nconnections = 0", "limits.connections"),
         ("[limits]\ncalls = 1048577", "limits.calls"),
         ("[limits]\ncalls = -1", "limits.calls"),
         ("[limits]\ncalls = \"3\"", "limits.calls"),

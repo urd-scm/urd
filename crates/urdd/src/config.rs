@@ -6,6 +6,7 @@
 //! | `admin` | string | `127.0.0.1:7701` | the address of the admin service: a loopback address |
 //! | `tls.cert` | string | none | the certificate chain, in PEM, from the data folder if relative |
 //! | `tls.key` | string | none | its private key, in PEM, from the data folder if relative |
+//! | `limits.connections` | integer | 4,096 | connections served at once: past it, a new one waits to be accepted |
 //! | `limits.calls` | integer | 1,024 | calls in flight, in all |
 //! | `limits.calls_per_connection` | integer | 128 | calls in flight on one connection |
 //! | `limits.request_bytes` | integer | 512 MiB | bytes of requests being read, in all |
@@ -107,6 +108,10 @@ pub struct Tls {
 /// `resource_exhausted`; past its time, it is cut with `deadline_exceeded`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
+    /// Connections to the repositories served at once: past it, a new connection waits in
+    /// the listening socket's queue until one ends, rather than being taken in and failing
+    /// for want of a file.
+    pub connections: u32,
     /// Calls in flight, in all.
     pub calls: u32,
     /// Calls in flight on one connection.
@@ -123,6 +128,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            connections: 4096,
             calls: 1024,
             calls_per_connection: 128,
             request_bytes: 512 << 20,
@@ -210,6 +216,7 @@ impl Config {
                         let n = positive(&full, value.get_ref())?;
                         let limits = &mut config.limits;
                         match name.get_ref().as_ref() {
+                            "connections" => limits.connections = small(&full, n)?,
                             "calls" => limits.calls = small(&full, n)?,
                             "calls_per_connection" => {
                                 limits.calls_per_connection = small(&full, n)?;
@@ -295,6 +302,8 @@ impl Config {
              {tls}\
              \n\
              [limits]\n\
+             # Connections served at once: past it, a new one waits to be accepted.\n\
+             connections = {connections}\n\
              # Calls in flight, in all and on one connection: past them, a call is refused.\n\
              calls = {calls}\n\
              calls_per_connection = {per_connection}\n\
@@ -322,6 +331,7 @@ impl Config {
              spares = {spares}\n",
             listen = self.listen,
             admin = self.admin,
+            connections = limits.connections,
             calls = limits.calls,
             per_connection = limits.calls_per_connection,
             bytes = limits.request_bytes,
