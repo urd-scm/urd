@@ -13,8 +13,8 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod ignore_trees;
-mod support;
+use crate::ignore_trees;
+use crate::support;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

@@ -11,8 +11,8 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod scenarios;
-mod support;
+use crate::scenarios;
+use crate::support;
 
 use urd_env::{Env, File, Fs, OpenOptions};
 use urd_types::frame::MAX_PAYLOAD_LEN;

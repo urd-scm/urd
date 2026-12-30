@@ -8,7 +8,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod support;
+use crate::support;
 
 use std::io;
 use std::path::{Path, PathBuf};
