@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use urd_env::Env;
 use urd_meta::{Cond, KeyRange, MetaBackend, Outcome, Txn, Write};
-use urd_store::ObjectBackend;
+use urd_store::{Namespace, ObjectBackend};
 use urd_text::{Attributes, Known, Ladder, MergeRule, Resolution, Sides};
 use urd_types::Hash;
 use urd_types::changeset::FileKind;
@@ -160,8 +160,13 @@ impl Learning {
         self.wake = Some(wake);
     }
 
-    /// Keeps `lessons` for the task that learns, and tells it, if any came.
-    pub(crate) fn queue(&self, lessons: Vec<Lesson>) {
+    /// Keeps what the members `landing` of a round that committed leave to learn, for the
+    /// task that learns, and tells it, if any left some.
+    pub(super) fn queue(&self, landing: &mut [(usize, super::Prepared)]) {
+        let lessons: Vec<Lesson> = landing
+            .iter_mut()
+            .filter_map(|(_, prepared)| prepared.lesson.take())
+            .collect();
         if lessons.is_empty() {
             return;
         }
@@ -220,9 +225,10 @@ pub(super) async fn remember<E: Env, O: ObjectBackend, M: MetaBackend>(
             vec![Write::Put(key.clone(), encode_land_conflicts(&files))],
         );
         match engine.meta.txn(txn).await.map_err(Error::meta)? {
-            // The workspace moved: the stack refused is no longer its own.
             Outcome::Committed { .. } => return Ok(()),
+            // The workspace moved: the stack refused is no longer its own.
             Outcome::Conflict { failed } if failed.contains(&0) => return Ok(()),
+            // Another refusal of the workspace wrote its records meanwhile: read again.
             Outcome::Conflict { .. } => {}
         }
     }
@@ -379,13 +385,12 @@ async fn lessons_of<E: Env, O: ObjectBackend, M: MetaBackend>(
         if engine.millis() >= deadline {
             break;
         }
-        let attributes = match rules.get(&file.against) {
-            Some(attributes) => attributes.clone(),
-            None => {
-                let read = read_attributes(engine, regions, Some(file.against)).await?;
-                rules.insert(file.against, read.clone());
-                read
-            }
+        let attributes = if let Some(attributes) = rules.get(&file.against) {
+            attributes.clone()
+        } else {
+            let read = read_attributes(engine, regions, Some(file.against)).await?;
+            rules.insert(file.against, read.clone());
+            read
         };
         let regenerated = attributes.as_ref().is_some_and(|attributes| {
             matches!(
@@ -400,16 +405,12 @@ async fn lessons_of<E: Env, O: ObjectBackend, M: MetaBackend>(
             continue;
         };
         let ns = regions.namespace_of(&file.path);
-        let mut sides = Vec::with_capacity(4);
-        for id in [file.base, Some(file.ours), Some(file.theirs), Some(landed)] {
-            sides.push(match id {
-                None => Some(Vec::new()),
-                Some(id) => readable(engine.read_content_in(&ns, id).await)?,
-            });
-        }
-        let [Some(base), Some(ours), Some(theirs), Some(landed)] =
-            <[_; 4]>::try_from(sides).unwrap_or_else(|_| [None, None, None, None])
-        else {
+        let (Some(base), Some(ours), Some(theirs), Some(landed)) = (
+            side(engine, &ns, file.base).await?,
+            side(engine, &ns, Some(file.ours)).await?,
+            side(engine, &ns, Some(file.theirs)).await?,
+            side(engine, &ns, Some(landed)).await?,
+        ) else {
             continue;
         };
         let too_large = [&base, &ours, &theirs, &landed].iter().any(|bytes| {
@@ -458,10 +459,21 @@ async fn landed<E: Env, O: ObjectBackend, M: MetaBackend>(
     })
 }
 
-/// The bytes a read gave, or none for contents missing or refused; the error of a store
-/// that failed.
-fn readable(read: Result<Option<Vec<u8>>, Error>) -> Result<Option<Vec<u8>>, Error> {
-    match read {
+/// The contents `id` in the namespace `ns`, empty for none, as a merge reads a side; none
+/// for contents missing or refused.
+///
+/// # Errors
+///
+/// If the store fails.
+async fn side<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    ns: &Namespace,
+    id: Option<ContentId>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some(id) = id else {
+        return Ok(Some(Vec::new()));
+    };
+    match engine.read_content_in(ns, id).await {
         Ok(bytes) => Ok(bytes),
         Err(Error::Refused(_)) => Ok(None),
         Err(error) => Err(error),
@@ -725,10 +737,12 @@ mod tests {
             let path = RepoPath::new("src/lib.rs").unwrap();
             // Blocks of 8 lines, the first of each changed on both sides.
             let file = |side: &str| {
-                (0..CONFLICTS)
-                    .map(|n| format!("fn f{n}(){side}\n1\n2\n3\n4\n5\n6\n7\n"))
-                    .collect::<String>()
-                    .into_bytes()
+                let mut file = Vec::new();
+                for n in 0..CONFLICTS {
+                    file.extend_from_slice(format!("fn f{n}(){side}\n").as_bytes());
+                    file.extend_from_slice(b"1\n2\n3\n4\n5\n6\n7\n");
+                }
+                file
             };
             let (base, ours, theirs) = (file(""), file(" // a stack"), file(" // the ref"));
             let resolution = Ladder::default()

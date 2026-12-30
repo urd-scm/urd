@@ -151,9 +151,9 @@ fn remembering_a_refusal_of_ten_files_costs_the_refusal_little() {
                     other => panic!("not refused: {other:?}"),
                 }
                 if remembers {
-                    with.push(took)
+                    with.push(took);
                 } else {
-                    without.push(took)
+                    without.push(took);
                 }
             }
         }

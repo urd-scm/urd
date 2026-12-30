@@ -803,6 +803,11 @@ impl Prepared {
     fn tip(&self) -> Option<ChangesetId> {
         self.pairs.last().map(|(_, landed)| *landed)
     }
+
+    /// The operations it takes in the transaction.
+    fn ops(&self) -> usize {
+        member_ops(self.pairs.len(), self.made.len()) + usize::from(self.forgets)
+    }
 }
 
 /// What became of a member in a round.
@@ -925,8 +930,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             Ok(Step::Answer(answer)) => done.answered.push((index, LandOutcome::answered(answer))),
             Ok(Step::Merge) => done.answered.push((index, LandOutcome(Fate::Merge))),
             Ok(Step::Land(prepared)) => {
-                ops += member_ops(prepared.pairs.len(), prepared.made.len())
-                    + usize::from(prepared.forgets);
+                ops += prepared.ops();
                 if let Some(next) = prepared.tip() {
                     tip = next;
                 }
@@ -958,11 +962,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     match engine.meta.txn(txn).await.map_err(Error::meta)? {
         Outcome::Committed { revision } => {
             engine.tell_moves(revision, &told);
-            let lessons = landing
-                .iter_mut()
-                .filter_map(|(_, prepared)| prepared.lesson.take())
-                .collect();
-            engine.landing.learning.queue(lessons);
+            engine.landing.learning.queue(&mut landing);
             done.answered
                 .extend(committed(landing, head, tip, revision));
         }
