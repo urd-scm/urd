@@ -146,14 +146,19 @@ pub enum Cause {
     CAUSE_UNSPECIFIED = 0i32,
     /// The workspace was made.
     CAUSE_MADE = 1i32,
-    /// Changesets were created on it: a commit, an amend, a sync.
+    /// Changesets were created on it: a commit, a sync.
     CAUSE_CREATED = 2i32,
-    /// Its head was put back to that of a version of its log: an undo, a restore.
+    /// Its head was put back to that of a version of its log, other than the one before.
     CAUSE_RESTORED = 3i32,
     /// The workspace was deleted.
     CAUSE_DELETED = 4i32,
     /// Its stack landed on a ref: its head and base are the last changeset landed.
     CAUSE_LANDED = 5i32,
+    /// A changeset of its stack was amended: its head is the new version, or the last
+    /// changeset rebased onto it.
+    CAUSE_AMENDED = 6i32,
+    /// Its head was put back to that of the version before the last move: an undo.
+    CAUSE_UNDONE = 7i32,
 }
 impl Cause {
     ///Idiomatic alias for [`Self::CAUSE_UNSPECIFIED`]; `Debug` prints the variant name.
@@ -174,6 +179,12 @@ impl Cause {
     ///Idiomatic alias for [`Self::CAUSE_LANDED`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const Landed: Self = Self::CAUSE_LANDED;
+    ///Idiomatic alias for [`Self::CAUSE_AMENDED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Amended: Self = Self::CAUSE_AMENDED;
+    ///Idiomatic alias for [`Self::CAUSE_UNDONE`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Undone: Self = Self::CAUSE_UNDONE;
 }
 impl ::core::default::Default for Cause {
     fn default() -> Self {
@@ -275,6 +286,8 @@ impl ::buffa::Enumeration for Cause {
             3i32 => ::core::option::Option::Some(Self::CAUSE_RESTORED),
             4i32 => ::core::option::Option::Some(Self::CAUSE_DELETED),
             5i32 => ::core::option::Option::Some(Self::CAUSE_LANDED),
+            6i32 => ::core::option::Option::Some(Self::CAUSE_AMENDED),
+            7i32 => ::core::option::Option::Some(Self::CAUSE_UNDONE),
             _ => ::core::option::Option::None,
         }
     }
@@ -289,6 +302,8 @@ impl ::buffa::Enumeration for Cause {
             Self::CAUSE_RESTORED => "CAUSE_RESTORED",
             Self::CAUSE_DELETED => "CAUSE_DELETED",
             Self::CAUSE_LANDED => "CAUSE_LANDED",
+            Self::CAUSE_AMENDED => "CAUSE_AMENDED",
+            Self::CAUSE_UNDONE => "CAUSE_UNDONE",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -299,6 +314,8 @@ impl ::buffa::Enumeration for Cause {
             "CAUSE_RESTORED" => ::core::option::Option::Some(Self::CAUSE_RESTORED),
             "CAUSE_DELETED" => ::core::option::Option::Some(Self::CAUSE_DELETED),
             "CAUSE_LANDED" => ::core::option::Option::Some(Self::CAUSE_LANDED),
+            "CAUSE_AMENDED" => ::core::option::Option::Some(Self::CAUSE_AMENDED),
+            "CAUSE_UNDONE" => ::core::option::Option::Some(Self::CAUSE_UNDONE),
             _ => ::core::option::Option::None,
         }
     }
@@ -310,6 +327,8 @@ impl ::buffa::Enumeration for Cause {
             Self::CAUSE_RESTORED,
             Self::CAUSE_DELETED,
             Self::CAUSE_LANDED,
+            Self::CAUSE_AMENDED,
+            Self::CAUSE_UNDONE,
         ]
     }
 }
@@ -2286,7 +2305,7 @@ pub struct WorkspaceMove {
         skip_serializing_if = "::core::option::Option::is_none"
     )]
     pub previous: ::core::option::Option<u64>,
-    /// For a restore, the version whose head it put back.
+    /// For a restore or an undo, the version whose head it put back.
     ///
     /// Field 8: `restored`
     #[serde(
@@ -5906,7 +5925,7 @@ pub mod __buffa {
             ///
             /// Field 7: `previous`
             pub previous: ::core::option::Option<u64>,
-            /// For a restore, the version whose head it put back.
+            /// For a restore or an undo, the version whose head it put back.
             ///
             /// Field 8: `restored`
             pub restored: ::core::option::Option<u64>,
@@ -6338,7 +6357,7 @@ pub mod __buffa {
             pub fn previous(&self) -> ::core::option::Option<u64> {
                 self.0.reborrow().previous
             }
-            /// For a restore, the version whose head it put back.
+            /// For a restore or an undo, the version whose head it put back.
             ///
             /// Field 8: `restored`
             #[must_use]

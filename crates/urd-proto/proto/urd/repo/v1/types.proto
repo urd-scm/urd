@@ -54,6 +54,12 @@ enum Cause {
   CAUSE_DELETED = 4;
   // Its stack landed on a ref: its head and base are the last changeset landed.
   CAUSE_LANDED = 5;
+  // A changeset of its stack was amended: its head is the new version, or the last
+  // changeset rebased onto it.
+  CAUSE_AMENDED = 6;
+  // Its head was put back to that of the version before the last move: the last move
+  // undone.
+  CAUSE_UNDONE = 7;
 }
 
 // One version of a workspace, as its log keeps it: the move that made it.
@@ -72,7 +78,7 @@ message WorkspaceMove {
   optional string by = 6;
   // The version before the move; absent for the first entry, or one that does not say.
   optional uint64 previous = 7;
-  // For a restore, the version whose head it put back.
+  // For a restore or an undo, the version whose head it put back.
   optional uint64 restored = 8;
 }
 
