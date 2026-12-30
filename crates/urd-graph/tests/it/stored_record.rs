@@ -7,7 +7,7 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
-mod histories;
+use crate::histories;
 
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;

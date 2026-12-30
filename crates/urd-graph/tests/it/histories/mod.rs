@@ -11,6 +11,7 @@
     dead_code,
     reason = "each test file uses its own part of the shared helpers"
 )]
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
