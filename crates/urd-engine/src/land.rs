@@ -61,7 +61,7 @@
 //! ([`RepoApi::change_versions`](crate::RepoApi::change_versions)), in the same transaction.
 //! A land whose answer was lost, sent again, finds its own transaction in the log of its
 //! workspace and answers the same; one sent again while the first is still on its way, in
-//! its round or merging, waits for the first's answer and answers it (see [`flights`]).
+//! its round or merging, waits for the first's answer and answers it.
 
 pub(crate) mod above;
 mod flights;
