@@ -120,8 +120,9 @@ jobs:
           ARGS: ${{ matrix.slice.args }}
         run: |
           git diff "$BASE" HEAD -- crates/ > gate.diff
+          # The arguments of cargo: those before ` -- `, which names tests to run (slices.py).
           # shellcheck disable=SC2086
-          cargo test --no-run --package "$PACKAGE" $ARGS
+          cargo test --no-run --package "$PACKAGE" ${ARGS%% -- *}
       - name: Mutate
         env:
           FILES: ${{ matrix.slice.files }}
@@ -130,11 +131,14 @@ jobs:
           MUTANTS: ${{ inputs.mutants }}
         run: |
           files=(); for f in $FILES; do files+=(--file "$f"); done
-          args=(); for a in $ARGS; do args+=(-C "$a"); done
+          # The arguments of cargo, for every command it runs; after ` -- `, the names of the
+          # tests to run, given to the tests themselves: `cargo test ... -- NAME...`.
+          args=(); for a in ${ARGS%% -- *}; do args+=(-C "$a"); done
+          names=(); if [[ "$ARGS" == *" -- "* ]]; then names=(-- -- ${ARGS#* -- }); fi
           re=(); if [ -n "$MUTANTS" ]; then re=(--re "$MUTANTS"); fi
           cargo mutants --in-diff gate.diff --in-place --test-workspace=false --baseline=skip \
             --timeout 600 --shard "$SHARD" --sharding round-robin "${files[@]}" "${args[@]}" \
-            "${re[@]}"
+            "${re[@]}" "${names[@]}"
       # A mutant that stops a FUSE session from answering can leave a test's process waiting
       # in its own mount, unkillable, and the mount live under target/: whatever walks the
       # build's folder then waits as well (the cache's last step did, until the job's limit).
