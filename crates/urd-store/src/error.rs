@@ -75,7 +75,8 @@ pub enum StoreError {
         max: usize,
     },
     /// An object of a type that lives only in the public namespace (anything but the bytes
-    /// of files: see [`Namespace::admits`](crate::Namespace::admits)), put in a region's.
+    /// of files and their conflicts: see [`Namespace::admits`](crate::Namespace::admits)),
+    /// put in a region's.
     NotInRegion {
         /// The type given.
         ty: ObjectType,

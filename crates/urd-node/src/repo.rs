@@ -271,6 +271,10 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         self.written(self.upstream.amend(call).await)
     }
 
+    async fn sync(&self, call: urd_engine::SyncRequest) -> Result<urd_engine::Synced, Error> {
+        self.written(self.upstream.sync(call).await)
+    }
+
     async fn change_versions(
         &self,
         change: urd_types::id::ChangeId,

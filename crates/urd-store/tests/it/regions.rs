@@ -51,7 +51,7 @@ fn a_region_id_follows_the_rule_of_a_component_of_a_ref_name() {
 }
 
 #[test]
-fn only_the_bytes_of_files_live_in_a_region() {
+fn only_the_bytes_of_files_and_conflicts_live_in_a_region() {
     let a = region("a");
     for tag in 0..=u8::MAX {
         let Some(ty) = ObjectType::from_tag(tag) else {
@@ -60,7 +60,10 @@ fn only_the_bytes_of_files_live_in_a_region() {
         assert!(Namespace::PUBLIC.admits(ty));
         assert_eq!(
             a.admits(ty),
-            matches!(ty, ObjectType::Content | ObjectType::Chunk),
+            matches!(
+                ty,
+                ObjectType::Content | ObjectType::Chunk | ObjectType::Conflict
+            ),
             "{ty:?}"
         );
     }

@@ -96,6 +96,8 @@ async fn attempt<E: Env, O: ObjectBackend, M: MetaBackend>(
     made.file_changes = built(engine, &made.parents, &changes, call.target).await?;
     let mut batch = Batch::with_regions(engine, regions.clone(), regions_version).await?;
     batch.made_now();
+    // The changesets of a workspace may hold conflicts.
+    batch.allow_conflicts();
     let new = batch.add(0, made.to_bytes()).await?;
     // Its tree, which the rebase reads.
     batch.make_derived().await?;

@@ -11,7 +11,8 @@ use urd_types::object::ObjectType;
 /// the file contents of a folder.
 ///
 /// Only the bytes of files live in a region: [contents](ObjectType::Content) and
-/// [chunks](ObjectType::Chunk) ([`admits`](Self::admits)). Every other object (trees,
+/// [chunks](ObjectType::Chunk), and the [conflicts](ObjectType::Conflict) that name them
+/// ([`admits`](Self::admits)). Every other object (trees,
 /// changesets, lists of file changes) is public, and so are records. Ids never depend on
 /// the namespace: the same bytes have the same id in every one, and each namespace that
 /// holds them holds its own copy.
@@ -55,11 +56,15 @@ impl Namespace {
     }
 
     /// Whether objects of type `ty` may live in it: every type in the public namespace,
-    /// only the bytes of files (contents and chunks) in a region's.
+    /// only the bytes of files (contents and chunks) and the conflicts between them in a
+    /// region's.
     pub const fn admits(&self, ty: ObjectType) -> bool {
         match self {
             Self::Public => true,
-            Self::Region(_) => matches!(ty, ObjectType::Content | ObjectType::Chunk),
+            Self::Region(_) => matches!(
+                ty,
+                ObjectType::Content | ObjectType::Chunk | ObjectType::Conflict
+            ),
         }
     }
 

@@ -524,6 +524,7 @@ mod api;
 mod attach;
 mod attest;
 mod bug;
+mod conflicted;
 mod create;
 mod engine;
 mod error;
@@ -554,6 +555,7 @@ pub use api::{
     Applied, Base, CommitFiles, Committed, Contents, Edit, GRAFT_FROM, Graft, MAX_CONFLICTS,
     MAX_INLINE_BYTES, MAX_MERGE_LINES, MergedFile, Revert,
 };
+pub use api::{SyncConflict, SyncOnto, SyncRequest, Synced};
 pub use attach::{
     AttachSubject, Attachment, AttachmentAction, AttachmentHistoryPage, AttachmentKind,
     AttachmentLogEntry, AttachmentLogPage, AttachmentName, AttachmentRefusal, AttachmentVersion,
@@ -570,15 +572,16 @@ pub use bug::Bug;
 pub use engine::{Engine, GIT_CACHE_BYTES, Initialised};
 pub use error::{
     AmendRefusal, ChangesetRefusal, Damage, Error, Failure, OpenError, RefRulesRefusal, Refusal,
-    RegionRefusal, Transport, TransportKind,
+    RegionRefusal, SyncRefusal, Transport, TransportKind,
 };
 pub use error::{MergeConflict, MergeConflictKind};
 pub use land::{
-    Conflict, ConflictKind, DEFAULT_MERGE_TIME, DEFAULT_ROUND_MERGE, DEFAULT_ROUND_MERGE_FILE,
-    KnownLimits, LAND_ATTEMPTS, LEARN_TIME, LandAnswer, LandLimits, LandMember, LandMergedFile,
-    LandMerger, LandOutcome, LandRefusal, LandRequest, Landed, Lander, Learnt, MAX_KNOWN,
-    MAX_KNOWN_BYTES, MAX_KNOWN_RESOLUTION, MAX_LESSONS, MAX_MERGE_BYTES, MAX_REFUSED_FILES,
-    MAX_STACK, MERGE_ATTEMPTS, NoSyntax, SyntaxFuture, Unapproved,
+    Conflict, ConflictContext, ConflictHunk, ConflictKind, DEFAULT_MERGE_TIME, DEFAULT_ROUND_MERGE,
+    DEFAULT_ROUND_MERGE_FILE, KnownLimits, LAND_ATTEMPTS, LEARN_TIME, LandAnswer, LandLimits,
+    LandMember, LandMergedFile, LandMerger, LandOutcome, LandRefusal, LandRequest, Landed, Lander,
+    Learnt, MAX_CONTEXT_FILES, MAX_CONTEXT_HUNKS, MAX_HUNK_TEXT, MAX_KNOWN, MAX_KNOWN_BYTES,
+    MAX_KNOWN_RESOLUTION, MAX_LESSONS, MAX_MERGE_BYTES, MAX_REFUSED_FILES, MAX_STACK,
+    MAX_WHY_MESSAGE, MERGE_ATTEMPTS, NoSyntax, OtherChange, SyntaxFuture, Unapproved,
 };
 pub use name::{
     InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName,

@@ -80,6 +80,13 @@ fn name(text: &str) -> RefName {
     RefName::new(text).unwrap()
 }
 
+/// The key of the record of the conflicts of changeset `id`.
+fn conflicts_key(id: ChangesetId) -> Vec<u8> {
+    let mut key = b"conflicted/1/".to_vec();
+    key.extend_from_slice(id.hash().as_bytes());
+    key
+}
+
 #[test]
 fn a_ref_is_made_or_moved_in_one_transaction_and_read_in_one_read() {
     run(async {
@@ -100,9 +107,11 @@ fn a_ref_is_made_or_moved_in_one_transaction_and_read_in_one_read() {
             objects.gets.len()
         );
         assert_eq!(meta.txns, 1);
-        // The look that the changeset is known: its index entry.
+        // The look that the changeset is known: its index entry; and the record of its
+        // conflicts, which no ref takes.
         assert_eq!((meta.gets.len(), meta.scans), (1, 0));
-        assert!(objects.gets.is_empty() && objects.records.is_empty());
+        assert_eq!(objects.gets, Vec::new());
+        assert_eq!(objects.records, vec![conflicts_key(c[0])]);
 
         // Forward, the length of the history away: the graph records the question of
         // ancestry reads, and nothing else.
@@ -122,9 +131,11 @@ fn a_ref_is_made_or_moved_in_one_transaction_and_read_in_one_read() {
             asked.records_of(b"derived/graph/")
         );
         assert_eq!(meta.txns, 1);
-        // The look that the target is known, and the read of the ref.
+        // The look that the target is known, the record of its conflicts, and the read of
+        // the ref.
         assert_eq!((meta.gets.len(), meta.scans), (2, 0));
-        assert_eq!(objects.records, asked.records);
+        assert_eq!(objects.records.first(), Some(&conflicts_key(c[9_999])));
+        assert_eq!(objects.records.get(1..), Some(&asked.records[..]));
         assert!(objects.gets.is_empty() && objects.puts.is_empty());
         assert!(objects.records.len() <= 64, "{}", objects.records.len());
 
@@ -139,7 +150,7 @@ fn a_ref_is_made_or_moved_in_one_transaction_and_read_in_one_read() {
         engine.move_ref(&any, c[5], made.version).await.unwrap();
         let (objects, meta, _) = setup.take();
         assert_eq!((meta.txns, meta.gets.len()), (1, 2));
-        assert_eq!(objects.records, Vec::<Vec<u8>>::new());
+        assert_eq!(objects.records, vec![conflicts_key(c[5])]);
 
         // A read: one read of the metadata store.
         assert_eq!(engine.reference(&main).await.unwrap(), Some(moved));

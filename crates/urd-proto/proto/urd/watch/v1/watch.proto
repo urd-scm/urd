@@ -183,6 +183,9 @@ enum Cause {
   CAUSE_AMENDED = 6;
   // Its head was put back to that of the version before the last move: an undo.
   CAUSE_UNDONE = 7;
+  // Its stack was rebased onto a newer base: its head is the last changeset rebased, or
+  // the base for a workspace of no changesets of its own.
+  CAUSE_SYNCED = 8;
 }
 
 // One move of the head of a workspace, as its log keeps it, and as `urd.repo.v1.WorkspaceMove`

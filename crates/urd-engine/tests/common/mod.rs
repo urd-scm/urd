@@ -306,3 +306,19 @@ pub fn refused(index: usize, id: ChangesetId, why: urd_engine::ChangesetRefusal)
 pub fn tree_refused(index: usize, id: ChangesetId, why: TreeRefusal) -> Refusal {
     refused(index, id, urd_engine::ChangesetRefusal::Tree(why))
 }
+
+/// `why`, its conflicts without their context, which the tests of contexts compare apart.
+pub fn without_context(why: urd_engine::LandRefusal) -> urd_engine::LandRefusal {
+    match why {
+        urd_engine::LandRefusal::Conflicts(conflicts) => urd_engine::LandRefusal::Conflicts(
+            conflicts
+                .into_iter()
+                .map(|mut conflict| {
+                    conflict.context = None;
+                    conflict
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}

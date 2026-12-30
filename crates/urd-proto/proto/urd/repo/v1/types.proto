@@ -60,6 +60,9 @@ enum Cause {
   // Its head was put back to that of the version before the last move: the last move
   // undone.
   CAUSE_UNDONE = 7;
+  // Its stack was rebased onto a newer base: its head is the last changeset rebased, or
+  // the base for a workspace of no changesets of its own.
+  CAUSE_SYNCED = 8;
 }
 
 // One version of a workspace, as its log keeps it: the move that made it.
@@ -134,4 +137,138 @@ message Ref {
   RefRules rules = 2;
   // The version of its key in the metadata store.
   uint64 version = 3;
+}
+
+// The kind of a file.
+enum FileKind {
+  // A regular file.
+  FILE_KIND_REGULAR = 0;
+  // A regular file with the executable bit.
+  FILE_KIND_EXECUTABLE = 1;
+  // A symbolic link; the contents are its target.
+  FILE_KIND_SYMLINK = 2;
+}
+
+// A file of a tree.
+message File {
+  // Its contents.
+  bytes content = 1;
+  // The size of the contents, in bytes.
+  uint64 size = 2;
+  // What kind of file it is.
+  FileKind kind = 3;
+}
+
+// A person: the author of a changeset.
+message Person {
+  // The display name.
+  string name = 1;
+  // The email address.
+  string email = 2;
+}
+
+// How a path of a stack clashes with the ref.
+enum ConflictKind {
+  // Not given: never sent.
+  CONFLICT_KIND_UNSPECIFIED = 0;
+  // The file was changed on both sides.
+  CONFLICT_KIND_BOTH_CHANGED = 1;
+  // One side deleted the file, the other changed it.
+  CONFLICT_KIND_DELETE_CHANGE = 2;
+  // A file on one side, a directory on the other.
+  CONFLICT_KIND_NESTED = 3;
+  // A name beside another that differs only in case.
+  CONFLICT_KIND_CASE = 4;
+  // A name some systems reserve.
+  CONFLICT_KIND_RESERVED = 5;
+  // The file was changed on both sides, and is not text, or the rules merge it whole, and
+  // no rule settled it.
+  CONFLICT_KIND_BINARY = 6;
+  // Both sides changed the kind of the file (regular, executable, a link), differently; or
+  // both changed a link.
+  CONFLICT_KIND_KIND = 7;
+  // The file was changed on both sides, and a version of it has more lines or bytes than a
+  // land merges.
+  CONFLICT_KIND_TOO_LARGE = 8;
+  // The file was changed on both sides, and the time the land may take to merge ran out
+  // before it was merged.
+  CONFLICT_KIND_TIME_LIMIT = 9;
+  // The file was changed on both sides, and its rule is `regenerate`: its command, which a
+  // server never runs, would make it again where a working copy merges it.
+  CONFLICT_KIND_NEEDS_COMMAND = 10;
+}
+
+// A path of a stack that clashes with the ref.
+message Conflict {
+  // The path.
+  string path = 1;
+  // How.
+  ConflictKind kind = 2;
+  // For a clash of case, the other path.
+  optional string other = 3;
+  // The changesets that landed and touched it, newest first: their ids.
+  repeated bytes landed = 4;
+  // The steps of the merge the land tried on the file, in their order, each by its word
+  // (`re-align`, `union`, `ours`, `theirs`, `syntax`, `known`): none but where it merged
+  // lines. A number apart from the others, so that the fields added beside it keep theirs.
+  repeated string tried = 70;
+  // What whoever resolves it reads first: left out for a clash of names, and past the
+  // conflicts an answer gives context to.
+  ConflictContext context = 71;
+}
+
+// What whoever resolves a conflict reads first.
+message ConflictContext {
+  // The file at the base, if one is there.
+  File base = 1;
+  // Our side's file: the stack's; left out where it removed the file.
+  File ours = 2;
+  // The other side's file: that of the head merged against; left out where it removed
+  // the file.
+  File theirs = 3;
+  // When the three are text, the hunks the merge by lines leaves in conflict, in their
+  // order, bounded.
+  repeated ConflictHunk hunks = 4;
+  // Whether more hunks follow those given.
+  bool more_hunks = 5;
+  // The changesets of the other side that touched the path, newest first.
+  repeated OtherChange why = 6;
+}
+
+// Lines of a file, counted from 0, the end excluded.
+message LineRange {
+  // The first.
+  uint64 start = 1;
+  // The one after the last.
+  uint64 end = 2;
+}
+
+// A hunk both sides changed differently.
+message ConflictHunk {
+  // Its lines on the base.
+  LineRange base = 1;
+  // Its lines on our side.
+  LineRange ours = 2;
+  // Its lines on the other side.
+  LineRange theirs = 3;
+  // Our side's text, bounded.
+  bytes ours_text = 4;
+  // The other side's text, bounded.
+  bytes theirs_text = 5;
+  // Whether a side's text was cut.
+  bool cut = 6;
+}
+
+// A changeset of the other side that touched a conflict's path.
+message OtherChange {
+  // Its id.
+  bytes id = 1;
+  // Its change id, if it has one.
+  optional bytes change = 2;
+  // Its message, bounded.
+  string message = 3;
+  // Its author.
+  Person author = 4;
+  // The names of its change's `plan` attachments, in order.
+  repeated string plans = 5;
 }

@@ -131,6 +131,10 @@ service Repo {
   rpc Amend(AmendRequest) returns (AmendResponse);
   // A page of the versions of a change: each changeset the repository made of it.
   rpc ChangeVersions(ChangeVersionsRequest) returns (ChangeVersionsResponse);
+  // Rebases a workspace's stack onto a newer base, keeping what does not settle as
+  // conflicts in the changesets that change the paths, on a workspace at the version
+  // expected.
+  rpc Sync(SyncRequest) returns (SyncResponse);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -193,26 +197,6 @@ message IdentifiedChangeset {
   bytes id = 1;
   // Its bytes.
   bytes changeset = 2;
-}
-
-// The kind of a file.
-enum FileKind {
-  // A regular file.
-  FILE_KIND_REGULAR = 0;
-  // A regular file with the executable bit.
-  FILE_KIND_EXECUTABLE = 1;
-  // A symbolic link; the contents are its target.
-  FILE_KIND_SYMLINK = 2;
-}
-
-// A file of a tree.
-message File {
-  // Its contents.
-  bytes content = 1;
-  // The size of the contents, in bytes.
-  uint64 size = 2;
-  // What kind of file it is.
-  FileKind kind = 3;
 }
 
 // What an entry of a tree is.
@@ -1108,14 +1092,6 @@ message LandMergedFile {
   string step = 2;
 }
 
-// A person: the author of a changeset.
-message Person {
-  // The display name.
-  string name = 1;
-  // The email address.
-  string email = 2;
-}
-
 // Where the changeset of a call that makes its workspace starts.
 message Base {
   // Which.
@@ -1310,6 +1286,51 @@ message AmendResponse {
   repeated AmendMergedFile merged = 4;
   // The workspace after the amend.
   Workspace workspace = 5;
+}
+
+// What `Sync` is given.
+message SyncRequest {
+  // The workspace whose stack to rebase.
+  string workspace = 1;
+  // The version it must be at.
+  uint64 expected = 2;
+  // The new base.
+  oneof onto {
+    // A ref, by its name: its head, as the sync reads it.
+    string ref = 3;
+    // A changeset the repository knows: its 32 bytes.
+    bytes changeset = 4;
+  }
+  // The committer of the changesets rebased; absent for the caller.
+  Person committer = 5;
+}
+
+// A conflict a sync kept, in a changeset of the stack.
+message SyncConflict {
+  // The changeset rebased whose file change names it.
+  bytes changeset = 1;
+  // The 32 bytes of the id of the conflict object, in the namespace of its path.
+  bytes conflict = 2;
+  // The path, how the sides clash, and the context.
+  Conflict about = 3;
+}
+
+// What `Sync` answers.
+message SyncResponse {
+  // The head of the workspace before; absent for none.
+  optional bytes before = 1;
+  // The base the stack was on; absent if it shared none with the new base.
+  optional bytes base = 2;
+  // The new base.
+  bytes onto = 3;
+  // Each changeset of the stack, oldest first, and what it became.
+  repeated RebasedPair rebased = 4;
+  // The files the merge settled, in the order of the stack, then of paths.
+  repeated AmendMergedFile merged = 5;
+  // The conflicts kept, in the order of the stack, then of paths.
+  repeated SyncConflict conflicts = 6;
+  // The workspace after the sync.
+  Workspace workspace = 7;
 }
 
 // What `ChangeVersions` is given.

@@ -8,7 +8,7 @@ use urd_derive::{ContentError, DeriveError};
 use urd_meta::MetaError;
 use urd_store::{RegionId, StoreError};
 use urd_types::Hash;
-use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
+use urd_types::id::{ChangesetId, ConflictId, ContentId, FileChangeListId, TreeId};
 use urd_types::object::ObjectError;
 use urd_types::path::RepoPath;
 use urd_types::shard::{DiffError, ReadError};
@@ -156,6 +156,14 @@ pub enum Refusal {
         head: ChangesetId,
         /// The changeset it was to move to.
         to: ChangesetId,
+    },
+    /// A ref made or moved to a changeset whose tree holds conflicts, or one of whose
+    /// ancestors' trees does: a ref would take it, and conflicts live in workspaces alone.
+    Conflicted {
+        /// The changeset whose tree holds them: the one given, or its nearest such ancestor.
+        changeset: ChangesetId,
+        /// The paths of the conflicts of its tree, in order.
+        paths: Vec<RepoPath>,
     },
     /// A tag made already, with another value: a tag is never moved.
     TagExists {
@@ -311,6 +319,9 @@ pub enum Refusal {
     /// An amend that breaks a rule of amends: see [`AmendRefusal`]. Boxed, as it may name
     /// many paths.
     Amend(Box<AmendRefusal>),
+    /// A sync that breaks a rule of syncs: see [`SyncRefusal`]. Boxed, as it may name many
+    /// paths.
+    Sync(Box<SyncRefusal>),
 }
 
 /// Why an amend is refused ([`RepoApi::amend`](crate::RepoApi::amend)). Nothing moved.
@@ -391,6 +402,71 @@ impl fmt::Display for AmendRefusal {
 }
 
 impl StdError for AmendRefusal {}
+
+/// Why a sync is refused ([`RepoApi::sync`](crate::RepoApi::sync)). Nothing moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SyncRefusal {
+    /// A changeset of the stack has more than one parent: a stack is rebased one first
+    /// parent at a time.
+    StackHasMerge {
+        /// The changeset.
+        id: ChangesetId,
+    },
+    /// A changeset of the stack is a snapshot of a working copy.
+    Snapshot {
+        /// The changeset.
+        id: ChangesetId,
+    },
+    /// The stack holds more changesets than a sync rebases
+    /// ([`MAX_STACK`](crate::MAX_STACK)).
+    StackTooLong {
+        /// How many changesets the stack holds, at least.
+        len: usize,
+        /// The most a sync takes.
+        max: usize,
+    },
+    /// Paths of the stack clash with the new base in a way no conflict holds: a file on one
+    /// side where the other has a directory, or a copy from a file the new base removed.
+    /// Each names the changesets of the new base that touched it, newest first.
+    Clashes {
+        /// The paths, each once, in their order.
+        conflicts: Vec<crate::Conflict>,
+    },
+    /// The repository does not sync: an implementation of the interface that keeps no
+    /// stacks of its own.
+    Unsupported,
+}
+
+impl fmt::Display for SyncRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StackHasMerge { id } => write!(
+                f,
+                "changeset {id} of the stack has more than one parent: a stack is rebased one \
+                 first parent at a time"
+            ),
+            Self::Snapshot { id } => write!(f, "changeset {id} of the stack is a snapshot"),
+            Self::StackTooLong { len, max } => write!(
+                f,
+                "the stack holds {len} changesets or more, and a sync rebases at most {max}"
+            ),
+            Self::Clashes { conflicts } => {
+                f.write_str("the stack clashes with the new base where no conflict holds it: ")?;
+                for (n, conflict) in conflicts.iter().enumerate() {
+                    if n > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "`{}` ({})", conflict.path, conflict.kind)?;
+                }
+                Ok(())
+            }
+            Self::Unsupported => f.write_str("the repository does not sync"),
+        }
+    }
+}
+
+impl StdError for SyncRefusal {}
 
 /// Why rules of a ref, or a move of a ref, are refused
 /// ([`RepoApi::set_ref_rules`](crate::RepoApi::set_ref_rules),
@@ -646,6 +722,14 @@ pub enum ChangesetRefusal {
     Conflicted {
         /// The path of the conflict.
         path: RepoPath,
+    },
+    /// It holds a conflict at `path` whose object is not in the namespace of the path:
+    /// the repository makes conflicts, and keeps them where it keeps the path's contents.
+    MissingConflict {
+        /// The path of the conflict.
+        path: RepoPath,
+        /// The conflict it names.
+        conflict: ConflictId,
     },
 }
 
@@ -917,6 +1001,17 @@ impl StdError for Error {
     }
 }
 
+/// Writes `paths`, each between backquotes, separated by commas.
+fn write_paths(f: &mut fmt::Formatter<'_>, paths: &[RepoPath]) -> fmt::Result {
+    for (n, path) in paths.iter().enumerate() {
+        if n > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "`{path}`")?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for Refusal {
     #[allow(clippy::too_many_lines, reason = "one refusal after another")]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -965,6 +1060,13 @@ impl fmt::Display for Refusal {
                 "the ref {name} moves only forward, and {to} does not descend from its head, \
                  {head}"
             ),
+            Self::Conflicted { changeset, paths } => {
+                write!(
+                    f,
+                    "the tree of {changeset} holds conflicts, which no ref takes: "
+                )?;
+                write_paths(f, paths)
+            }
             Self::TagExists { name, there } => write!(
                 f,
                 "the tag {name} is there already, at {}{}",
@@ -1028,6 +1130,7 @@ impl fmt::Display for Refusal {
             Self::Attachment(why) => write!(f, "attachment: {why}"),
             Self::RefRules(why) => write!(f, "{why}"),
             Self::Amend(why) => write!(f, "amend: {why}"),
+            Self::Sync(why) => write!(f, "sync: {why}"),
         }
     }
 }
@@ -1168,6 +1271,9 @@ impl fmt::Display for ChangesetRefusal {
                 f,
                 "`{path}` holds a conflict, which only a changeset of a workspace may hold"
             ),
+            Self::MissingConflict { path, conflict } => {
+                write!(f, "`{path}` names conflict {conflict}, which is missing")
+            }
             Self::MissingContent { path, content } => {
                 write!(f, "`{path}` names contents {content}, which are missing")
             }

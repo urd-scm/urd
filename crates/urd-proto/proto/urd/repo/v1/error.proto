@@ -150,7 +150,42 @@ message Refusal {
     // An amend that breaks a rule of amends: nothing moved. A number apart from the others,
     // so that the refusals added beside it keep theirs.
     AmendRefused amend = 90;
+    // A ref made or moved to a changeset whose tree, or an ancestor's, holds conflicts,
+    // which no ref takes. Its code is `failed_precondition`. A number apart from the
+    // others, so that the refusals added beside it keep theirs.
+    Conflicted conflicted = 100;
+    // A sync that breaks a rule of syncs: nothing moved. A number apart from the others,
+    // so that the refusals added beside it keep theirs.
+    SyncRefused sync = 110;
   }
+}
+
+// Why a sync breaks a rule of syncs.
+message SyncRefused {
+  // Which rule.
+  oneof why {
+    // A changeset of the stack with more than one parent: its id. Its code is
+    // `failed_precondition`.
+    bytes stack_has_merge = 1;
+    // A changeset of the stack that is a snapshot: its id. Its code is
+    // `failed_precondition`.
+    bytes snapshot = 2;
+    // More changesets than a sync rebases. Its code is `failed_precondition`.
+    TooManyItems stack_too_long = 3;
+    // Paths of the stack that clash with the new base where no conflict holds them. Its
+    // code is `failed_precondition`.
+    Conflicts clashes = 4;
+    // The repository does not sync. Its code is `unimplemented`.
+    Empty unsupported = 5;
+  }
+}
+
+// A changeset whose tree holds conflicts, which no ref takes.
+message Conflicted {
+  // The changeset.
+  bytes changeset = 1;
+  // The paths of the conflicts of its tree, in order.
+  repeated string paths = 2;
 }
 
 // Why an amend breaks a rule of amends.
@@ -569,7 +604,18 @@ message ChangesetRefusal {
     NotWriter not_writer = 11;
     // It holds a conflict at this path, which only a changeset of a workspace may.
     string conflicted = 12;
+    // It holds a conflict whose object is not where the repository keeps the path's
+    // contents.
+    MissingConflict missing_conflict = 13;
   }
+}
+
+// A conflict whose object is not where the repository keeps the contents of its path.
+message MissingConflict {
+  // The path of the conflict.
+  string path = 1;
+  // The conflict it names.
+  bytes conflict = 2;
 }
 
 // A changeset changes a path that its maker does not write.
@@ -1378,6 +1424,10 @@ message LandRefused {
     // The ref needs an attestation of the tree it moves to, and the tree this land would
     // move it to has none: its changesets stay stored, so the tree is read by its id.
     Untested untested = 82;
+    // A changeset of the stack holds conflicts in its tree, which no ref takes: the head,
+    // or the nearest of its ancestors whose tree does. A number apart from the others, so
+    // that the refusals added beside it keep theirs.
+    Conflicted conflicted = 90;
   }
 }
 
@@ -1413,53 +1463,6 @@ message Untested {
 message Conflicts {
   // Each once, in the order of paths.
   repeated Conflict conflicts = 1;
-}
-
-// How a path of a stack clashes with the ref.
-enum ConflictKind {
-  // Not given: never sent.
-  CONFLICT_KIND_UNSPECIFIED = 0;
-  // The file was changed on both sides.
-  CONFLICT_KIND_BOTH_CHANGED = 1;
-  // One side deleted the file, the other changed it.
-  CONFLICT_KIND_DELETE_CHANGE = 2;
-  // A file on one side, a directory on the other.
-  CONFLICT_KIND_NESTED = 3;
-  // A name beside another that differs only in case.
-  CONFLICT_KIND_CASE = 4;
-  // A name some systems reserve.
-  CONFLICT_KIND_RESERVED = 5;
-  // The file was changed on both sides, and is not text, or the rules merge it whole, and
-  // no rule settled it.
-  CONFLICT_KIND_BINARY = 6;
-  // Both sides changed the kind of the file (regular, executable, a link), differently; or
-  // both changed a link.
-  CONFLICT_KIND_KIND = 7;
-  // The file was changed on both sides, and a version of it has more lines or bytes than a
-  // land merges.
-  CONFLICT_KIND_TOO_LARGE = 8;
-  // The file was changed on both sides, and the time the land may take to merge ran out
-  // before it was merged.
-  CONFLICT_KIND_TIME_LIMIT = 9;
-  // The file was changed on both sides, and its rule is `regenerate`: its command, which a
-  // server never runs, would make it again where a working copy merges it.
-  CONFLICT_KIND_NEEDS_COMMAND = 10;
-}
-
-// A path of a stack that clashes with the ref.
-message Conflict {
-  // The path.
-  string path = 1;
-  // How.
-  ConflictKind kind = 2;
-  // For a clash of case, the other path.
-  optional string other = 3;
-  // The changesets that landed and touched it, newest first: their ids.
-  repeated bytes landed = 4;
-  // The steps of the merge the land tried on the file, in their order, each by its word
-  // (`re-align`, `union`, `ours`, `theirs`, `syntax`, `known`): none but where it merged
-  // lines. A number apart from the others, so that the fields added beside it keep theirs.
-  repeated string tried = 70;
 }
 
 // A changeset of a stack that landed already.

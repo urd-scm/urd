@@ -351,7 +351,7 @@ fn the_rules_of_a_ref_are_an_admins_to_set() {
         .iter()
         .filter(|(service, _, _)| *service == urd_proto::SERVICE)
         .count();
-    assert_eq!(repo, 49);
+    assert_eq!(repo, 50);
     let rules = CLASSES
         .iter()
         .find(|(service, name, _)| *service == urd_proto::SERVICE && *name == "SetRefRules")
@@ -458,7 +458,7 @@ fn every_method_of_every_service_has_a_class() {
             .collect();
         let writes = [
             "Put", "Create", "Make", "Move", "Declare", "Map", "Restore", "Delete", "Land",
-            "Commit", "Revert", "Graft", "Amend",
+            "Commit", "Revert", "Graft", "Amend", "Sync",
         ]
         .contains(&verb.as_str());
         assert_eq!(

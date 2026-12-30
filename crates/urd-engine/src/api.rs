@@ -1914,6 +1914,71 @@ pub trait RepoApi: Send + Sync {
         )))))
     }
 
+    /// Rebases the stack of the workspace `call` names onto a newer base, if the workspace
+    /// is at the version it expects: what a working copy's sync asks of a server, with no
+    /// files sent. The stack is the workspace's first-parent chain from its head down to,
+    /// not including, the newest changeset the new base holds (its base); each of its
+    /// changesets is made again on the one below, the first on the new base, keeping its
+    /// change id, author and message, committed by `call.committer` now.
+    ///
+    /// Each path the stack changes, or copies from, that the new base changed since the
+    /// stack's base is checked as a land checks it, and a file both changed is merged as a
+    /// land merges it (the ladder, without commands; the syntax-tree merge, sandboxed; the
+    /// known resolutions of the ref, when the new base is a ref's head). What does not
+    /// settle is kept: a conflict object stored in the path's namespace
+    /// ([`Conflict`](urd_types::conflict::Conflict)), named by a file change of the last
+    /// changeset of the stack that changes the path, in place of its own; the changesets
+    /// above carry on from it, and the workspace holds the conflict until a changeset
+    /// replaces it. No ref takes a changeset whose tree holds one. A conflict the stack
+    /// holds already, at a path the new base changed again, is merged again: its base and
+    /// our side, against the new base's file.
+    ///
+    /// One transaction moves the head, appends the entry of the workspace's log
+    /// ([`Cause::Synced`]), so that an undo puts the old head back, and records each
+    /// changeset rebased as a version of its change ([`VersionCause::Rebase`]). A stack on
+    /// the new base already moves nothing; a workspace of no changesets of its own moves to
+    /// the new base.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RefMoved`] with none if `call.onto` names no ref;
+    /// [`Refusal::UnknownChangeset`](crate::Refusal::UnknownChangeset) for a changeset the
+    /// repository does not know; [`Refusal::Conflicted`](crate::Refusal::Conflicted) for a
+    /// new base whose tree, or an ancestor's, holds conflicts; [`Error::Moved`] if the
+    /// workspace is not at the version expected; [`Refusal::Sync`](crate::Refusal::Sync)
+    /// for a stack with a merge, a snapshot or too long, and the clashes no conflict holds;
+    /// the refusals of [`create_changesets`](Self::create_changesets), [`Error::Failed`]
+    /// and [`Error::Damaged`]. The default refuses every sync
+    /// ([`SyncRefusal::Unsupported`](crate::SyncRefusal::Unsupported)).
+    ///
+    /// [`Cause::Synced`]: crate::state::Cause::Synced
+    fn sync(&self, call: SyncRequest) -> impl Future<Output = Result<Synced, Error>> + Send {
+        let _ = call;
+        std::future::ready(Err(Error::Refused(Refusal::Sync(Box::new(
+            crate::SyncRefusal::Unsupported,
+        )))))
+    }
+
+    /// The conflict object `id` in the namespace `ns`, if it holds it: read with the rights
+    /// of the namespace, as [`read_content_in`](Self::read_content_in) reads contents. A
+    /// conflict lives in the namespace of its path.
+    ///
+    /// The default holds none: an implementation that keeps no conflicts.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of the namespace ([`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion),
+    /// [`Refusal::NotReader`](crate::Refusal::NotReader)), [`Error::Failed`] if the store
+    /// fails, [`Error::Damaged`] if the object does not decode.
+    fn read_conflict_in(
+        &self,
+        ns: &Namespace,
+        id: urd_types::id::ConflictId,
+    ) -> impl Future<Output = Result<Option<urd_types::conflict::Conflict>, Error>> + Send {
+        let _ = (ns, id);
+        std::future::ready(Ok(None))
+    }
+
     /// A page of the versions of the change `change`, oldest first: each changeset the
     /// repository made of it, with why, from which version, when and by whom
     /// ([`ChangeVersion`]); at most `limit`, cut to [`MAX_PAGE`]; and whether more follow.
@@ -2376,6 +2441,65 @@ pub struct AmendMergedFile {
     /// The highest step of the ladder that settled it; `None` when the merge by lines
     /// settled it alone, or a side's whole file was taken.
     pub step: Option<urd_text::Step>,
+}
+
+/// What [`RepoApi::sync`] is given: the workspace whose stack to rebase, and onto what.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncRequest {
+    /// The workspace.
+    pub workspace: WorkspaceName,
+    /// The version the workspace must be at.
+    pub expected: u64,
+    /// The new base.
+    pub onto: SyncOnto,
+    /// The committer of the changesets rebased; the caller if none, as
+    /// [`RepoApi::caller`] names it, with no email.
+    pub committer: Option<Person>,
+}
+
+/// What a sync rebases a stack onto.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SyncOnto {
+    /// The head of a ref, as the sync reads it; the ref's known resolutions settle what
+    /// they can.
+    Ref(RefName),
+    /// A changeset the repository knows.
+    Changeset(ChangesetId),
+}
+
+/// What [`RepoApi::sync`] did.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Synced {
+    /// The head of the workspace before.
+    pub before: Option<ChangesetId>,
+    /// The base the stack was on: the newest changeset of the head's first-parent chain
+    /// that the new base holds; none if they share none.
+    pub base: Option<ChangesetId>,
+    /// The new base.
+    pub onto: ChangesetId,
+    /// Each changeset of the stack, oldest first, with the changeset it became: none when
+    /// the stack was on the new base already, or had no changesets.
+    pub rebased: Vec<(ChangesetId, ChangesetId)>,
+    /// The files the merge settled, changed on both sides, in the order of the stack, then
+    /// of paths; each in the last changeset of the stack that changes it.
+    pub merged: Vec<AmendMergedFile>,
+    /// What does not settle, kept as conflicts, in the order of the stack, then of paths.
+    pub conflicts: Vec<SyncConflict>,
+    /// The workspace after the sync: at the version it was if nothing moved.
+    pub workspace: Workspace,
+}
+
+/// A conflict a sync kept: what both sides did to a path, which the merge does not
+/// settle, in the changeset of the stack that changes the path last.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SyncConflict {
+    /// The changeset rebased whose file change it is.
+    pub changeset: ChangesetId,
+    /// The conflict object, in the namespace of the path.
+    pub conflict: urd_types::id::ConflictId,
+    /// The path, how the sides clash, and the context: the files, the hunks, and the
+    /// changesets of the new base that touched it ([`Conflict::context`](crate::Conflict)).
+    pub about: crate::Conflict,
 }
 
 /// Why a version of a change was made.

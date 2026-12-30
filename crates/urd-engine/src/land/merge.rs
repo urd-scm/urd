@@ -186,6 +186,9 @@ pub(super) async fn outside<E: Env, O: ObjectBackend, M: MetaBackend>(
     let Some(top) = record.head.filter(|_| version == request.expected) else {
         return Ok(Outside::Again);
     };
+    // A stack one of whose changesets holds a conflict never comes here: the round sent
+    // this member back after it found that head at this version of the workspace, and it
+    // refuses such a stack before any merge.
     let (stack, base) = match stack_of(engine, top, head.head).await? {
         Ok(found) if !found.0.is_empty() => found,
         _ => return Ok(Outside::Again),

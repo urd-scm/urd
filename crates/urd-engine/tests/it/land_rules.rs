@@ -182,7 +182,7 @@ fn squashed(name: &str, expected: u64) -> LandRequest {
 /// The refusal of a land, which must be one of a land.
 fn land_refusal(result: Result<Landed, Error>) -> LandRefusal {
     match refusal(result) {
-        Refusal::Land(why) => *why,
+        Refusal::Land(why) => common::without_context(*why),
         other => panic!("not a refusal of a land: {other:?}"),
     }
 }
@@ -684,6 +684,7 @@ fn strict_refuses_a_file_both_changed_even_where_the_merger_would_settle_it() {
                 kind: ConflictKind::BothChanged,
                 landed: vec![landed_there],
                 tried: Vec::new(),
+                context: None,
             }]
         );
         // A stack that changes other files than what landed lands, rebased.
@@ -931,6 +932,7 @@ fn a_clean_rebase_keeps_approvals_and_a_merge_inside_a_file_is_refused() {
                 kind: ConflictKind::BothChanged,
                 landed: vec![landed_there],
                 tried: Vec::new(),
+                context: None,
             }]
         );
         check_rules(&repo.objects, &repo.meta).await.unwrap();

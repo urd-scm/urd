@@ -248,29 +248,38 @@ fn changeset_refusals() -> Vec<ChangesetRefusal> {
     whys.push(ChangesetRefusal::Conflicted {
         path: path("src/lib.rs"),
     });
+    whys.push(ChangesetRefusal::MissingConflict {
+        path: path("src/lib.rs"),
+        conflict: urd_types::id::ConflictId::from_hash(hash(46)),
+    });
     whys
 }
 
+#[allow(clippy::too_many_lines, reason = "a list of every refusal of a land")]
 fn land_refusals() -> Vec<LandRefusal> {
     let mut refusals = vec![
+        LandRefusal::Conflicts(vec![with_context()]),
         LandRefusal::Conflicts(vec![
             Conflict {
                 path: path("a"),
                 kind: ConflictKind::BothChanged,
                 landed: vec![changeset(30), changeset(31)],
                 tried: Vec::new(),
+                context: None,
             },
             Conflict {
                 path: path("b"),
                 kind: ConflictKind::DeleteChange,
                 landed: vec![changeset(32)],
                 tried: Vec::new(),
+                context: None,
             },
             Conflict {
                 path: path("c/d"),
                 kind: ConflictKind::Nested,
                 landed: Vec::new(),
                 tried: Vec::new(),
+                context: None,
             },
             Conflict {
                 path: path("README.md"),
@@ -279,48 +288,56 @@ fn land_refusals() -> Vec<LandRefusal> {
                 },
                 landed: vec![changeset(33)],
                 tried: Vec::new(),
+                context: None,
             },
             Conflict {
                 path: path("con.txt"),
                 kind: ConflictKind::Reserved,
                 landed: Vec::new(),
                 tried: Vec::new(),
+                context: None,
             },
             Conflict {
                 path: path("src/lib.rs"),
                 kind: ConflictKind::BothChanged,
                 landed: vec![changeset(39)],
                 tried: vec![Step::Realign, Step::Union, Step::Syntax],
+                context: None,
             },
             Conflict {
                 path: path("logo.png"),
                 kind: ConflictKind::Binary,
                 landed: vec![changeset(39)],
                 tried: Vec::new(),
+                context: None,
             },
             Conflict {
                 path: path("run.sh"),
                 kind: ConflictKind::Kind,
                 landed: vec![changeset(39)],
                 tried: Vec::new(),
+                context: None,
             },
             Conflict {
                 path: path("data.csv"),
                 kind: ConflictKind::TooLarge,
                 landed: vec![changeset(39)],
                 tried: Vec::new(),
+                context: None,
             },
             Conflict {
                 path: path("late.rs"),
                 kind: ConflictKind::TimeLimit,
                 landed: vec![changeset(39)],
                 tried: Vec::new(),
+                context: None,
             },
             Conflict {
                 path: path("Cargo.lock"),
                 kind: ConflictKind::NeedsCommand,
                 landed: vec![changeset(39)],
                 tried: vec![Step::Realign, Step::Ours],
+                context: None,
             },
         ]),
         LandRefusal::Busy,
@@ -372,6 +389,10 @@ fn rule_refusals() -> Vec<LandRefusal> {
         LandRefusal::Untested {
             tree: TreeId::from_hash(hash(44)),
             kind: AttestationKind::new("ci/linux").unwrap(),
+        },
+        LandRefusal::Conflicted {
+            changeset: changeset(45),
+            paths: vec![path("src/lib.rs")],
         },
     ]
 }
@@ -476,6 +497,10 @@ fn refusals() -> Vec<Refusal> {
             name: name("main"),
             head: changeset(13),
             to: changeset(14),
+        },
+        Refusal::Conflicted {
+            changeset: changeset(15),
+            paths: vec![path("a"), path("d/e")],
         },
         Refusal::TagExists {
             name: name("v2"),
@@ -601,7 +626,66 @@ fn refusals() -> Vec<Refusal> {
             .into_iter()
             .map(|why| Refusal::Amend(Box::new(why))),
     );
+    refusals.extend(
+        sync_refusals()
+            .into_iter()
+            .map(|why| Refusal::Sync(Box::new(why))),
+    );
     refusals
+}
+
+/// A conflict with all of its context.
+fn with_context() -> Conflict {
+    let file = |n: u8, kind| urd_types::tree::File {
+        content: ContentId::from_hash(hash(n)),
+        size: u64::from(n) * 10,
+        kind,
+    };
+    Conflict {
+        path: path("src/lib.rs"),
+        kind: ConflictKind::BothChanged,
+        landed: vec![changeset(50)],
+        tried: vec![Step::Realign],
+        context: Some(Box::new(urd_engine::ConflictContext {
+            base: Some(file(51, urd_types::changeset::FileKind::Regular)),
+            ours: None,
+            theirs: Some(file(52, urd_types::changeset::FileKind::Executable)),
+            hunks: vec![urd_engine::ConflictHunk {
+                base: 4..5,
+                ours: 4..6,
+                theirs: 3..3,
+                ours_text: b"ours\n\xff".to_vec(),
+                theirs_text: Vec::new(),
+                cut: true,
+            }],
+            more_hunks: true,
+            why: vec![urd_engine::OtherChange {
+                id: changeset(50),
+                change: Some(urd_types::id::ChangeId::from_bytes([7; 16])),
+                message: "why it changed".to_owned(),
+                author: urd_types::changeset::Person {
+                    name: "ada".to_owned(),
+                    email: "ada@example.org".to_owned(),
+                },
+                plans: vec![urd_engine::AttachmentName::new("design.md").unwrap()],
+            }],
+        })),
+    }
+}
+
+fn sync_refusals() -> Vec<urd_engine::SyncRefusal> {
+    use urd_engine::SyncRefusal;
+    let mut empty = with_context();
+    empty.context = Some(Box::default());
+    vec![
+        SyncRefusal::StackHasMerge { id: changeset(53) },
+        SyncRefusal::Snapshot { id: changeset(54) },
+        SyncRefusal::StackTooLong { len: 251, max: 250 },
+        SyncRefusal::Clashes {
+            conflicts: vec![with_context(), empty],
+        },
+        SyncRefusal::Unsupported,
+    ]
 }
 
 fn amend_refusals() -> Vec<AmendRefusal> {
@@ -1122,6 +1206,21 @@ fn the_code_of_a_refusal_says_whether_the_caller_or_the_call_is_wrong() {
         let refusal = Refusal::Amend(Box::new(why.clone()));
         assert_eq!(code(refusal), expected, "{why:?}");
     }
+    // A sync: what the repository holds says no, but a repository that does not sync.
+    for why in sync_refusals() {
+        let expected = match why {
+            urd_engine::SyncRefusal::Unsupported => ErrorCode::Unimplemented,
+            _ => ErrorCode::FailedPrecondition,
+        };
+        let refusal = Refusal::Sync(Box::new(why.clone()));
+        assert_eq!(code(refusal), expected, "{why:?}");
+    }
+    // A ref onto a conflicted changeset: the state of the repository.
+    let conflicted = Refusal::Conflicted {
+        changeset: changeset(55),
+        paths: vec![path("a")],
+    };
+    assert_eq!(code(conflicted), ErrorCode::FailedPrecondition);
 }
 
 #[test]

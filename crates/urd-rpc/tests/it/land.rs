@@ -178,9 +178,16 @@ fn a_land_the_repository_refuses_comes_back_as_the_same_refusal() {
             })
             .await
             .unwrap_err();
-        let Error::Refused(Refusal::Land(why)) = refused else {
+        let Error::Refused(Refusal::Land(mut why)) = refused else {
             panic!("{refused:?}");
         };
+        // The context crosses the wire: the changeset that touched the path, read.
+        let LandRefusal::Conflicts(conflicts) = why.as_mut() else {
+            panic!("{why:?}");
+        };
+        let context = conflicts[0].context.take().unwrap();
+        let whys: Vec<_> = context.why.iter().map(|other| other.id).collect();
+        assert_eq!(whys, vec![landed.after.head]);
         assert_eq!(
             *why,
             LandRefusal::Conflicts(vec![Conflict {
@@ -188,6 +195,7 @@ fn a_land_the_repository_refuses_comes_back_as_the_same_refusal() {
                 kind: ConflictKind::BothChanged,
                 landed: vec![landed.after.head],
                 tried: Vec::new(),
+                context: None,
             }])
         );
         // A ref that is not there, and a version that is not the workspace's.
@@ -317,9 +325,13 @@ fn a_land_the_server_merged_names_the_files_and_steps_and_a_refusal_the_steps_tr
             ]
         );
         let refused = client.land(onto_main("w3", third)).await.unwrap_err();
-        let Error::Refused(Refusal::Land(why)) = refused else {
+        let Error::Refused(Refusal::Land(mut why)) = refused else {
             panic!("{refused:?}");
         };
+        let LandRefusal::Conflicts(conflicts) = why.as_mut() else {
+            panic!("{why:?}");
+        };
+        assert!(conflicts[0].context.take().is_some());
         assert_eq!(
             *why,
             LandRefusal::Conflicts(vec![Conflict {
@@ -327,6 +339,7 @@ fn a_land_the_server_merged_names_the_files_and_steps_and_a_refusal_the_steps_tr
                 kind: ConflictKind::BothChanged,
                 landed: vec![merged.after.head, landed.after.head],
                 tried: vec![Step::Realign, Step::Known],
+                context: None,
             }])
         );
         server.stop().await;

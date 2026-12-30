@@ -322,7 +322,7 @@ impl<E: Env, O: ObjectBackend + Clone, M: MetaBackend + Clone> World<E, O, M> {
 /// The refusal of a land, which must be one of a land.
 fn land_refusal(result: Result<Landed, Error>) -> LandRefusal {
     match refusal(result) {
-        Refusal::Land(why) => *why,
+        Refusal::Land(why) => common::without_context(*why),
         other => panic!("not a refusal of a land: {other:?}"),
     }
 }
@@ -342,6 +342,7 @@ fn conflict(at: &str) -> Conflict {
         kind: ConflictKind::BothChanged,
         landed: conflict_landed(),
         tried: vec![Step::Realign, Step::Known],
+        context: None,
     }
 }
 

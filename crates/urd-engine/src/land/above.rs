@@ -157,7 +157,10 @@ pub(crate) async fn rebase<E: Env, O: ObjectBackend, M: MetaBackend>(
     };
     let resolved = match settle(engine, above, top.id, &onto).await? {
         Ok(resolved) => resolved,
-        Err(conflicts) => return Ok(Rebased::Refused(refusal(above, first.id, conflicts))),
+        Err(conflicts) => {
+            let why = refusal(engine, &onto, (above, top.id), first.id, conflicts).await?;
+            return Ok(Rebased::Refused(why));
+        }
     };
     let mut parent = onto.new;
     let mut pairs = Vec::with_capacity(above.len());
@@ -337,14 +340,17 @@ async fn settle<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
 }
 
-/// The refusal of an amend for `conflicts`, each naming the changesets of `above` that
-/// change its path, newest first; the first of them, in the order of the stack, named as
-/// the changeset above (`first`, the first above, if none says so).
-fn refusal(
-    above: &[Stacked],
+/// The refusal of an amend for `conflicts`, each naming the changesets of `above` (whose
+/// top is the second of the pair) that change its path, newest first, with its context,
+/// the new version `onto` names as the other side; the first of them, in the order of the
+/// stack, named as the changeset above (`first`, the first above, if none says so).
+async fn refusal<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    onto: &Onto<'_>,
+    (above, top): (&[Stacked], ChangesetId),
     first: ChangesetId,
     conflicts: BTreeMap<RepoPath, Found>,
-) -> AmendRefusal {
+) -> Result<AmendRefusal, Error> {
     let touches = |stacked: &Stacked, path: &RepoPath| {
         stacked.changes.iter().any(|(changed, change)| {
             changed == path
@@ -357,9 +363,28 @@ fn refusal(
         .iter()
         .find(|stacked| conflicts.keys().any(|path| touches(stacked, path)))
         .map_or(first, |stacked| stacked.id);
-    let conflicts = conflicts
-        .into_iter()
-        .map(|(path, (kind, tried))| Conflict {
+    let trees = [
+        engine.tree_of(onto.old).await?,
+        engine.tree_of(top).await?,
+        engine.tree_of(onto.new).await?,
+    ];
+    let mut nodes = Nodes::new(&engine.objects);
+    let mut whys = super::context::Whys::default();
+    let mut answered = Vec::with_capacity(conflicts.len());
+    for (path, (kind, tried)) in conflicts {
+        let context = if answered.len() < super::MAX_CONTEXT_FILES {
+            let mut files = [None; 3];
+            for (file, tree) in files.iter_mut().zip(trees) {
+                *file = walk(&mut nodes, Some(tree), &path).await?.file();
+            }
+            let found =
+                super::context::context(engine, onto.regions, &path, files, &[onto.new], &mut whys)
+                    .await?;
+            Some(Box::new(found))
+        } else {
+            None
+        };
+        answered.push(Conflict {
             landed: above
                 .iter()
                 .rev()
@@ -369,10 +394,11 @@ fn refusal(
             path,
             kind,
             tried,
-        })
-        .collect();
-    AmendRefusal::Conflicts {
-        above: above_one,
-        conflicts,
+            context,
+        });
     }
+    Ok(AmendRefusal::Conflicts {
+        above: above_one,
+        conflicts: answered,
+    })
 }

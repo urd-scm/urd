@@ -146,6 +146,8 @@ const SHARED: &[&str] = &[
     "Ref",
     "RefRules",
     "Moves",
+    "Conflict",
+    "ConflictKind",
 ];
 
 /// The code of the errors, generated into `out`.

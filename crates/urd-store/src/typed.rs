@@ -133,6 +133,60 @@ pub trait ObjectBackendExt: ObjectBackend {
         }
     }
 
+    /// Puts `object` in the namespace `ns`, and returns its id: in the public namespace,
+    /// what [`put_object`](Self::put_object) does. Only a type the namespace admits
+    /// ([`Namespace::admits`]) goes in a region's.
+    ///
+    /// # Errors
+    ///
+    /// What [`put_in`](ObjectBackend::put_in) returns.
+    fn put_object_in<T: Object>(
+        &self,
+        ns: &Namespace,
+        object: &T,
+    ) -> impl Future<Output = Result<Id<T::Kind>, StoreError>> + Send {
+        let bytes = object.to_bytes();
+        let id = T::TYPE.hash(&bytes);
+        async move {
+            self.put_in(ns, T::TYPE, id, bytes).await?;
+            Ok(Id::from_hash(id))
+        }
+    }
+
+    /// The object named `id` in the namespace `ns`, decoded, or `None` if the store doesn't
+    /// hold it there: in the public namespace, what [`get_object`](Self::get_object) does.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`get_object`](Self::get_object), and of [`get_in`](ObjectBackend::get_in).
+    fn get_object_in<T: Object>(
+        &self,
+        ns: &Namespace,
+        id: Id<T::Kind>,
+    ) -> impl Future<Output = Result<Option<T>, StoreError>> + Send {
+        let id = id.hash();
+        let get = self.get_in(ns, id);
+        async move {
+            let Some(stored) = get.await? else {
+                return Ok(None);
+            };
+            if stored.ty != T::TYPE {
+                return Err(StoreError::WrongType {
+                    id,
+                    expected: T::TYPE,
+                    found: stored.ty,
+                });
+            }
+            T::from_bytes(&stored.bytes)
+                .map(Some)
+                .map_err(|error| StoreError::Undecodable {
+                    id,
+                    ty: T::TYPE,
+                    error,
+                })
+        }
+    }
+
     /// The contents named `id` in the namespace `ns`, or `None` if the store doesn't hold
     /// them there: in the public namespace, what [`get_content`](Self::get_content) does.
     ///
