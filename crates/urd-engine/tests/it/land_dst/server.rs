@@ -86,7 +86,7 @@ async fn boot<M: MetaBackend>(
             return;
         }
     };
-    let durable = Arc::new(Coalescer::new(local.clone()));
+    let durable = Arc::new(Coalescer::new(local.clone(), Arc::clone(record)));
     if lock(record).phase == Phase::Setup && setup(&engine, &durable, record).await.is_err() {
         return;
     }
@@ -222,6 +222,8 @@ pub(crate) struct Coalescer {
     local: Local<SimEnv>,
     barriers: Mutex<Barriers>,
     done: Notify,
+    /// Where it says whether a barrier is in flight, for the nemesis to aim at.
+    record: Shared,
 }
 
 /// The barriers of a [`Coalescer`]: how many started and finished, whether one runs, and
@@ -235,11 +237,13 @@ struct Barriers {
 }
 
 impl Coalescer {
-    fn new(local: Local<SimEnv>) -> Self {
+    fn new(local: Local<SimEnv>, record: Shared) -> Self {
+        lock(&record).syncing = false;
         Self {
             local,
             barriers: Mutex::default(),
             done: Notify::new(),
+            record,
         }
     }
 
@@ -263,7 +267,9 @@ impl Coalescer {
                 }
             };
             if let Some(number) = mine {
+                lock(&self.record).syncing = true;
                 let made = self.local.barrier().await.is_ok();
+                lock(&self.record).syncing = false;
                 {
                     let mut barriers = lock_barriers(&self.barriers);
                     barriers.running = false;

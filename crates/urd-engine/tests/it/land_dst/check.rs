@@ -23,7 +23,7 @@ use urd_types::path::RepoPath;
 use urd_types::tree::Entry;
 
 use super::agent::{self, CHANGELOG, MANIFEST, TOOLS, VERSION};
-use super::{Meant, Phase, Record, Shared, lock, main_ref};
+use super::{Meant, Phase, Record, RefusedSides, Shared, lock, main_ref};
 use crate::common::files::walk;
 
 type Eng<M> = Engine<SimEnv, Local<SimEnv>, M>;
@@ -517,24 +517,41 @@ fn check_kept(record: &mut Record, kept: &Kept) {
     }
 }
 
-/// Learns again what the land of `workspace` teaches, as the server learns it: for each file
-/// of the workspace's refused lands that the land changed, the refused merge made again, and
-/// what took each clash's place in the file as it landed, `landed`.
-fn learn_again(
-    record: &mut Record,
-    rules: &Attributes,
-    workspace: &str,
-    landed: &BTreeMap<RepoPath, Vec<u8>>,
-) {
-    let Some(refused) = record.refusals.remove(workspace) else {
-        return;
-    };
+/// Learns again what `lesson` teaches, as the server learns it: for each file of its
+/// workspace's refused lands that the land changed, the refused merge made again, and what
+/// took each clash's place in the file as it landed.
+fn learn_again(record: &mut Record, rules: &Attributes, lesson: &Lesson) {
     let ladder = Ladder {
         attributes: Some(rules),
         ..Ladder::default()
     };
-    for (path, sides) in refused {
-        let Some(file) = landed.get(&path) else {
+    let mut sides: Vec<(RepoPath, RefusedSides)> = record
+        .refusals
+        .remove(&lesson.workspace)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    // A land of the tools may follow a refusal the agent never read: one copy of the land
+    // refused, a later one settled by what the ref learned in between, or an answer a power
+    // cut took. Its sides are the stack's, and a version of the ref's since the stack's base.
+    let tools = RepoPath::new(TOOLS).unwrap();
+    if let (Some((base, ours)), true) = (&lesson.tools, lesson.left.contains_key(&tools)) {
+        let versions = record
+            .model
+            .tools
+            .iter()
+            .filter(|(at, _)| (lesson.since + 1..=lesson.before).contains(at));
+        sides.extend(versions.map(|(_, theirs)| {
+            let sides = RefusedSides {
+                base: base.clone(),
+                ours: ours.clone(),
+                theirs: theirs.clone(),
+            };
+            (tools.clone(), sides)
+        }));
+    }
+    for (path, sides) in sides {
+        let Some(file) = lesson.left.get(&path) else {
             continue;
         };
         let Ok(merge) = ladder.resolve(path.as_str(), &sides.base, &sides.ours, &sides.theirs)
@@ -558,6 +575,18 @@ fn learn_again(
                 .insert(learned.resolution);
         }
     }
+}
+
+/// What a land of a log entry leaves to learn, as the server learns it: its workspace, the
+/// files it changed as they are after it, the tools at the stack's base and as the stack
+/// wrote them if it changed them, the place of the stack's base and the last place before
+/// the land.
+struct Lesson {
+    workspace: String,
+    left: BTreeMap<RepoPath, Vec<u8>>,
+    tools: Option<(Vec<u8>, Vec<u8>)>,
+    since: u64,
+    before: u64,
 }
 
 /// Checks that the ref is at the end of its log, as the model has it.
@@ -656,11 +685,8 @@ fn refusal(
     let Some(&base) = model.positions.get(&stack.base) else {
         return Ok(false);
     };
-    if let Some(id) = stack.ids.iter().find(|id| model.landed.contains_key(id)) {
-        return Err(format!(
-            "the stack of {top} was refused, and its changeset {id} landed"
-        ));
-    }
+    // Whether any of it landed after is the log's to say: none may, unless the stack was
+    // sent again (`Record::refused`).
     if conflicts.is_empty() {
         return Err(format!("the stack of {top} was refused for no path"));
     }
@@ -770,11 +796,13 @@ fn apply(record: &mut Record, read: &Read, kept: &Kept) {
     }
     let ladder_rules = attributes();
     let known = KeptResolutions(kept);
-    let mut lessons: Vec<(String, BTreeMap<RepoPath, Vec<u8>>)> = Vec::new();
+    let mut lessons: Vec<Lesson> = Vec::new();
+    let tools_path = RepoPath::new(TOOLS).unwrap();
     let mut model = std::mem::take(&mut record.model);
     let mut tip = land.before;
     let mut position = model.positions.values().max().copied().unwrap_or(0);
     for one in &land.lands {
+        let before_land = position;
         let Some(&(top, _)) = one.pairs.last() else {
             problems.push(format!("a land of revision {revision} with no changeset"));
             continue;
@@ -1010,7 +1038,18 @@ fn apply(record: &mut Record, read: &Read, kept: &Kept) {
             .keys()
             .filter_map(|path| Some((path.clone(), model.shared.get(path)?.clone())))
             .collect();
-        lessons.push((one.workspace.as_str().to_owned(), left));
+        let tools = originals
+            .iter()
+            .filter_map(|id| record.made.get(id))
+            .find_map(|made| made.shared.get(&tools_path).cloned())
+            .map(|shared| (shared.base, shared.ours));
+        lessons.push(Lesson {
+            workspace: one.workspace.as_str().to_owned(),
+            left,
+            tools,
+            since: base,
+            before: before_land,
+        });
         if one.merged.iter().any(|file| file.step == Some(Step::Known)) {
             record.stats.known_lands += 1;
         }
@@ -1040,8 +1079,8 @@ fn apply(record: &mut Record, read: &Read, kept: &Kept) {
     model.revision = revision;
     model.entries.push((revision, read.bytes.clone()));
     record.model = model;
-    for (workspace, left) in lessons {
-        learn_again(record, &ladder_rules, &workspace, &left);
+    for lesson in lessons {
+        learn_again(record, &ladder_rules, &lesson);
     }
     record.stats.entries += 1;
     for problem in problems {

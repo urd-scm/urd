@@ -44,10 +44,11 @@
 //!    ref's history;
 //! 6. every merged file was merged by the step the log records: the merge is replayed with
 //!    the ladder from the versions the agent read, wrote, and found on the ref;
-//! 7. a refused land is never partly visible: none of its changesets lands, ever, and each
-//!    path it was refused for really clashes with what landed since its base; what the
-//!    server remembers of it holds the stack's sides, and a version of the ref's since the
-//!    stack's base;
+//! 7. a refused land is never partly visible: none of its changesets lands, unless the same
+//!    stack is sent again (a copy of it, or its agent's after a power cut), when what the ref
+//!    learned since may settle the clash; each path it was refused for really clashes with
+//!    what landed since its base; what the server remembers of it holds the stack's sides,
+//!    and a version of the ref's since the stack's base;
 //! 8. a resolution is only ever learned from a file that landed on the ref: each one the ref
 //!    keeps is what took a clash's place in a file a workspace landed after it was refused
 //!    for that file, as the model learns it again from the sides it knows (read before the
@@ -76,6 +77,9 @@ use urd_types::path::RepoPath;
 
 /// The host that runs the repository, its lander and its agents.
 const HOST: &str = "repo";
+
+/// The steps of a millisecond a power cut aimed at a barrier waits for one, at most.
+const AIM_STEPS: usize = 2_000;
 
 /// The agents of a run: a thousand.
 const AGENTS: usize = 1_000;
@@ -170,6 +174,8 @@ pub(crate) struct Stats {
     pub(crate) duplicated: usize,
     pub(crate) lost_sends: usize,
     pub(crate) unknown: usize,
+    /// Power cuts that waited for a barrier in flight.
+    pub(crate) aimed_cuts: usize,
     /// Answers `busy`, sent again; and for the lands that merged, how many `busy` each got
     /// before it landed.
     pub(crate) busy: usize,
@@ -202,6 +208,8 @@ pub(crate) struct Stats {
     pub(crate) answers_checked: usize,
     pub(crate) refusals_checked: usize,
     pub(crate) recoveries: usize,
+    /// Lands one copy of which was refused for clashes, and a later one landed.
+    pub(crate) refused_then_landed: usize,
     /// Codemods made; lands refused for the tools that the agent settled and sent again,
     /// and the records of refusals it read.
     pub(crate) codemods: usize,
@@ -276,13 +284,15 @@ pub(crate) struct Stack {
 pub(crate) struct Record {
     pub(crate) config: Option<Config>,
     pub(crate) phase: Phase,
+    /// Whether a barrier is in flight on the host.
+    pub(crate) syncing: bool,
     /// The first changeset of the ref, once made durable.
     pub(crate) base: Option<ChangesetId>,
     pub(crate) agents: Vec<agent::State>,
     /// Every changeset the agents made, and every stack by its top.
     pub(crate) made: BTreeMap<ChangesetId, Made>,
     pub(crate) stacks: BTreeMap<ChangesetId, Stack>,
-    /// The changesets of stacks refused for good: none may ever land.
+    /// The changesets of stacks refused: none may land, unless the stack is sent again.
     pub(crate) refused: BTreeSet<ChangesetId>,
     /// Answers the agents got, to be checked against the model once it holds them.
     pub(crate) answers: Vec<check::Answer>,
@@ -386,6 +396,7 @@ const LIMIT: Duration = Duration::from_hours(6);
 /// Cuts the power, restarts, and makes syncs fail, slow, or the disk full, at moments of the
 /// seed, until the agents landed what the run asks for and ended.
 fn nemesis(sim: &mut Sim<'_>, record: &Shared) {
+    let shared = record;
     let faults = lock(record).config().faults;
     let mut rng = sim.rng("nemesis");
     let mut disk = healthy();
@@ -417,7 +428,19 @@ fn nemesis(sim: &mut Sim<'_>, record: &Shared) {
                     CrashMode::AnySubset
                 };
                 record.stats.power_cuts += 1;
+                let aimed = rng.chance(0.5);
                 drop(record);
+                // Half the cuts wait for a barrier in flight: what a round applied, not yet
+                // durable, its answers held back.
+                if aimed {
+                    for _ in 0..AIM_STEPS {
+                        if lock(shared).syncing {
+                            lock(shared).stats.aimed_cuts += 1;
+                            break;
+                        }
+                        sim.step().unwrap();
+                    }
+                }
                 sim.set_disk_faults(HOST, disk.clone()).unwrap();
                 sim.crash(HOST).unwrap();
                 sim.restart(HOST).unwrap();
@@ -600,7 +623,14 @@ fn the_same_seed_runs_the_same_twice_byte_for_byte() {
 }
 
 /// The seeds that found bugs, with the agents and the lands each ran: each is a test.
-const FOUND: &[(u64, usize, usize)] = &[];
+const FOUND: &[(u64, usize, usize)] = &[
+    // One copy of a codemod's land refused for its clash, a later copy landed by the
+    // resolution the server learned in between; the agent took that for a broken rule.
+    (7, 100, 400),
+    // A power cut took back the settling of a refused land, and the agent sent the refused
+    // stack again, which a learned resolution settled; the model held it refused for good.
+    (3, 100, 400),
+];
 
 #[test]
 fn the_seeds_that_found_bugs_keep_the_rules() {
