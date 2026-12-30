@@ -426,6 +426,34 @@ fn a_file_merged_lands_in_the_last_changeset_of_the_stack_that_changes_it() {
 }
 
 #[test]
+fn a_stack_that_changes_a_file_back_lands_with_the_file_the_ref_has() {
+    run(async {
+        let (repo, root) = repository(&[("f", b"a\n")]).await;
+        let (engine, _) = merging(&repo);
+        put(&engine, &[b"b\n", b"c\n"]).await;
+        let version = stack(
+            &engine,
+            "w",
+            root,
+            vec![vec![("f", text(b"b\n"))], vec![("f", text(b"a\n"))]],
+            30,
+        )
+        .await;
+        advance(&engine, vec![("f", text(b"c\n"))], 40).await;
+        let landed = engine.land(request("w", version)).await.unwrap();
+        // The stack leaves the file as it found it: the ref's file is taken whole, into the
+        // last changeset of the stack that changes it.
+        assert_eq!(landed.merged, vec![merged("f", None)]);
+        let [(_, first), (_, last)] = <[_; 2]>::try_from(landed.landed.clone()).unwrap();
+        assert_eq!(bytes(&engine, first, "f").await, b"b\n");
+        assert_eq!(bytes(&engine, last, "f").await, b"c\n");
+        let main = engine.reference(&main_ref()).await.unwrap().unwrap();
+        assert_eq!(main.head, last);
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
 fn a_file_whose_rule_is_regenerate_is_a_conflict_that_needs_a_command() {
     run(async {
         let rules: &[u8] = b"Cargo.lock regenerate cargo generate-lockfile\n";

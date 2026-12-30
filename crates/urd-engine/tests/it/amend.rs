@@ -365,6 +365,49 @@ fn a_file_the_amend_and_one_above_both_change_is_merged_by_the_ladder() {
 }
 
 #[test]
+fn a_file_the_changesets_above_change_and_change_back_takes_the_new_version() {
+    run(async {
+        let (repo, root) = repository(&[("f", b"a\n")]).await;
+        let engine = &repo.engine;
+        let (ids, version) = stack(
+            engine,
+            "w",
+            root,
+            vec![
+                vec![("g", b"g\n")],
+                vec![("f", b"b\n")],
+                vec![("f", b"a\n")],
+            ],
+            10,
+        )
+        .await;
+        let amended = engine
+            .amend(amend("w", version, ids[0], vec![("f", put(b"c\n"))]))
+            .await
+            .unwrap();
+        // The stack above leaves the file as it found it: the new version's file is taken
+        // whole, into the last changeset above that changes it.
+        let top = amended.rebased[1].1;
+        assert_eq!(
+            amended.merged,
+            [AmendMergedFile {
+                changeset: top,
+                path: path("f"),
+                step: None,
+            }]
+        );
+        assert_eq!(file(engine, amended.new, "f").await.unwrap(), b"c\n");
+        // The changeset between keeps its own file.
+        assert_eq!(
+            file(engine, amended.rebased[0].1, "f").await.unwrap(),
+            b"b\n"
+        );
+        assert_eq!(file(engine, top, "f").await.unwrap(), b"c\n");
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
 fn a_file_that_does_not_settle_refuses_the_amend_and_nothing_moves() {
     run(async {
         let (repo, root) = repository(&[("f", NINE)]).await;
