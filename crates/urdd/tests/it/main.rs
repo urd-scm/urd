@@ -9,6 +9,7 @@ mod amend_speed;
 mod attach_speed;
 mod attest_speed;
 mod auth;
+mod connections;
 mod durable;
 mod folder;
 mod generated;

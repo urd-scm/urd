@@ -93,6 +93,32 @@ pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The limit of open files of this process, soft and hard, as Linux tells it: `None` for
+/// one it does not set, or if it cannot be read. A file of `/proc` tells no length, so it is
+/// read until its end.
+#[cfg(target_os = "linux")]
+pub fn open_files() -> (Option<u64>, Option<u64>) {
+    let Ok(file) = RealEnv::new()
+        .fs()
+        .open(Path::new("/proc/self/limits"), &OpenOptions::read_only())
+    else {
+        return (None, None);
+    };
+    let mut text = Vec::new();
+    let mut buf = [0; 4096];
+    while let Ok(n @ 1..) = file.read_at(&mut buf, text.len() as u64) {
+        text.extend_from_slice(&buf[..n]);
+    }
+    // "Max open files            1024                 524288               files"
+    let text = String::from_utf8_lossy(&text);
+    let line = text.lines().find(|line| line.starts_with("Max open files"));
+    let mut numbers = line
+        .into_iter()
+        .flat_map(|line| line.split_whitespace().skip(3));
+    let mut next = || numbers.next().and_then(|n| n.parse().ok());
+    (next(), next())
+}
+
 /// Makes `name` a repository as the list of the repositories sees one, in the data folder
 /// `dir`: a directory that holds `store/format`.
 pub fn listed_repo(dir: &Path, name: &str) {
