@@ -1019,7 +1019,7 @@ async fn commits(
             &parents,
             "watched.txt",
             &bytes,
-            n as i64,
+            i64::try_from(n).unwrap(),
         ));
         let begun = Instant::now();
         let created = repo
@@ -1076,6 +1076,83 @@ fn tail(mut durations: Vec<Duration>) -> String {
     )
 }
 
+/// The commits of a measure: for each, its version, when its answer came, and how long it
+/// took.
+type Made = Vec<(u64, Instant, Duration)>;
+
+/// `COMMITS` commits on the default workspace of `repo` from `at`, one watcher on a
+/// connection of its own, each commit once the watcher got the move of the last: the
+/// commits, and the time from each answer to the move at the watcher.
+async fn one_watcher(server: &Running, repo: &RemoteClient, at: &mut At) -> (Made, Vec<Duration>) {
+    let ready = Arc::new(tokio::sync::Semaphore::new(0));
+    let (sender, mut came) = tokio::sync::mpsc::unbounded_channel();
+    let one = tokio::spawn(watcher(
+        server.client("mono"),
+        COMMITS,
+        Arc::clone(&ready),
+        Some(sender),
+    ));
+    ready.acquire().await.unwrap().forget();
+    let (mut made, mut reached) = (Vec::with_capacity(COMMITS), Vec::with_capacity(COMMITS));
+    for n in 0..COMMITS {
+        let commit = commits(repo, at, 1, &format!("one {n}")).await[0];
+        let (version, when) = came.recv().await.unwrap();
+        assert_eq!(version, commit.0);
+        reached.push(when.saturating_duration_since(commit.1));
+        made.push(commit);
+    }
+    one.await.unwrap();
+    (made, reached)
+}
+
+/// `COMMITS` commits in a row on the default workspace of `repo` from `at`, with
+/// [`WATCHERS`] watchers on connections of [`WATCHERS_PER_CONNECTION`]: the commits; the
+/// time from each answer to the move at each watcher; and to the move at the last.
+async fn many_watchers(
+    server: &Running,
+    repo: &RemoteClient,
+    at: &mut At,
+) -> (Made, Vec<Duration>, Vec<Duration>) {
+    let ready = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut watchers = Vec::with_capacity(WATCHERS);
+    for _ in 0..WATCHERS / WATCHERS_PER_CONNECTION {
+        let client = server.client("mono");
+        for _ in 0..WATCHERS_PER_CONNECTION {
+            let ready = Arc::clone(&ready);
+            watchers.push(tokio::spawn(watcher(client.clone(), COMMITS, ready, None)));
+        }
+    }
+    ready
+        .acquire_many(u32::try_from(WATCHERS).unwrap())
+        .await
+        .unwrap()
+        .forget();
+    let made = commits(repo, at, COMMITS, "many").await;
+    let answers: BTreeMap<u64, Instant> = made
+        .iter()
+        .map(|(version, answer, _)| (*version, *answer))
+        .collect();
+    let mut each = Vec::with_capacity(WATCHERS * COMMITS);
+    let mut last: BTreeMap<u64, Instant> = BTreeMap::new();
+    for watcher in watchers {
+        for (version, when) in watcher.await.unwrap() {
+            each.push(when.saturating_duration_since(answers[&version]));
+            let latest = last.entry(version).or_insert(when);
+            *latest = (*latest).max(when);
+        }
+    }
+    let last = last
+        .iter()
+        .map(|(version, when)| when.saturating_duration_since(answers[version]))
+        .collect();
+    (made, each, last)
+}
+
+/// How long each of `made` took.
+fn took(made: &[(u64, Instant, Duration)]) -> Vec<Duration> {
+    made.iter().map(|(_, _, took)| *took).collect()
+}
+
 /// Through the server on the loopback, commits one after the other on the default
 /// workspace: watched by none; by one watcher, each commit after the watcher got the move of
 /// the last, timing the move from the commit's answer to the watcher; then by a thousand
@@ -1099,7 +1176,7 @@ fn a_move_reaches_its_watcher_at_once_and_a_thousand_watchers_slow_a_commit_litt
     };
     let (scratch, dir) = servers.block_on(folder_with(&config, &["mono"]));
     let server = servers.block_on(Running::start(&dir));
-    let (alone, one, reached, many, fanned, last) = run(async {
+    let (alone, (one, reached), (many, each, last)) = run(async {
         let repo = server.client("mono");
         let now = repo
             .workspace(&common::default_workspace())
@@ -1109,71 +1186,12 @@ fn a_move_reaches_its_watcher_at_once_and_a_thousand_watchers_slow_a_commit_litt
         let mut at: At = (now.head, now.version);
         commits(&repo, &mut at, WARM, "warm").await;
         let alone = commits(&repo, &mut at, COMMITS, "alone").await;
-        // One watcher, on a connection of its own.
-        let ready = Arc::new(tokio::sync::Semaphore::new(0));
-        let (moves, mut came) = tokio::sync::mpsc::unbounded_channel();
-        let one = tokio::spawn(watcher(
-            server.client("mono"),
-            COMMITS,
-            Arc::clone(&ready),
-            Some(moves),
-        ));
-        ready.acquire().await.unwrap().forget();
-        let mut reached = Vec::with_capacity(COMMITS);
-        let mut timed = Vec::with_capacity(COMMITS);
-        for n in 0..COMMITS {
-            let made = commits(&repo, &mut at, 1, &format!("one {n}")).await;
-            let (version, answer, took) = made[0];
-            let (moved, when) = came.recv().await.unwrap();
-            assert_eq!(moved, version);
-            reached.push(when.saturating_duration_since(answer));
-            timed.push((version, answer, took));
-        }
-        one.await.unwrap();
-        // A thousand watchers, a hundred on each connection.
-        let ready = Arc::new(tokio::sync::Semaphore::new(0));
-        let mut watchers = Vec::with_capacity(WATCHERS);
-        for _ in 0..WATCHERS / WATCHERS_PER_CONNECTION {
-            let client = server.client("mono");
-            for _ in 0..WATCHERS_PER_CONNECTION {
-                watchers.push(tokio::spawn(watcher(
-                    client.clone(),
-                    COMMITS,
-                    Arc::clone(&ready),
-                    None,
-                )));
-            }
-        }
-        ready
-            .acquire_many(u32::try_from(WATCHERS).unwrap())
-            .await
-            .unwrap()
-            .forget();
-        let many = commits(&repo, &mut at, COMMITS, "many").await;
-        let answers: BTreeMap<u64, Instant> = many
-            .iter()
-            .map(|(version, answer, _)| (*version, *answer))
-            .collect();
-        let mut fanned = Vec::with_capacity(WATCHERS * COMMITS);
-        let mut last: BTreeMap<u64, Instant> = BTreeMap::new();
-        for watcher in watchers {
-            for (version, when) in watcher.await.unwrap() {
-                fanned.push(when.saturating_duration_since(answers[&version]));
-                let latest = last.entry(version).or_insert(when);
-                *latest = (*latest).max(when);
-            }
-        }
-        let last: Vec<Duration> = last
-            .iter()
-            .map(|(version, when)| when.saturating_duration_since(answers[version]))
-            .collect();
-        (alone, timed, reached, many, fanned, last)
+        let one = one_watcher(&server, &repo, &mut at).await;
+        let many = many_watchers(&server, &repo, &mut at).await;
+        (alone, one, many)
     });
     servers.block_on(server.stop());
     drop(scratch);
-    let took = |made: &[(u64, Instant, Duration)]| -> Vec<Duration> {
-        made.iter().map(|(_, _, took)| *took).collect()
-    };
     let median = |made: &[(u64, Instant, Duration)]| {
         let mut durations = took(made);
         durations.sort();
@@ -1207,7 +1225,7 @@ fn a_move_reaches_its_watcher_at_once_and_a_thousand_watchers_slow_a_commit_litt
     );
     println!(
         "a move at each of {WATCHERS} watchers, from the answer       {}",
-        tail(fanned)
+        tail(each)
     );
     println!(
         "a move at the last of {WATCHERS} watchers, from the answer   {}",
