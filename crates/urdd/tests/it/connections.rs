@@ -1,5 +1,6 @@
 //! Many clients connecting at once: each connection is taken in, and each call answered,
-//! none cut on its way, however many come together.
+//! none cut on its way, however many come together; past the connections the server serves
+//! at once, a new one waits to be taken in, and is answered then.
 
 #![allow(
     clippy::unwrap_used,
@@ -69,5 +70,17 @@ fn a_thousand_clients_connecting_at_once_each_get_their_answer() {
             failed.is_empty(),
             "calls failed, of {CLIENTS} clients connecting at once: {failed:?}"
         );
+    });
+}
+
+#[test]
+fn past_the_connections_served_at_once_a_new_one_waits_and_is_answered() {
+    run(async {
+        let limits = Limits {
+            connections: 4,
+            ..Limits::default()
+        };
+        let failed = at_once(limits, 40).await;
+        assert!(failed.is_empty(), "calls failed: {failed:?}");
     });
 }
