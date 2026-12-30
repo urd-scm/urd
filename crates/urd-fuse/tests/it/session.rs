@@ -13,7 +13,7 @@
     reason = "a reply is answered from a thread of the test's own"
 )]
 
-mod kernel;
+use crate::kernel;
 
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};

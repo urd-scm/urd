@@ -2,7 +2,7 @@
 //! (ttl 0), so that each goes to the filesystem as a LOOKUP and a GETATTR.
 //!
 //! Run by hand, in a release build:
-//! `cargo test --release -p urd-fuse --test speed -- --ignored --nocapture`.
+//! `cargo test --release -p urd-fuse --test it -- --ignored --nocapture speed::`.
 //! The times are printed, not asserted.
 
 #![cfg(target_os = "linux")]

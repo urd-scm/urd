@@ -7,6 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# The integration tests are one program, `it`: a test file is a module of tests/it/main.rs,
+# as a file directly under tests/ would not be built.
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 # FUSE is Linux's: on other systems the crate is empty, so that the workspace builds there.
 # `rustix` reads and writes the device, passes descriptors and calls its ioctls, which
