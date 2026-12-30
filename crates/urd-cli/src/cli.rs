@@ -139,7 +139,7 @@ pub enum Command {
     Unmount(UnmountArgs),
     /// Serve paths of a virtual working copy, as a build's output, from folders on the local disk
     Redirect(RedirectArgs),
-    /// Make, list, show or delete workspaces, and read their logs
+    /// Make, list, show, watch or delete workspaces, and read their logs
     Ws(WsArgs),
     /// Follow another workspace, or a ref, with the files of its head
     Switch(SwitchArgs),
@@ -709,6 +709,13 @@ pub enum WsCommand {
         /// Show at most N versions
         #[arg(long, value_name = "N", value_parser = limit)]
         limit: Option<usize>,
+    },
+    /// Print each move of workspaces on a server as it comes, until stopped: of the one the
+    /// working copy follows if none is named
+    Watch {
+        /// The workspaces, at most 64
+        #[arg(value_name = "NAME", value_parser = workspace_name)]
+        names: Vec<WorkspaceName>,
     },
     /// Delete a workspace; its changesets and its log stay
     Delete {

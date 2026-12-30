@@ -1,11 +1,15 @@
 //! Workspaces on a server: one followed from two machines; written only by its owner or a
 //! token that administers the repository, and read by all; put back by `urd undo` and
-//! `urd restore`; switched between; and a ref moved forward to the work of one by
-//! `urd promote`.
+//! `urd restore`; switched between; a ref moved forward to the work of one by
+//! `urd promote`; and their moves printed as they come by `urd ws watch`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::future::Future;
+use std::io;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::Value;
 use urd_auth::{Op, Token};
@@ -14,7 +18,7 @@ use urd_env::Env;
 
 use super::common::{files, ok, on_loopback, on_turmoil, person, urd, urd_in};
 use super::server::{sim_url, token_of};
-use crate::support::{Ran, mkdir, write};
+use crate::support::{Ran, call, mkdir, write};
 
 /// A person's variables.
 type Vars = BTreeMap<String, OsString>;
@@ -590,6 +594,150 @@ fn a_land_the_server_merged_names_the_files_and_a_clash_it_left_the_steps_tried(
         assert_eq!(
             files(&env, &d).await[Path::new("CHANGES")],
             b"a\nb1\nb2\nb3\nc\n"
+        );
+        server.stop().await;
+    });
+}
+
+/// What a command that runs until it is stopped writes, as it writes it.
+#[derive(Clone)]
+struct Written {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    /// How many lines it holds.
+    lines: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+impl Written {
+    fn new() -> Self {
+        Self {
+            bytes: Arc::default(),
+            lines: Arc::new(tokio::sync::watch::Sender::new(0)),
+        }
+    }
+
+    /// What it holds.
+    fn text(&self) -> String {
+        String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Its first `count` lines, once it holds them.
+    async fn lines(&self, count: usize) -> Vec<String> {
+        let mut lines = self.lines.subscribe();
+        tokio::time::timeout(Duration::from_secs(30), lines.wait_for(|n| *n >= count))
+            .await
+            .unwrap_or_else(|_| panic!("not {count} lines in 30 s: {:?}", self.text()))
+            .unwrap();
+        self.text().lines().take(count).map(str::to_owned).collect()
+    }
+}
+
+impl io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut bytes = self.bytes.lock().unwrap();
+        bytes.extend_from_slice(buf);
+        let count = bytes.iter().filter(|byte| **byte == b'\n').count();
+        self.lines.send_replace(count);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs the line `args` in `cwd`, with `vars`, while `meanwhile` runs with what it writes;
+/// stops it when `meanwhile` ends, as a person does, and gives what `meanwhile` gave.
+async fn watching<E: Env, T, F: Future<Output = T>>(
+    env: &E,
+    cwd: &Path,
+    vars: &Vars,
+    args: &[&str],
+    meanwhile: impl FnOnce(Written) -> F,
+) -> T {
+    let (written, errors) = (Written::new(), Written::new());
+    let (mut out, mut err) = (written.clone(), errors.clone());
+    let run = urd_cli::run(
+        env.clone(),
+        call(args, cwd, vars.clone()),
+        &mut out,
+        &mut err,
+    );
+    tokio::select! {
+        exit = run => panic!("urd {args:?} ended, {exit:?}: {}{}", written.text(), errors.text()),
+        value = meanwhile(written.clone()) => value,
+    }
+}
+
+#[test]
+fn a_watch_prints_the_workspace_then_each_move_as_it_comes_until_stopped() {
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let url = server.url();
+        let (p, a) = (root.join("p"), root.join("a"));
+        mkdir(&env, &root).await;
+        login(&env, &root, &vars, &url, &server.write).await;
+        published(&env, &p, &vars, &url).await;
+        ok(&env, &root, &vars, &["clone", "--materialized", &url, "a"]).await;
+        let shown = doc(&ok(&env, &a, &vars, &["ws", "show", "--json"]).await);
+        let name = shown["name"].as_str().unwrap().to_owned();
+        let (env_, a_, vars_) = (&env, &a, &vars);
+        // The working copy's workspace, for a program: as it is, then a commit, then an
+        // undo, each as it comes.
+        let lines = watching(
+            &env,
+            &a,
+            &vars,
+            &["ws", "watch", "--json"],
+            |written| async move {
+                written.lines(1).await;
+                write(env_, &a_.join("README"), b"two\n").await;
+                ok(env_, a_, vars_, &["commit", "-m", "two"]).await;
+                written.lines(2).await;
+                ok(env_, a_, vars_, &["undo"]).await;
+                written.lines(3).await
+            },
+        )
+        .await;
+        let docs: Vec<Value> = lines.iter().map(|line| doc(line)).collect();
+        assert!(
+            docs.iter()
+                .all(|doc| doc["schema"] == "urd.ws.move.v1" && doc["workspace"] == name.as_str()),
+            "{docs:#?}"
+        );
+        assert_eq!(docs[0]["kind"], "now", "{docs:#?}");
+        assert_eq!(docs[0]["exists"], true);
+        assert_eq!(docs[0]["reset"], false);
+        assert_eq!(docs[0]["version"], shown["version"]);
+        assert_eq!(docs[0]["head"], shown["head"]);
+        assert_eq!(docs[1]["kind"], "move", "{docs:#?}");
+        assert_eq!(docs[1]["cause"], "created");
+        assert_eq!(docs[1]["before"], shown["head"]);
+        assert_eq!(docs[2]["cause"], "restored", "{docs:#?}");
+        assert_eq!(docs[2]["restored"], shown["version"]);
+        assert_eq!(docs[2]["after"], shown["head"]);
+        assert!(docs[1]["version"].as_u64() < docs[2]["version"].as_u64());
+        // Workspaces named, for a person: one that is not there is none, at 0.
+        let lines = watching(
+            &env,
+            &p,
+            &vars,
+            &["ws", "watch", &name, "nobody"],
+            |written| async move { written.lines(2).await },
+        )
+        .await;
+        assert!(
+            lines[0].starts_with(&format!("{name}  ")) && lines[0].ends_with("  now"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[1], "nobody         0  -  none", "{lines:?}");
+        // A local repository tells no moves.
+        let local = root.join("local");
+        mkdir(&env, &local).await;
+        ok(&env, &local, &vars, &["init"]).await;
+        failed(
+            &urd(&env, &local, &vars, &["ws", "watch", "--json"]).await,
+            "not-remote",
+            Exit::Error,
         );
         server.stop().await;
     });

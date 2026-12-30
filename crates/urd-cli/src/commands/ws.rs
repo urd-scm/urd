@@ -18,19 +18,31 @@
 //!   version, when it was made and last moved.
 //! - `urd ws log [NAME]` lists its versions, newest first: for a program, a page of at most
 //!   `--limit`, before the version `--before`, and `more`.
+//! - `urd ws watch [NAME…]` prints, for each workspace named (the one the working copy
+//!   follows if none is), the workspace as it is, then each move of it as it comes, until
+//!   it is stopped: a line each, for a program a document `urd.ws.move.v1` each. Only a
+//!   server tells the moves (`not-remote` in a local repository). A watch the server cuts,
+//!   as at its stop, starts again by itself from the last version printed of each, and
+//!   prints every move since, once.
 //! - `urd ws delete NAME` deletes it; its changesets and its log stay. The one the working
 //!   copy follows is not deleted (`followed`).
 //!
 //! The answers are the documents `urd.ws-new.v1`, `urd.ws-list.v1`, `urd.ws-show.v1`,
-//! `urd.ws-log.v1` and `urd.ws-delete.v1`. Times are milliseconds since the Unix epoch.
+//! `urd.ws-log.v1`, `urd.ws.move.v1` and `urd.ws-delete.v1`. Times are milliseconds since
+//! the Unix epoch.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
+use std::time::Duration;
 
 use serde::Serialize;
 use urd_engine::state::{Cause, Move};
-use urd_engine::{Error, LogEntry, RepoApi, WorkspaceInfo, WorkspaceName};
+use urd_engine::{
+    Error, LogEntry, RepoApi, Transport, TransportKind, WorkspaceInfo, WorkspaceName,
+};
 use urd_env::Env;
+use urd_rpc::{RemoteClient, WorkspaceEvent};
 use urd_types::changeset::Timestamp;
 use urd_types::id::ChangesetId;
 
@@ -40,7 +52,7 @@ use crate::commands::sync::no_such_workspace;
 use crate::commands::{document_limit, person_page};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
-use crate::output::{Answer, Document, Parts, Stop};
+use crate::output::{Answer, Document, Parts, Stop, write_document};
 use crate::repo::{self, Access, engine_failure};
 use crate::repository::Location;
 use crate::resolve::Resolver;
@@ -655,6 +667,262 @@ pub async fn log_text<E: Env>(
         context.warn(warning);
     }
     written
+}
+
+// ---------------------------------------------------------------------------------------
+// `urd ws watch`.
+
+/// One line of `urd ws watch`, as a document writes it: the workspace as it is where the
+/// watch starts it (`now`), or one move of it (`move`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WatchedDoc {
+    /// The workspace as it is.
+    Now {
+        /// Its name.
+        workspace: String,
+        /// Whether there is a workspace of the name.
+        exists: bool,
+        /// Its version: for none, that of the deletion of the last of the name, or 0.
+        version: u64,
+        /// Its head, if any.
+        head: Option<String>,
+        /// Whether it comes in place of the moves after a version the log does not hold:
+        /// what was printed of it before is to be forgotten.
+        reset: bool,
+    },
+    /// A move of it, as its log keeps it.
+    Move {
+        /// Its name.
+        workspace: String,
+        /// The version it made.
+        version: u64,
+        /// Why the head moved: `made`, `created`, `restored`, `deleted` or `landed`.
+        cause: &'static str,
+        /// The head before, if any.
+        before: Option<String>,
+        /// The head after, if any.
+        after: Option<String>,
+        /// Who moved it, if that is known.
+        by: Option<String>,
+        /// When, in milliseconds since the Unix epoch.
+        millis: i64,
+        /// For a restore, the version whose head it put back.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        restored: Option<u64>,
+    },
+}
+
+impl Document for WatchedDoc {
+    const SCHEMA: &'static str = "urd.ws.move.v1";
+}
+
+impl WatchedDoc {
+    /// The line of `event`.
+    pub fn of(event: &WorkspaceEvent) -> Self {
+        match event {
+            WorkspaceEvent::Now {
+                name,
+                version,
+                head,
+                exists,
+                reset,
+            } => Self::Now {
+                workspace: name.to_string(),
+                exists: *exists,
+                version: *version,
+                head: head.map(|id| id.to_string()),
+                reset: *reset,
+            },
+            WorkspaceEvent::Moved { name, entry } => {
+                let LogEntryDoc {
+                    version,
+                    cause,
+                    before,
+                    after,
+                    by,
+                    millis,
+                    restored,
+                } = LogEntryDoc::of(entry);
+                Self::Move {
+                    workspace: name.to_string(),
+                    version,
+                    cause,
+                    before,
+                    after,
+                    by,
+                    millis,
+                    restored,
+                }
+            }
+        }
+    }
+
+    /// The line for a person: the workspace, the version, the head, what happened, and for
+    /// a move who and when.
+    fn text(&self, offset: Option<i16>) -> String {
+        match self {
+            Self::Now {
+                workspace,
+                exists,
+                version,
+                head,
+                reset,
+            } => {
+                let what = if *exists { "now" } else { "none" };
+                let reset = if *reset { " (reset)" } else { "" };
+                format!(
+                    "{workspace}  {version:>8}  {}  {what}{reset}",
+                    short_text(head.as_deref())
+                )
+            }
+            Self::Move {
+                workspace,
+                version,
+                cause,
+                after,
+                by,
+                millis,
+                restored,
+                ..
+            } => {
+                let what = match restored {
+                    Some(version) => format!("restored {version}"),
+                    None => (*cause).to_owned(),
+                };
+                format!(
+                    "{workspace}  {version:>8}  {}  {what:<12}  {}  {}",
+                    short_text(after.as_deref()),
+                    by.as_deref().unwrap_or("-"),
+                    when(*millis, offset)
+                )
+            }
+        }
+    }
+}
+
+/// How long `urd ws watch` waits before it watches again after a cut, at first; each cut in
+/// a row doubles it, up to [`WATCH_AGAIN_MOST`].
+const WATCH_AGAIN_FIRST: Duration = Duration::from_millis(250);
+
+/// The longest `urd ws watch` waits before it watches again.
+const WATCH_AGAIN_MOST: Duration = Duration::from_secs(10);
+
+/// Runs `urd ws watch`: the workspaces `names`, or the one the working copy follows, as they
+/// are then as they move, a line each to `parts`, for a program if `json`; until stopped.
+///
+/// # Errors
+///
+/// `not-remote` in a local repository; `not-a-workspace` without a name in a working copy
+/// that follows a ref; the failures of the repository that watching again does not mend (a
+/// token refused, a request refused); the stops of the output.
+pub async fn watch<E: Env>(
+    names: &[WorkspaceName],
+    json: bool,
+    context: &mut Context<E>,
+    parts: &mut Parts<'_>,
+) -> Result<(), Stop> {
+    let location = context.repository().await?;
+    let offset = context.utc_offset();
+    let opened = repo::open_api(context, &location, Access::Reading).await?;
+    let follows = opened.follows();
+    let chosen = (|| {
+        let client = opened.remote().ok_or_else(not_remote)?.client().clone();
+        let mut chosen = names.to_vec();
+        if chosen.is_empty() {
+            chosen.push(named(None, &follows)?);
+        }
+        chosen.sort();
+        chosen.dedup();
+        Ok::<_, Failure>((client, chosen))
+    })();
+    // The repository is closed, and its lock freed, for as long as the watch lasts.
+    opened.close(context).await;
+    let (client, chosen) = chosen?;
+    watch_with(&client, &chosen, &location, parts, |event| {
+        let doc = WatchedDoc::of(event);
+        let mut line = Vec::new();
+        if json {
+            write_document(WatchedDoc::SCHEMA, &doc, &mut line)?;
+        } else {
+            line.extend(doc.text(offset).into_bytes());
+            line.push(b'\n');
+        }
+        Ok(line)
+    })
+    .await
+}
+
+/// Watches `names` through `client`, again after each cut from the last version written of
+/// each, writing each event as `line` gives it to `parts`.
+async fn watch_with(
+    client: &RemoteClient,
+    names: &[WorkspaceName],
+    location: &Location,
+    parts: &mut Parts<'_>,
+    line: impl Fn(&WorkspaceEvent) -> io::Result<Vec<u8>>,
+) -> Result<(), Stop> {
+    let mut held: BTreeMap<WorkspaceName, Option<u64>> =
+        names.iter().map(|name| (name.clone(), None)).collect();
+    let mut pause = WATCH_AGAIN_FIRST;
+    loop {
+        let asked: Vec<(WorkspaceName, Option<u64>)> = held
+            .iter()
+            .map(|(name, version)| (name.clone(), *version))
+            .collect();
+        let cut = match client.watch_workspaces(&asked).await {
+            Ok(mut watch) => loop {
+                match watch.next().await {
+                    Ok(Some(part)) => {
+                        pause = WATCH_AGAIN_FIRST;
+                        if part.events.is_empty() {
+                            continue;
+                        }
+                        let mut text = Vec::new();
+                        for event in &part.events {
+                            text.extend(line(event).map_err(|error| Stop::of_output(&error))?);
+                            held.insert(event.name().clone(), Some(event.version()));
+                        }
+                        parts.write(|out| out.write_all(&text))?;
+                    }
+                    Ok(None) => break None,
+                    Err(error) => break Some(error),
+                }
+            },
+            Err(error) => Some(error),
+        };
+        if let Some(error) = cut
+            && !passes(&error)
+        {
+            return Err(engine_failure(&error, location).into());
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(WATCH_AGAIN_MOST);
+    }
+}
+
+/// Whether the cut of a watch by `error` passes, and watching again mends it: the server
+/// unreachable, stopping or gone, the connection broken or silent, the watcher behind.
+fn passes(error: &Error) -> bool {
+    match error {
+        Error::Transport(Transport { kind, detail }) => match kind {
+            TransportKind::Unreachable | TransportKind::Broken | TransportKind::TimedOut => true,
+            TransportKind::Rejected => {
+                detail.starts_with("unavailable") || detail.starts_with("resource_exhausted")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The failure of `urd ws watch` in a repository without a server: `not-remote`.
+fn not_remote() -> Failure {
+    Failure::new(
+        "the repository is local: the moves of workspaces are told by a server",
+        Some("`urd ws log` lists the moves of a workspace".to_owned()),
+        Details::NotRemote {},
+    )
 }
 
 // ---------------------------------------------------------------------------------------
