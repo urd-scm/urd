@@ -13,9 +13,9 @@
     reason = "the tests make repositories with git, on a real disk"
 )]
 
-mod imports;
-mod streams;
-mod support;
+use crate::imports;
+use crate::streams;
+use crate::support;
 
 use urd_engine::RepoApi;
 use urd_git::stream::Mark;

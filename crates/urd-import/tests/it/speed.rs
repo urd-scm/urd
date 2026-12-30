@@ -8,7 +8,8 @@
 //!
 //! ```sh
 //! URD_IMPORT_BENCH_REPO=/path/to/git.git \
-//!   cargo test --release -p urd-import --test speed -- --ignored --nocapture --test-threads 1
+//!   cargo test --release -p urd-import --test it -- --ignored --nocapture --test-threads 1 \
+//!     speed:: --skip _speed::
 //! ```
 //!
 //! `URD_IMPORT_BENCH_OBJECTS` reads only that many objects, for a quicker run. On Linux,

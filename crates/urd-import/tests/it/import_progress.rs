@@ -7,8 +7,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod imports;
-mod support;
+use crate::imports;
 
 use std::convert::Infallible;
 use std::future::ready;

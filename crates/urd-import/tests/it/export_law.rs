@@ -25,9 +25,8 @@
     reason = "the tests make repositories with git, on a real disk"
 )]
 
-mod exports;
-mod imports;
-mod support;
+use crate::exports;
+use crate::support;
 
 use urd_import::config::Config;
 use urd_import::export::Reason;

@@ -9,8 +9,8 @@
 //!
 //! ```sh
 //! URD_IMPORT_BENCH_REPO=/path/to/the/repository \
-//!   cargo test --release -p urd-import --test export_speed -- --ignored --nocapture \
-//!   --test-threads 1 --exact <name>
+//!   cargo test --release -p urd-import --test it -- --ignored --nocapture \
+//!   --test-threads 1 --exact export_speed::<name>
 //! ```
 //!
 //! - `their_export`: git's export of every reference to a file, with the options a history

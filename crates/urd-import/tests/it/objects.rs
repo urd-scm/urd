@@ -11,7 +11,7 @@
     reason = "the tests make repositories with git, on a real disk"
 )]
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;

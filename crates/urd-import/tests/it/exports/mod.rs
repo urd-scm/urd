@@ -14,6 +14,11 @@
     clippy::disallowed_types,
     reason = "the tests make repositories with git, on a real disk"
 )]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
 
 pub mod made;
 

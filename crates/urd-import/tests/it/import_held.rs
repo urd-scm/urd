@@ -5,7 +5,7 @@
 //! The line of 100,000 commits the import must hold flat is measured by hand, in release:
 //!
 //! ```text
-//! cargo test --release -p urd-import --test import_held -- --ignored --nocapture
+//! cargo test --release -p urd-import --test it -- --ignored --nocapture import_held::
 //! ```
 
 #![allow(
@@ -14,8 +14,8 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod imports;
-mod support;
+use crate::imports;
+use crate::support;
 
 use urd_env::RealEnv;
 use urd_git::oid::{Kind, Oid};

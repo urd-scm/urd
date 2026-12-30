@@ -21,9 +21,9 @@
     reason = "the tests make repositories with git, on a real disk"
 )]
 
-mod imports;
-mod streams;
-mod support;
+use crate::imports;
+use crate::streams;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -50,7 +50,7 @@ use support::maker::{Seen, make, references};
 
 /// The stream `git fast-export` writes of every reference of `repo`, with each commit's id
 /// as its `original-oid`.
-pub fn fast_export(scratch: &Scratch, repo: &Path) -> Vec<u8> {
+fn fast_export(scratch: &Scratch, repo: &Path) -> Vec<u8> {
     scratch.ok_in(
         repo,
         &[

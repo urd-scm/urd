@@ -7,6 +7,27 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# The integration tests are one program, `it`: a test file is a module of tests/it/main.rs,
+# as a file directly under tests/ would not be built.
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+# Apart: the gate's trials run these two alone by name, with many more seeds.
+[[test]]
+name = "import_resume"
+path = "tests/import_resume.rs"
+
+[[test]]
+name = "stream_resume"
+path = "tests/stream_resume.rs"
+
+# Apart: it measures the peak memory of its own process, where nothing else may run.
+[[test]]
+name = "convert_large"
+path = "tests/convert_large.rs"
 
 [dependencies]
 # `macros` for the select of the reading stage, `rt` for the import's tasks, `sync` for the

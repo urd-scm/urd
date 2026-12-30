@@ -15,9 +15,9 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod imports;
-mod streams;
-mod support;
+use crate::imports;
+use crate::streams;
+use crate::support;
 
 use std::collections::BTreeMap;
 

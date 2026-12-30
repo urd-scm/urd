@@ -22,7 +22,7 @@
     reason = "the tests make repositories with git, on a real disk"
 )]
 
-mod support;
+use crate::support;
 
 use std::fs;
 use std::path::Path;
