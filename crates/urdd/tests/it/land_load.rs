@@ -53,9 +53,11 @@ use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::future::Future;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{folder_with, raw, read_file, run};
@@ -226,6 +228,33 @@ struct Prepared {
     files: BTreeMap<RepoPath, Vec<u8>>,
     stacks: Vec<Vec<Made>>,
     took: Duration,
+    /// The calls of the setup sent again, cut on their way.
+    again: usize,
+}
+
+/// The times a call of the setup cut on its way is sent again, the last time failing the
+/// test; and the pause before each, times the tries so far.
+const SETUP_TRIES: u32 = 8;
+const SETUP_PAUSE: Duration = Duration::from_millis(50);
+
+/// Runs `call` again while it is cut on its way, up to [`SETUP_TRIES`] times, adding each
+/// time sent again to `again`.
+async fn on_its_way<T, F, Fut>(again: &AtomicUsize, mut call: F) -> Result<T, Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    let mut tries = 1;
+    loop {
+        match call().await {
+            Err(Error::Transport(_)) if tries < SETUP_TRIES => {
+                again.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(SETUP_PAUSE * tries).await;
+                tries += 1;
+            }
+            other => return other,
+        }
+    }
 }
 
 fn client(port: u16, token: &Token) -> RemoteClient {
@@ -261,49 +290,17 @@ async fn prepare(port: u16, token: &Token, clients: usize, lands: usize, mix: Mi
         .await
         .unwrap();
     let base_manifest = files[&RepoPath::new(MANIFEST).unwrap()].clone();
+    // A thousand clients connecting at once: a call cut on its way is sent again, and one
+    // that may have gone through is read back.
+    let again = Arc::new(AtomicUsize::new(0));
     let mut tasks = tokio::task::JoinSet::new();
     for one in 0..clients {
         let repo = client(port, token);
         let base_manifest = base_manifest.clone();
+        let again = Arc::clone(&again);
         tasks.spawn(async move {
-            let mut stacks = Vec::new();
-            for stack in 0..lands {
-                let workspace = WorkspaceName::new(format!("w{one}-{stack}")).unwrap();
-                let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
-                let path = format!("c{one:04}/{stack}");
-                let bytes = format!("{one} {stack}\n").into_bytes();
-                let line = (mix == Mix::Merging && stack == one % MERGING_EVERY)
-                    .then(|| client_line(one, stack));
-                let mut written = vec![(path.clone(), bytes.clone())];
-                if let Some(line) = &line {
-                    let lines = BTreeMap::from([(one, line.clone())]);
-                    written.push((MANIFEST.to_owned(), with_lines(&base_manifest, &lines)));
-                }
-                repo.put_contents(written.iter().map(|(_, bytes)| bytes.clone()).collect())
-                    .await
-                    .unwrap();
-                let pairs: Vec<(&str, &[u8])> = written
-                    .iter()
-                    .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
-                    .collect();
-                let encoded = common::changeset_of(&[base], &pairs, 1);
-                let created = repo
-                    .create_changesets(&workspace, vec![encoded], info.version)
-                    .await
-                    .unwrap();
-                stacks.push(Made {
-                    request: LandRequest {
-                        workspace,
-                        expected: created.version,
-                        onto: main_ref(),
-                        squash: false,
-                        message: None,
-                    },
-                    file: (RepoPath::new(&path).unwrap(), bytes),
-                    line,
-                });
-            }
-            (one, stacks)
+            let made = make_stacks(&repo, &again, one, lands, base, &base_manifest, mix).await;
+            (one, made)
         });
     }
     let mut stacks: Vec<(usize, Vec<Made>)> = Vec::new();
@@ -316,7 +313,89 @@ async fn prepare(port: u16, token: &Token, clients: usize, lands: usize, mix: Mi
         files,
         stacks: stacks.into_iter().map(|(_, stacks)| stacks).collect(),
         took: begun.elapsed(),
+        again: again.load(Ordering::Relaxed),
     }
+}
+
+/// Makes the `lands` workspaces of client `one`, each with its stack of one changeset on
+/// `base`, as `mix` says, and returns them.
+async fn make_stacks(
+    repo: &RemoteClient,
+    again: &AtomicUsize,
+    one: usize,
+    lands: usize,
+    base: ChangesetId,
+    base_manifest: &[u8],
+    mix: Mix,
+) -> Vec<Made> {
+    let mut stacks = Vec::new();
+    for stack in 0..lands {
+        let workspace = WorkspaceName::new(format!("w{one}-{stack}")).unwrap();
+        let made = on_its_way(again, || repo.make_workspace(&workspace, Some(base))).await;
+        let version = if let Ok(info) = made {
+            info.version
+        } else {
+            read_back(repo, again, &workspace, base).await
+        };
+        let path = format!("c{one:04}/{stack}");
+        let bytes = format!("{one} {stack}\n").into_bytes();
+        let line =
+            (mix == Mix::Merging && stack == one % MERGING_EVERY).then(|| client_line(one, stack));
+        let mut written = vec![(path.clone(), bytes.clone())];
+        if let Some(line) = &line {
+            let lines = BTreeMap::from([(one, line.clone())]);
+            written.push((MANIFEST.to_owned(), with_lines(base_manifest, &lines)));
+        }
+        let contents: Vec<Vec<u8>> = written.iter().map(|(_, bytes)| bytes.clone()).collect();
+        on_its_way(again, || repo.put_contents(contents.clone()))
+            .await
+            .unwrap();
+        let pairs: Vec<(&str, &[u8])> = written
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+            .collect();
+        let encoded = common::changeset_of(&[base], &pairs, 1);
+        let id = ChangesetId::from_hash(ObjectType::Changeset.hash(&encoded));
+        let created = on_its_way(again, || {
+            repo.create_changesets(&workspace, vec![encoded.clone()], version)
+        })
+        .await;
+        let expected = if let Ok(created) = created {
+            created.version
+        } else {
+            read_back(repo, again, &workspace, id).await
+        };
+        stacks.push(Made {
+            request: LandRequest {
+                workspace,
+                expected,
+                onto: main_ref(),
+                squash: false,
+                message: None,
+            },
+            file: (RepoPath::new(&path).unwrap(), bytes),
+            line,
+        });
+    }
+    stacks
+}
+
+/// The version of `workspace`, which a send cut on its way back left at `head`: the call
+/// went through.
+async fn read_back(
+    repo: &RemoteClient,
+    again: &AtomicUsize,
+    workspace: &WorkspaceName,
+    head: ChangesetId,
+) -> u64 {
+    let info = on_its_way(again, || repo.workspace(workspace)).await;
+    let info = info.unwrap().expect("the workspace was made");
+    assert_eq!(
+        info.head,
+        Some(head),
+        "{workspace} is not as the call left it"
+    );
+    info.version
 }
 
 /// A land answered as landed: its request, and the answer.
@@ -366,7 +445,10 @@ async fn land_all(port: u16, token: &Token, prepared: &Prepared) -> Landing {
         let requests: Vec<LandRequest> = stacks.iter().map(|made| made.request.clone()).collect();
         tasks.spawn(async move {
             // Each client opens its connection, then all land at once.
-            repo.has_contents(&[]).await.unwrap();
+            let opened = AtomicUsize::new(0);
+            on_its_way(&opened, || repo.has_contents(&[]))
+                .await
+                .unwrap();
             barrier.wait().await;
             let mut landing = Landing::default();
             for request in requests {
@@ -680,6 +762,7 @@ struct Measured {
     mix: Mix,
     clients: usize,
     prepared: Duration,
+    setup_again: usize,
     landing: Landing,
     batches: BTreeMap<usize, usize>,
     merged: usize,
@@ -718,7 +801,8 @@ impl Measured {
             "{:?}: {} lands of {} clients at once in {:.1?}, {:.0} lands/s{budget}; each land p50 \
              {:.1} ms, p99 {:.1} ms, max {:.1} ms; {} merged a file; batches of {:.1} lands on \
              average, by size {:?}; answers not landed {:?}; landed unanswered {}; still busy \
-             after {SENDS} sends {}; lost {}; problems {}; stacks made in {:.1?}",
+             after {SENDS} sends {}; lost {}; problems {}; stacks made in {:.1?}, {} calls of \
+             it sent again",
             self.mix,
             self.landing.answered.len(),
             self.clients,
@@ -736,6 +820,7 @@ impl Measured {
             self.lost,
             self.problems.len(),
             self.prepared,
+            self.setup_again,
         )
     }
 }
@@ -811,6 +896,7 @@ fn measure(mix: Mix) -> Measured {
         mix,
         clients,
         prepared: prepared.took,
+        setup_again: prepared.again,
         landing,
         batches,
         merged,
