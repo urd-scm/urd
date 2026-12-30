@@ -9,7 +9,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod support;
+use crate::support;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -315,7 +315,7 @@ fn a_store_whose_making_failed_at_its_directory_sync_keeps_every_commit_at_a_pow
 
 /// A store made and closed cleanly by the code from before the store recorded that its name
 /// is durable: in format 1, at revision 4, holding what [`old_entries`] says.
-const OLD_STORE: &[u8] = include_bytes!("fixtures/unplaced.redb");
+const OLD_STORE: &[u8] = include_bytes!("../fixtures/unplaced.redb");
 
 /// What the old store holds: `a` was put at revision 1 and deleted at revision 3.
 fn old_entries() -> Read<Vec<(Key, Entry)>> {

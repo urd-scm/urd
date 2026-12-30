@@ -11,7 +11,7 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
-mod harness;
+use crate::harness;
 
 use std::fmt::Write as _;
 
@@ -55,6 +55,15 @@ fn digests_here(seeds: u64) -> Vec<String> {
         .collect()
 }
 
+/// The name the test harness knows the test `name` of this file by: its path in the test
+/// program, whose modules the files are.
+fn test_path(name: &str) -> String {
+    let module = module_path!()
+        .split_once("::")
+        .map_or("", |(_, module)| module);
+    format!("{module}::{name}")
+}
+
 /// The same, as another process computes them: this test binary, running
 /// [`print_digests`].
 #[allow(
@@ -63,7 +72,12 @@ fn digests_here(seeds: u64) -> Vec<String> {
 )]
 fn digests_in_another_process(seeds: u64) -> Vec<String> {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "print_digests", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            &test_path("print_digests"),
+            "--ignored",
+            "--nocapture",
+        ])
         .env("URD_META_DIGEST_SEEDS", seeds.to_string())
         .output()
         .unwrap();
