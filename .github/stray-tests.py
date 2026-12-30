@@ -11,7 +11,8 @@ the files beside it. Cargo would otherwise make a program of every file directly
 without a word. For each package, this checks that:
 
 - its manifest sets `autotests = false`;
-- every `.rs` file directly under `tests/` is the path of a declared `[[test]]`;
+- every `.rs` file directly under `tests/`, and every `tests/<name>/main.rs`, is the path of a
+  declared `[[test]]` (cargo would have built either as a program of its own);
 - in the folder of a declared `[[test]]` whose path is `tests/<name>/main.rs`, every `.rs`
   file, and every folder with a `mod.rs`, is a module that `main.rs` declares; and so on
   down, in each folder of a module (`mod.rs`, or `name.rs` beside a folder `name/`).
@@ -90,6 +91,13 @@ def check(package):
             problems.append(
                 f"{file}: not a declared test target; move it under tests/it/ and declare it "
                 f"in tests/it/main.rs, or declare it as a [[test]] in {package / 'Cargo.toml'}"
+            )
+    for main in sorted(tests.glob("*/main.rs")):
+        relative = main.relative_to(package).as_posix()
+        if relative not in declared:
+            problems.append(
+                f"{main}: not a declared test target; make its files modules of tests/it/, or "
+                f"declare it as a [[test]] in {package / 'Cargo.toml'}"
             )
     for path in sorted(declared):
         parts = pathlib.PurePosixPath(path).parts
