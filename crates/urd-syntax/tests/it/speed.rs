@@ -3,7 +3,7 @@
 //! conflict), merged clean. Run by hand, built for release:
 //!
 //! ```text
-//! cargo test --release -p urd-syntax --test speed -- --ignored --nocapture
+//! cargo test --release -p urd-syntax --test it -- --ignored --nocapture speed::
 //! ```
 //!
 //! It prints the median of 20 merges against the budget, 50 ms, in time on the clock and,
