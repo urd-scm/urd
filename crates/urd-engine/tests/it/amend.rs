@@ -945,7 +945,8 @@ proptest! {
     /// Random stacks, amended at random depths with random edits: the stack's trees are
     /// those of applying the edits in order, every change id is kept, the workspace moves
     /// once for each amend; and an edit of a file a changeset above changes too, which no
-    /// merge settles (each file one line), refuses the amend with nothing moved.
+    /// merge settles (each file one line) unless the stack leaves that file as it found
+    /// it, refuses the amend with nothing moved.
     #[test]
     fn amends_give_the_trees_of_the_edits_applied_in_order(
         drawn in prop::collection::vec(drawn_files(), 1..=10),
@@ -953,6 +954,29 @@ proptest! {
     ) {
         run(model(drawn, amends));
     }
+}
+
+/// The smallest case the model test once failed on: a second amend of a file that the
+/// merge of the first wrote into a changeset above, which the model refused.
+#[test]
+fn an_amend_again_of_a_file_the_merge_before_wrote_above_settles() {
+    let drawn: Drawn = [
+        &[(0, None)][..],
+        &[(1, None)],
+        &[(1, None)],
+        &[(0, None)],
+        &[(0, Some(0))],
+        &[(0, None)],
+        &[(1, None)],
+    ]
+    .iter()
+    .map(|files| files.iter().copied().collect())
+    .collect();
+    let amends = vec![
+        (7, BTreeMap::from([(0, Some(0))])),
+        (7, BTreeMap::from([(0, Some(0))])),
+    ];
+    run(model(drawn, amends));
 }
 
 /// The files of the model after the changesets that did `does`, in order.
@@ -1005,9 +1029,12 @@ async fn model(drawn: Drawn, amends: Vec<DrawnAmend>) {
             }
         }
         // A file the edit changes and a changeset above changes too: no merge settles it,
-        // each file being one line, unique; but for one that neither the changeset amended
-        // nor the stack's top has, which the stack does not change in the end: the edit's
-        // file lands in the last changeset above that changes it.
+        // each file being one line, unique; but for one the stack's top has as the
+        // changeset amended has it, which the stack does not change in the end (none on
+        // both, or the same file, which the merge of an amend before wrote above): the
+        // edit's file is taken whole, into the last changeset above that changes it. A
+        // deletion there still conflicts, as one side deleting a file the other changes
+        // does.
         let top = folded(&does);
         let mut conflicts = false;
         let mut settled = Vec::new();
@@ -1019,7 +1046,7 @@ async fn model(drawn: Drawn, amends: Vec<DrawnAmend>) {
                 continue;
             };
             match what {
-                Some(bytes) if !at.contains_key(&file) && !top.contains_key(&file) => {
+                Some(bytes) if at.get(&file) == top.get(&file) => {
                     settled.push((last, file, bytes.clone()));
                 }
                 _ => conflicts = true,
