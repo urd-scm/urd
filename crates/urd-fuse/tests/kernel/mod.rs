@@ -3,6 +3,11 @@
 //! device that a session reads requests from and writes replies to.
 
 #![allow(dead_code, reason = "each test uses part of the helpers")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
 
 use std::os::fd::OwnedFd;
 use std::sync::mpsc::{RecvTimeoutError, channel};

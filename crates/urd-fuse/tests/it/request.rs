@@ -8,7 +8,7 @@
     reason = "tests and their helpers, which may panic on a failure"
 )]
 
-mod kernel;
+use crate::kernel;
 
 use std::ffi::OsStr;
 
