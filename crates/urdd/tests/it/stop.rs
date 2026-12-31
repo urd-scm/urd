@@ -286,7 +286,12 @@ async fn server(env: SimEnv, shared: Shared) -> io::Result<()> {
         .run(listener, admin, stop)
         .await
         .map_err(io::Error::other)?;
-    let store = dir.join("repos").join(REPO).join("store");
+    let name = urdd::RepoName::new(REPO).unwrap();
+    let store = folder::find(&env, &dir, &name)
+        .await
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no repository"))?
+        .join(folder::STORE_DIR);
     match Local::open(env.clone(), &store, LocalOptions::default()).await {
         Ok(local) => drop(local.close().await),
         Err(error) => lock(&shared).violations.push(format!(

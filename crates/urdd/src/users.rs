@@ -1,17 +1,23 @@
 //! The users of a data folder: who signs in to the server with an SSH key, and what each
 //! may do.
 //!
-//! Each user is a file of `users/`, `users/<name>.toml`:
+//! Each user is a file of `users/`, `users/<name>.toml`. It names repositories by their
+//! permanent ids ([`crate::registry`]), each followed by its name as a comment, so that a
+//! grant stays with its repository whatever it is called:
 //!
 //! ```toml
+//! format = 2
+//!
 //! # The repositories whose users ada manages: makes users, adds and removes their keys,
 //! # and grants them read or write on these repositories.
-//! users = ["team/web"]
+//! users = [
+//!     "5f0c6e1d2a3b4c5d6e7f8091a2b3c4d5", # team/web
+//! ]
 //!
 //! # The most ada may do on each repository, `*` for every one.
 //! [grants]
 //! "*" = "read"
-//! mono = "write"
+//! "0a1b2c3d4e5f60718293a4b5c6d7e8f9" = "write" # mono
 //!
 //! # The keys, as lines of `authorized_keys`, each with the repositories a sign-in with it
 //! # reaches (`*` for every one, the default), the most such a sign-in does there if
@@ -24,7 +30,9 @@
 //!
 //! [[keys]]
 //! key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... ada@ci"
-//! scope = ["team/web"]
+//! scope = [
+//!     "5f0c6e1d2a3b4c5d6e7f8091a2b3c4d5", # team/web
+//! ]
 //! max_op = "write"
 //! added_by = "lead"
 //! added = 1798650100
@@ -32,13 +40,20 @@
 //!
 //! | Key | What |
 //! |---|---|
+//! | `format` | `2`: repositories by id. A file without it names repositories by name, as before ids: it is read so, and written by id at the server's next start or the next change |
 //! | `users` | the repositories of the users right, `*` for every one |
 //! | `grants.<repo>` | `read`, `write` or `admin`: the most the user may do on `<repo>`, or on every repository for `*`; of two that reach a repository, the larger holds |
 //! | `keys[].key` | an Ed25519 or ECDSA P-256 key, a hardware key's included (see [`urd_auth::ssh`]) |
-//! | `keys[].scope` | the repositories a sign-in with the key reaches; `["*"]` if absent |
+//! | `keys[].scope` | the repositories a sign-in with the key reaches; `["*"]` if absent; `+created:<user>` for those the user `<user>` made, whenever made ([`CREATED_SCOPE`]); `[]` for none |
 //! | `keys[].max_op` | `read`, `write` or `admin`: the most a sign-in with the key does; no cap if absent |
 //! | `keys[].added_by` | who added it: a user, or `urdd` for the commands of the program |
 //! | `keys[].added` | when, in seconds since 1970 |
+//!
+//! **A grant names a repository that is there.** A repository the server does not hold, of
+//! an id or a name, is left out of the user when its file is read, and logged; a grant or a
+//! scope of such a repository is refused, so that no grant waits for a repository someone
+//! else may make under that name. The server's start writes every file by ids, without
+//! what it left out.
 //!
 //! **A key's cap** keeps what it signs in to from growing with its user. A sign-in with a
 //! capped key gets none of the user's grants above the cap, and no users right unless the
@@ -82,8 +97,9 @@ use urd_auth::{Op, Repos};
 use urd_env::{EntryKind, Env, Fs, LockKind};
 
 use crate::FolderError;
-use crate::folder::{io_at, make_dirs, read_file, write_whole};
+use crate::folder::{self, io_at, make_dirs, read_file, write_whole};
 use crate::names::RepoName;
+use crate::registry::{Registry, RepoId};
 use crate::roster::Roster;
 
 /// The directory of the users, in a data folder.
@@ -125,6 +141,12 @@ const ALL: &str = "*";
 
 /// Who the commands of the program are, as the users' keys record who added them.
 pub const PROGRAM: &str = "urdd";
+
+/// What starts a key's scope of the repositories a user made: `+created:<user>`.
+pub const CREATED_SCOPE: &str = "+created:";
+
+/// The format of the users' files this version writes: repositories by id.
+const FORMAT: &str = "2";
 
 /// The name of a user: see the [module documentation](self).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -310,18 +332,38 @@ fn check_repo(repo: &str) -> Result<(), UsersError> {
     )))
 }
 
-/// Checks a scope of a key: 1 to [`MAX_SCOPE`] repositories, or `*`.
+/// Checks a scope of a key: 1 to [`MAX_SCOPE`] repositories, `*`, or the repositories a
+/// user made (`+created:<user>`, [`CREATED_SCOPE`]).
 ///
 /// # Errors
 ///
 /// [`UsersError::Invalid`], which says what is wrong.
 pub fn check_scope(scope: &BTreeSet<String>) -> Result<(), UsersError> {
-    if scope.is_empty() || scope.len() > MAX_SCOPE {
-        return Err(UsersError::Invalid(format!(
-            "a key's scope names 1 to {MAX_SCOPE} repositories, or `*`"
-        )));
+    if scope.is_empty() {
+        return Err(too_wide());
     }
-    scope.iter().try_for_each(|repo| check_repo(repo))
+    check_entries(scope)
+}
+
+/// Checks the entries of a scope of a key, at most [`MAX_SCOPE`] of them: a scope whose
+/// repositories are all gone is empty, and reaches none.
+fn check_entries(scope: &BTreeSet<String>) -> Result<(), UsersError> {
+    if scope.len() > MAX_SCOPE {
+        return Err(too_wide());
+    }
+    scope
+        .iter()
+        .try_for_each(|repo| match repo.strip_prefix(CREATED_SCOPE) {
+            Some(user) => UserName::new(user).map(drop),
+            None => check_repo(repo),
+        })
+}
+
+/// The refusal of a scope of no repository or too many.
+fn too_wide() -> UsersError {
+    UsersError::Invalid(format!(
+        "a key's scope names 1 to {MAX_SCOPE} repositories, or `*`"
+    ))
 }
 
 /// The larger of two operations.
@@ -361,7 +403,7 @@ impl User {
     /// [`UsersError::Exists`] if the user holds the key; [`UsersError::Invalid`] if its
     /// scope is not valid, or the user holds [`MAX_KEYS`] keys.
     pub fn add_key(&mut self, key: UserKey) -> Result<(), UsersError> {
-        check_scope(&key.scope)?;
+        check_entries(&key.scope)?;
         if key.added_by.len() > MAX_ADDED_BY || key.added_by.chars().any(char::is_control) {
             return Err(UsersError::Invalid(
                 "who added a key is a name of at most 256 bytes".to_owned(),
@@ -493,22 +535,45 @@ impl User {
         (grants, users)
     }
 
-    /// The user the TOML `text` of its file gives.
+    /// The user the TOML `text` of its file gives, its repositories named as `names`
+    /// names them. A repository `names` does not hold is left out, and logged.
     ///
     /// # Errors
     ///
     /// What is wrong with it, naming the key: see the [module documentation](self).
-    pub fn parse(name: &UserName, text: &str) -> Result<Self, String> {
+    pub fn parse(name: &UserName, text: &str, names: &Registry) -> Result<Self, String> {
+        let (user, left_out) = Self::parse_all(name, text, names)?;
+        for repo in left_out {
+            tracing::warn!(
+                target: "urdd::users",
+                user = %name,
+                repo,
+                "the user's file names a repository the server does not hold: left out"
+            );
+        }
+        Ok(user)
+    }
+
+    /// As [`User::parse`], with the repositories left out, as the file names them.
+    pub(crate) fn parse_all(
+        name: &UserName,
+        text: &str,
+        names: &Registry,
+    ) -> Result<(Self, Vec<String>), String> {
         let table =
             DeTable::parse(text).map_err(|error| format!("not TOML: {}", error.message()))?;
+        let mut reader = Reader::new(table.get_ref(), names)?;
         let mut user = Self::new(name.clone());
         for (key, value) in table.get_ref() {
             let key: &str = key.get_ref();
             match key {
+                "format" => {}
                 "users" => {
                     for repo in strings(key, value.get_ref())? {
-                        user.set(repo, Access::Users)
-                            .map_err(|error| format!("users: {error}"))?;
+                        if let Some(repo) = reader.repo(key, repo, false)? {
+                            user.set(&repo, Access::Users)
+                                .map_err(|error| format!("users: {error}"))?;
+                        }
                     }
                 }
                 "grants" => {
@@ -522,8 +587,10 @@ impl User {
                         let op: Op = op.parse().map_err(|_| {
                             format!("{at}: {op:?} is no operation: read, write or admin")
                         })?;
-                        user.set(repo, Access::Op(op))
-                            .map_err(|e| format!("{at}: {e}"))?;
+                        if let Some(repo) = reader.repo(&at, repo, false)? {
+                            user.set(&repo, Access::Op(op))
+                                .map_err(|e| format!("{at}: {e}"))?;
+                        }
                     }
                 }
                 "keys" => {
@@ -532,7 +599,7 @@ impl User {
                     };
                     for (n, entry) in keys.iter().enumerate() {
                         let at = format!("keys[{n}]");
-                        let key = user_key(&at, entry.get_ref())?;
+                        let key = user_key(&at, entry.get_ref(), &mut reader)?;
                         user.add_key(key).map_err(|error| match error {
                             UsersError::Exists(_) => format!("{at}: the key is there twice"),
                             error => format!("{at}: {error}"),
@@ -542,37 +609,45 @@ impl User {
                 _ => return Err(format!("{key}: unknown key")),
             }
         }
-        Ok(user)
+        Ok((user, reader.left_out))
     }
 
-    /// Its file, as TOML, with a comment for each part.
-    pub fn to_toml(&self) -> String {
+    /// Its file, as TOML, with a comment for each part: its repositories by the ids that
+    /// `names` gives them, each followed by its name.
+    ///
+    /// # Errors
+    ///
+    /// [`UsersError::Invalid`] for a repository `names` does not hold.
+    pub fn to_toml(&self, names: &Registry) -> Result<String, UsersError> {
         let mut out = format!(
-            "# The user {} of this server: what it may do, and the SSH keys that sign in as it.\n",
+            "# The user {} of this server: what it may do, and the SSH keys that sign in as it.\n\
+             # Its repositories are named by their ids, each followed by its name.\n\
+             format = {FORMAT}\n",
             self.name
         );
-        let list = |items: &mut dyn Iterator<Item = &String>| {
-            items
-                .map(|item| quoted(item))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
         // Writing to a string never fails.
         let _ = writeln!(
             out,
-            "\n# The repositories whose users it manages.\nusers = [{}]",
-            list(&mut self.users.iter())
+            "\n# The repositories whose users it manages.\nusers = {}",
+            repo_array(self.users.iter(), names)?
         );
         out.push_str("\n# The most it may do on each repository, `*` for every one.\n[grants]\n");
         for (repo, op) in &self.grants {
-            let _ = writeln!(out, "{} = {}", quoted(repo), quoted(op.as_str()));
+            let (written, shown) = by_id(repo, names)?;
+            let _ = writeln!(
+                out,
+                "{} = {}{}",
+                quoted(&written),
+                quoted(op.as_str()),
+                shown.map_or_else(String::new, |name| format!(" # {name}"))
+            );
         }
         for key in &self.keys {
             let _ = write!(
                 out,
-                "\n[[keys]]\nkey = {}\nscope = [{}]\n",
+                "\n[[keys]]\nkey = {}\nscope = {}\n",
                 quoted(&key.line.to_string()),
-                list(&mut key.scope.iter()),
+                repo_array(key.scope.iter(), names)?,
             );
             if let Some(cap) = key.max_op {
                 let _ = writeln!(out, "max_op = {}", quoted(cap.as_str()));
@@ -584,12 +659,102 @@ impl User {
                 key.added
             );
         }
-        out
+        Ok(out)
     }
 }
 
-/// The key of a user that the table `value` at `at` holds.
-fn user_key(at: &str, value: &DeValue<'_>) -> Result<UserKey, String> {
+/// `repo`, a repository's name, `*` or a scope of what a user made, as a user's file names
+/// it: by id for a repository, with its name to show beside it.
+fn by_id(repo: &str, names: &Registry) -> Result<(String, Option<String>), UsersError> {
+    if repo == ALL || repo.starts_with(CREATED_SCOPE) {
+        return Ok((repo.to_owned(), None));
+    }
+    let id = names
+        .id_of(repo)
+        .ok_or_else(|| UsersError::Invalid(format!("there is no repository named {repo:?}")))?;
+    Ok((id.to_string(), Some(repo.to_owned())))
+}
+
+/// `repos` as an array of a user's file, by id, one per line with its name beside it.
+fn repo_array<'a>(
+    repos: impl Iterator<Item = &'a String>,
+    names: &Registry,
+) -> Result<String, UsersError> {
+    let mut out = String::from("[");
+    for repo in repos {
+        let (written, shown) = by_id(repo, names)?;
+        let _ = write!(out, "\n    {},", quoted(&written));
+        if let Some(name) = shown {
+            let _ = write!(out, " # {name}");
+        }
+    }
+    if out.len() > 1 {
+        out.push('\n');
+    }
+    out.push(']');
+    Ok(out)
+}
+
+/// What reads the repositories of a user's file: by id, or by name for a file of before
+/// ids; each as the name the server holds it by.
+struct Reader<'a> {
+    /// Whether the file names repositories by id.
+    by_id: bool,
+    names: &'a Registry,
+    /// The repositories left out, as the file names them.
+    left_out: Vec<String>,
+}
+
+impl<'a> Reader<'a> {
+    /// The reader of the file whose table is `table`, as its `format` says.
+    fn new(table: &DeTable<'_>, names: &'a Registry) -> Result<Self, String> {
+        let format = table
+            .iter()
+            .find(|(key, _)| *key.get_ref() == "format")
+            .map(|(_, value)| value.get_ref());
+        let by_id = match format {
+            None => false,
+            Some(DeValue::Integer(format)) if format.as_str() == FORMAT => true,
+            Some(_) => {
+                return Err(format!(
+                    "format: this version reads {FORMAT}, or a file without it, which names \
+                     repositories by name"
+                ));
+            }
+        };
+        Ok(Self {
+            by_id,
+            names,
+            left_out: Vec::new(),
+        })
+    }
+
+    /// The name of the repository that `repo`, at `at`, names; `*`; or, in a key's scope,
+    /// the scope of what a user made. `None` for a repository the server does not hold,
+    /// left out.
+    fn repo(&mut self, at: &str, repo: &str, scope: bool) -> Result<Option<String>, String> {
+        if repo == ALL || (scope && repo.starts_with(CREATED_SCOPE)) {
+            return Ok(Some(repo.to_owned()));
+        }
+        let name = if self.by_id {
+            let id: RepoId = repo
+                .parse()
+                .map_err(|_| format!("{at}: {repo:?} is not the id of a repository, nor `*`"))?;
+            self.names.name_of(id)
+        } else {
+            RepoName::new(repo)
+                .map_err(|_| format!("{at}: {repo:?} is not the name of a repository, nor `*`"))?;
+            self.names.id_of(repo).map(|_| repo.to_owned())
+        };
+        if name.is_none() {
+            self.left_out.push(repo.to_owned());
+        }
+        Ok(name)
+    }
+}
+
+/// The key of a user that the table `value` at `at` holds, its scope read by `reader`.
+fn user_key(at: &str, value: &DeValue<'_>, reader: &mut Reader<'_>) -> Result<UserKey, String> {
     let DeValue::Table(table) = value else {
         return Err(format!("{at}: must be a table"));
     };
@@ -607,11 +772,11 @@ fn user_key(at: &str, value: &DeValue<'_>) -> Result<UserKey, String> {
                 );
             }
             "scope" => {
-                let repos: BTreeSet<String> = strings(&full, value.get_ref())?
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
-                check_scope(&repos).map_err(|error| format!("{full}: {error}"))?;
+                let mut repos = BTreeSet::new();
+                for repo in strings(&full, value.get_ref())? {
+                    repos.extend(reader.repo(&full, repo, true)?);
+                }
+                check_entries(&repos).map_err(|error| format!("{full}: {error}"))?;
                 scope = Some(repos);
             }
             "max_op" => {
@@ -660,7 +825,7 @@ fn strings<'a>(key: &str, value: &'a DeValue<'_>) -> Result<Vec<&'a str>, String
 }
 
 /// `text` as a TOML basic string.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {
@@ -689,19 +854,43 @@ fn file_of(dir: &Path, name: &UserName) -> PathBuf {
 ///
 /// # Errors
 ///
-/// [`UsersError::Folder`] if the file can't be read or does not read.
+/// [`UsersError::Folder`] if the file can't be read or does not read, or the
+/// repositories' records can't be read ([`folder::registry`]).
 pub async fn read<E: Env>(
     env: &E,
     dir: &Path,
     name: &UserName,
 ) -> Result<Option<User>, UsersError> {
-    let (fs, file, name) = (env.fs().clone(), file_of(dir, name), name.clone());
-    env.blocking(move || read_user(&fs, &file, &name)).await
+    let names = folder::registry(env, dir).await?;
+    read_with(env, dir, name, &names).await
 }
 
-/// The user `name`, from its file `file`; `None` if there is none.
-fn read_user<F: Fs>(fs: &F, file: &Path, name: &UserName) -> Result<Option<User>, UsersError> {
-    let Some((_, parsed)) = read_file_of(fs, file, name)? else {
+/// As [`read`], its repositories named as `names` names them.
+pub(crate) async fn read_with<E: Env>(
+    env: &E,
+    dir: &Path,
+    name: &UserName,
+    names: &Arc<Registry>,
+) -> Result<Option<User>, UsersError> {
+    let (fs, file, name, names) = (
+        env.fs().clone(),
+        file_of(dir, name),
+        name.clone(),
+        Arc::clone(names),
+    );
+    env.blocking(move || read_user(&fs, &file, &name, &names))
+        .await
+}
+
+/// The user `name`, from its file `file`, its repositories named as `names` names them;
+/// `None` if there is none.
+fn read_user<F: Fs>(
+    fs: &F,
+    file: &Path,
+    name: &UserName,
+    names: &Registry,
+) -> Result<Option<User>, UsersError> {
+    let Some((_, parsed)) = read_file_of(fs, file, name, names)? else {
         return Ok(None);
     };
     parsed.map(Some).map_err(|why| {
@@ -715,24 +904,27 @@ fn read_user<F: Fs>(fs: &F, file: &Path, name: &UserName) -> Result<Option<User>
 /// The bytes of a user's file, and the user they give, or what is wrong with them.
 pub(crate) type FileRead = (Vec<u8>, Result<User, String>);
 
-/// The bytes of the file `file` of the user `name`, and the user they give, or what is
-/// wrong with them; `None` if there is no file.
+/// The bytes of the file `file` of the user `name`, and the user they give, its
+/// repositories named as `names` names them, or what is wrong with them; `None` if there
+/// is no file.
 fn read_file_of<F: Fs>(
     fs: &F,
     file: &Path,
     name: &UserName,
+    names: &Registry,
 ) -> Result<Option<FileRead>, UsersError> {
     let Some(bytes) = read_file(fs, file, MAX_FILE_LEN).map_err(io_at("read", file))? else {
         return Ok(None);
     };
     let parsed = std::str::from_utf8(&bytes)
         .map_err(|_| "it is not UTF-8 text".to_owned())
-        .and_then(|text| User::parse(name, text));
+        .and_then(|text| User::parse(name, text, names));
     Ok(Some((bytes, parsed)))
 }
 
 /// The bytes of the file of the user `name` in the data folder `dir`, and the user they
-/// give, or what is wrong with them; `None` if there is no file.
+/// give, its repositories named as `names` names them, or what is wrong with them; `None`
+/// if there is no file.
 ///
 /// # Errors
 ///
@@ -741,8 +933,9 @@ pub(crate) fn read_bytes<F: Fs>(
     fs: &F,
     dir: &Path,
     name: &UserName,
+    names: &Registry,
 ) -> Result<Option<FileRead>, UsersError> {
-    read_file_of(fs, &file_of(dir, name), name)
+    read_file_of(fs, &file_of(dir, name), name, names)
 }
 
 /// The error of the file of the user `name` in the data folder `dir`, which does not read
@@ -803,7 +996,8 @@ fn names<F: Fs>(fs: &F, users: &Path) -> Result<Vec<String>, UsersError> {
 /// # Errors
 ///
 /// [`UsersError::Folder`] if the lock is not taken in time, or the disk fails; the error
-/// of `change`.
+/// of `change`; [`UsersError::Invalid`] if the user names a repository the folder does
+/// not hold.
 pub async fn change<E, T, C>(
     env: &E,
     dir: &Path,
@@ -815,15 +1009,18 @@ where
     T: Send + 'static,
     C: FnOnce(Option<User>) -> Result<(User, T), UsersError> + Send + 'static,
 {
-    change_kept(env, dir, name, None, change).await
+    let names = folder::registry(env, dir).await?;
+    change_kept(env, dir, name, &names, None, change).await
 }
 
-/// As [`change`], the user written given to `roster` too, if one is given, in the same
-/// step: under the lock of the users, before the answer.
+/// As [`change`], the repositories named as `names` names them, the user written given to
+/// `roster` too, if one is given, in the same step: under the lock of the users, before the
+/// answer.
 pub(crate) async fn change_kept<E, T, C>(
     env: &E,
     dir: &Path,
     name: &UserName,
+    names: &Arc<Registry>,
     roster: Option<Arc<Roster>>,
     change: C,
 ) -> Result<T, UsersError>
@@ -832,35 +1029,18 @@ where
     T: Send + 'static,
     C: FnOnce(Option<User>) -> Result<(User, T), UsersError> + Send + 'static,
 {
-    let users = users_dir(dir);
-    let lock_file = users.join(LOCK_FILE);
-    let (fs, at) = (env.fs().clone(), users.clone());
-    env.blocking(move || make_dirs(&fs, &at)).await?;
-    let deadline = tokio::time::Instant::now() + LOCK_WAIT;
-    let lock = loop {
-        let (fs, at) = (env.fs().clone(), lock_file.clone());
-        let taken = env
-            .blocking(move || fs.try_lock(&at, LockKind::Exclusive))
-            .await
-            .map_err(io_at("lock", &lock_file))?;
-        if let Some(lock) = taken {
-            break lock;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(io_at("lock", &lock_file)(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "another writer of the users held it for 10 seconds",
-            ))
-            .into());
-        }
-        tokio::time::sleep(LOCK_PAUSE).await;
-    };
-    let (fs, file, name) = (env.fs().clone(), file_of(dir, name), name.clone());
+    let lock = lock(env, dir).await?;
+    let (fs, file, name, names) = (
+        env.fs().clone(),
+        file_of(dir, name),
+        name.clone(),
+        Arc::clone(names),
+    );
     let answer = env
         .blocking(move || {
-            let user = read_user(&fs, &file, &name)?;
+            let user = read_user(&fs, &file, &name, &names)?;
             let (user, answer) = change(user)?;
-            let text = user.to_toml();
+            let text = user.to_toml(&names)?;
             write_whole(&fs, &file, text.as_bytes(), false)?;
             if let Some(roster) = roster {
                 roster.wrote(&user, text.into_bytes());
@@ -870,6 +1050,102 @@ where
         .await;
     drop(lock);
     answer
+}
+
+/// Takes the lock of the users of the data folder `dir`, waiting up to [`LOCK_WAIT`] for
+/// another writer.
+async fn lock<E: Env>(env: &E, dir: &Path) -> Result<urd_env::LockOf<E>, UsersError> {
+    let users = users_dir(dir);
+    let lock_file = users.join(LOCK_FILE);
+    let (fs, at) = (env.fs().clone(), users.clone());
+    env.blocking(move || make_dirs(&fs, &at)).await?;
+    let deadline = tokio::time::Instant::now() + LOCK_WAIT;
+    loop {
+        let (fs, at) = (env.fs().clone(), lock_file.clone());
+        let taken = env
+            .blocking(move || fs.try_lock(&at, LockKind::Exclusive))
+            .await
+            .map_err(io_at("lock", &lock_file))?;
+        if let Some(lock) = taken {
+            return Ok(lock);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(io_at("lock", &lock_file)(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "another writer of the users held it for 10 seconds",
+            ))
+            .into());
+        }
+        tokio::time::sleep(LOCK_PAUSE).await;
+    }
+}
+
+/// Writes the file of every user of the data folder `dir` that does not name its
+/// repositories by the ids `names` gives, under the lock of the users: a file of before
+/// ids, or one that names a repository `names` does not hold, which is left out and
+/// logged. A file that does not read is left as it is, for the server to refuse.
+///
+/// # Errors
+///
+/// [`UsersError::Folder`] if the lock is not taken in time, or the disk fails.
+pub(crate) async fn rewrite<E: Env>(
+    env: &E,
+    dir: &Path,
+    names: &Arc<Registry>,
+) -> Result<(), UsersError> {
+    let (fs, at) = (env.fs().clone(), users_dir(dir));
+    let looked = fs.clone();
+    if !env.blocking(move || looked.metadata(&at).is_ok()).await {
+        return Ok(());
+    }
+    let lock = lock(env, dir).await?;
+    let (dir, names) = (dir.to_path_buf(), Arc::clone(names));
+    let written = env
+        .blocking(move || {
+            for name in names_in(&fs, &dir)? {
+                rewrite_one(&fs, &dir, &name, &names)?;
+            }
+            Ok::<_, UsersError>(())
+        })
+        .await;
+    drop(lock);
+    written
+}
+
+/// As [`rewrite`], for the user `name`, under the lock of the users.
+fn rewrite_one<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    name: &UserName,
+    names: &Registry,
+) -> Result<(), UsersError> {
+    let file = file_of(dir, name);
+    let Some(bytes) = read_file(fs, &file, MAX_FILE_LEN).map_err(io_at("read", &file))? else {
+        return Ok(());
+    };
+    let read = std::str::from_utf8(&bytes)
+        .map_err(|_| "it is not UTF-8 text".to_owned())
+        .and_then(|text| User::parse_all(name, text, names));
+    let Ok((user, left_out)) = read else {
+        return Ok(());
+    };
+    let Ok(text) = user.to_toml(names) else {
+        return Ok(());
+    };
+    if text.as_bytes() == bytes {
+        return Ok(());
+    }
+    write_whole(fs, &file, text.as_bytes(), false)?;
+    for repo in left_out {
+        tracing::warn!(
+            target: "urdd::users",
+            user = %name,
+            repo,
+            "left out of the user's file a repository the server does not hold"
+        );
+    }
+    tracing::info!(target: "urdd::users", user = %name, "wrote the user's file by ids");
+    Ok(())
 }
 
 /// The time `env` says, in seconds since 1970.
@@ -886,7 +1162,8 @@ pub(crate) fn seconds<E: Env>(env: &E) -> u64 {
 /// [`UsersError::Invalid`] for a name that is none; [`UsersError::Exists`] if the user is
 /// there; the errors of [`change`].
 pub async fn add<E: Env>(env: &E, dir: &Path, name: &str, by: &str) -> Result<User, UsersError> {
-    add_kept(env, dir, name, by, None).await
+    let names = folder::registry(env, dir).await?;
+    add_kept(env, dir, name, by, &names, None).await
 }
 
 /// As [`add`], the user made given to `roster` too, if one is given, in the same step.
@@ -895,10 +1172,11 @@ pub(crate) async fn add_kept<E: Env>(
     dir: &Path,
     name: &str,
     by: &str,
+    names: &Arc<Registry>,
     roster: Option<Arc<Roster>>,
 ) -> Result<User, UsersError> {
     let name = UserName::new(name)?;
-    let made = change_kept(env, dir, &name, roster, {
+    let made = change_kept(env, dir, &name, names, roster, {
         let name = name.clone();
         move |user| {
             if user.is_some() {

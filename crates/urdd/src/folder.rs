@@ -7,39 +7,49 @@
 //! | `revoked` | the ids of revoked tokens, one per line: read at the start, and again on SIGHUP |
 //! | `lock` | the folder's lock: a server holds it alone for as long as it serves the folder, and a command that makes a repository without a server holds it while it does |
 //! | `serving` | the addresses of the server that holds the folder, for the commands that ask it to make or list repositories |
-//! | `tmp/` | repositories being made, moved into `repos/` once whole |
-//! | `repos/` | the repositories: `repos/<name>/`, a directory per component of the name |
+//! | `tmp/` | repositories being made, moved into `repos/` once whole, and being removed |
+//! | `repos/` | the repositories: `repos/<id>/`, each with its record (see [`crate::registry`]) |
+//! | `users/` | the users (see [`crate::users`]) |
 //!
-//! **A repository** `repos/<name>/` is laid out as the `.urd` directory of a local
+//! **A repository** `repos/<id>/` is laid out as the `.urd` directory of a local
 //! repository, without a working copy: its stores in `store/`, the directory `urd-local`
-//! owns, with the engine's state in them. So a local command reaches it through a `.urd`
-//! that links to it, and the lock of `store/` keeps a local command and a server from
-//! holding it at once. A server that holds it open also holds the lock of the empty file
-//! `served`, which a local command refused by the lock looks at to say why.
+//! owns, with the engine's state in them; beside them, its record `repo.toml`, which names
+//! it. So a local command reaches it through a `.urd` that links to it, and the lock of
+//! `store/` keeps a local command and a server from holding it at once. A server that
+//! holds it open also holds the lock of the empty file `served`, which a local command
+//! refused by the lock looks at to say why.
+//!
+//! Its id never changes, and its name is a line of its record: a name is no directory, so
+//! one name may be the start of another (`ada` and `ada/web`). A folder made before
+//! repositories had ids, with a directory per component of each name, is converted at its
+//! first start, in place, as [`prepare`] says.
 //!
 //! **Whoever reads `root.key` makes tokens the server takes**: `urdd token mint` reads it,
 //! with no server, and so do the commands that ask a server to make or list repositories.
 //! A server keeps only its public half.
 //!
-//! **A repository is made whole, then moved into place.** Its stores and the engine's state
-//! are made in `tmp/`, each step durable, then the directory is renamed into `repos/`, whose
-//! entry is made durable. A crash leaves either no repository, which making it again
-//! finishes from what `tmp/` holds, or a whole one: never a half-made repository in
-//! `repos/`. A directory of `repos/` is a repository if it holds `store/format`; no name
-//! being the directory of another, that tells repositories from the directories of names.
+//! **A repository is made whole, then moved into place**, then made. Its stores and the
+//! engine's state are made in `tmp/<id>/`, each step durable, with its record and the
+//! marker `pending`; then the directory is renamed into `repos/`, whose entry is made
+//! durable; then its first grants are written, and the marker removed (see
+//! [`crate::making`]). A crash leaves either nothing in `repos/`, or a repository being
+//! made, which the next start removes with its grants ([`prepare`]), or a whole one: never
+//! a half-made repository that a call reaches.
 
-use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use urd_auth::{Revoked, RootKey};
 use urd_engine::{Engine, OpenError as EngineOpenError};
 use urd_env::{EntryKind, Env, File as _, Fs, LockKind, LockOf, OpenOptions};
-use urd_local::{FORMAT_FILE, Local, OpenError as LocalOpenError, Options};
+use urd_local::{FORMAT_FILE, Local, Options};
 
 use crate::config::{self, Config, ConfigError};
-use crate::names::{RepoName, dir_of};
+use crate::names::RepoName;
+use crate::registry::{PENDING_FILE, RECORD_FILE, Record, Registry, RepoId};
+use crate::users;
 
 /// The directory of the repositories.
 pub const REPOS_DIR: &str = "repos";
@@ -169,14 +179,6 @@ pub enum CreateError {
         /// The name.
         name: String,
     },
-    /// The name is that of a directory of other repositories' names, or a repository's
-    /// name is a directory of it.
-    Clash {
-        /// The name.
-        name: String,
-        /// The repository, or the directory of repositories, in the way.
-        other: String,
-    },
     /// The disk or a store failed.
     Failed {
         /// What failed.
@@ -188,16 +190,6 @@ impl fmt::Display for CreateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exists { name } => write!(f, "a repository named {name:?} is there already"),
-            Self::Clash { name, other } if other == name => write!(
-                f,
-                "{name:?} is a directory of other repositories' names: no name is the \
-                 directory of another"
-            ),
-            Self::Clash { name, other } => write!(
-                f,
-                "{other:?} is a repository: no name is the directory of another, so there \
-                 can't be one named {name:?}"
-            ),
             Self::Failed { why } => write!(f, "{why}"),
         }
     }
@@ -329,7 +321,7 @@ pub(crate) fn make_dirs<F: Fs>(fs: &F, dir: &Path) -> Result<(), FolderError> {
 
 /// Writes `bytes` as the file `path`, whole or not at all: to a draft beside it, synced,
 /// renamed over it, and the directory synced.
-fn write_file<F: Fs>(fs: &F, path: &Path, bytes: &[u8]) -> Result<(), FolderError> {
+pub(crate) fn write_file<F: Fs>(fs: &F, path: &Path, bytes: &[u8]) -> Result<(), FolderError> {
     write_whole(fs, path, bytes, false)
 }
 
@@ -507,8 +499,8 @@ pub async fn read_admin<E: Env>(env: &E, dir: &Path) -> Result<Option<String>, F
     admin.map(Some).ok_or_else(|| unreadable("missing"))
 }
 
-/// Whether the directory `dir` is a repository: whether it holds `store/format`.
-fn is_repo<F: Fs>(fs: &F, dir: &Path) -> io::Result<bool> {
+/// Whether the directory `dir` is a repository's: whether it holds `store/format`.
+pub(crate) fn is_repo<F: Fs>(fs: &F, dir: &Path) -> io::Result<bool> {
     match fs.metadata(&dir.join(STORE_DIR).join(FORMAT_FILE)) {
         Ok(found) => Ok(found.kind == EntryKind::File),
         Err(error)
@@ -523,159 +515,203 @@ fn is_repo<F: Fs>(fs: &F, dir: &Path) -> io::Result<bool> {
     }
 }
 
-/// The directory of the repository `name` in the data folder `dir`.
-pub fn repo_dir(dir: &Path, name: &RepoName) -> PathBuf {
-    name.dir_in(&dir.join(REPOS_DIR))
+/// The directory of the repository `id` in the data folder `dir`.
+pub fn repo_dir(dir: &Path, id: RepoId) -> PathBuf {
+    dir.join(REPOS_DIR).join(id.to_string())
 }
 
-/// Whether the data folder `dir` holds the repository `name`.
+/// The directory of the repository `name` in the data folder `dir`, if it holds one, as
+/// the records say: for the commands and the tests that reach a repository's stores.
 ///
 /// # Errors
 ///
-/// If the disk fails.
-pub async fn holds<E: Env>(env: &E, dir: &Path, name: &RepoName) -> io::Result<bool> {
-    let (fs, at) = (env.fs().clone(), repo_dir(dir, name));
-    env.blocking(move || is_repo(&fs, &at)).await
+/// As [`Registry::load`].
+pub async fn find<E: Env>(
+    env: &E,
+    dir: &Path,
+    name: &RepoName,
+) -> Result<Option<PathBuf>, FolderError> {
+    let registry = Registry::load(env, dir).await?;
+    Ok(registry
+        .found(name.as_str())
+        .map(|entry| repo_dir(dir, entry.record.id)))
 }
 
-/// Makes the repository `name` in the data folder `dir`: see the [module
-/// documentation](self). The caller makes sure that nothing else makes repositories in the
-/// folder meanwhile: a server makes them one at a time, and a command holds the folder's
-/// lock.
+/// Readies the data folder `dir` for a server, or for a command that holds its lock: the
+/// start. Converts the repositories by name to repositories by id, each moved whole to its
+/// directory once its record is written, so that a cut conversion is finished by the next
+/// start, and a converted folder converts nothing; reads the records; writes every user's file by ids, without the
+/// repositories being made, whose grants go so; then removes those repositories, and what
+/// `tmp/` holds. Each step is idempotent: a start cut short is finished by the next.
 ///
 /// # Errors
 ///
-/// [`CreateError::Exists`] if it is there; [`CreateError::Clash`] if the name is a
-/// directory of other names, or below a repository's; [`CreateError::Failed`] if the disk
-/// or a store fails.
-pub async fn create<E: Env>(env: &E, dir: &Path, name: &RepoName) -> Result<(), CreateError> {
+/// [`FolderError::Io`] if the disk fails; [`FolderError::Invalid`] for a record that does
+/// not read, or two of one name.
+pub async fn prepare<E: Env>(env: &E, dir: &Path) -> Result<Arc<Registry>, FolderError> {
+    let (converting, at) = (env.clone(), dir.to_path_buf());
+    let (registry, pending) = env
+        .blocking(move || {
+            crate::convert::convert(&converting, &at)?;
+            Registry::load_now(converting.fs(), &at)
+        })
+        .await?;
+    let registry = Arc::new(registry);
+    users::rewrite(env, dir, &registry)
+        .await
+        .map_err(|error| match error {
+            users::UsersError::Folder(error) => error,
+            error => FolderError::Invalid {
+                file: users::users_dir(dir),
+                why: error.to_string(),
+            },
+        })?;
+    let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+    env.blocking(move || {
+        for id in pending {
+            discard_now(&fs, &at, id)?;
+            tracing::warn!(id = %id, "removed a repository whose making was cut short");
+        }
+        clear_tmp(&fs, &at)
+    })
+    .await?;
+    Ok(registry)
+}
+
+/// The table of the repositories of the data folder `dir`, for a command: readied first
+/// ([`prepare`]) if no server holds the folder, read as it is if one does.
+///
+/// # Errors
+///
+/// As [`prepare`].
+pub async fn registry<E: Env>(env: &E, dir: &Path) -> Result<Arc<Registry>, FolderError> {
+    match try_lock(env, dir).await? {
+        Some(lock) => {
+            let ready = prepare(env, dir).await;
+            drop(lock);
+            ready
+        }
+        None => Ok(Arc::new(Registry::load(env, dir).await?)),
+    }
+}
+
+/// Makes the repository of `record` in the data folder `dir`, being made: its stores and
+/// the engine's state in `tmp/<id>/`, each step durable, with the marker `pending` and its
+/// record; then moves it to `repos/<id>/`, and makes that durable. Removing the marker
+/// ([`finish`]) makes it.
+///
+/// A cut before the move leaves `tmp/<id>/`, which the next start clears; after it, a
+/// repository being made, which the next start removes ([`prepare`]).
+///
+/// # Errors
+///
+/// [`CreateError::Failed`] if the disk or a store fails.
+pub(crate) async fn create<E: Env>(
+    env: &E,
+    dir: &Path,
+    record: &Record,
+) -> Result<(), CreateError> {
     let failed = |why: String| CreateError::Failed { why };
-    let repos = dir.join(REPOS_DIR);
-    let target = name.dir_in(&repos);
-    let (fs, at, wanted) = (env.fs().clone(), repos.clone(), name.clone());
-    env.blocking(move || check_free(&fs, &at, &wanted)).await?;
-    // Made where no server looks, named after the name, so that a making cut short is
-    // finished by the next one.
-    let tmp = dir.join(TMP_DIR).join(name.as_str().replace('/', "%"));
+    let tmp = dir.join(TMP_DIR).join(record.id.to_string());
     let (fs, at) = (env.fs().clone(), tmp.clone());
     env.blocking(move || make_dirs(&fs, &at))
         .await
         .map_err(|error| failed(error.to_string()))?;
     let store = tmp.join(STORE_DIR);
-    let local = match Local::init(env.clone(), &store, Options::default()).await {
-        Ok(local) => local,
-        Err(LocalOpenError::Exists { .. }) => Local::open(env.clone(), &store, Options::default())
-            .await
-            .map_err(|error| failed(error.to_string()))?,
-        Err(error) => return Err(failed(error.to_string())),
-    };
+    let local = Local::init(env.clone(), &store, Options::default())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
     let meta = local.meta().clone();
     let made = Engine::init(env.clone(), local.clone(), meta).await;
     let closed = local.close().await;
     made.map_err(|error: EngineOpenError| failed(error.to_string()))?;
     closed.map_err(|error| failed(error.to_string()))?;
-    let fs = env.fs().clone();
+    let (fs, text, target) = (env.fs().clone(), record.to_toml(), repo_dir(dir, record.id));
     env.blocking(move || -> Result<(), FolderError> {
-        if let Some(parent) = target.parent() {
-            make_dirs(&fs, parent)?;
-        }
+        write_file(&fs, &tmp.join(PENDING_FILE), b"")?;
+        write_file(&fs, &tmp.join(RECORD_FILE), text.as_bytes())?;
         fs.rename(&tmp, &target).map_err(io_at("move", &tmp))?;
-        let parent = target.parent().unwrap_or(&repos);
-        fs.sync_dir(parent).map_err(io_at("sync", parent))?;
-        let tmp_dir = tmp.parent().unwrap_or(&tmp);
-        fs.sync_dir(tmp_dir).map_err(io_at("sync", tmp_dir))
+        for synced in [target.parent(), tmp.parent()].into_iter().flatten() {
+            fs.sync_dir(synced).map_err(io_at("sync", synced))?;
+        }
+        Ok(())
     })
     .await
     .map_err(|error| failed(error.to_string()))
 }
 
-/// Checks that the repository `name` can be made under `repos`: no repository is a
-/// directory of it, and nothing is at its place.
-fn check_free<F: Fs>(fs: &F, repos: &Path, name: &RepoName) -> Result<(), CreateError> {
-    let failed = |error: io::Error| CreateError::Failed {
-        why: format!("can't look at {}: {error}", repos.display()),
-    };
-    for above in name.dirs() {
-        if is_repo(fs, &dir_of(repos, above)).map_err(failed)? {
-            return Err(CreateError::Clash {
-                name: name.as_str().to_owned(),
-                other: above.to_owned(),
-            });
-        }
-    }
-    let target = name.dir_in(repos);
-    match fs.metadata(&target) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(failed(error)),
-        Ok(_) if is_repo(fs, &target).map_err(failed)? => Err(CreateError::Exists {
-            name: name.as_str().to_owned(),
-        }),
-        Ok(_) => Err(CreateError::Clash {
-            name: name.as_str().to_owned(),
-            other: name.as_str().to_owned(),
-        }),
-    }
-}
-
-/// The names of the repositories of the data folder `dir` after `after`, in the order of
-/// their bytes, at most `limit` of them; and whether there are more.
+/// Makes the repository `id` of the data folder `dir`, being made: removes its marker
+/// `pending`, and makes that durable.
 ///
 /// # Errors
 ///
-/// If the disk fails.
-pub async fn list<E: Env>(
-    env: &E,
-    dir: &Path,
-    after: Option<&str>,
-    limit: usize,
-) -> io::Result<(Vec<String>, bool)> {
-    let (fs, repos) = (env.fs().clone(), dir.join(REPOS_DIR));
-    let mut names = env.blocking(move || walk(&fs, &repos)).await?;
-    names.sort_unstable();
-    let start = after.map_or(0, |after| {
-        names.partition_point(|name| name.as_str() <= after)
-    });
-    let page: Vec<String> = names.drain(start..).take(limit.saturating_add(1)).collect();
-    let more = page.len() > limit;
-    Ok((page.into_iter().take(limit).collect(), more))
+/// [`FolderError::Io`] if the disk fails.
+pub(crate) async fn finish<E: Env>(env: &E, dir: &Path, id: RepoId) -> Result<(), FolderError> {
+    let (fs, at) = (env.fs().clone(), repo_dir(dir, id));
+    env.blocking(move || {
+        let marker = at.join(PENDING_FILE);
+        fs.remove_file(&marker).map_err(io_at("remove", &marker))?;
+        fs.sync_dir(&at).map_err(io_at("sync", &at))
+    })
+    .await
 }
 
-/// The names of every repository under `repos`.
-fn walk<F: Fs>(fs: &F, repos: &Path) -> io::Result<Vec<String>> {
-    let mut names = Vec::new();
-    let mut dirs = vec![(repos.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = dirs.pop() {
-        let entries = match fs.read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            if entry.kind != EntryKind::Dir {
-                continue;
-            }
-            // A name that is no component of a name is no repository's: skipped.
-            let Some(component) = entry.name.to_str() else {
-                continue;
-            };
-            let name = if prefix.is_empty() {
-                component.to_owned()
-            } else {
-                format!("{prefix}/{component}")
-            };
-            if RepoName::new(name.as_str()).is_err() && RepoName::new(format!("{name}/x")).is_err()
-            {
-                continue;
-            }
-            let at = dir.join(OsStr::new(component));
-            if is_repo(fs, &at)? {
-                if RepoName::new(name.as_str()).is_ok() {
-                    names.push(name);
-                }
-            } else {
-                dirs.push((at, name));
-            }
-        }
+/// Removes the repository `id` of the data folder `dir`, if it is there: moves it to
+/// `tmp/<id>/`, makes that durable, then removes it. A cut leaves it whole in `repos/`,
+/// or in `tmp/`, which the next start clears.
+///
+/// # Errors
+///
+/// [`FolderError::Io`] if the disk fails.
+pub(crate) async fn discard<E: Env>(env: &E, dir: &Path, id: RepoId) -> Result<(), FolderError> {
+    let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+    env.blocking(move || discard_now(&fs, &at, id)).await
+}
+
+/// As [`discard`], on this thread.
+fn discard_now<F: Fs>(fs: &F, dir: &Path, id: RepoId) -> Result<(), FolderError> {
+    let (from, to) = (repo_dir(dir, id), dir.join(TMP_DIR).join(id.to_string()));
+    remove_all(fs, &to)?;
+    match fs.rename(&from, &to) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_at("move", &from)(error)),
     }
-    Ok(names)
+    for synced in [from.parent(), to.parent()].into_iter().flatten() {
+        fs.sync_dir(synced).map_err(io_at("sync", synced))?;
+    }
+    remove_all(fs, &to)
+}
+
+/// Removes what `tmp/` of the data folder `dir` holds: repositories whose making or
+/// removal was cut short.
+fn clear_tmp<F: Fs>(fs: &F, dir: &Path) -> Result<(), FolderError> {
+    let tmp = dir.join(TMP_DIR);
+    let entries = match fs.read_dir(&tmp) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_at("list", &tmp)(error)),
+    };
+    for entry in entries {
+        remove_all(fs, &tmp.join(&entry.name))?;
+    }
+    Ok(())
+}
+
+/// Removes `path` and all it holds, if it is there; a link is removed, never followed.
+pub(crate) fn remove_all<F: Fs>(fs: &F, path: &Path) -> Result<(), FolderError> {
+    let kind = match fs.metadata(path) {
+        Ok(found) => found.kind,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_at("look at", path)(error)),
+    };
+    if kind == EntryKind::Dir {
+        let entries = fs.read_dir(path).map_err(io_at("list", path))?;
+        for entry in entries {
+            remove_all(fs, &path.join(&entry.name))?;
+        }
+        fs.remove_dir(path).map_err(io_at("remove", path))
+    } else {
+        fs.remove_file(path).map_err(io_at("remove", path))
+    }
 }

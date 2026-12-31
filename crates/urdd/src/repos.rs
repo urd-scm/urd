@@ -42,9 +42,12 @@ use urd_local::{Local, OpenError as LocalOpenError, Options};
 use urd_rpc::{ObjectStore, RefFeed, Resolve, WorkspaceFeed};
 
 use crate::durable::{Coalescer, Durability};
-use crate::folder::{self, CreateError, SERVED_FILE, STORE_DIR};
+use crate::folder::{self, SERVED_FILE, STORE_DIR};
 use crate::log::CallName;
+use crate::making::{self, MakeError, Making};
 use crate::names::RepoName;
+use crate::registry::{Registry, RepoId};
+use crate::roster::Roster;
 
 /// The engine over a repository's store, opening: what makes a repository of the server.
 pub(crate) type Opening<A> =
@@ -69,9 +72,15 @@ pub(crate) struct Repos<E: Env, A> {
     env: E,
     /// The data folder.
     dir: PathBuf,
+    /// The table of the repositories' names, which says where each is.
+    registry: Arc<Registry>,
+    /// The users, whom the first grants of a repository made are given to.
+    roster: Arc<Roster>,
     open: Mutex<BTreeMap<String, Arc<Held<E, A>>>>,
-    /// Taken by each opening, making and the stop, one at a time.
+    /// Taken by each opening and the stop, one at a time.
     one: tokio::sync::Mutex<()>,
+    /// Taken by each making, one at a time.
+    making: tokio::sync::Mutex<()>,
     /// Set at the stop: nothing opens after it.
     stopping: AtomicBool,
     /// Set at the start of the stop: the feed of a repository opened after is closed.
@@ -114,19 +123,24 @@ pub(crate) enum OpenFailure {
 }
 
 impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
-    /// The repositories of the data folder `dir`, none open yet, whose engines `engine`
-    /// opens over the stores of their coalescers, and `acting` gives acting for a caller.
+    /// The repositories of the data folder `dir`, which `registry` names, none open yet,
+    /// whose engines `engine` opens over the stores of their coalescers, and `acting` gives
+    /// acting for a caller; the first grants of those made go to the users of `roster`.
     pub(crate) fn new(
         env: E,
         dir: &Path,
+        (registry, roster): (Arc<Registry>, Arc<Roster>),
         engine: OpenEngine<E, A>,
         acting: fn(&A, &str, bool) -> A,
     ) -> Self {
         Self {
             env,
             dir: dir.to_path_buf(),
+            registry,
+            roster,
             open: Mutex::default(),
             one: tokio::sync::Mutex::new(()),
+            making: tokio::sync::Mutex::new(()),
             stopping: AtomicBool::new(false),
             watches_ended: AtomicBool::new(false),
             engine,
@@ -208,17 +222,11 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         if self.get(name.as_str()).is_some() {
             return Ok(());
         }
-        let dir = folder::repo_dir(&self.dir, name);
-        match folder::holds(&self.env, &self.dir, name).await {
-            Ok(true) => {}
-            Ok(false) => return Err(OpenFailure::NoRepository),
-            Err(error) => {
-                return Err(OpenFailure::Failed(format!(
-                    "can't look at {}: {error}",
-                    dir.display()
-                )));
-            }
-        }
+        let entry = self
+            .registry
+            .found(name.as_str())
+            .ok_or(OpenFailure::NoRepository)?;
+        let dir = folder::repo_dir(&self.dir, entry.record.id);
         let (fs, served) = (self.env.fs().clone(), dir.join(SERVED_FILE));
         let held = self
             .env
@@ -245,7 +253,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
                     return Err(OpenFailure::Failed(error.to_string()));
                 }
             };
-        tracing::info!(repo = name.as_str(), "opened");
+        tracing::info!(repo = name.as_str(), id = %entry.record.id, "opened");
         let background = opened.background.map(tokio::spawn);
         let feed = RefFeed::new();
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
@@ -268,17 +276,25 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         Ok(())
     }
 
-    /// Makes the repository `name`, which opens at its first call.
-    pub(crate) async fn create(&self, name: &RepoName) -> Result<(), CreateError> {
-        let _one = self.one.lock().await;
+    /// Makes the repository `making`, which opens at its first call ([`making::make`]).
+    pub(crate) async fn create(&self, making: &Making) -> Result<RepoId, MakeError> {
+        let _making = self.making.lock().await;
         if self.stopping.load(Ordering::SeqCst) {
-            return Err(CreateError::Failed {
-                why: "the server is stopping".to_owned(),
-            });
+            return Err(MakeError::Failed("the server is stopping".to_owned()));
         }
-        folder::create(&self.env, &self.dir, name).await?;
-        tracing::info!(repo = name.as_str(), "made");
-        Ok(())
+        making::make(
+            &self.env,
+            &self.dir,
+            &self.registry,
+            Some(&self.roster),
+            making,
+        )
+        .await
+    }
+
+    /// The table of the repositories' names.
+    pub(crate) fn registry(&self) -> &Arc<Registry> {
+        &self.registry
     }
 
     /// Closes every repository, each with a last barrier, so that what it holds back is

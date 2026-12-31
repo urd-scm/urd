@@ -17,12 +17,29 @@ use common::keys::TestKey;
 use common::{folder_with, run, write_file};
 use urd_auth::{Op, Repos};
 use urd_env::{Env as _, Fs as _, RealEnv};
-use urdd::Config;
+use urdd::registry::{Record, Registry, RepoId};
 use urdd::roster::Roster;
 use urdd::users::{self, Access, User, UserName, UsersError};
+use urdd::{Config, RepoName};
 
 fn name(text: &str) -> UserName {
     UserName::new(text).unwrap()
+}
+
+/// The id the table of [`names`] gives the `n`th repository.
+fn id(n: u8) -> RepoId {
+    format!("{n:02x}").repeat(16).parse().unwrap()
+}
+
+/// A table of the repositories `repos`, the `n`th of the id [`id`]`(n)`.
+fn names(repos: &[&str]) -> Registry {
+    Registry::of(repos.iter().zip(1..).map(|(repo, n)| Record {
+        id: id(n),
+        name: RepoName::new(*repo).unwrap(),
+        public: false,
+        made_by: String::new(),
+        made: 0,
+    }))
 }
 
 fn scope(repos: &[&str]) -> BTreeSet<String> {
@@ -82,9 +99,21 @@ fn a_user_file_reads_as_it_is_written() {
         added: 1_798_650_001,
     })
     .unwrap();
-    let text = user.to_toml();
+    let names = names(&["mono", "team/web"]);
+    let text = user.to_toml(&names).unwrap();
     assert!(text.contains("max_op = \"write\""), "{text}");
-    assert_eq!(User::parse(&name("ada"), &text).unwrap(), user);
+    // The repositories by id, each with its name to show.
+    assert!(text.contains("format = 2\n"), "{text}");
+    assert!(
+        text.contains(&format!("\"{}\" = \"write\" # mono\n", id(1))),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("users = [\n    \"{}\", # team/web\n]", id(2))),
+        "{text}"
+    );
+    assert!(!text.contains("\"mono\""), "{text}");
+    assert_eq!(User::parse(&name("ada"), &text, &names).unwrap(), user);
     let shown = users::shown(&user);
     assert!(
         shown.contains("(scope mono team/web, at most write, added by bob"),
@@ -97,7 +126,7 @@ fn a_user_file_reads_as_it_is_written() {
         "users = [\"mono\"]\n\n[grants]\n\"*\" = \"read\"\n\n[[keys]]\nkey = \"{}\"\n",
         ada.line()
     );
-    let read = User::parse(&name("ada"), &by_hand).unwrap();
+    let read = User::parse(&name("ada"), &by_hand, &names).unwrap();
     assert_eq!(read.keys.len(), 1);
     assert_eq!(read.keys[0].scope, scope(&["*"]));
     assert_eq!(read.keys[0].max_op, None);
@@ -105,9 +134,60 @@ fn a_user_file_reads_as_it_is_written() {
     assert_eq!(read.grants.get("*"), Some(&Op::Read));
     assert_eq!(read.users, scope(&["mono"]));
     assert_eq!(
-        User::parse(&name("ada"), "").unwrap(),
+        User::parse(&name("ada"), "", &names).unwrap(),
         User::new(name("ada"))
     );
+}
+
+#[test]
+fn a_repository_the_server_does_not_hold_is_left_out_of_a_user_and_never_written() {
+    let key = TestKey::new(1, "k").line();
+    let names = names(&["mono"]);
+    // By name, in a file of before ids; by id in one of now; in a grant, the users right
+    // and a key's scope alike. A key left with no repository reaches none.
+    let gone = id(9);
+    for text in [
+        format!(
+            "users = [\"web\"]\n[grants]\nmono = \"read\"\nweb = \"write\"\n\
+             [[keys]]\nkey = \"{key}\"\nscope = [\"web\"]\n"
+        ),
+        format!(
+            "format = 2\nusers = [\"{gone}\"]\n[grants]\n\"{}\" = \"read\"\n\"{gone}\" = \
+             \"write\"\n[[keys]]\nkey = \"{key}\"\nscope = [\"{gone}\"]\n",
+            id(1)
+        ),
+    ] {
+        let read = User::parse(&name("ada"), &text, &names).unwrap();
+        assert_eq!(
+            read.grants.iter().collect::<Vec<_>>(),
+            [(&"mono".to_owned(), &Op::Read)],
+            "{text}"
+        );
+        assert!(read.users.is_empty(), "{text}");
+        assert!(read.keys[0].scope.is_empty(), "{text}");
+        assert_eq!(read.rights(&read.keys[0].scope), (Vec::new(), Vec::new()));
+    }
+    // A repository named as no repository of the table is never written.
+    let mut user = User::new(name("ada"));
+    user.set("web", Access::Op(Op::Read)).unwrap();
+    let error = user.to_toml(&names).unwrap_err();
+    assert_eq!(error.to_string(), "there is no repository named \"web\"");
+    // The scope of what a user made is written as it is, and read back.
+    let mut user = User::new(name("ada"));
+    user.add_key(users::UserKey {
+        line: key.parse().unwrap(),
+        scope: scope(&["+created:forge"]),
+        max_op: Some(Op::Write),
+        added_by: "forge".to_owned(),
+        added: 1,
+    })
+    .unwrap();
+    let text = user.to_toml(&names).unwrap();
+    assert!(
+        text.contains("scope = [\n    \"+created:forge\",\n]"),
+        "{text}"
+    );
+    assert_eq!(User::parse(&name("ada"), &text, &names).unwrap(), user);
 }
 
 #[test]
@@ -150,9 +230,24 @@ fn a_user_file_that_breaks_the_format_is_refused_with_why() {
             "twice",
         ),
         (
-            "an empty scope",
-            &format!("[[keys]]\nkey = \"{key}\"\nscope = []\n"),
-            "scope",
+            "a format of another version",
+            "format = 3\n",
+            "format: this version reads 2",
+        ),
+        (
+            "a name where an id is",
+            "format = 2\n[grants]\nmono = \"read\"\n",
+            "is not the id of a repository",
+        ),
+        (
+            "the scope of what no user made",
+            &format!("[[keys]]\nkey = \"{key}\"\nscope = [\"+created:Ada\"]\n"),
+            "Ada",
+        ),
+        (
+            "the scope of what a user made as a grant",
+            "[grants]\n\"+created:ada\" = \"read\"\n",
+            "+created:ada",
         ),
         (
             "a scope of a bad name",
@@ -176,8 +271,9 @@ fn a_user_file_that_breaks_the_format_is_refused_with_why() {
         ),
         ("grants not a table", "grants = 1\n", "grants"),
     ];
+    let names = names(&["mono"]);
     for (what, text, said) in cases {
-        let error = User::parse(&name("ada"), text).unwrap_err();
+        let error = User::parse(&name("ada"), text, &names).unwrap_err();
         assert!(error.contains(said), "{what}: {error}");
     }
 }
@@ -299,7 +395,7 @@ async fn add_key(
 fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
     run(async {
         let env = RealEnv::new();
-        let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
         assert_eq!(users::list(&env, &dir).await.unwrap(), Vec::<String>::new());
         assert!(
             users::read(&env, &dir, &name("ada"))
@@ -385,7 +481,7 @@ fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
 fn a_key_added_with_a_cap_keeps_it_in_its_file() {
     run(async {
         let env = RealEnv::new();
-        let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
         users::add(&env, &dir, "bob", "urdd").await.unwrap();
         let key = TestKey::new(1, "bob@ci");
         let capped = users::add_key(
@@ -412,7 +508,7 @@ fn a_key_added_with_a_cap_keeps_it_in_its_file() {
 fn a_write_cut_short_leaves_the_user_as_it_was() {
     run(async {
         let env = RealEnv::new();
-        let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
         users::add(&env, &dir, "ada", "urdd").await.unwrap();
         let file = dir.join(users::USERS_DIR).join("ada.toml");
         let before = common::read_file(&file).unwrap();
@@ -454,7 +550,7 @@ fn a_write_cut_short_leaves_the_user_as_it_was() {
 fn writers_of_one_user_wait_for_each_other() {
     run(async {
         let env = RealEnv::new();
-        let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
         users::add(&env, &dir, "ada", "urdd").await.unwrap();
         let mut tasks = tokio::task::JoinSet::new();
         for seed in 1..=16_u8 {

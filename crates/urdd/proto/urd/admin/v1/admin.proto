@@ -5,7 +5,8 @@
 //
 // A repository's name follows the rule of a ref's name: 1 to 255 bytes of components
 // separated by `/`, each of lowercase ASCII letters, digits, `.`, `_` and `-`, starting with
-// a letter or a digit, none ending in `.lock`. No name is the directory of another.
+// a letter or a digit, none ending in `.lock`. A repository made here is private, with no
+// grant, and made by no one.
 
 syntax = "proto3";
 
@@ -14,8 +15,8 @@ package urd.admin.v1;
 // The administration of a server.
 service Admin {
   // Makes an empty repository, served from now on. Fails with `already_exists` if there is
-  // one of that name, `invalid_argument` if the name is not one, and `failed_precondition`
-  // if it is the directory of another repository's name, or below one.
+  // one of that name, whose message gives its id, and `invalid_argument` if the name is not
+  // one.
   rpc CreateRepository(CreateRepositoryRequest) returns (CreateRepositoryResponse);
   // A page of the repositories' names, in order.
   rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);

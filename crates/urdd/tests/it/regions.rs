@@ -24,7 +24,7 @@ use urd_store::{Namespace, ObjectBackend, RegionId};
 use urd_types::id::ContentId;
 use urd_types::object::ObjectType;
 use urd_types::path::RepoPath;
-use urdd::{Config, folder, tokens};
+use urdd::{Config, tokens};
 
 fn id(text: &str) -> RegionId {
     RegionId::new(text).unwrap()
@@ -183,10 +183,7 @@ fn the_regions_are_kept_across_a_restart_and_checked_for_each_caller() {
 fn a_store_of_a_region_without_a_record_is_dropped_when_the_server_opens_the_repository() {
     run(async {
         let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
-        let store = urdd::RepoName::new("mono")
-            .unwrap()
-            .dir_in(&dir.join(folder::REPOS_DIR))
-            .join(folder::STORE_DIR);
+        let store = common::store_of(&dir, "mono").await;
         let env = RealEnv::new();
         // A namespace the repository has no region of: what a removal that stopped after its
         // record, with nothing in the log of it, leaves.
@@ -267,10 +264,7 @@ fn a_region_over_a_folder_with_history_is_copied_by_the_server_in_the_background
 fn a_copy_a_stop_cut_goes_on_when_the_server_opens_the_repository_again() {
     run(async {
         let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
-        let store = urdd::RepoName::new("mono")
-            .unwrap()
-            .dir_in(&dir.join(folder::REPOS_DIR))
-            .join(folder::STORE_DIR);
+        let store = common::store_of(&dir, "mono").await;
         let env = RealEnv::new();
         // A region set over a folder with history, and its copy not run: what a stop leaves
         // when it cuts the copy.

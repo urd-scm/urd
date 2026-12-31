@@ -1874,8 +1874,8 @@ pub const ADMIN_LIST_REPOSITORIES_SPEC: ::connectrpc::Spec = ::connectrpc::Spec:
 #[allow(clippy::type_complexity)]
 pub trait Admin: ::std::marker::Send + ::std::marker::Sync + 'static {
     /// Makes an empty repository, served from now on. Fails with `already_exists` if there is
-    /// one of that name, `invalid_argument` if the name is not one, and `failed_precondition`
-    /// if it is the directory of another repository's name, or below one.
+    /// one of that name, whose message gives its id, and `invalid_argument` if the name is not
+    /// one.
     ///
     /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
     ///

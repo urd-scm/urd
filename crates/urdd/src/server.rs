@@ -166,16 +166,18 @@ impl<E: Env> std::fmt::Debug for Server<E> {
 
 impl<E: Env> Server<E> {
     /// Takes the data folder `dir` to serve it: reads and checks its configuration, takes
-    /// its lock, reads its key, which it keeps in memory to sign the tokens of sign-ins, its
-    /// list of revoked tokens, every user's file, which it keeps in memory too and looks at
-    /// again every few seconds while it serves, and the certificate and key of TLS if it
-    /// names them.
+    /// its lock, readies it ([`folder::prepare`]: converts the repositories of before ids,
+    /// and removes those whose making was cut short), reads its key, which it keeps in
+    /// memory to sign the tokens of sign-ins, its list of revoked tokens, the records of its
+    /// repositories and every user's file, which it keeps in memory too and looks at again
+    /// every few seconds while it serves, and the certificate and key of TLS if it names
+    /// them.
     ///
     /// # Errors
     ///
     /// [`ServeError::Folder`] if `dir` is no data folder, its configuration is not valid,
-    /// its key, its list of revoked tokens or a user's file does not read, or another holds
-    /// its lock; [`ServeError::PlainNotLoopback`] if it would serve plain
+    /// its key, its list of revoked tokens, a record or a user's file does not read, or
+    /// another holds its lock; [`ServeError::PlainNotLoopback`] if it would serve plain
     /// HTTP to the network unasked; [`ServeError::Tls`] if its certificate or key can't be
     /// used.
     pub async fn open(env: E, dir: &Path, options: Options) -> Result<Self, ServeError> {
@@ -191,13 +193,16 @@ impl<E: Env> Server<E> {
                 lock: dir.join(folder::LOCK_FILE),
             })?;
         let key = Arc::new(folder::read_key(&env, dir).await?);
-        let roster = Roster::load(&env, dir).await.map_err(|error| match error {
-            UsersError::Folder(error) => error,
-            error => FolderError::Invalid {
-                file: users::users_dir(dir),
-                why: error.to_string(),
-            },
-        })?;
+        let registry = folder::prepare(&env, dir).await?;
+        let roster = Roster::load_with(&env, dir, registry)
+            .await
+            .map_err(|error| match error {
+                UsersError::Folder(error) => error,
+                error => FolderError::Invalid {
+                    file: users::users_dir(dir),
+                    why: error.to_string(),
+                },
+            })?;
         let people: Arc<dyn urd_auth::People> = Arc::clone(&roster) as _;
         let verifier = Arc::new(Verifier::new(key.public()).with_people(people));
         verifier.revoke(folder::read_revoked(&env, dir).await?);
@@ -281,6 +286,7 @@ impl<E: Env> Server<E> {
         let repos = Arc::new(Repos::new(
             self.env.clone(),
             &self.dir,
+            (Arc::clone(self.roster.registry()), Arc::clone(&self.roster)),
             Box::new(move |env, coalescer, workspaces| {
                 open_engine(
                     env,
@@ -333,8 +339,6 @@ impl<E: Env> Server<E> {
         ));
         let admin_router = Logged::new(Metered::new(
             admin::router(
-                self.env.clone(),
-                &self.dir,
                 Arc::clone(repos),
                 &[
                     admission,

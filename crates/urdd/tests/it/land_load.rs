@@ -566,8 +566,7 @@ struct Stored {
 /// Reads the store of the repository of the stopped server of `dir`.
 async fn read_store(dir: &Path, base: ChangesetId) -> Stored {
     let env = RealEnv::new();
-    let name = urdd::RepoName::new("mono").unwrap();
-    let store = urdd::folder::repo_dir(dir, &name).join(urdd::folder::STORE_DIR);
+    let store = common::store_of(dir, "mono").await;
     let local = Local::open(env.clone(), &store, LocalOptions::default())
         .await
         .unwrap();

@@ -20,10 +20,15 @@
 //! those whose bytes changed since it last read them, and drops the users whose files are
 //! gone. A sign-in, a mint and a user shown read their user's file at once.
 //!
-//! A version, moved on after each change, tells the checker when the rights it read and the
-//! answers it gave stop holding.
+//! A key's scope may be the repositories a user made (`+created:<user>`): at each call, those
+//! the records say the user made then ([`Registry::made_by`]), so that the key reaches a
+//! repository made after it was added. The users' files name repositories by id, which the
+//! roster reads as names through the same records.
+//!
+//! A version, moved on after each change of the users or of the records, tells the checker
+//! when the rights it read and the answers it gave stop holding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -32,7 +37,9 @@ use std::time::Duration;
 use urd_auth::{Gone, Held, Op, People, Via};
 use urd_env::{Env, Fs};
 
-use crate::users::{self, User, UserName, UsersError};
+use crate::folder;
+use crate::registry::Registry;
+use crate::users::{self, CREATED_SCOPE, User, UserKey, UserName, UsersError};
 
 /// How often the server looks at the files of `users/` for changes by hand.
 pub const LOOK_EVERY: Duration = Duration::from_secs(2);
@@ -67,6 +74,11 @@ pub struct Roster {
     users: RwLock<BTreeMap<String, Arc<Entry>>>,
     /// Moved on after each change of `users`.
     version: AtomicU64,
+    /// The repositories, which name those of the users' files, and say who made each.
+    registry: Arc<Registry>,
+    /// The version of the records when the files were last read: the files are read
+    /// again whole once it moves, so that a repository made since is named.
+    names_at: AtomicU64,
     /// The bytes of each file as last read. Held by each look and each write of the
     /// server's, from the read of a file to the change of `users` it leads to, so that a
     /// look never puts back what a write replaced.
@@ -74,18 +86,39 @@ pub struct Roster {
 }
 
 impl Roster {
-    /// The roster of the users of the data folder `dir`, read whole.
+    /// The roster of the users of the data folder `dir`, read whole, its repositories
+    /// named by the records of the folder ([`folder::registry`]).
+    ///
+    /// # Errors
+    ///
+    /// [`UsersError::Folder`] for the first file that can't be read or does not read, or
+    /// if the records can't be read.
+    pub async fn load<E: Env>(env: &E, dir: &Path) -> Result<Arc<Self>, UsersError> {
+        let registry = folder::registry(env, dir).await?;
+        Self::load_with(env, dir, registry).await
+    }
+
+    /// As [`Roster::load`], its repositories named by `registry`.
     ///
     /// # Errors
     ///
     /// [`UsersError::Folder`] for the first file that can't be read or does not read.
-    pub async fn load<E: Env>(env: &E, dir: &Path) -> Result<Arc<Self>, UsersError> {
-        let roster = Arc::new(Self::default());
+    pub async fn load_with<E: Env>(
+        env: &E,
+        dir: &Path,
+        registry: Arc<Registry>,
+    ) -> Result<Arc<Self>, UsersError> {
+        let roster = Arc::new(Self {
+            names_at: AtomicU64::new(registry.version()),
+            registry,
+            ..Self::default()
+        });
         let (fs, dir, loading) = (env.fs().clone(), dir.to_path_buf(), Arc::clone(&roster));
         env.blocking(move || {
             let mut read = loading.read.lock().unwrap_or_else(PoisonError::into_inner);
             for name in users::names_in(&fs, &dir)? {
-                let Some((bytes, parsed)) = users::read_bytes(&fs, &dir, &name)? else {
+                let Some((bytes, parsed)) = users::read_bytes(&fs, &dir, &name, &loading.registry)?
+                else {
                     continue;
                 };
                 let user = parsed.map_err(|why| users::unread(&dir, &name, why))?;
@@ -114,6 +147,10 @@ impl Roster {
     fn look_now<F: Fs>(&self, fs: &F, dir: &Path) -> Result<(), UsersError> {
         let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         let names = users::names_in(fs, dir)?;
+        let names_at = self.registry.version();
+        if self.names_at.swap(names_at, Ordering::AcqRel) != names_at {
+            read.clear();
+        }
         for known in self.names() {
             if !names.iter().any(|name| name.as_str() == known) {
                 read.remove(&known);
@@ -177,7 +214,7 @@ impl Roster {
             );
             Entry::Unread(why)
         };
-        match users::read_bytes(fs, dir, name) {
+        match users::read_bytes(fs, dir, name, &self.registry) {
             Ok(None) => {
                 read.remove(name.as_str());
                 if self.entry(name.as_str()).is_some() {
@@ -226,6 +263,26 @@ impl Roster {
         self.set(user.name.as_str(), Some(Entry::of(user.clone())));
     }
 
+    /// The repositories, which name those of the users' files.
+    pub(crate) fn registry(&self) -> &Arc<Registry> {
+        &self.registry
+    }
+
+    /// The scope of `key` at this moment: the repositories its user made now in place of
+    /// each scope of what a user made.
+    fn scope_now(&self, key: &UserKey) -> BTreeSet<String> {
+        let mut scope = BTreeSet::new();
+        for repo in &key.scope {
+            match repo.strip_prefix(CREATED_SCOPE) {
+                Some(user) => scope.extend(self.registry.made_by(user)),
+                None => {
+                    scope.insert(repo.clone());
+                }
+            }
+        }
+        scope
+    }
+
     /// The names of the users, in increasing order.
     pub fn names(&self) -> Vec<String> {
         self.users
@@ -238,6 +295,9 @@ impl Roster {
 
     /// Looks at the files of the data folder `dir` every [`LOOK_EVERY`], for ever: the task
     /// of a server, which its stop ends.
+    ///
+    /// It sleeps on `tokio::time`, which is the environment's timer: in the simulation, the
+    /// simulated clock drives it, as every timer of the server (see [`urd_env`]).
     pub(crate) async fn keep_looking<E: Env>(self: Arc<Self>, env: E, dir: PathBuf) {
         loop {
             tokio::time::sleep(LOOK_EVERY).await;
@@ -249,8 +309,11 @@ impl Roster {
 }
 
 impl People for Roster {
+    /// The version of the users and of the records together: it moves with either.
     fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
+        self.version
+            .load(Ordering::Acquire)
+            .wrapping_add(self.registry.version())
     }
 
     fn rights(&self, user: &str, via: &Via) -> Result<Held, Gone> {
@@ -265,7 +328,8 @@ impl People for Roster {
                     .iter()
                     .position(|held| held == fingerprint)
                     .ok_or(Gone::Key)?;
-                user.rights_with(&user.keys[at])
+                let key = &user.keys[at];
+                user.rights_capped(&self.scope_now(key), key.cap())
             }
             Via::Asked { repos, op } => {
                 let scope = repos.iter().cloned().collect();
@@ -277,9 +341,8 @@ impl People for Roster {
         Ok(Held { grants, users })
     }
 
-    /// The server keeps no record yet of who made a repository: none is reached as made.
-    fn made(&self, _user: &str, _repo: &str) -> bool {
-        false
+    fn made(&self, user: &str, repo: &str) -> bool {
+        self.registry.made(user, repo)
     }
 }
 

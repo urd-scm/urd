@@ -24,7 +24,8 @@ use urd_env::real::RealFs;
 use urd_env::{Boot, DirEntry, Env, Fs, LockKind, Metadata, OpenOptions, RealEnv};
 use urd_local::FORMAT_FILE;
 use urdd::config::{self, ConfigError};
-use urdd::{Config, CreateError, FolderError, RepoName, folder};
+use urdd::registry::{self, Registry};
+use urdd::{Config, FolderError, RepoName, admin, folder};
 
 /// What a failing operation says.
 const REFUSED: &str = "refused on purpose";
@@ -243,32 +244,27 @@ fn a_failure_of_the_disk_is_told_with_what_was_done_and_where() {
         let error = failure(folder::try_lock(&failing(Op::Metadata, &file), &dir).await);
         assert_disk(&error, "look at", &file);
 
-        // A repository made where its directory can't be looked at.
-        let name = RepoName::new("mono").unwrap();
+        // The start, where the repositories can't be listed.
         let repos = dir.join(folder::REPOS_DIR);
-        let at = repos.join("mono");
-        let error = folder::create(&failing(Op::Metadata, &at), &dir, &name)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, CreateError::Failed { why }
-                if *why == format!("can't look at {}: {REFUSED}", repos.display())),
-            "{error:?}"
-        );
-        assert!(!folder::holds(&RealEnv::new(), &dir, &name).await.unwrap());
+        let error = failure(folder::prepare(&failing(Op::ReadDir, &repos), &dir).await);
+        assert_disk(&error, "list", &repos);
 
-        // A repository whose format can't be looked at, and the list of them.
-        folder::create(&RealEnv::new(), &dir, &name).await.unwrap();
-        let format = at.join(folder::STORE_DIR).join(FORMAT_FILE);
-        let error = folder::holds(&failing(Op::Metadata, &format), &dir, &name)
+        // A repository made where its directory can't be looked at, then whose record
+        // can't be read.
+        let name = RepoName::new("mono").unwrap();
+        admin::create(&RealEnv::new(), &dir, name.as_str())
             .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), REFUSED);
-        assert!(folder::holds(&RealEnv::new(), &dir, &name).await.unwrap());
-        let error = folder::list(&failing(Op::ReadDir, &repos), &dir, None, 10)
+            .unwrap();
+        let at = folder::find(&RealEnv::new(), &dir, &name)
             .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), REFUSED);
+            .unwrap()
+            .unwrap();
+        let record = at.join(registry::RECORD_FILE);
+        let error = failure(Registry::load(&failing(Op::Metadata, &record), &dir).await);
+        assert_disk(&error, "look at", &record);
+        let error = failure(Registry::load(&failing(Op::Open, &record), &dir).await);
+        assert_disk(&error, "read", &record);
+        assert!(read_file(&at.join(folder::STORE_DIR).join(FORMAT_FILE)).is_ok());
     });
 }
 
@@ -285,16 +281,15 @@ fn a_missing_file_or_directory_is_no_failure() {
         );
         assert!(error.source().is_none());
         // No directory of repositories: none.
-        assert_eq!(
-            folder::list(&env, &scratch.dir, None, 10).await.unwrap(),
-            (Vec::new(), false)
-        );
+        let none = Registry::load(&env, &scratch.dir).await.unwrap();
+        assert_eq!(none.list(None, 10, |_| true).0.len(), 0);
         // No repository there, nor below a file.
         let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
         write_file(&dir.join(folder::REPOS_DIR).join("file"), b"");
         for name in ["mono", "file/below"] {
             let name = RepoName::new(name).unwrap();
-            assert!(!folder::holds(&env, &dir, &name).await.unwrap(), "{name}");
+            let found = folder::find(&env, &dir, &name).await.unwrap();
+            assert!(found.is_none(), "{name}");
         }
     });
 }
@@ -396,7 +391,15 @@ fn the_repositories_are_listed_in_pages() {
         let all = ["a", &longest, "b", "c/d", "c/e"]
             .map(str::to_owned)
             .to_vec();
-        let list = |after: Option<&'static str>, limit| folder::list(&env, &dir, after, limit);
+        let registry = folder::prepare(&env, &dir).await.unwrap();
+        let list = |after: Option<&'static str>, limit| {
+            let (page, more) = registry.list(after, limit, |_| true);
+            let names: Vec<String> = page
+                .iter()
+                .map(|entry| entry.record.name.as_str().to_owned())
+                .collect();
+            std::future::ready(Ok::<_, ()>((names, more)))
+        };
         assert_eq!(list(None, 10).await.unwrap(), (all.clone(), false));
         // A page of all but the last, then one of exactly all.
         assert_eq!(list(None, 4).await.unwrap(), (all[..4].to_vec(), true));

@@ -173,6 +173,8 @@ fn the_commands_of_the_program_manage_the_users() {
     };
     let folder = dir.to_str().unwrap();
     assert!(urdd(&["init", folder]).0);
+    // Grants and scopes name repositories that are there.
+    assert!(urdd(&["repo", "create", "mono", "--dir", folder]).0);
     let keys = scratch.dir.join("keys");
     std::fs::create_dir_all(&keys).unwrap();
     make_key(&program, &keys, "laptop", &["-t", "ed25519"]);
