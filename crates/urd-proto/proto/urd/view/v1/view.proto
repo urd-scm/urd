@@ -11,7 +11,7 @@
 // What goes over the wire is plain:
 //
 // - An id as its bytes (base64 in JSON), with its display form beside it: its lowercase hex
-//   digits (`Id`).
+//   digits (`Id`); a change's id, with its letters (`ChangeId`).
 // - A time as whole seconds since the Unix epoch, the milliseconds past them, and the
 //   offset of the time zone it was recorded in (`Time`).
 // - Names, paths, messages and lines of text as strings; counts and sizes as integers.
@@ -108,6 +108,19 @@ message Changeset {
   string message = 5;
   // How many files it changes.
   FileCounts files = 6;
+  // The change it is a version of, which keeps its id across rebases and amends: what
+  // follows one change from version to version. Absent if the changeset records none, as
+  // one imported from git.
+  ChangeId change = 7;
+}
+
+// The id of a change: its bytes, and its display form.
+message ChangeId {
+  // Its 16 bytes.
+  bytes value = 1;
+  // Its display form, as `urd` writes it: 32 letters from `z` to `k`, each hex digit `d` of
+  // the bytes written as the letter `'z' - d`, so that it is never mistaken for a hash.
+  string text = 2;
 }
 
 // A range of history: the changesets of `include` and their ancestors, but those of

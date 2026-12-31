@@ -1,0 +1,82 @@
+// Tokens a server mints for its users at the call of a service that acts for them, such as
+// a forge: what the service then does with one is stamped and checked as that user, as if
+// the user did it with a token of their own.
+//
+// The calls are of the server, not of a repository: `POST https://host/urd.auth.v1.Tokens/Mint`.
+// Each needs a token with the mint right of the repositories it asks for, which the server's
+// admin makes on the server's folder: `urdd token mint --user forge --op mint --repo mono`.
+// No operation holds that right, `admin` neither.
+//
+// A minted token holds, on each repository asked that the caller's mint right covers, the
+// user's own grant there, the larger of the grant of the repository and that of `*`,
+// lowered to the operation asked; nothing on a repository where the user has no grant. It
+// never administers, never manages users, never mints. It lasts 15 minutes at most. It names
+// its user, and the token that asked for it: revoking that token revokes every token it had
+// minted, from the next call after the server reads its list of revoked tokens again.
+//
+// A call is refused:
+//
+// - with `unauthenticated`, for no token, or one that is not good: expired, revoked, not
+//   signed by the server;
+// - with `invalid_argument`, for a request that does not read: a user's name or a
+//   repository's that is not one, no repository or more than 64, an operation other than
+//   `read` or `write`, a lifetime past 15 minutes, an agent whose model is not
+//   `provider,family,version`;
+// - with `permission_denied`, saying why, if the caller's mint right covers none of the
+//   repositories asked, if there is no such user, or if the user has no grant on any of the
+//   repositories asked that the caller covers: in that order, so that a caller learns
+//   nothing of the users of the repositories it does not cover.
+
+syntax = "proto3";
+
+package urd.auth.v1;
+
+// Tokens for the users of a server, at the call of a service that acts for them.
+service Tokens {
+  // A token for a user, on some repositories, for 15 minutes at most. Needs the mint right
+  // of the repositories.
+  rpc Mint(MintRequest) returns (MintResponse);
+}
+
+message MintRequest {
+  // The user the token is for, as the server's list of users names them.
+  string user = 1;
+  // The repositories it is for, by their names: 1 to 64, never `*`. Those the caller's mint
+  // right does not cover, and those the user has no grant on, are left out of the token.
+  repeated string repositories = 2;
+  // The most it allows: `read`, or `write`, which reads too. A repository the user may only
+  // read is read only in the token.
+  string op = 3;
+  // How long it lasts, in seconds: 900 for 0, 900 at most.
+  uint32 ttl_seconds = 4;
+  // The agent acting for the user, if one does: carried by the token, declared, never
+  // proven.
+  Agent agent = 5;
+}
+
+// An agent working for a user, as it names itself.
+message Agent {
+  // Its model, exactly `provider,family,version`, as `acme,large,2.1`.
+  string model = 1;
+  // Its id, which tells two agents of one user apart; absent if it gave none.
+  optional string id = 2;
+  // Its program with its version, as `acme-cli/3.1`; absent if it gave none.
+  optional string program = 3;
+}
+
+// What a minted token allows on a repository.
+message Grant {
+  // The repository.
+  string repo = 1;
+  // `read` or `write`.
+  string op = 2;
+}
+
+message MintResponse {
+  // The token: a bearer token, for the header `authorization`.
+  string token = 1;
+  // When it expires, in milliseconds since the Unix epoch, by the server's clock.
+  int64 expires = 2;
+  // What it allows, on each repository it is for, in the order of their names.
+  repeated Grant grants = 3;
+}
