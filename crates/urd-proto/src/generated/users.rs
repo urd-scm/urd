@@ -25,7 +25,8 @@ pub struct Key {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub fingerprint: ::buffa::alloc::string::String,
-    /// The repositories a sign-in with it reaches, in increasing order; `*` for every one.
+    /// The repositories a sign-in with it reaches, in increasing order; `*` for every one,
+    /// `+created:<user>` for those the user `<user>` made, then and later.
     ///
     /// Field 3: `scope`
     #[serde(
@@ -2526,7 +2527,8 @@ pub mod __buffa {
             ///
             /// Field 2: `fingerprint`
             pub fingerprint: &'a str,
-            /// The repositories a sign-in with it reaches, in increasing order; `*` for every one.
+            /// The repositories a sign-in with it reaches, in increasing order; `*` for every one,
+            /// `+created:<user>` for those the user `<user>` made, then and later.
             ///
             /// Field 3: `scope`
             pub scope: ::buffa::RepeatedView<'a, &'a str>,
@@ -2876,7 +2878,8 @@ pub mod __buffa {
             pub fn fingerprint(&self) -> &'_ str {
                 self.0.reborrow().fingerprint
             }
-            /// The repositories a sign-in with it reaches, in increasing order; `*` for every one.
+            /// The repositories a sign-in with it reaches, in increasing order; `*` for every one,
+            /// `+created:<user>` for those the user `<user>` made, then and later.
             ///
             /// Field 3: `scope`
             #[must_use]

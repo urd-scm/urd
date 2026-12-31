@@ -640,6 +640,25 @@ pub(crate) async fn create<E: Env>(
     .map_err(|error| failed(error.to_string()))
 }
 
+/// Writes `record` over the record of its repository in the data folder `dir`, whole.
+///
+/// # Errors
+///
+/// [`FolderError::Io`] if the disk fails.
+pub(crate) async fn write_record<E: Env>(
+    env: &E,
+    dir: &Path,
+    record: &Record,
+) -> Result<(), FolderError> {
+    let (fs, file, text) = (
+        env.fs().clone(),
+        repo_dir(dir, record.id).join(RECORD_FILE),
+        record.to_toml(),
+    );
+    env.blocking(move || write_file(&fs, &file, text.as_bytes()))
+        .await
+}
+
 /// Makes the repository `id` of the data folder `dir`, being made: removes its marker
 /// `pending`, and makes that durable.
 ///

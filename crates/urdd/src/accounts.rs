@@ -10,7 +10,10 @@
 //!   repositories, and the keys whose scope is within them; the keys it adds have its
 //!   repositories as their scope and `write` as their cap, so that they never sign in above
 //!   writing, even once their user is made an admin; and it removes only keys within its
-//!   repositories.
+//!   repositories. A users right on the repositories its user made (`+created`) reaches
+//!   those its user made at the call, and those it makes later: the keys it adds have the
+//!   scope `+created:<user>`, which the server reads at each call, not the list of the
+//!   moment.
 //! - **Any other user**, by the token of a sign-in, shows its own user and adds a key to it
 //!   with the proof that it holds one of its keys already: a challenge of
 //!   `urd.auth.v1.Auth` for that key, signed. The new key has the scope and the cap of the
@@ -46,9 +49,19 @@ enum Caller {
     /// An admin of every repository.
     Admin(String),
     /// A holder of the users right of these repositories.
-    Users(String, Vec<Repos>),
+    Users(String, Managed),
     /// A user who signed in, with neither.
     Own(String),
+}
+
+/// The repositories of a users right, at a call.
+#[derive(Clone, Debug)]
+struct Managed {
+    /// The repositories by their names, or every one.
+    scope: Vec<Repos>,
+    /// The names of the repositories the right's user made, at the call, if the right holds
+    /// them (`+created`).
+    made: Option<BTreeSet<String>>,
 }
 
 impl Caller {
@@ -64,16 +77,34 @@ impl Caller {
     fn reaches(&self, repo: &str) -> bool {
         match self {
             Self::Admin(_) => true,
-            Self::Users(_, scope) => scope
-                .iter()
-                .any(|reached| *reached == Repos::All || reached.as_str() == repo),
+            Self::Users(_, managed) => {
+                managed.scope.iter().any(|reached| match reached {
+                    Repos::All => true,
+                    Repos::One(name) => name == repo,
+                    Repos::Created => false,
+                }) || managed
+                    .made
+                    .as_ref()
+                    .is_some_and(|made| made.contains(repo))
+            }
             Self::Own(_) => false,
         }
     }
 
-    /// Whether the caller sees and removes a key of the scope `scope`.
+    /// Whether the caller sees and removes a key of the scope `scope`: one whose every
+    /// repository it reaches, and whose `+created:<user>` is of its own user's, if its right
+    /// holds what that user made.
     fn reaches_scope(&self, scope: &BTreeSet<String>) -> bool {
-        scope.iter().all(|repo| self.reaches(repo))
+        scope
+            .iter()
+            .all(|entry| match entry.strip_prefix(users::CREATED_SCOPE) {
+                Some(maker) => match self {
+                    Self::Admin(_) => true,
+                    Self::Users(user, managed) => managed.made.is_some() && maker == user,
+                    Self::Own(_) => false,
+                },
+                None => self.reaches(entry),
+            })
     }
 
     /// The scope and the cap of the keys a manager adds: those of every repository and no
@@ -81,8 +112,15 @@ impl Caller {
     /// users right, which gives no more.
     fn reach(&self) -> (BTreeSet<String>, Option<Op>) {
         match self {
-            Self::Users(_, scope) => (
-                scope.iter().map(|repo| repo.as_str().to_owned()).collect(),
+            Self::Users(user, managed) => (
+                managed
+                    .scope
+                    .iter()
+                    .map(|repo| match repo {
+                        Repos::Created => format!("{}{user}", users::CREATED_SCOPE),
+                        repo => repo.as_str().to_owned(),
+                    })
+                    .collect(),
                 Some(Op::Write),
             ),
             Self::Admin(_) | Self::Own(_) => (BTreeSet::from(["*".to_owned()]), None),
@@ -93,10 +131,16 @@ impl Caller {
 /// Whether a holder of the users right of `caller`'s repositories manages `user`: one whose
 /// grants, within them, administer none and hold no users right.
 fn manages(caller: &Caller, user: &User) -> bool {
-    let Caller::Users(_, scope) = caller else {
+    let Caller::Users(_, managed) = caller else {
         return matches!(caller, Caller::Admin(_));
     };
-    let names: BTreeSet<String> = scope.iter().map(|repo| repo.as_str().to_owned()).collect();
+    let names: BTreeSet<String> = managed
+        .scope
+        .iter()
+        .filter(|repo| **repo != Repos::Created)
+        .map(|repo| repo.as_str().to_owned())
+        .chain(managed.made.iter().flatten().cloned())
+        .collect();
     let (grants, managed) = user.rights(&names);
     managed.is_empty() && grants.iter().all(|(_, op)| *op != Op::Admin)
 }
@@ -278,7 +322,12 @@ impl<E: Env> Service<E> {
         }
         let (caller, scope) = self.verifier.users_of(token, now).map_err(refused)?;
         if !scope.is_empty() {
-            return Ok(Caller::Users(caller.user, scope));
+            // What its user made, read at each call.
+            let made = scope.contains(&Repos::Created).then(|| {
+                let made = self.roster.registry().made_by(&caller.user);
+                made.into_iter().collect()
+            });
+            return Ok(Caller::Users(caller.user, Managed { scope, made }));
         }
         let caller = self.verifier.check_account(token, now).map_err(refused)?;
         Ok(Caller::Own(caller.user))

@@ -40,6 +40,7 @@ use urd_types::changeset::Person;
 
 use crate::accounts;
 use crate::admin;
+use crate::catalog;
 use crate::config::{Config, Land};
 use crate::durable::{Coalescer, Objects, Settle};
 use crate::folder::{self, FolderError};
@@ -331,6 +332,7 @@ impl<E: Env> Server<E> {
         let repos_router = Logged::new(Metered::new(
             self.signing(
                 urd_rpc::router_with(Resolver(Arc::clone(repos)), &options),
+                repos,
                 &admission,
                 addresses,
             )
@@ -356,12 +358,13 @@ impl<E: Env> Server<E> {
         (repos_router, admin_router)
     }
 
-    /// `router`, with the services of signing in, of users and of minted tokens beside the
-    /// repositories', each call through `admission` first, sign-ins taken at `addresses`:
-    /// none if it is empty, which the log says.
-    fn signing(
+    /// `router`, with the services of signing in, of users, of minted tokens and of the
+    /// repositories of `repos` beside the repositories' own, each call through `admission`
+    /// first, sign-ins taken at `addresses`: none if it is empty, which the log says.
+    fn signing<A: RepoApi + 'static>(
         &self,
         router: axum::Router,
+        repos: &Arc<Repos<E, A>>,
         admission: &Arc<dyn connectrpc::Interceptor>,
         addresses: Vec<String>,
     ) -> axum::Router {
@@ -399,10 +402,19 @@ impl<E: Env> Server<E> {
                 Arc::clone(&self.key),
                 Arc::clone(&self.verifier),
             ))));
+        let catalog = urd_proto::repos::v1::ReposServer::new(catalog::Service::new(
+            self.env.clone(),
+            Arc::clone(repos),
+            Arc::clone(&self.verifier),
+        ));
         router
             .route_service(
                 &format!("/{}/{{*method}}", urd_proto::AUTH_SERVICE),
                 served(auth, admission, time_limit),
+            )
+            .route_service(
+                &format!("/{}/{{*method}}", urd_proto::REPOS_SERVICE),
+                served(catalog, admission, time_limit),
             )
             .route_service(
                 &format!("/{}/{{*method}}", urd_proto::USERS_SERVICE),

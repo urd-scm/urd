@@ -38,6 +38,9 @@
 //! - `urd.users.v1.Users`, the users of a server: their SSH keys and what each may do on
 //!   each repository, shown and changed by an admin, by a holder of the users right of some
 //!   repositories, or by a user for its own keys.
+//! - `urd.repos.v1.Repos`, the repositories of a server: made with their first grants in
+//!   one step, by an admin or a holder of the create right, such as a forge; listed as the
+//!   caller reads them; and set public, read by calls with no token, or private.
 //!
 //! They say what goes over the wire and nothing of how a repository answers: the crate that
 //! serves a repository converts between these messages and the repository's own values,
@@ -75,12 +78,14 @@
 //! - `auth.rs`: the services of signing in and of minted tokens, and their messages, in the
 //!   package `urd.auth.v1`.
 //! - `users.rs`: the service of users and its messages, in the package `urd.users.v1`.
+//! - `repos.rs`: the service of repositories and its messages, in the package
+//!   `urd.repos.v1`.
 //!
 //! The first two are of the package `urd.repo.v1`: the first is [`v1`], the second
 //! [`v1::error`]. The third is [`view::v1`], the fourth [`objects::v1`], the fifth
 //! [`watch::v1`], the sixth [`regions::v1`], the seventh [`node::v1`], the eighth
 //! [`attest::v1`], the ninth [`attach::v1`], the tenth [`auth::v1`], the eleventh
-//! [`users::v1`].
+//! [`users::v1`], the twelfth [`repos::v1`].
 
 /// The package `urd.repo.v1`: the service and its messages.
 #[allow(
@@ -257,6 +262,23 @@ pub mod users {
     }
 }
 
+/// The package `urd.repos.v1`: the repositories of a server.
+pub mod repos {
+    /// The package `urd.repos.v1`: the service of repositories and its messages.
+    #[allow(
+        missing_docs,
+        unreachable_pub,
+        unused_qualifications,
+        non_camel_case_types,
+        clippy::all,
+        clippy::pedantic,
+        reason = "generated code"
+    )]
+    pub mod v1 {
+        include!("generated/repos.rs");
+    }
+}
+
 /// The name of the service, as it appears in the path of a call.
 pub const SERVICE: &str = "urd.repo.v1.Repo";
 
@@ -291,6 +313,12 @@ pub const TOKENS_SERVICE: &str = "urd.auth.v1.Tokens";
 
 /// The name of the service of users, as it appears in the path of a call.
 pub const USERS_SERVICE: &str = "urd.users.v1.Users";
+
+/// The name of the service of repositories, as it appears in the path of a call.
+pub const REPOS_SERVICE: &str = "urd.repos.v1.Repos";
+
+/// The full name of the detail of the error `already_exists` of a making of a repository.
+pub const TAKEN_DETAIL: &str = "urd.repos.v1.Taken";
 
 /// The full name of the message every failed call carries as the detail of its error.
 pub const ERROR_DETAIL: &str = "urd.repo.v1.RepoError";

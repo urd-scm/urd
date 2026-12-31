@@ -1,6 +1,6 @@
-//! The calls of the services of signing in, of users and of minted tokens, through a client
-//! of the server, as a test makes them: each gives the answer, or the failure as a client
-//! reads it.
+//! The calls of the services of signing in, of users, of minted tokens and of repositories,
+//! through a client of the server, as a test makes them: each gives the answer, or the
+//! failure as a client reads it.
 
 #![allow(
     clippy::unwrap_used,
@@ -10,8 +10,12 @@
     reason = "tests"
 )]
 
+use std::future::Future;
+
+use connectrpc::client::CallOptions;
 use urd_engine::{Error, Transport, TransportKind};
 use urd_proto::auth::v1 as pa;
+use urd_proto::repos::v1 as pr;
 use urd_proto::users::v1 as pu;
 use urd_rpc::RemoteClient;
 
@@ -236,4 +240,121 @@ pub async fn mint(
                 .map(connectrpc::client::UnaryResponse::into_owned)
         })
         .await
+}
+
+/// What a call of the service of repositories answered when it was refused: its code, its
+/// words, and its details.
+#[derive(Debug)]
+pub struct Refused {
+    pub code: connectrpc::ErrorCode,
+    pub message: String,
+    pub details: Vec<connectrpc::ErrorDetail>,
+}
+
+impl Refused {
+    /// Whether it carries the detail `Taken` that `yours` and `id` make.
+    pub fn takes(&self, yours: bool, id: &str) -> bool {
+        let taken = pr::Taken {
+            yours,
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        let wanted = connectrpc::ErrorDetail::from_message(urd_proto::TAKEN_DETAIL, &taken);
+        self.details
+            .iter()
+            .any(|detail| detail.type_url == wanted.type_url && detail.value == wanted.value)
+    }
+}
+
+/// A call of the service of repositories through `client`'s server, with its token: the
+/// answer, or what the server refused.
+async fn repos_call<T, F, C>(client: &RemoteClient, call: C) -> Result<T, Refused>
+where
+    C: FnOnce(pr::ReposClient<connectrpc::client::SharedHttp2Connection>, CallOptions) -> F,
+    F: Future<Output = Result<T, connectrpc::ConnectError>>,
+{
+    let answer = client
+        .call_server_with(|connection, config, options| async move {
+            let client = pr::ReposClient::new(connection, config);
+            Ok::<_, connectrpc::ConnectError>(call(client, options).await)
+        })
+        .await
+        .unwrap();
+    answer.map_err(|error| Refused {
+        code: error.code,
+        message: error.message.clone().unwrap_or_default(),
+        details: error.details.clone(),
+    })
+}
+
+/// `Repos/Create` of `name`, public if `public`, with the first grants `grants` of
+/// `(user, op)`: its id.
+pub async fn create_repo(
+    client: &RemoteClient,
+    name: &str,
+    public: bool,
+    grants: &[(&str, &str)],
+) -> Result<String, Refused> {
+    let request = pr::CreateRequest {
+        name: name.to_owned(),
+        public,
+        grants: grants
+            .iter()
+            .map(|(user, op)| pr::Grant {
+                user: (*user).to_owned(),
+                op: (*op).to_owned(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    repos_call(client, |repos, options| async move {
+        repos
+            .create_with_options(request, options)
+            .await
+            .map(|answer| answer.into_owned().id)
+    })
+    .await
+}
+
+/// `Repos/List`, of the repositories the token's user made if `made`: every page.
+pub async fn list_repos(client: &RemoteClient, made: bool) -> Result<Vec<pr::Repository>, Refused> {
+    let mut all = Vec::new();
+    let mut after = None;
+    loop {
+        let request = pr::ListRequest {
+            after: after.clone(),
+            limit: 2,
+            made,
+            ..Default::default()
+        };
+        let page = repos_call(client, |repos, options| async move {
+            repos
+                .list_with_options(request, options)
+                .await
+                .map(connectrpc::client::UnaryResponse::into_owned)
+        })
+        .await?;
+        after = page.repositories.last().map(|repo| repo.name.clone());
+        all.extend(page.repositories);
+        if !page.more {
+            return Ok(all);
+        }
+    }
+}
+
+/// `Repos/SetPublic` of `name`.
+pub async fn set_public(client: &RemoteClient, name: &str, public: bool) -> Result<(), Refused> {
+    let request = pr::SetPublicRequest {
+        name: name.to_owned(),
+        public,
+        ..Default::default()
+    };
+    repos_call(client, |repos, options| async move {
+        repos
+            .set_public_with_options(request, options)
+            .await
+            .map(drop)
+    })
+    .await
 }
