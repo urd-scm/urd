@@ -16,6 +16,10 @@
 //! - A workspace that is not there is made, at `--base`, or at the head of `main` if the
 //!   repository has that ref; `--base` with a workspace that is there is
 //!   `workspace-exists`.
+//! - `--provenance MODEL`, with `--agent-id` and `--agent-program`, or `URD_PROVENANCE` and
+//!   its variables, name the agent that commits for the user, as `urd commit` takes them
+//!   (see [`crate::agent`]): the changeset's provenance. A model that breaks its form is
+//!   `usage`, before anything is read or sent.
 //! - The changeset is made on the condition that the workspace is at the version read:
 //!   `workspace-moved` otherwise, and nothing changes. On the workspace the working copy
 //!   follows, the working copy must hold no change (`uncommitted-changes`), and its files
@@ -36,6 +40,7 @@ use urd_engine::{
 };
 use urd_env::{EntryKind, Env, File, Fs, OpenOptions};
 use urd_meta::MetaBackend;
+use urd_types::agent::Agent;
 use urd_types::changeset::{FileKind, Person};
 use urd_types::id::ChangesetId;
 use urd_types::path::RepoPath;
@@ -132,6 +137,7 @@ pub async fn run<E: Env>(
     err: &mut dyn io::Write,
 ) -> Result<FilesCommitted, Failure> {
     let message = message_of(&args.messages)?;
+    let agent = crate::agent::agent(&args.provenance, context.vars())?;
     let author = context.identity().await?;
     let edits = read_edits(context.env(), context.cwd(), args)?;
     let asked = Asked {
@@ -139,6 +145,7 @@ pub async fn run<E: Env>(
         base: args.base.as_deref(),
         message,
         author,
+        agent,
     };
     if let Some(url) = &args.url {
         let url = RepoUrl::parse(url)?;
@@ -182,6 +189,7 @@ struct Asked<'a> {
     base: Option<&'a str>,
     message: String,
     author: Person,
+    agent: Option<Agent>,
 }
 
 /// What a commit made.
@@ -287,6 +295,7 @@ async fn commit<A: RepoApi>(
         message: asked.message,
         author: Some(asked.author),
         land: None,
+        agent: asked.agent.map(Box::new),
     };
     let created = api
         .commit_files(call)

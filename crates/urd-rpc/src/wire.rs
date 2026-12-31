@@ -1530,6 +1530,12 @@ pub(crate) fn commit_files_message(call: CommitFiles) -> pb::CommitFilesRequest 
         message: call.message,
         author: maybe_person_message(call.author.as_ref()),
         land: call.land.map(|name| name.as_str().to_owned()),
+        agent: call
+            .agent
+            .as_deref()
+            .map_or_else(buffa::MessageField::none, |agent| {
+                buffa::MessageField::some(agent_message(agent))
+            }),
         ..Default::default()
     }
 }
@@ -1549,6 +1555,7 @@ pub(crate) fn commit_files(message: pb::CommitFilesRequest) -> Read<CommitFiles>
     let author = maybe_person(&message.author);
     let workspace = workspace_name(&message.workspace)?;
     let land = maybe_land(message.land.as_deref())?;
+    let agent = agent(message.agent.as_option(), "agent")?.map(Box::new);
     let edits = edits(message.edits)?;
     Ok(CommitFiles {
         workspace,
@@ -1558,6 +1565,7 @@ pub(crate) fn commit_files(message: pb::CommitFilesRequest) -> Read<CommitFiles>
         message: message.message,
         author,
         land,
+        agent,
     })
 }
 

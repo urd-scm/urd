@@ -2,7 +2,7 @@
 //! environment names it: `--provenance MODEL` (`URD_PROVENANCE`), `--agent-id ID`
 //! (`URD_AGENT_ID`) and `--agent-program PROGRAM` (`URD_AGENT_PROGRAM`), each option
 //! winning over its variable. The commands that record work take them: `urd commit`,
-//! `urd commit --amend`, `urd attest` and `urd land`.
+//! `urd commit --amend`, `urd commit-files`, `urd attest` and `urd land`.
 //!
 //! The model is required with the id or the program given as options; the variables of an
 //! id or a program without a model are not read, so that a program that starts agents may

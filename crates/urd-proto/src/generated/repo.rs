@@ -26435,6 +26435,15 @@ pub struct CommitFilesRequest {
     /// Field 7: `land`
     #[serde(rename = "land", skip_serializing_if = "::core::option::Option::is_none")]
     pub land: ::core::option::Option<::buffa::alloc::string::String>,
+    /// The agent that commits it for the caller, as it names itself: the changeset's
+    /// provenance names it; absent for none.
+    ///
+    /// Field 8: `agent`
+    #[serde(
+        rename = "agent",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub agent: ::buffa::MessageField<Agent, ::buffa::Inline<Agent>>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -26449,6 +26458,7 @@ impl ::core::fmt::Debug for CommitFilesRequest {
             .field("message", &self.message)
             .field("author", &self.author)
             .field("land", &self.land)
+            .field("agent", &self.agent)
             .finish()
     }
 }
@@ -26527,6 +26537,14 @@ impl ::buffa::Message for CommitFilesRequest {
         if let Some(ref v) = self.land {
             size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
         }
+        if self.agent.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.agent.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -26572,6 +26590,14 @@ impl ::buffa::Message for CommitFilesRequest {
         }
         if let Some(ref v) = self.land {
             ::buffa::types::put_string_field(7u32, v, buf);
+        }
+        if self.agent.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                8u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.agent.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -26651,6 +26677,17 @@ impl ::buffa::Message for CommitFilesRequest {
                     buf,
                 )?;
             }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.agent.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -26666,6 +26703,7 @@ impl ::buffa::Message for CommitFilesRequest {
         self.message.clear();
         self.author = ::buffa::MessageField::none();
         self.land = ::core::option::Option::None;
+        self.agent = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -77360,6 +77398,13 @@ pub mod __buffa {
             ///
             /// Field 7: `land`
             pub land: ::core::option::Option<&'a str>,
+            /// The agent that commits it for the caller, as it names itself: the changeset's
+            /// provenance names it; absent for none.
+            ///
+            /// Field 8: `agent`
+            pub agent: ::buffa::MessageFieldView<
+                super::super::__buffa::view::AgentView<'a>,
+            >,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for CommitFilesRequestView<'a> {
@@ -77476,6 +77521,31 @@ pub mod __buffa {
                         )?;
                         view.land = Some(::buffa::types::borrow_str(&mut cur)?);
                     }
+                    8u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.agent.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.agent = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::AgentView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
                     4u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -77552,6 +77622,15 @@ pub mod __buffa {
                         None => ::buffa::MessageField::none(),
                     },
                     land: self.land.map(|s| s.to_string()),
+                    agent: match self.agent.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Agent,
+                                ::buffa::Inline<super::super::Agent>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -77608,6 +77687,14 @@ pub mod __buffa {
                 if let Some(ref v) = self.land {
                     size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
                 }
+                if self.agent.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.agent.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -77654,6 +77741,14 @@ pub mod __buffa {
                 }
                 if let Some(ref v) = self.land {
                     ::buffa::types::put_string_field(7u32, v, buf);
+                }
+                if self.agent.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        8u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.agent.write_to(__cache, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -77704,6 +77799,11 @@ pub mod __buffa {
                 }
                 if let ::core::option::Option::Some(__v) = self.land {
                     __map.serialize_entry("land", __v)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.agent.as_option() {
+                        __map.serialize_entry("agent", __v)?;
+                    }
                 }
                 __map.end()
             }
@@ -77860,6 +77960,16 @@ pub mod __buffa {
             #[must_use]
             pub fn land(&self) -> ::core::option::Option<&'_ str> {
                 self.0.reborrow().land
+            }
+            /// The agent that commits it for the caller, as it names itself: the changeset's
+            /// provenance names it; absent for none.
+            ///
+            /// Field 8: `agent`
+            #[must_use]
+            pub fn agent(
+                &self,
+            ) -> &::buffa::MessageFieldView<super::super::__buffa::view::AgentView<'_>> {
+                &self.0.reborrow().agent
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<CommitFilesRequestView<'static>>>

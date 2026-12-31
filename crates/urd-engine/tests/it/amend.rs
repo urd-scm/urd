@@ -483,6 +483,7 @@ fn of_a_commit_and_an_amend_at_once_one_wins_and_the_other_sees_its_head() {
             author: None,
             base: None,
             land: None,
+            agent: None,
         };
         let (committed, amended) = tokio::join!(
             one.commit_files(commit),
