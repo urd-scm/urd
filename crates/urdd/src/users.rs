@@ -57,9 +57,12 @@
 //! users, the server and the commands of the program alike, take the lock `users/.lock`
 //! for their read and their write, so that no change is lost.
 //!
-//! The server reads a user's file for each call that needs it, so a change by a command of
-//! the program holds from the next sign-in, with no restart; and it reads every file at its
-//! start, so that a file broken by hand stops it there rather than at a sign-in.
+//! The server holds the users in memory ([`crate::roster`]), and gives a person's token at
+//! each call what its user may do then. It reads every file at its start, so that a file
+//! broken by hand stops it there rather than at a sign-in; changes each user in memory in
+//! the same step as its file, for the changes of the service of users; and reads the files
+//! again every 2 seconds, so that a change by a command of the program, or by hand, holds
+//! within seconds, with no restart, and at once for a sign-in, which reads its user's file.
 //!
 //! The users sign in only at the addresses the server knows as its own:
 //! `[login] addresses` in `urdd.toml`, or else the DNS names of its certificate of TLS. A
@@ -70,6 +73,7 @@ use std::fmt::{self, Write as _};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use toml::de::{DeTable, DeValue};
@@ -80,6 +84,7 @@ use urd_env::{EntryKind, Env, Fs, LockKind};
 use crate::FolderError;
 use crate::folder::{io_at, make_dirs, read_file, write_whole};
 use crate::names::RepoName;
+use crate::roster::Roster;
 
 /// The directory of the users, in a data folder.
 pub const USERS_DIR: &str = "users";
@@ -696,17 +701,69 @@ pub async fn read<E: Env>(
 
 /// The user `name`, from its file `file`; `None` if there is none.
 fn read_user<F: Fs>(fs: &F, file: &Path, name: &UserName) -> Result<Option<User>, UsersError> {
-    let Some(bytes) = read_file(fs, file, MAX_FILE_LEN).map_err(io_at("read", file))? else {
+    let Some((_, parsed)) = read_file_of(fs, file, name)? else {
         return Ok(None);
     };
-    let invalid = |why: String| {
+    parsed.map(Some).map_err(|why| {
         UsersError::Folder(FolderError::Invalid {
             file: file.to_path_buf(),
             why,
         })
+    })
+}
+
+/// The bytes of a user's file, and the user they give, or what is wrong with them.
+pub(crate) type FileRead = (Vec<u8>, Result<User, String>);
+
+/// The bytes of the file `file` of the user `name`, and the user they give, or what is
+/// wrong with them; `None` if there is no file.
+fn read_file_of<F: Fs>(
+    fs: &F,
+    file: &Path,
+    name: &UserName,
+) -> Result<Option<FileRead>, UsersError> {
+    let Some(bytes) = read_file(fs, file, MAX_FILE_LEN).map_err(io_at("read", file))? else {
+        return Ok(None);
     };
-    let text = String::from_utf8(bytes).map_err(|_| invalid("it is not UTF-8 text".to_owned()))?;
-    User::parse(name, &text).map(Some).map_err(invalid)
+    let parsed = std::str::from_utf8(&bytes)
+        .map_err(|_| "it is not UTF-8 text".to_owned())
+        .and_then(|text| User::parse(name, text));
+    Ok(Some((bytes, parsed)))
+}
+
+/// The bytes of the file of the user `name` in the data folder `dir`, and the user they
+/// give, or what is wrong with them; `None` if there is no file.
+///
+/// # Errors
+///
+/// [`UsersError::Folder`] if the file can't be read.
+pub(crate) fn read_bytes<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    name: &UserName,
+) -> Result<Option<FileRead>, UsersError> {
+    read_file_of(fs, &file_of(dir, name), name)
+}
+
+/// The error of the file of the user `name` in the data folder `dir`, which does not read
+/// for the reason `why`.
+pub(crate) fn unread(dir: &Path, name: &UserName, why: String) -> UsersError {
+    UsersError::Folder(FolderError::Invalid {
+        file: file_of(dir, name),
+        why,
+    })
+}
+
+/// The names of the users of the data folder `dir`, in increasing order.
+///
+/// # Errors
+///
+/// [`UsersError::Folder`] if `users/` can't be listed.
+pub(crate) fn names_in<F: Fs>(fs: &F, dir: &Path) -> Result<Vec<UserName>, UsersError> {
+    Ok(names(fs, &users_dir(dir))?
+        .into_iter()
+        .map(UserName)
+        .collect())
 }
 
 /// The names of the users of the data folder `dir`, in increasing order: the files of
@@ -739,25 +796,6 @@ fn names<F: Fs>(fs: &F, users: &Path) -> Result<Vec<String>, UsersError> {
     Ok(names)
 }
 
-/// Reads every user of the data folder `dir`, as a server does at its start, and gives how
-/// many there are.
-///
-/// # Errors
-///
-/// [`UsersError::Folder`] for the first file that can't be read or does not read.
-pub async fn check_all<E: Env>(env: &E, dir: &Path) -> Result<usize, UsersError> {
-    let (fs, dir) = (env.fs().clone(), dir.to_path_buf());
-    env.blocking(move || {
-        let names = names(&fs, &users_dir(&dir))?;
-        for name in &names {
-            let name = UserName(name.clone());
-            read_user(&fs, &file_of(&dir, &name), &name)?;
-        }
-        Ok(names.len())
-    })
-    .await
-}
-
 /// Changes the user `name` of the data folder `dir`, under the lock of the users: `change`
 /// is given the user as its file holds it, or `None`, and gives the user to write and what
 /// to answer. Nothing is written if it fails.
@@ -770,6 +808,23 @@ pub async fn change<E, T, C>(
     env: &E,
     dir: &Path,
     name: &UserName,
+    change: C,
+) -> Result<T, UsersError>
+where
+    E: Env,
+    T: Send + 'static,
+    C: FnOnce(Option<User>) -> Result<(User, T), UsersError> + Send + 'static,
+{
+    change_kept(env, dir, name, None, change).await
+}
+
+/// As [`change`], the user written given to `roster` too, if one is given, in the same
+/// step: under the lock of the users, before the answer.
+pub(crate) async fn change_kept<E, T, C>(
+    env: &E,
+    dir: &Path,
+    name: &UserName,
+    roster: Option<Arc<Roster>>,
     change: C,
 ) -> Result<T, UsersError>
 where
@@ -805,7 +860,11 @@ where
         .blocking(move || {
             let user = read_user(&fs, &file, &name)?;
             let (user, answer) = change(user)?;
-            write_whole(&fs, &file, user.to_toml().as_bytes(), false)?;
+            let text = user.to_toml();
+            write_whole(&fs, &file, text.as_bytes(), false)?;
+            if let Some(roster) = roster {
+                roster.wrote(&user, text.into_bytes());
+            }
             Ok::<_, UsersError>(answer)
         })
         .await;
@@ -827,8 +886,19 @@ pub(crate) fn seconds<E: Env>(env: &E) -> u64 {
 /// [`UsersError::Invalid`] for a name that is none; [`UsersError::Exists`] if the user is
 /// there; the errors of [`change`].
 pub async fn add<E: Env>(env: &E, dir: &Path, name: &str, by: &str) -> Result<User, UsersError> {
+    add_kept(env, dir, name, by, None).await
+}
+
+/// As [`add`], the user made given to `roster` too, if one is given, in the same step.
+pub(crate) async fn add_kept<E: Env>(
+    env: &E,
+    dir: &Path,
+    name: &str,
+    by: &str,
+    roster: Option<Arc<Roster>>,
+) -> Result<User, UsersError> {
     let name = UserName::new(name)?;
-    let made = change(env, dir, &name, {
+    let made = change_kept(env, dir, &name, roster, {
         let name = name.clone();
         move |user| {
             if user.is_some() {

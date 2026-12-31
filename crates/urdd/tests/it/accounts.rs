@@ -91,7 +91,8 @@ async fn allowed(
     op: Op,
 ) -> (bool, Vec<Repos>) {
     let env = RealEnv::new();
-    let verifier = Verifier::new(tokens::public_key(&env, dir).await.unwrap());
+    let roster = urdd::roster::Roster::load(&env, dir).await.unwrap();
+    let verifier = Verifier::new(tokens::public_key(&env, dir).await.unwrap()).with_people(roster);
     let allows = verifier
         .check(token, &Call { target, op }, env.now())
         .is_ok();
@@ -538,6 +539,10 @@ fn a_user_removes_a_key_of_its_own_with_the_proof_of_another_that_reaches_as_far
         remove_key_with(&ada, "", &phone.fingerprint(), Some(shown))
             .await
             .unwrap();
+        // The token of the phone is refused from the next call.
+        assert_eq!(kind(show(&ada, "").await), TransportKind::Unauthenticated);
+        let signed = sign_in(&client, "ada", &tablet).await.unwrap();
+        let ada = with(&running, &signed.token.parse().unwrap());
         let keys = show(&ada, "").await.unwrap().keys;
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].fingerprint, tablet.fingerprint());

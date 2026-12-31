@@ -20,13 +20,15 @@
 //!   read again;
 //! - **users** ([`users`]), each a file of the folder's `users/` with its SSH keys and
 //!   what it may do, which `urdd user` changes with no server and the service of users
-//!   changes for a token allowed to;
+//!   changes for a token allowed to; the server holds them in memory ([`roster`]), and a
+//!   person's token allows at each call what its user may do then, a change by hand seen
+//!   within seconds;
 //! - **sign-ins** ([`login`]): a user signs a challenge of the server with one of its SSH
-//!   keys, and gets a token of its grants;
+//!   keys, and gets a token of the user and the key;
 //! - **tokens minted for a user** ([`minting`]) at the call of a service that acts for
 //!   people, such as a forge, which holds the mint right of some repositories: the user's
-//!   grants there, reading or writing, for 15 minutes at most, so that what the service
-//!   does for a person is stamped and checked as that person;
+//!   grants there at each call, reading or writing, for 15 minutes at most, so that what
+//!   the service does for a person is stamped and checked as that person;
 //! - **an admin service** ([`admin`]) that makes and lists repositories, on a loopback
 //!   address of its own, for admin tokens alone;
 //! - **TLS**, or plain HTTP on a loopback address only, unless told otherwise at the start;
@@ -61,6 +63,7 @@ pub mod minting;
 mod names;
 pub mod open_files;
 mod repos;
+pub mod roster;
 mod server;
 #[cfg(target_os = "linux")]
 pub mod syntax;

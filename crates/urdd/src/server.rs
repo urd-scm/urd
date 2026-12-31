@@ -3,7 +3,8 @@
 //!
 //! [`Server::open`] takes the data folder: its lock, its configuration, its certificate, its
 //! key, which checks every token and signs those of sign-ins, its list of revoked tokens,
-//! and its users, each read once to check it.
+//! and its users, read into memory ([`roster`](crate::roster)), from which a person's token
+//! gets its rights at each call.
 //! [`Server::run`] serves the two listeners it is given, which come from the environment's
 //! network, so the same server runs on the real network and in the simulation. Each
 //! connection runs on a task of its own, its calls in parallel as the engine allows; one
@@ -49,6 +50,7 @@ use crate::log::Logged;
 use crate::login::{self, Login};
 use crate::minting::{self, Minter};
 use crate::repos::{Opened, Opener, Opening, Repos, Resolver};
+use crate::roster::Roster;
 use crate::tls;
 use crate::tokens::Revocations;
 use crate::users::{self, UsersError};
@@ -143,6 +145,8 @@ pub struct Server<E: Env> {
     syntax: Arc<Syntax>,
     /// What checks the token of each call.
     verifier: Arc<Verifier>,
+    /// The users, in memory: the rights of a person's token at each call.
+    roster: Arc<Roster>,
     /// The folder's key, which signs the tokens of sign-ins.
     key: Arc<RootKey>,
     /// The data folder's lock, held until the server is dropped.
@@ -163,7 +167,8 @@ impl<E: Env> std::fmt::Debug for Server<E> {
 impl<E: Env> Server<E> {
     /// Takes the data folder `dir` to serve it: reads and checks its configuration, takes
     /// its lock, reads its key, which it keeps in memory to sign the tokens of sign-ins, its
-    /// list of revoked tokens, every user's file, and the certificate and key of TLS if it
+    /// list of revoked tokens, every user's file, which it keeps in memory too and looks at
+    /// again every few seconds while it serves, and the certificate and key of TLS if it
     /// names them.
     ///
     /// # Errors
@@ -186,17 +191,16 @@ impl<E: Env> Server<E> {
                 lock: dir.join(folder::LOCK_FILE),
             })?;
         let key = Arc::new(folder::read_key(&env, dir).await?);
-        let verifier = Arc::new(Verifier::new(key.public()));
+        let roster = Roster::load(&env, dir).await.map_err(|error| match error {
+            UsersError::Folder(error) => error,
+            error => FolderError::Invalid {
+                file: users::users_dir(dir),
+                why: error.to_string(),
+            },
+        })?;
+        let people: Arc<dyn urd_auth::People> = Arc::clone(&roster) as _;
+        let verifier = Arc::new(Verifier::new(key.public()).with_people(people));
         verifier.revoke(folder::read_revoked(&env, dir).await?);
-        users::check_all(&env, dir)
-            .await
-            .map_err(|error| match error {
-                UsersError::Folder(error) => error,
-                error => FolderError::Invalid {
-                    file: users::users_dir(dir),
-                    why: error.to_string(),
-                },
-            })?;
         let (tls, names) = match &config.tls {
             Some(files) => {
                 let (acceptor, names) = tls::acceptor(&env, dir, files)
@@ -216,6 +220,7 @@ impl<E: Env> Server<E> {
             options,
             syntax,
             verifier,
+            roster,
             key,
             _lock: lock,
         })
@@ -369,6 +374,7 @@ impl<E: Env> Server<E> {
         let login = Arc::new(Login::new(
             self.env.clone(),
             &self.dir,
+            Arc::clone(&self.roster),
             Arc::clone(&self.key),
             self.config.login.clone(),
             addresses,
@@ -377,6 +383,7 @@ impl<E: Env> Server<E> {
         let people = urd_proto::users::v1::UsersServer::new(accounts::Service::new(
             self.env.clone(),
             &self.dir,
+            Arc::clone(&self.roster),
             Arc::clone(&self.verifier),
             login,
         ));
@@ -384,6 +391,7 @@ impl<E: Env> Server<E> {
             urd_proto::auth::v1::TokensServer::new(minting::Service(Arc::new(Minter::new(
                 self.env.clone(),
                 &self.dir,
+                Arc::clone(&self.roster),
                 Arc::clone(&self.key),
                 Arc::clone(&self.verifier),
             ))));
@@ -445,6 +453,9 @@ impl<E: Env> Server<E> {
         // Closed at the stop: each connection waits on it to wind down, as a semaphore that
         // never gives a permit wakes every waiter once closed.
         let winding = Arc::new(Semaphore::new(0));
+        // Changes by hand to the users, seen within seconds, until the stop.
+        let looking =
+            tokio::spawn(Arc::clone(&self.roster).keep_looking(self.env.clone(), self.dir.clone()));
         let mut connections = JoinSet::new();
         let mut accepting_repos = Accepting::new(limits.connections);
         tokio::pin!(stop);
@@ -492,6 +503,7 @@ impl<E: Env> Server<E> {
             }
         }
         accepting.store(false, Ordering::SeqCst);
+        looking.abort();
         drop((listener, admin));
         // A watch lasts until it is ended: ended now, it holds up no connection.
         repos.end_watches();

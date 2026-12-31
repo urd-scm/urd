@@ -121,12 +121,14 @@ fn a_mint_on_the_server() {
             }
             let user = users::read(&env, &dir, &bob).await.unwrap();
             let grants = minting::rights(user.as_ref(), &asked, &covered, Op::Write).unwrap();
+            assert_eq!(grants.len(), 1);
             let maker = MintedBy {
                 token: by.token,
                 agent: None,
             };
-            let rights = minting::minted(&bob, grants, maker, now + minting::MAX_TTL);
-            let token = key.mint_rights(&env, &rights).unwrap();
+            let scope = asked.intersection(&covered).cloned().collect();
+            let person = minting::minted(&bob, &scope, Op::Write, maker, now + minting::MAX_TTL);
+            let token = key.mint_person(&env, &person).unwrap();
             let id = token.ids().unwrap();
             let elapsed = begun.elapsed();
             assert_eq!(id.len(), 1);

@@ -6,10 +6,11 @@
 
 use std::collections::BTreeMap;
 
-use urd_auth::{Call, Token};
+use urd_auth::{Call, Rights, Token};
 use urd_env::RealEnv;
 
 use super::*;
+use crate::roster::Roster;
 use crate::users::Access;
 
 /// The repositories of the world: the user's grants name the first two, and `*`.
@@ -117,18 +118,21 @@ fn model(
     Ok(grants)
 }
 
-/// A key, its checker, and the mints of a folder that is never read.
-fn minter() -> (Arc<RootKey>, Arc<Verifier>, Minter<RealEnv>) {
+/// A key, the users in memory, their checker, and the mints of a folder that is never
+/// read.
+fn minter() -> (Arc<RootKey>, Arc<Roster>, Arc<Verifier>, Minter<RealEnv>) {
     let env = RealEnv::new();
     let key = Arc::new(RootKey::generate(&env).unwrap());
-    let verifier = Arc::new(Verifier::new(key.public()));
+    let roster = Arc::new(Roster::default());
+    let verifier = Arc::new(Verifier::new(key.public()).with_people(Arc::clone(&roster) as _));
     let minter = Minter::new(
         env,
         Path::new("unread"),
+        Arc::clone(&roster),
         Arc::clone(&key),
         Arc::clone(&verifier),
     );
-    (key, verifier, minter)
+    (key, roster, verifier, minter)
 }
 
 /// A token of the mint right of `credential`, signed by `key`.
@@ -144,11 +148,16 @@ fn credential_token(key: &RootKey, credential: &[Repos]) -> Token {
     key.mint_rights(&RealEnv::new(), &rights).unwrap()
 }
 
+/// A mint the rule leads to: the user, the repositories asked and covered, the operation,
+/// and the grants the rule gives.
+type Mint = (User, BTreeSet<RepoName>, Op, Vec<(Repos, Op)>);
+
 #[test]
 fn the_rights_of_a_minted_token_are_those_of_the_rule_in_every_case_of_the_world() {
-    let (key, verifier, minter) = minter();
+    let (key, roster, verifier, minter) = minter();
     let users = users();
-    let mut tokens: BTreeMap<String, Vec<(Repos, Op)>> = BTreeMap::new();
+    // A mint of each set of grants the rule gives.
+    let mut tokens: BTreeMap<String, Mint> = BTreeMap::new();
     let mut cases = 0;
     for credential in credentials() {
         let token = credential_token(&key, &credential);
@@ -166,8 +175,9 @@ fn the_rights_of_a_minted_token_are_those_of_the_rule_in_every_case_of_the_world
                     let got = rights(user, &asked, &covered, op);
                     let want = model(user, &asked, &credential, op);
                     assert_eq!(got, want, "{user:?} {asked:?} {credential:?} {op}");
-                    if let Ok(grants) = got {
-                        tokens.insert(format!("{grants:?}"), grants);
+                    if let (Ok(grants), Some(user)) = (got, user) {
+                        let scope = asked.intersection(&covered).cloned().collect();
+                        tokens.insert(format!("{grants:?}"), (user.clone(), scope, op, grants));
                     }
                     cases += 1;
                 }
@@ -175,23 +185,31 @@ fn the_rights_of_a_minted_token_are_those_of_the_rule_in_every_case_of_the_world
         }
     }
     assert_eq!(cases, 5 * 7 * 3 * (192 + 1));
-    // Each token the rule leads to, as the checker reads it.
+    // Each token the rule leads to, as the checker reads it, its user as it was minted.
     let forge = credential_token(&key, &[Repos::All]);
-    for grants in tokens.into_values() {
-        check_minted(&key, &verifier, &forge, &grants);
+    for (user, scope, op, grants) in tokens.into_values() {
+        roster.wrote(&user, Vec::new());
+        check_minted(&key, &verifier, &forge, (&scope, op), &grants);
     }
 }
 
-/// That the token minted with `grants` at the call of `forge` allows exactly `grants`, and
-/// never `admin`, the users right or the mint right.
-fn check_minted(key: &RootKey, verifier: &Verifier, forge: &Token, grants: &[(Repos, Op)]) {
+/// That the token minted for bob, asked for the repositories and the operation `asked` at
+/// the call of `forge`, allows exactly `grants`, and never `admin`, the users right or the
+/// mint right.
+fn check_minted(
+    key: &RootKey,
+    verifier: &Verifier,
+    forge: &Token,
+    asked: (&BTreeSet<RepoName>, Op),
+    grants: &[(Repos, Op)],
+) {
     let by = MintedBy {
         token: forge.ids().unwrap()[0].clone(),
         agent: None,
     };
     let bob = UserName::new("bob").unwrap();
-    let rights = minted(&bob, grants.to_vec(), by, now() + MAX_TTL);
-    let token = key.mint_rights(&RealEnv::new(), &rights).unwrap();
+    let person = minted(&bob, asked.0, asked.1, by, now() + MAX_TTL);
+    let token = key.mint_person(&RealEnv::new(), &person).unwrap();
     let token = token.as_str();
     for repo in REPOS.iter().chain(&["d"]) {
         let held = grants

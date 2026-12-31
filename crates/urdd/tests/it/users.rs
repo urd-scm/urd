@@ -18,6 +18,7 @@ use common::{folder_with, run, write_file};
 use urd_auth::{Op, Repos};
 use urd_env::{Env as _, Fs as _, RealEnv};
 use urdd::Config;
+use urdd::roster::Roster;
 use urdd::users::{self, Access, User, UserName, UsersError};
 
 fn name(text: &str) -> UserName {
@@ -373,9 +374,10 @@ fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
             .unwrap()
             .unwrap();
         assert_eq!(read.keys, []);
-        // Each user's file is a file of the folder's `users/`, which the check at a start
-        // reads whole.
-        assert_eq!(users::check_all(&env, &dir).await.unwrap(), 2);
+        // Each user's file is a file of the folder's `users/`, which a server reads whole at
+        // its start.
+        let roster = Roster::load(&env, &dir).await.unwrap();
+        assert_eq!(roster.names().len(), 2);
     });
 }
 
@@ -415,13 +417,14 @@ fn a_write_cut_short_leaves_the_user_as_it_was() {
         let file = dir.join(users::USERS_DIR).join("ada.toml");
         let before = common::read_file(&file).unwrap();
         // A write cut short leaves its draft beside the file: neither the user, nor the
-        // list, nor the check at a start reads it, and the next write replaces it.
+        // list, nor a server at its start reads it, and the next write replaces it.
         let draft = dir.join(users::USERS_DIR).join("ada.toml.new");
         write_file(&draft, b"garbage, half written");
         write_file(&dir.join(users::USERS_DIR).join("bob.toml.new"), b"x");
         assert_eq!(common::read_file(&file).unwrap(), before);
         assert_eq!(users::list(&env, &dir).await.unwrap(), ["ada"]);
-        assert_eq!(users::check_all(&env, &dir).await.unwrap(), 1);
+        let roster = Roster::load(&env, &dir).await.unwrap();
+        assert_eq!(roster.names(), ["ada"]);
         users::grant(&env, &dir, "ada", "mono", Access::Op(Op::Read), "urdd")
             .await
             .unwrap();
@@ -439,7 +442,7 @@ fn a_write_cut_short_leaves_the_user_as_it_was() {
             }
             other => panic!("{other:?}"),
         }
-        assert!(users::check_all(&env, &dir).await.is_err());
+        assert!(Roster::load(&env, &dir).await.is_err());
         // A file of another name is no user's.
         write_file(&dir.join(users::USERS_DIR).join("Not A User.toml"), b"");
         write_file(&file, b"");

@@ -61,8 +61,12 @@ async fn served_with(
     (scratch, dir, running)
 }
 
+/// A checker of the tokens of the server of `dir`, which reads its users as their files
+/// hold them now.
 async fn verifier(dir: &std::path::Path) -> Verifier {
-    Verifier::new(tokens::public_key(&RealEnv::new(), dir).await.unwrap())
+    let env = RealEnv::new();
+    let roster = urdd::roster::Roster::load(&env, dir).await.unwrap();
+    Verifier::new(tokens::public_key(&env, dir).await.unwrap()).with_people(roster)
 }
 
 fn allows(verifier: &Verifier, token: &str, target: Target<'_>, op: Op) -> bool {
@@ -384,14 +388,14 @@ fn the_users_a_command_changes_hold_from_the_next_sign_in() {
         let (_scratch, dir, running) = served_with(&Config::default(), &key, &["*"]).await;
         let env = RealEnv::new();
         let client = running.bare_client("mono");
-        let verifier = verifier(&dir).await;
         let token = sign_in(&client, "ada", &key).await.unwrap().token;
-        assert!(!allows(&verifier, &token, Target::Repo("docs"), Op::Write));
+        let docs = Target::Repo("docs");
+        assert!(!allows(&verifier(&dir).await, &token, docs, Op::Write));
         users::grant(&env, &dir, "ada", "docs", Access::Op(Op::Write), "urdd")
             .await
             .unwrap();
         let token = sign_in(&client, "ada", &key).await.unwrap().token;
-        assert!(allows(&verifier, &token, Target::Repo("docs"), Op::Write));
+        assert!(allows(&verifier(&dir).await, &token, docs, Op::Write));
         users::remove_key(&env, &dir, "ada", &key.fingerprint(), "urdd")
             .await
             .unwrap();

@@ -16,6 +16,8 @@ mod folder;
 mod generated;
 mod land_load;
 mod limits;
+mod live_rights;
+mod live_rights_speed;
 mod login;
 mod login_speed;
 mod mint_speed;
