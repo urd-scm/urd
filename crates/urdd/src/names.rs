@@ -7,8 +7,11 @@ use urd_engine::{InvalidRefName, RefName};
 
 /// The name of a repository.
 ///
-/// A repository is a directory of the data folder, named by its name: so a name must never
-/// lead out of the folder, nor be two names on another system. A name follows the rule of a
+/// A repository lives in a directory named by its permanent id
+/// ([`RepoId`](crate::registry::RepoId)), and the server's table of names gives the id of
+/// each name. A name is still one a directory may carry, as in the folders of older servers,
+/// which named each repository's directory by its name: so a name must never lead out of a
+/// folder, nor be two names on another system. A name follows the rule of a
 /// ref's name ([`RefName`]): components of lowercase ASCII letters, digits, `.`, `_` and
 /// `-`, separated by `/`, each starting with a letter or a digit, so that no component is
 /// `.` or `..`, and no name holds a separator of Windows or a capital letter. Two more rules
@@ -16,8 +19,7 @@ use urd_engine::{InvalidRefName, RefName};
 /// drops, and none is a name Windows keeps for a device (`con`, `nul`, `com1`, ...), with or
 /// without an extension.
 ///
-/// As with refs, no name is the directory of another (`a` and `a/b`): the data folder
-/// refuses the second when it is made.
+/// Names are no directories: a name may be the directory of another (`a` and `a/b`).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RepoName(RefName);
 
@@ -83,7 +85,8 @@ impl RepoName {
         self.0.dirs()
     }
 
-    /// The directory of the repository under `root`: `root`, then each component.
+    /// The directory a folder of an older server kept the repository in under `root`, by
+    /// its name: `root`, then each component.
     pub fn dir_in(&self, root: &Path) -> PathBuf {
         dir_of(root, self.as_str())
     }

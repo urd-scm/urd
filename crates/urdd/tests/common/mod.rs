@@ -133,6 +133,16 @@ pub fn listed_repo(dir: &Path, name: &str) {
     write_file(&store.join(urd_local::FORMAT_FILE), b"1\n");
 }
 
+/// The stores of the repository `name` of the data folder `dir`, as its record places it.
+pub async fn store_of(dir: &Path, name: &str) -> PathBuf {
+    let name = urdd::RepoName::new(name).unwrap();
+    folder::find(&RealEnv::new(), dir, &name)
+        .await
+        .unwrap()
+        .unwrap()
+        .join(folder::STORE_DIR)
+}
+
 /// A data folder in a scratch directory, made with `config`, with the repositories `repos`.
 pub async fn folder_with(config: &Config, repos: &[&str]) -> (Scratch, PathBuf) {
     let scratch = Scratch::new();

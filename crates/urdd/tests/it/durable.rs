@@ -75,12 +75,14 @@ fn data() -> PathBuf {
     PathBuf::from("/data")
 }
 
-/// The store of the repository in the data folder.
-fn store() -> PathBuf {
-    data()
-        .join(folder::REPOS_DIR)
-        .join(REPO)
-        .join(folder::STORE_DIR)
+/// The store of the repository in the data folder, as its record places it.
+async fn store(env: &SimEnv) -> io::Result<PathBuf> {
+    let name = urdd::RepoName::new(REPO).unwrap();
+    match folder::find(env, &data(), &name).await {
+        Ok(Some(at)) => Ok(at.join(folder::STORE_DIR)),
+        Ok(None) => Err(io::Error::new(io::ErrorKind::NotFound, "no repository")),
+        Err(error) => Err(io::Error::other(error)),
+    }
 }
 
 fn main_ref() -> RefName {
@@ -271,7 +273,13 @@ async fn server(env: SimEnv, shared: Arc<Shared>) -> io::Result<()> {
 /// Opens the repository, as the server is not serving yet, and checks that everything the
 /// answers showed is there and whole.
 async fn check(env: &SimEnv, shared: &Shared) {
-    let local = match Local::open(env.clone(), &store(), LocalOptions::default()).await {
+    let opened = match store(env).await {
+        Ok(store) => Local::open(env.clone(), &store, LocalOptions::default())
+            .await
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    let local = match opened {
         Ok(local) => local,
         Err(error) => {
             shared.violation(format!("the repository does not open: {error}"));

@@ -7,7 +7,8 @@
 //!
 //! - **a data folder** ([`folder`]): a configuration ([`config`]), and the repositories,
 //!   each laid out as a local repository's stores and opened with `urd-local`, one engine
-//!   over one store and one metadata store each;
+//!   over one store and one metadata store each, under a permanent id, its name in its
+//!   record ([`registry`]);
 //! - **repositories opened at their first call** and kept open, their lock held, so that a
 //!   local command can't open one meanwhile;
 //! - **writes that share their syncs**: each repository holds its writes back for barriers
@@ -52,6 +53,7 @@
 mod accounts;
 pub mod admin;
 pub mod config;
+mod convert;
 mod durable;
 pub mod folder;
 mod lander;
@@ -59,9 +61,11 @@ mod limits;
 mod linger;
 mod log;
 pub mod login;
+pub mod making;
 pub mod minting;
 mod names;
 pub mod open_files;
+pub mod registry;
 mod repos;
 pub mod roster;
 mod server;

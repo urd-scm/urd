@@ -321,8 +321,8 @@ impl<E: Env> Service<E> {
         C: FnOnce(User) -> Result<(User, T), UsersError> + Send + 'static,
     {
         let missing = name.as_str().to_owned();
-        let roster = Some(Arc::clone(&self.roster));
-        users::change_kept(&self.env, &self.dir, name, roster, move |user| {
+        let (names, roster) = (self.roster.registry(), Some(Arc::clone(&self.roster)));
+        users::change_kept(&self.env, &self.dir, name, names, roster, move |user| {
             change(user.ok_or(UsersError::NoUser(missing))?)
         })
         .await
@@ -385,10 +385,17 @@ impl<E: Env> pb::Users for Service<E> {
         async move {
             let caller = self.caller(&context)?;
             Self::manager(&caller)?;
-            let roster = Some(Arc::clone(&self.roster));
-            let user = users::add_kept(&self.env, &self.dir, &request.name, caller.user(), roster)
-                .await
-                .map_err(failed)?;
+            let (names, roster) = (self.roster.registry(), Some(Arc::clone(&self.roster)));
+            let user = users::add_kept(
+                &self.env,
+                &self.dir,
+                &request.name,
+                caller.user(),
+                names,
+                roster,
+            )
+            .await
+            .map_err(failed)?;
             Response::ok(pb::AddResponse {
                 user: shown(&caller, &user).into(),
                 ..Default::default()

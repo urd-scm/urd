@@ -21,6 +21,7 @@ use common::{Running, commit, content, default_workspace, folder_with, listed_re
 use urd_engine::{Error, RefName, RefRules, RepoApi, TransportKind};
 use urd_env::{Env, Fs, RealEnv};
 use urd_store::ObjectBackend as _;
+use urdd::registry::Registry;
 use urdd::{
     AdminClient, CommandError, Config, CreateError, Done, FolderError, InvalidRepoName, Options,
     RepoName, ServeError, Server, admin, folder,
@@ -167,25 +168,10 @@ fn names_that_could_leave_the_folder_are_refused() {
                 RepoName::new(bad).unwrap_err().to_string()
             );
         }
-        let clashes = [
-            (
-                "a",
-                "\"a\" is a directory of other repositories' names: no name is the directory \
-                 of another",
-            ),
-            (
-                "a/b/c",
-                "\"a/b\" is a repository: no name is the directory of another, so there can't \
-                 be one named \"a/b/c\"",
-            ),
-        ];
-        for (clash, why) in clashes {
-            let error = admin::create(&env, &dir, clash).await.unwrap_err();
-            assert!(
-                matches!(error, CommandError::Create(CreateError::Clash { .. })),
-                "{clash}: {error:?}"
-            );
-            assert_eq!(error.to_string(), why);
+        // A name is no directory: one may be the start of another.
+        for name in ["a", "a/b/c"] {
+            let done = admin::create(&env, &dir, name).await.unwrap();
+            assert_eq!(done, Done::OnFolder, "{name}");
         }
         let exists = "a repository named \"a/b\" is there already";
         let error = admin::create(&env, &dir, "a/b").await.unwrap_err();
@@ -194,29 +180,30 @@ fn names_that_could_leave_the_folder_are_refused() {
             "{error:?}"
         );
         assert_eq!(error.to_string(), exists);
-        // Nothing of them was made.
+        // Nothing more was made.
         let (names, done) = admin::list(&env, &dir).await.unwrap();
-        assert_eq!((names, done), (vec!["a/b".to_owned()], Done::OnFolder));
+        let all = ["a", "a/b", "a/b/c"].map(str::to_owned).to_vec();
+        assert_eq!((names, done), (all, Done::OnFolder));
 
         // Through the server, with the codes of the admin service.
         let server = Running::start(&dir).await;
         let client = server.admin();
         for (name, code) in [
             ("../x", connectrpc::ErrorCode::InvalidArgument),
-            ("a", connectrpc::ErrorCode::FailedPrecondition),
-            ("a/b/c", connectrpc::ErrorCode::FailedPrecondition),
-            ("a/b", connectrpc::ErrorCode::AlreadyExists),
+            ("a", connectrpc::ErrorCode::AlreadyExists),
+            ("a/b/c", connectrpc::ErrorCode::AlreadyExists),
         ] {
             assert_eq!(client.create(name).await.unwrap_err().code, code, "{name}");
         }
-        // The server's message, then its code.
+        // The server's message, with the id an admin may know, then its code.
+        let id = Registry::load(&env, &dir)
+            .await
+            .unwrap()
+            .id_of("a/b")
+            .unwrap();
         assert_eq!(
             client.create("a/b").await.unwrap_err().to_string(),
-            format!("{exists} (already_exists)")
-        );
-        assert_eq!(
-            client.create("a").await.unwrap_err().to_string(),
-            format!("{} (failed_precondition)", clashes[0].1)
+            format!("{exists}: {id} (already_exists)")
         );
         server.stop().await;
     });
@@ -715,7 +702,10 @@ fn a_local_command_on_a_served_repository_is_refused_with_a_clear_message() {
         // A working copy whose `.urd` is the served repository.
         let top = scratch.dir.join("wc");
         env.fs().create_dir_all(&top).unwrap();
-        let target = folder::repo_dir(&dir, &RepoName::new("mono").unwrap());
+        let target = folder::find(&env, &dir, &RepoName::new("mono").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         match env.fs().symlink(&target, &top.join(".urd")) {
             Ok(()) => {}
             // Windows refuses links to accounts without the privilege.

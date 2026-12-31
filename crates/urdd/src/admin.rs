@@ -28,8 +28,10 @@ use urd_engine::RepoApi;
 use urd_env::{Env, Net as _};
 
 use crate::folder::{self, CreateError, FolderError};
+use crate::making::{self, MakeError, Making};
 use crate::names::RepoName;
 use crate::pb;
+use crate::registry::Registry;
 use crate::repos::Repos;
 use crate::tokens::{self, MintError};
 
@@ -50,25 +52,17 @@ const COMMAND_TTL: Duration = Duration::from_mins(5);
 
 /// The service, over the repositories of a server.
 pub(crate) struct Service<E: Env, A> {
-    env: E,
-    dir: PathBuf,
     repos: Arc<Repos<E, A>>,
 }
 
 /// The router of the admin service: the service, with `interceptors` after the check of the
 /// peer, each call cut at `time_limit`.
 pub(crate) fn router<E: Env, A: RepoApi + 'static>(
-    env: E,
-    dir: &Path,
     repos: Arc<Repos<E, A>>,
     interceptors: &[Arc<dyn Interceptor>],
     time_limit: Duration,
 ) -> axum::Router {
-    let service = Service {
-        env,
-        dir: dir.to_path_buf(),
-        repos,
-    };
+    let service = Service { repos };
     let mut service = ConnectRpcService::new(pb::AdminServer::new(service))
         .with_deadline_policy(
             DeadlinePolicy::new()
@@ -111,13 +105,17 @@ impl<E: Env, A: RepoApi + 'static> pb::Admin for Service<E, A> {
         async move {
             let name = RepoName::new(request.name.as_str())
                 .map_err(|why| ConnectError::invalid_argument(why.to_string()))?;
-            match self.repos.create(&name).await {
-                Ok(()) => Response::ok(pb::CreateRepositoryResponse::default()),
-                Err(error @ CreateError::Exists { .. }) => {
-                    Err(ConnectError::already_exists(error.to_string()))
-                }
-                Err(error @ CreateError::Clash { .. }) => {
-                    Err(ConnectError::failed_precondition(error.to_string()))
+            match self.repos.create(&by_program(name)).await {
+                Ok(_) => Response::ok(pb::CreateRepositoryResponse::default()),
+                Err(MakeError::Exists { id, made_by }) => {
+                    let by = match made_by.as_str() {
+                        "" => String::new(),
+                        by => format!(", made by {by}"),
+                    };
+                    Err(ConnectError::already_exists(format!(
+                        "a repository named {:?} is there already: {id}{by}",
+                        request.name
+                    )))
                 }
                 Err(error) => Err(ConnectError::unavailable(error.to_string())),
             }
@@ -135,16 +133,11 @@ impl<E: Env, A: RepoApi + 'static> pb::Admin for Service<E, A> {
                 0 => MAX_PAGE,
                 limit => limit.min(MAX_PAGE),
             };
-            let (names, more) = folder::list(
-                &self.env,
-                &self.dir,
+            let (names, more) = names(
+                self.repos.registry(),
                 request.after.as_deref(),
                 limit as usize,
-            )
-            .await
-            .map_err(|error| {
-                ConnectError::unavailable(format!("can't list the repositories: {error}"))
-            })?;
+            );
             Response::ok(pb::ListRepositoriesResponse {
                 names,
                 more,
@@ -152,6 +145,28 @@ impl<E: Env, A: RepoApi + 'static> pb::Admin for Service<E, A> {
             })
         }
     }
+}
+
+/// The repository `name` to make for a command of the program: private, with no grant, made
+/// by no user's token.
+fn by_program(name: RepoName) -> Making {
+    Making {
+        name,
+        public: false,
+        grants: Vec::new(),
+        by: String::new(),
+    }
+}
+
+/// The names of the repositories of `registry` after `after`, in order, at most `limit`;
+/// and whether there are more.
+fn names(registry: &Registry, after: Option<&str>, limit: usize) -> (Vec<String>, bool) {
+    let (page, more) = registry.list(after, limit, |_| true);
+    let names = page
+        .iter()
+        .map(|entry| entry.record.name.as_str().to_owned())
+        .collect();
+    (names, more)
 }
 
 /// Why a call of the admin service failed.
@@ -247,7 +262,7 @@ impl AdminClient {
     /// # Errors
     ///
     /// [`AdminError`] with the server's code: `already_exists`, `invalid_argument`,
-    /// `failed_precondition`; or that of a failure of the network.
+    /// `unavailable`; or that of a failure of the network.
     pub async fn create(&self, name: &str) -> Result<(), AdminError> {
         self.client
             .create_repository(pb::CreateRepositoryRequest {
@@ -406,9 +421,18 @@ pub async fn create<E: Env>(env: &E, dir: &Path, name: &str) -> Result<Done, Com
             Ok(Done::ByServer)
         }
         Err(lock) => {
-            let made = folder::create(env, dir, &name).await;
+            let wanted = name.as_str().to_owned();
+            let made = making::make_locked(env, dir, &by_program(name)).await;
             drop(lock);
-            made.map_err(CommandError::Create)?;
+            made.map_err(|error| match error {
+                MakeError::Folder(error) => CommandError::Folder(error),
+                MakeError::Exists { .. } => {
+                    CommandError::Create(CreateError::Exists { name: wanted })
+                }
+                error => CommandError::Create(CreateError::Failed {
+                    why: error.to_string(),
+                }),
+            })?;
             Ok(Done::OnFolder)
         }
     }
@@ -427,9 +451,10 @@ pub async fn list<E: Env>(env: &E, dir: &Path) -> Result<(Vec<String>, Done), Co
             Done::ByServer,
         )),
         Err(lock) => {
-            let listed = folder::list(env, dir, None, usize::MAX).await;
+            let ready = folder::prepare(env, dir).await;
             drop(lock);
-            Ok((listed.map_err(CommandError::Io)?.0, Done::OnFolder))
+            let registry = ready.map_err(CommandError::Folder)?;
+            Ok((names(&registry, None, usize::MAX).0, Done::OnFolder))
         }
     }
 }
