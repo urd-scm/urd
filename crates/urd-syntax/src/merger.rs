@@ -203,11 +203,11 @@ fn errors(
 }
 
 /// Where the text of an element that starts at `start` and whose node ends at `end` ends:
-/// before the line break that ends the node (a line comment may hold its line break, and a
-/// line of the C preprocessor does) and the spaces after it, which go to the text after the
-/// element, where every side has them. The blanks before that line break stay with the
-/// element: they may belong to its last token (the value of a C macro may end in blanks,
-/// which may stand nowhere else on its line). `start` if the node holds spaces only.
+/// before the spaces that end the node, which go to the text after the element, where every
+/// side has them (a line comment may hold its line break, and a line of the C preprocessor
+/// does). But when the node holds a line break, the blanks before it stay with the element:
+/// they belong to its last token (the value of a C macro may end in blanks, which may stand
+/// nowhere else on its line). `start` if the node holds spaces only.
 fn element_end(text: &[u8], start: usize, end: usize) -> usize {
     let end = end.max(start);
     let mut written = end;
@@ -220,7 +220,7 @@ fn element_end(text: &[u8], start: usize, end: usize) -> usize {
     text[written..end]
         .iter()
         .position(|&byte| byte == b'\n' || byte == b'\r')
-        .map_or(end, |at| written + at)
+        .map_or(written, |at| written + at)
 }
 
 /// A text without its spaces.
@@ -508,8 +508,8 @@ impl<'t> Kinds<'t> {
 #[derive(Clone, Copy)]
 struct Element<'t> {
     node: Node<'t>,
-    /// Where its text starts and ends: the node's range, without the line break that ends
-    /// it and the spaces after (see [`element_end`]).
+    /// Where its text starts and ends: the node's range, without the spaces that end it
+    /// (but the blanks before a line break it holds: see [`element_end`]).
     start: usize,
     end: usize,
     kind: u16,

@@ -43,3 +43,20 @@ fn a_result_that_does_not_parse_is_never_clean() {
         Merged::NotHandled(NotHandled::ResultUnparsable)
     );
 }
+
+/// A command of PowerShell holds the blank before the comment that ends its line. Kept with
+/// the command, as the blanks before a line break that a node holds are, it left no blank
+/// before the comment, and a command put before the comment ran into it.
+#[test]
+fn a_blank_that_ends_a_node_without_a_line_break_leaves_it() {
+    let base: &[u8] = b"Import-Module Pester\n\nInvoke-Pester\n";
+    let ours: &[u8] = b"Import-Module Pester\nImport-Module PSScriptAnalyzer\n\nInvoke-Pester\n";
+    let theirs: &[u8] = b"Import-Module Pester # note\nImport-Module PSReadLine\n\nInvoke-Pester\n";
+    assert_eq!(
+        merge(Language::PowerShell, base, ours, theirs),
+        Merged::Clean(
+            b"Import-Module Pester\nImport-Module PSScriptAnalyzer # note\nImport-Module PSReadLine\n\nInvoke-Pester\n"
+                .to_vec()
+        )
+    );
+}
