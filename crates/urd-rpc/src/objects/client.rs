@@ -267,6 +267,8 @@ impl Spaces {
             (Self::Only(asked), ns) => asked == ns,
             (Self::Public(_), Namespace::Public) => true,
             (Self::Public(listed), Namespace::Region(region)) => listed.contains(region),
+            // The wire names no bubble: a server reads a workspace's bubble for it.
+            (Self::Public(_), Namespace::Bubble(_) | Namespace::BubbleRegion(..)) => false,
         };
         if asked { Ok(ns) } else { Err(wrong()) }
     }

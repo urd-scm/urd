@@ -1186,6 +1186,9 @@ impl<E: Env> Local<E> {
                 // A store made on demand is there once made.
                 store.map(|store| (region, store))
             }
+            Namespace::Bubble(bubble) | Namespace::BubbleRegion(bubble, _) => {
+                return Err(StoreError::NoBubbles { bubble: *bubble });
+            }
         };
         let objects = region.as_ref().map_or(&stores.objects, |(_, store)| store);
         let failed = |error| match &region {
@@ -1238,6 +1241,9 @@ impl<E: Env> Local<E> {
                     store,
                     region: Some(region.clone()),
                 }))
+            }
+            Namespace::Bubble(bubble) | Namespace::BubbleRegion(bubble, _) => {
+                Err(StoreError::NoBubbles { bubble: *bubble })
             }
         }
     }

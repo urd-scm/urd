@@ -12,7 +12,8 @@
 //! # The model
 //!
 //! A store is **one keyspace** with two kinds of things in it. Nothing is ever removed or
-//! changed, but the namespace of a region dropped whole (see [Namespaces](#namespaces)).
+//! changed, but the namespace of a region dropped whole (see [Namespaces](#namespaces)), and
+//! a bubble removed from the trash (see [Bubbles](#bubbles)).
 //!
 //! - **Objects.** An object is `(type, bytes)`, named by its id,
 //!   [`type.hash(bytes)`](urd_types::object::ObjectType::hash). Types hash in separate
@@ -47,11 +48,33 @@
 //!
 //! A region removed from its repository goes whole: once its contents are copied where they
 //! belong, [`ObjectBackend::drop_region`] drops its objects, and the records that say what it
-//! holds (those under [`region_records_prefix`]). It is the one removal a store makes.
+//! holds (those under [`region_records_prefix`]).
+//!
+//! # Bubbles
+//!
+//! A store may also keep **bubbles**: the unlanded work of a workspace, kept apart so that
+//! dropping it is cheap ([`BubbleId`]). A bubble has namespaces of its own, beside the
+//! permanent ones: its public part ([`Namespace::Bubble`]), which admits every type, and
+//! the namespace of each region inside it ([`Namespace::BubbleRegion`]), which admits the
+//! bytes of files alone, so that a region keeps its rights inside a bubble. The records its
+//! work sets live under its prefix ([`bubble_records_prefix`]). Nothing reads a bubble but
+//! a call that names one of its namespaces: an object put only in a bubble is unknown to
+//! every other call. Which bubble a call reads, for which workspace, and when its objects
+//! are copied to the permanent namespaces (when its work lands), is the layer above's
+//! business.
+//!
+//! A bubble is removed in two steps, so that no work is lost by mistake:
+//! [`ObjectBackend::drop_bubbles`] puts it in a **trash**, where every call in its
+//! namespaces is refused ([`StoreError::InTrash`]) and from where
+//! [`ObjectBackend::restore_bubble`] brings it back whole; [`ObjectBackend::remove_bubbles`]
+//! removes a bubble in the trash for good, objects and records, and never one that is not.
+//! With a region dropped, that is the only removal a store makes. By default a store keeps
+//! no bubbles, and refuses every call in their namespaces ([`StoreError::NoBubbles`]);
+//! [`MemObjects`] keeps them.
 //!
 //! # The promises
 //!
-//! Every [`ObjectBackend`] keeps eleven promises, which its documentation spells out:
+//! Every [`ObjectBackend`] keeps thirteen promises, which its documentation spells out:
 //!
 //! 1. `put` returns once the object is durable: every later `get` finds it. A store opened
 //!    to defer durability answers once the object is applied, and its barrier makes it
@@ -72,6 +95,9 @@
 //! 10. A store that keeps regions keeps each namespace apart, and only the bytes of files in
 //!     a region's.
 //! 11. A region dropped holds nothing, and the rest is as it was.
+//! 12. A store that keeps bubbles keeps each of their namespaces apart, as those of regions.
+//! 13. A bubble goes through the trash, where it is refused, and from where it is restored
+//!     whole or removed for good; nothing else is removed.
 //!
 //! [`MemObjects`] is the reference model: when it and the promises disagree, one of them
 //! has a bug.
@@ -137,12 +163,14 @@
 //!
 //! With the `contract` feature, the `contract` module holds the tests every implementation
 //! must pass, so that the crates that implement the trait run them in their own tests:
-//! `contract::check` tests each promise that one process can observe, and
+//! `contract::check` tests each promise that one process can observe (with
+//! `contract::check_regions` and `contract::check_bubbles` for a store that keeps them), and
 //! `contract::agrees_with_model` compares the store with a [`MemObjects`] on calls drawn
 //! from a seed. Both are `async` and bring no runtime of their own, so a simulated runtime
 //! can run them too.
 
 mod backend;
+mod bubble;
 #[cfg(feature = "contract")]
 pub mod contract;
 mod error;
@@ -156,6 +184,7 @@ pub use backend::{
     MAX_KEY_LEN, MAX_RECORDS_READ, MAX_VALUE_LEN, ObjectBackend, Put, SetOnce, Stored, check_key,
     check_keys, check_namespace, check_object, check_record, check_records,
 };
+pub use bubble::{BUBBLE_RECORDS_PREFIX, BubbleId, InvalidBubbleId, bubble_records_prefix};
 pub use error::StoreError;
 pub use faulty::{Call, Fault, Faulty, InjectedFault};
 pub use fetch::StoreFetch;

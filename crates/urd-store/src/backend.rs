@@ -6,7 +6,7 @@ use urd_types::Hash;
 use urd_types::frame::{self, Codec, Frame, MAX_PAYLOAD_LEN};
 use urd_types::object::ObjectType;
 
-use crate::{Namespace, RegionId, StoreError};
+use crate::{BubbleId, Namespace, RegionId, StoreError};
 
 /// The longest record key, in bytes. A key is 1 to `MAX_KEY_LEN` bytes long.
 pub const MAX_KEY_LEN: usize = 1024;
@@ -24,7 +24,8 @@ pub const MAX_RECORDS_READ: usize = 1024;
 /// A store holds **objects**, `(type, bytes)` named by their hash
 /// [`ty.hash(bytes)`](ObjectType::hash), and **records**, `key → value` byte strings
 /// written once. Nothing is ever removed or changed, but the namespace of a region dropped
-/// whole ([`drop_region`](Self::drop_region)). See the [crate documentation](crate) for the
+/// whole ([`drop_region`](Self::drop_region)), and a bubble removed from the trash
+/// ([`remove_bubbles`](Self::remove_bubbles)). See the [crate documentation](crate) for the
 /// model.
 ///
 /// # The promises
@@ -90,6 +91,20 @@ pub const MAX_RECORDS_READ: usize = 1024;
 ///     of its namespace, no record under its prefix, and [`regions_held`](Self::regions_held)
 ///     no longer names it; the other namespaces and the other records are as they were. A
 ///     put in it afterwards stores again.
+/// 12. **A store that keeps bubbles keeps each of their namespaces apart**, as promise 10
+///     says of regions: an object put in a bubble's namespace is found in it alone, and only
+///     the bytes of files in a region's namespace inside a bubble.
+/// 13. **A bubble goes through the trash, and nothing else is removed.**
+///     [`drop_bubbles`](Self::drop_bubbles) puts a bubble in the trash: every call in its
+///     namespaces is refused with [`StoreError::InTrash`] until
+///     [`restore_bubble`](Self::restore_bubble) brings it back, holding exactly what it held,
+///     records under its prefix included. [`remove_bubbles`](Self::remove_bubbles) removes a
+///     bubble in the trash for good: no object of its namespaces, no record under its
+///     prefix, and it is no longer in the trash. A bubble not in the trash is never removed:
+///     neither its objects nor its records. The other namespaces and records are as they
+///     were through all of it. A removal stopped part way (a failure, a crash) leaves the
+///     bubble in the trash, never brought back whole or in part: a restore is refused with
+///     [`StoreError::BeingRemoved`], and a removal again finishes.
 ///
 /// # Namespaces
 ///
@@ -106,6 +121,22 @@ pub const MAX_RECORDS_READ: usize = 1024;
 /// By default, a store keeps no regions: every call in a region's namespace is refused with
 /// [`StoreError::NoRegions`]. A store that keeps regions overrides `put_in`, `get_in` and
 /// `has_in`, and may override `put_frame_in` and `frame_in`, whose defaults call those.
+///
+/// # Bubbles
+///
+/// A bubble holds the unlanded work of one workspace, apart from everything else, so that
+/// it is dropped cheaply when the workspace goes: its objects live in its own namespaces
+/// ([`Namespace::Bubble`], [`Namespace::BubbleRegion`]), reached by the same methods that
+/// take a namespace, and its records under its own prefix
+/// ([`bubble_records_prefix`](crate::bubble_records_prefix)). By default a store keeps no
+/// bubbles: every call in a bubble's namespace is refused with [`StoreError::NoBubbles`].
+///
+/// A bubble is never removed at once: [`drop_bubbles`](Self::drop_bubbles) moves it to a
+/// trash, from which [`restore_bubble`](Self::restore_bubble) brings it back whole, and only
+/// [`remove_bubbles`](Self::remove_bubbles) removes one, and only one in the trash. When
+/// each step happens is the business of the layer above, which knows the workspaces: a
+/// store reads no clock. A store that wraps another must hand these calls to it, as the
+/// defaults do nothing.
 ///
 /// # Why the futures are `Send`
 ///
@@ -283,13 +314,14 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
     /// (promises 1 to 3, and 10): in the public namespace, what [`put`](Self::put) does.
     ///
     /// The default calls `put` in the public namespace, and refuses every region's with
-    /// [`StoreError::NoRegions`].
+    /// [`StoreError::NoRegions`] and every bubble's with [`StoreError::NoBubbles`].
     ///
     /// # Errors
     ///
     /// Those of [`put`](Self::put); [`StoreError::NotInRegion`] for an object of a type
     /// that lives only in the public namespace, put in a region's;
-    /// [`StoreError::NoRegions`] if the store keeps no regions.
+    /// [`StoreError::NoRegions`] if the store keeps no regions, [`StoreError::NoBubbles`] if
+    /// it keeps no bubbles, [`StoreError::InTrash`] in a bubble in the trash.
     fn put_in(
         &self,
         ns: &Namespace,
@@ -297,7 +329,7 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
         id: Hash,
         bytes: Vec<u8>,
     ) -> impl Future<Output = Result<Put, StoreError>> + Send {
-        let put = match no_regions(ns) {
+        let put = match not_kept(ns) {
             None => Ok(self.put(ty, id, bytes)),
             Some(refused) => Err(refused),
         };
@@ -335,18 +367,19 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
     /// there (promises 4 and 10): in the public namespace, what [`get`](Self::get) does.
     ///
     /// The default calls `get` in the public namespace, and refuses every region's with
-    /// [`StoreError::NoRegions`].
+    /// [`StoreError::NoRegions`] and every bubble's with [`StoreError::NoBubbles`].
     ///
     /// # Errors
     ///
     /// Those of [`get`](Self::get); [`StoreError::NoRegions`] if the store keeps no
-    /// regions.
+    /// regions, [`StoreError::NoBubbles`] if it keeps no bubbles, [`StoreError::InTrash`] in
+    /// a bubble in the trash.
     fn get_in(
         &self,
         ns: &Namespace,
         id: Hash,
     ) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
-        let get = match no_regions(ns) {
+        let get = match not_kept(ns) {
             None => Ok(self.get(id)),
             Some(refused) => Err(refused),
         };
@@ -383,18 +416,19 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
     /// namespace, what [`has`](Self::has) does.
     ///
     /// The default calls `has` in the public namespace, and refuses every region's with
-    /// [`StoreError::NoRegions`].
+    /// [`StoreError::NoRegions`] and every bubble's with [`StoreError::NoBubbles`].
     ///
     /// # Errors
     ///
     /// Those of [`has`](Self::has); [`StoreError::NoRegions`] if the store keeps no
-    /// regions.
+    /// regions, [`StoreError::NoBubbles`] if it keeps no bubbles, [`StoreError::InTrash`] in
+    /// a bubble in the trash.
     fn has_in(
         &self,
         ns: &Namespace,
         id: Hash,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        let has = match no_regions(ns) {
+        let has = match not_kept(ns) {
             None => Ok(self.has(id)),
             Some(refused) => Err(refused),
         };
@@ -463,19 +497,121 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
         let _ = region;
         std::future::ready(Ok(()))
     }
+
+    /// Puts each of `bubbles` in the trash, with what it holds (promise 13): from then on,
+    /// every call in its namespaces is refused with [`StoreError::InTrash`], and its
+    /// objects and its records stay as they are, until [`restore_bubble`](Self::restore_bubble)
+    /// or [`remove_bubbles`](Self::remove_bubbles). A bubble that holds nothing goes to the
+    /// trash too, and one in the trash already stays there.
+    ///
+    /// For a workspace dropped: once the metadata says so, so that no workspace that is not
+    /// dropped ever has its bubble in the trash. A store that defers durability makes what
+    /// it answered before durable first, as a drop is not undone by a power cut.
+    ///
+    /// The default does nothing: a store that keeps no bubbles holds none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the store fails: then each bubble may be in the trash or
+    /// not, and doing it again finishes.
+    fn drop_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = bubbles;
+        std::future::ready(Ok(()))
+    }
+
+    /// Brings `bubble` back from the trash, holding what it held when it was dropped
+    /// (promise 13): `true`, or `false` if it is not in the trash (never dropped, removed
+    /// from the trash, or restored already), and nothing changed.
+    ///
+    /// For a workspace brought back: before the metadata says so, so that no workspace that
+    /// is not dropped ever has its bubble in the trash.
+    ///
+    /// The default restores nothing: a store that keeps no bubbles holds none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::BeingRemoved`] if a removal of the bubble began and was stopped: it is
+    /// never brought back in part. [`StoreError::Failed`] if the store fails: then the
+    /// bubble may be restored or not, and doing it again finishes.
+    fn restore_bubble(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let _ = bubble;
+        std::future::ready(Ok(false))
+    }
+
+    /// Removes for good each of `bubbles` that is in the trash (promise 13): every object
+    /// of its namespaces, and every record whose key starts with
+    /// [`bubble_records_prefix`](crate::bubble_records_prefix)`(bubble)`. A bubble that is
+    /// not in the trash is left whole: this is how a store never removes the work of a
+    /// workspace that was not dropped. The one removal of a bubble a store makes.
+    ///
+    /// The default removes nothing: a store that keeps no bubbles holds none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the store fails: then a bubble may be removed in part,
+    /// still in the trash, and doing it again finishes.
+    fn remove_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = bubbles;
+        std::future::ready(Ok(()))
+    }
+
+    /// The bubbles in the trash, in the order of their ids: those
+    /// [`drop_bubbles`](Self::drop_bubbles) put there, and that were neither restored nor
+    /// removed.
+    ///
+    /// The default holds none: a store that keeps no bubbles.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the store fails.
+    fn bubbles_in_trash(&self) -> impl Future<Output = Result<Vec<BubbleId>, StoreError>> + Send {
+        std::future::ready(Ok(Vec::new()))
+    }
+
+    /// How many bytes the objects of `bubble` take, in all its namespaces, in the trash or
+    /// not: 0 for a bubble that holds nothing. What a store counts is its own (the bytes
+    /// on its disk, or those of the objects): it only grows as objects are put, and is what
+    /// a person weighs to decide what to drop.
+    ///
+    /// The default is 0: a store that keeps no bubbles holds none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the store fails.
+    fn bubble_bytes(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        let _ = bubble;
+        std::future::ready(Ok(0))
+    }
 }
 
-/// The refusal of a call in `ns` by a store that keeps no regions: `None` in the public
-/// namespace.
-fn no_regions(ns: &Namespace) -> Option<StoreError> {
-    ns.region().map(|region| StoreError::NoRegions {
-        region: region.clone(),
-    })
+/// The refusal of a call in `ns` by a store that keeps neither regions nor bubbles: `None`
+/// in the public namespace.
+fn not_kept(ns: &Namespace) -> Option<StoreError> {
+    match (ns.bubble(), ns.region()) {
+        (Some(bubble), _) => Some(StoreError::NoBubbles { bubble: *bubble }),
+        (None, Some(region)) => Some(StoreError::NoRegions {
+            region: region.clone(),
+        }),
+        (None, None) => None,
+    }
 }
 
 /// Checks that an object of type `ty`, named `id`, may live in the namespace `ns`, as
-/// promise 10 says: every type in the public namespace, only the bytes of files in a
-/// region's. A store that keeps regions calls it before it stores anything in a region.
+/// promises 10 and 12 say: every type in the public namespace and in a bubble's public part,
+/// only the bytes of files in a region's, in a bubble or not. A store that keeps regions
+/// calls it before it stores anything in a region.
 ///
 /// # Errors
 ///

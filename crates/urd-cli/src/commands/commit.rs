@@ -770,9 +770,10 @@ async fn put_in<E: Env, A: RepoApi>(
     let (mut contents, mut cut) = (Vec::new(), Cut::default());
     for chunk in files.chunks(MAX_ITEMS) {
         let ids: Vec<ContentId> = chunk.iter().map(|(_, now)| now.content).collect();
-        let held = match ns {
-            Namespace::Public => api.has_contents(&ids).await,
-            ns @ Namespace::Region(_) => api.has_contents_in(ns, &ids).await,
+        let held = if ns.is_public() {
+            api.has_contents(&ids).await
+        } else {
+            api.has_contents_in(ns, &ids).await
         }
         .map_err(|error| engine_failure(&error, location))?;
         for (&(path, now), held) in chunk.iter().zip(held) {
@@ -800,9 +801,10 @@ async fn send_contents<A: RepoApi>(
     ns: &Namespace,
     contents: Vec<Vec<u8>>,
 ) -> Result<(), Failure> {
-    match ns {
-        Namespace::Public => api.put_contents(contents).await,
-        ns @ Namespace::Region(_) => api.put_contents_in(ns, contents).await,
+    if ns.is_public() {
+        api.put_contents(contents).await
+    } else {
+        api.put_contents_in(ns, contents).await
     }
     .map_err(|error| engine_failure(&error, location))?;
     Ok(())

@@ -436,9 +436,10 @@ pub(super) async fn put_contents<E: Env, S: Source, O: Overlay<File = FileOf<E>>
         let mut bytes = 0u64;
         for chunk in group.chunks(MAX_ITEMS) {
             let ids: Vec<ContentId> = chunk.iter().map(|(_, _, now)| now.content).collect();
-            let held = match ns {
-                Namespace::Public => client.has_contents(&ids).await,
-                ns @ Namespace::Region(_) => client.has_contents_in(ns, &ids).await,
+            let held = if ns.is_public() {
+                client.has_contents(&ids).await
+            } else {
+                client.has_contents_in(ns, &ids).await
             }
             .map_err(|error| upstream(&error))?;
             for (&(_, path, now), held) in chunk.iter().zip(held) {
@@ -484,9 +485,10 @@ async fn send_contents(
     ns: &Namespace,
     contents: Vec<Vec<u8>>,
 ) -> Result<(), connectrpc::ConnectError> {
-    match ns {
-        Namespace::Public => client.put_contents(contents).await,
-        ns @ Namespace::Region(_) => client.put_contents_in(ns, contents).await,
+    if ns.is_public() {
+        client.put_contents(contents).await
+    } else {
+        client.put_contents_in(ns, contents).await
     }
     .map(|_| ())
     .map_err(|error| upstream(&error))
