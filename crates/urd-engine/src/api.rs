@@ -2092,8 +2092,10 @@ pub trait RepoApi: Send + Sync {
     }
 
     /// The conflicts the tree of `at` holds: each path where the sides of a merge disagree,
-    /// with its conflict object, in the order of paths; none for a changeset of a ref. One
-    /// read of the record of the changeset's conflicts, then one lookup a path.
+    /// with its conflict object and why the other side changed it, in the order of paths;
+    /// none for a changeset of a ref. One read of the record of the changeset's conflicts,
+    /// then one lookup a path, and one read of each changeset of the other side it names,
+    /// once (see [`ConflictAt::why`]).
     ///
     /// The default holds none: an implementation that keeps no conflicts.
     ///
@@ -2104,8 +2106,7 @@ pub trait RepoApi: Send + Sync {
     fn conflicts(
         &self,
         at: ChangesetId,
-    ) -> impl Future<Output = Result<Vec<(RepoPath, urd_types::id::ConflictId)>, Error>> + Send
-    {
+    ) -> impl Future<Output = Result<Vec<ConflictAt>, Error>> + Send {
         let _ = at;
         std::future::ready(Ok(Vec::new()))
     }
@@ -2639,6 +2640,21 @@ pub struct SyncConflict {
     /// The path, how the sides clash, and the context: the files, the hunks, and the
     /// changesets of the new base that touched it ([`Conflict::context`](crate::Conflict)).
     pub about: crate::Conflict,
+}
+
+/// A conflict the tree of a changeset holds, as [`RepoApi::conflicts`] answers it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConflictAt {
+    /// Its path.
+    pub path: RepoPath,
+    /// Its conflict object, in the namespace of the path.
+    pub conflict: urd_types::id::ConflictId,
+    /// Why the other side changed the path: its changesets that touched it, newest first,
+    /// as the sync that held the conflict answered them, each read as the answer reads it.
+    /// None where it is not known: a conflict held before syncs kept why, one past those a
+    /// sync answers with context ([`MAX_CONTEXT_FILES`](crate::MAX_CONTEXT_FILES)), or one
+    /// that no sync held.
+    pub why: Vec<crate::OtherChange>,
 }
 
 /// Why a version of a change was made.

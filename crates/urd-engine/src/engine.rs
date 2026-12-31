@@ -1539,10 +1539,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
             .map_err(Error::objects)
     }
 
-    async fn conflicts(
-        &self,
-        at: ChangesetId,
-    ) -> Result<Vec<(RepoPath, urd_types::id::ConflictId)>, Error> {
+    async fn conflicts(&self, at: ChangesetId) -> Result<Vec<crate::ConflictAt>, Error> {
         crate::conflicted::conflicts(self, at).await
     }
 

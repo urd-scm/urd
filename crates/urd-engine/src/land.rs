@@ -64,7 +64,7 @@
 //! its round or merging, waits for the first's answer and answers it.
 
 pub(crate) mod above;
-mod context;
+pub(crate) mod context;
 mod flights;
 pub(crate) mod known;
 mod merge;

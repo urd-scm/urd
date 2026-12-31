@@ -1695,10 +1695,7 @@ impl RepoApi for RemoteClient {
             .transpose()
     }
 
-    async fn conflicts(
-        &self,
-        at: ChangesetId,
-    ) -> Result<Vec<(RepoPath, urd_types::id::ConflictId)>, Error> {
+    async fn conflicts(&self, at: ChangesetId) -> Result<Vec<urd_engine::ConflictAt>, Error> {
         let request = pb::ConflictsRequest {
             changeset: id_bytes(at),
             ..Default::default()
@@ -1711,7 +1708,17 @@ impl RepoApi for RemoteClient {
             answer
                 .conflicts
                 .iter()
-                .map(|at| Ok((wire::path(&at.path, "path")?, id(&at.conflict, "conflict")?)))
+                .map(|at| {
+                    Ok(urd_engine::ConflictAt {
+                        path: wire::path(&at.path, "path")?,
+                        conflict: id(&at.conflict, "conflict")?,
+                        why: at
+                            .why
+                            .iter()
+                            .map(crate::landing::other_change)
+                            .collect::<Read<_>>()?,
+                    })
+                })
                 .collect(),
         )
     }

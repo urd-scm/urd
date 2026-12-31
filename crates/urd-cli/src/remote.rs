@@ -706,10 +706,7 @@ impl<E: Env> RepoApi for Remote<E> {
         Ok(read)
     }
 
-    async fn conflicts(
-        &self,
-        at: ChangesetId,
-    ) -> Result<Vec<(RepoPath, urd_types::id::ConflictId)>, Error> {
+    async fn conflicts(&self, at: ChangesetId) -> Result<Vec<urd_engine::ConflictAt>, Error> {
         self.read(|client| async move { client.conflicts(at).await })
             .await
     }

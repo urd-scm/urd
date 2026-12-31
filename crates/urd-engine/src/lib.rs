@@ -557,7 +557,7 @@ pub use api::{
     Applied, Base, CommitFiles, Committed, Contents, Edit, GRAFT_FROM, Graft, MAX_CONFLICTS,
     MAX_INLINE_BYTES, MAX_MERGE_LINES, MergedFile, Revert,
 };
-pub use api::{SyncConflict, SyncOnto, SyncRequest, Synced};
+pub use api::{ConflictAt, SyncConflict, SyncOnto, SyncRequest, Synced};
 pub use approvals::{MAX_UNCOUNTED, NotCounted, Uncounted};
 pub use attach::{
     AttachSubject, Attachment, AttachmentAction, AttachmentHistoryPage, AttachmentKind,

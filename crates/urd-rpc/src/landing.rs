@@ -300,24 +300,51 @@ fn context_message(context: &ConflictContext) -> pb::ConflictContext {
             })
             .collect(),
         more_hunks: context.more_hunks,
-        why: context
-            .why
+        why: context.why.iter().map(other_change_message).collect(),
+        ..Default::default()
+    }
+}
+
+/// A changeset of the other side that touched a conflict's path, for the wire.
+pub(crate) fn other_change_message(other: &OtherChange) -> pb::OtherChange {
+    pb::OtherChange {
+        id: id_bytes(other.id),
+        change: other.change.map(|change| change.as_bytes().to_vec()),
+        message: other.message.clone(),
+        author: buffa::MessageField::some(wire::person_message(&other.author)),
+        plans: other
+            .plans
             .iter()
-            .map(|other| pb::OtherChange {
-                id: id_bytes(other.id),
-                change: other.change.map(|change| change.as_bytes().to_vec()),
-                message: other.message.clone(),
-                author: buffa::MessageField::some(wire::person_message(&other.author)),
-                plans: other
-                    .plans
-                    .iter()
-                    .map(|name| name.as_str().to_owned())
-                    .collect(),
-                ..Default::default()
-            })
+            .map(|name| name.as_str().to_owned())
             .collect(),
         ..Default::default()
     }
+}
+
+/// A changeset of the other side that touched a conflict's path, from the wire.
+pub(crate) fn other_change(other: &pb::OtherChange) -> Read<OtherChange> {
+    Ok(OtherChange {
+        id: id(&other.id, "id")?,
+        change: other
+            .change
+            .as_deref()
+            .map(|bytes| crate::amending::change_id(bytes, "change"))
+            .transpose()?,
+        message: other.message.clone(),
+        author: wire::person(
+            other
+                .author
+                .as_option()
+                .ok_or_else(|| Bad::missing("author"))?,
+        ),
+        plans: other
+            .plans
+            .iter()
+            .map(|name| {
+                urd_engine::AttachmentName::new(name).map_err(|error| Bad::new("plans", error))
+            })
+            .collect::<Read<_>>()?,
+    })
 }
 
 /// The context of a conflict, from the wire.
@@ -344,35 +371,7 @@ fn context(message: &pb::ConflictContext) -> Read<ConflictContext> {
             })
         })
         .collect::<Read<_>>()?;
-    let why = message
-        .why
-        .iter()
-        .map(|other| {
-            Ok(OtherChange {
-                id: id(&other.id, "id")?,
-                change: other
-                    .change
-                    .as_deref()
-                    .map(|bytes| crate::amending::change_id(bytes, "change"))
-                    .transpose()?,
-                message: other.message.clone(),
-                author: wire::person(
-                    other
-                        .author
-                        .as_option()
-                        .ok_or_else(|| Bad::missing("author"))?,
-                ),
-                plans: other
-                    .plans
-                    .iter()
-                    .map(|name| {
-                        urd_engine::AttachmentName::new(name)
-                            .map_err(|error| Bad::new("plans", error))
-                    })
-                    .collect::<Read<_>>()?,
-            })
-        })
-        .collect::<Read<_>>()?;
+    let why = message.why.iter().map(other_change).collect::<Read<_>>()?;
     Ok(ConflictContext {
         base: file(message.base.as_option())?,
         ours: file(message.ours.as_option())?,

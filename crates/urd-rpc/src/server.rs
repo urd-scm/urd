@@ -1464,10 +1464,15 @@ mod calls {
         let conflicts = repo.conflicts(at).await.map_err(failed)?;
         Ok(pb::ConflictsResponse {
             conflicts: conflicts
-                .into_iter()
-                .map(|(path, conflict)| pb::ConflictAt {
-                    path: path.as_str().to_owned(),
-                    conflict: conflict.hash().as_bytes().to_vec(),
+                .iter()
+                .map(|held| pb::ConflictAt {
+                    path: held.path.as_str().to_owned(),
+                    conflict: held.conflict.hash().as_bytes().to_vec(),
+                    why: held
+                        .why
+                        .iter()
+                        .map(crate::landing::other_change_message)
+                        .collect(),
                     ..Default::default()
                 })
                 .collect(),
