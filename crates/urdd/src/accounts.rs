@@ -14,8 +14,12 @@
 //! - **Any other user**, by the token of a sign-in, shows its own user and adds a key to it
 //!   with the proof that it holds one of its keys already: a challenge of
 //!   `urd.auth.v1.Auth` for that key, signed. The new key has the scope and the cap of the
-//!   key of the proof. A token narrowed to operations or to a repository reaches none of
-//!   this.
+//!   key of the proof. A user removes one of its own keys with the proof of another, never
+//!   of the key removed, and of one that reaches at least as far in its scope and its cap:
+//!   a lost key goes without an admin, and a narrower key, such as one a holder of the
+//!   users right added, removes none that reaches further. A holder of the users right
+//!   removes its own keys so too. A token narrowed to operations or to a repository reaches
+//!   none of this.
 //!
 //! Every change is logged: who, what, of which user.
 //!
@@ -103,6 +107,53 @@ fn not_managed(user: &User) -> UsersError {
          admin changes it",
         user.name
     ))
+}
+
+/// Whether `caller`, a manager, removes the key of `fingerprint` from `user`: it manages the
+/// user, and reaches the key's scope.
+fn check_managed_removal(
+    caller: &Caller,
+    user: &User,
+    fingerprint: &str,
+) -> Result<(), UsersError> {
+    if !manages(caller, user) {
+        return Err(not_managed(user));
+    }
+    let reached = user
+        .keys
+        .iter()
+        .any(|key| key.line.key.fingerprint() == fingerprint && caller.reaches_scope(&key.scope));
+    if !reached {
+        return Err(UsersError::NoKey(fingerprint.to_owned()));
+    }
+    Ok(())
+}
+
+/// Whether the holder of `proving`, a key of `user` when it was proven, removes the key of
+/// `fingerprint` from `user`: the user holds both still, they are two, and `proving`
+/// reaches at least as far.
+fn check_own_removal(user: &User, proving: &UserKey, fingerprint: &str) -> Result<(), UsersError> {
+    let removed = user
+        .keys
+        .iter()
+        .find(|key| key.line.key.fingerprint() == fingerprint)
+        .ok_or_else(|| UsersError::NoKey(fingerprint.to_owned()))?;
+    if removed.line.key == proving.line.key {
+        return Err(UsersError::Denied(
+            "the key of the proof is the key removed: prove with another of your keys".to_owned(),
+        ));
+    }
+    let proving = user.key(&proving.line.key).ok_or_else(|| {
+        UsersError::Denied("the key of the proof is no longer one of yours".to_owned())
+    })?;
+    if !proving.reaches_as_far_as(removed) {
+        return Err(UsersError::Denied(
+            "the key of the proof reaches less far than the key removed, in its repositories \
+             or its cap: prove with a key that reaches as far, or ask an admin"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The answer of a call that failed on `error`.
@@ -412,21 +463,34 @@ impl<E: Env> pb::Users for Service<E> {
         let request = request.to_owned_message();
         async move {
             let caller = self.caller(&context)?;
-            Self::manager(&caller)?;
-            let name = UserName::new(&request.name).map_err(failed)?;
+            let name = Self::named(&caller, &request.name)?;
+            let own = name.as_str() == caller.user();
+            let proving = match (&caller, request.proof.as_option()) {
+                (Caller::Admin(_), _) => None,
+                (_, Some(proof)) if own => {
+                    Some(self.proven(&context, caller.user(), proof).await?.key)
+                }
+                (Caller::Own(_), _) if !own => {
+                    return Err(ConnectError::permission_denied(
+                        "a user without the users right removes only its own keys",
+                    ));
+                }
+                (Caller::Own(_), _) => {
+                    return Err(ConnectError::permission_denied(
+                        "removing a key of your own user needs the proof that you hold another \
+                         of its keys",
+                    ));
+                }
+                (Caller::Users(..), _) => None,
+            };
+            let proof = proving.as_ref().map(|key| key.line.key.fingerprint());
             let fingerprint = request.fingerprint.clone();
             self.change(&name, {
                 let caller = caller.clone();
                 move |mut user| {
-                    if !manages(&caller, &user) {
-                        return Err(not_managed(&user));
-                    }
-                    let reached = user.keys.iter().any(|key| {
-                        key.line.key.fingerprint() == fingerprint
-                            && caller.reaches_scope(&key.scope)
-                    });
-                    if !reached {
-                        return Err(UsersError::NoKey(fingerprint));
+                    match &proving {
+                        Some(proving) => check_own_removal(&user, proving, &fingerprint)?,
+                        None => check_managed_removal(&caller, &user, &fingerprint)?,
                     }
                     user.remove_key(&fingerprint)?;
                     Ok((user, ()))
@@ -438,6 +502,7 @@ impl<E: Env> pb::Users for Service<E> {
                 by = caller.user(),
                 user = %name,
                 key = request.fingerprint,
+                proof = proof.as_deref(),
                 "removed a key"
             );
             Response::ok(pb::RemoveKeyResponse::default())

@@ -3,7 +3,8 @@
 //! works; the user of the last sign-in is remembered, and never guessed; keys of other types
 //! are passed over or refused; a token about to expire is renewed by itself when that asks
 //! nothing of anyone, and kept when it would; `urd key add` adds a key with the proof of
-//! another, and `urd key list` lists them.
+//! another, `urd key list` lists them with their caps, and `urd key remove` removes a lost
+//! key with the proof of another.
 //!
 //! The keys are made in the test's scratch directory, and the agent is one of the test's own,
 //! on a socket there: neither the user's keys nor the user's agent are ever reached. A test
@@ -603,6 +604,109 @@ fn a_user_adds_a_key_with_the_proof_of_another_and_lists_them() {
         assert_eq!(
             (code.as_str(), &details["problem"]),
             ("cannot-sign", &"unsupported-key".into())
+        );
+    });
+}
+
+#[test]
+fn a_user_removes_a_lost_key_with_the_proof_of_another_and_sees_the_caps() {
+    if !openssh() {
+        return;
+    }
+    on_loopback(|env, root, server| async move {
+        mkdir(&env, &root).await;
+        let keys = root.join("keys");
+        let laptop = make_key(&keys, "laptop", &["-t", "ed25519"], "");
+        let desktop = make_key(&keys, "desktop", &["-t", "ed25519"], "");
+        user_with(&server, "ada", &[&public_of(&laptop), &public_of(&desktop)]).await;
+        // A key that a holder of the users right of mono added: it reaches mono, and
+        // writes at most.
+        let ci = make_key(&keys, "ci", &["-t", "ed25519"], "");
+        users::add_key(
+            &RealEnv::new(),
+            &server.dir,
+            "ada",
+            &public_of(&ci).to_string(),
+            ["mono".to_owned()].into(),
+            Some(Op::Write),
+            "lead",
+        )
+        .await
+        .unwrap();
+        let home = root.join("home");
+        let vars = someone(&home, None);
+        let url = server.url();
+        let line = [
+            "login",
+            &url,
+            "--user",
+            "ada",
+            "--key",
+            desktop.to_str().unwrap(),
+        ];
+        assert_eq!(urd(&env, &root, &vars, &line).await.exit, Exit::Ok);
+        // The list shows each key's cap.
+        let listed = doc(&urd(&env, &root, &vars, &["key", "list", &url, "--json"]).await);
+        let caps: Vec<&Value> = listed["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| &key["max_op"])
+            .collect();
+        assert_eq!(caps, [&Value::Null, &Value::Null, &"write".into()]);
+        let text = urd(&env, &root, &vars, &["key", "list", &url]).await;
+        assert!(
+            text.out
+                .contains("ci (reaches mono, at most write, added by lead)"),
+            "{text:?}"
+        );
+
+        // The laptop is lost: the key of the last sign-in proves its removal.
+        let lost = public_of(&laptop).key.fingerprint();
+        let line = ["key", "remove", &url, &lost, "--json"];
+        let removed = doc(&urd(&env, &root, &vars, &line).await);
+        assert_eq!(removed["schema"], "urd.key-remove.v1");
+        assert_eq!(removed["user"], "ada");
+        assert_eq!(removed["fingerprint"], lost.as_str());
+        let listed = doc(&urd(&env, &root, &vars, &["key", "list", &url, "--json"]).await);
+        assert_eq!(listed["keys"].as_array().unwrap().len(), 2);
+        let line = ["login", &url, "--key", laptop.to_str().unwrap()];
+        assert_ne!(urd(&env, &root, &vars, &line).await.exit, Exit::Ok);
+        // The key that proves is never the key removed: refused before any call.
+        let own = public_of(&desktop).key.fingerprint();
+        let line = ["key", "remove", &url, &own, "--json"];
+        let (code, details) = failed(&urd(&env, &root, &vars, &line).await);
+        assert_eq!(
+            (code.as_str(), &details["argument"]),
+            ("usage", &"--key".into())
+        );
+        // Nor does a key of a narrower reach remove it: the server refuses.
+        let ci_arg = ci.to_str().unwrap();
+        let line = ["key", "remove", &url, &own, "--key", ci_arg, "--json"];
+        let (code, _) = failed(&urd(&env, &root, &vars, &line).await);
+        assert_eq!(code, "denied");
+        // Another key of the same reach removes it: one added with the proof of the desktop.
+        let tablet = make_key(&keys, "tablet", &["-t", "ed25519"], "");
+        let tablet_arg = tablet.to_str().unwrap();
+        let line = ["key", "add", &url, tablet_arg];
+        assert_eq!(urd(&env, &root, &vars, &line).await.exit, Exit::Ok);
+        let line = ["key", "remove", &url, &own, "--key", tablet_arg];
+        let text = urd(&env, &root, &vars, &line).await;
+        assert_eq!(text.exit, Exit::Ok, "{text:?}");
+        assert!(text.out.contains(&own), "{text:?}");
+        let listed = doc(&urd(&env, &root, &vars, &["key", "list", &url, "--json"]).await);
+        let fingerprints: Vec<&str> = listed["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key["fingerprint"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            fingerprints,
+            [
+                public_of(&ci).key.fingerprint(),
+                public_of(&tablet).key.fingerprint()
+            ]
         );
     });
 }

@@ -133,7 +133,7 @@
 //! | `unknown-remote` | 1 | a remote named is not one the repository's configuration gives; or none is named, and the repository has no remote, or several |
 //! | `remote-exists` | 1 | `urd remote add` of a name given already |
 //! | `invalid-token` | 1 | `urd login --token` found no token on standard input, or text that does not read as one |
-//! | `cannot-sign` | 1 | `urd login` or `urd key add` found no SSH key that signs in, only keys of other types than Ed25519 and ECDSA P-256, no `ssh-keygen`, or `ssh-keygen` could not sign: a passphrase not given, a key the agent does not hold, a security key not touched |
+//! | `cannot-sign` | 1 | `urd login`, `urd key add` or `urd key remove` found no SSH key that signs in, only keys of other types than Ed25519 and ECDSA P-256, no `ssh-keygen`, or `ssh-keygen` could not sign: a passphrase not given, a key the agent does not hold, a security key not touched |
 //! | `unreachable` | 4 | the server could not be reached, the connection broke during a call, or no answer came in time |
 //! | `unauthenticated` | 1 | the server takes no call without a good token, and the command had none: none kept for the server, or one expired, revoked or of another server |
 //! | `denied` | 3 | the token is good, and does not allow the call: a write with a token that reads, a call of another repository, a change of the regions without a token that administers the repository, a read of a region by a user who is not of its readers, a write by one not of its writers, the revocation of another's attestation without a token that administers the repository, a write of an attachment of another's workspace, or of the repository or a redaction without a token that administers it |
@@ -516,6 +516,21 @@ async fn dispatch_remote<E: Env>(
             KeyCommand::List { server, user } => {
                 reply(commands::key::list(&server, user.as_deref(), context).await)
             }
+            KeyCommand::Remove {
+                server,
+                fingerprint,
+                user,
+                key,
+            } => reply(
+                commands::key::remove(
+                    &server,
+                    &fingerprint,
+                    user.as_deref(),
+                    key.as_deref(),
+                    context,
+                )
+                .await,
+            ),
         },
         Command::Publish(args) => reply(commands::publish::run(&args, context, err).await),
         Command::Clone(args) => reply(commands::clone::run(&args, context, err).await),

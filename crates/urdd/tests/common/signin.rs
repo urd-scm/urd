@@ -164,9 +164,27 @@ pub async fn add_key(
 
 /// `Users/RemoveKey` of the key of the fingerprint `fingerprint` of `name`.
 pub async fn remove_key(client: &RemoteClient, name: &str, fingerprint: &str) -> Result<(), Error> {
+    remove_key_with(client, name, fingerprint, None).await
+}
+
+/// `Users/RemoveKey` of the key of the fingerprint `fingerprint` of `name`, with `proof` if
+/// given: a challenge and its signature.
+pub async fn remove_key_with(
+    client: &RemoteClient,
+    name: &str,
+    fingerprint: &str,
+    proof: Option<(Vec<u8>, String)>,
+) -> Result<(), Error> {
     let request = pu::RemoveKeyRequest {
         name: name.to_owned(),
         fingerprint: fingerprint.to_owned(),
+        proof: proof
+            .map(|(challenge, signature)| pu::Proof {
+                challenge,
+                signature,
+                ..Default::default()
+            })
+            .into(),
         ..Default::default()
     };
     client

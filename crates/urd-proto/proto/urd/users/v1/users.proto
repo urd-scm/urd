@@ -10,8 +10,8 @@
 //   it sees of each user only the grants of those repositories and the keys whose scope is
 //   within them, and the keys it adds carry those repositories as their scope and `write`
 //   as their cap;
-// - any other token of a user who signed in shows its own user and adds a key to it, with
-//   the proof that the user holds a key already on its list.
+// - any other token of a user who signed in shows its own user, and adds a key to it or
+//   removes one of its keys, with the proof that the user holds another key on its list.
 //
 // A key has a scope, the repositories a token of a sign-in with it reaches (`*` for every
 // one), and may have a cap, the most such a token does there. A sign-in's token holds the
@@ -41,7 +41,8 @@ service Users {
   rpc Add(AddRequest) returns (AddResponse);
   // Adds a key to a user. Needs `admin` or `users`, or the user's own token with a proof.
   rpc AddKey(AddKeyRequest) returns (AddKeyResponse);
-  // Removes a key from a user. Needs `admin`, or `users` for a key within its scope.
+  // Removes a key from a user. Needs `admin`, or `users` for a key within its scope, or
+  // the user's own token with the proof of another of its keys.
   rpc RemoveKey(RemoveKeyRequest) returns (RemoveKeyResponse);
   // Sets what a user may do on a repository. Needs `admin` or `users`.
   rpc Grant(GrantRequest) returns (GrantResponse);
@@ -135,10 +136,14 @@ message AddKeyResponse {
 }
 
 message RemoveKeyRequest {
-  // The user.
+  // The user; empty for the caller's own.
   string name = 1;
   // The fingerprint of the key.
   string fingerprint = 2;
+  // The proof, needed to remove a key of the caller's own user without `admin`: by
+  // another of its keys, never the one removed, which reaches at least as far, in its
+  // scope and its cap. With it, a user removes a lost key with no admin.
+  Proof proof = 3;
 }
 
 message RemoveKeyResponse {}
