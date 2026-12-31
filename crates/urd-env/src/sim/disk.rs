@@ -304,6 +304,10 @@ type NodeId = u64;
 
 const ROOT: NodeId = 0;
 
+/// The fewest nodes a disk holds before it forgets those nothing reaches: see
+/// [`Disk::collect_garbage`].
+const GARBAGE_MIN: usize = 256;
+
 enum Node {
     File(FileNode),
     Dir(DirNode),
@@ -553,6 +557,9 @@ pub(crate) struct Disk {
     mounts: u64,
     /// Whether the system refuses to make links: see [`Disk::refuse_links`].
     links_refused: bool,
+    /// How many nodes it held after it last forgot those nothing reaches: see
+    /// [`Disk::collect_garbage`].
+    collected: usize,
 }
 
 fn error(kind: io::ErrorKind, message: &'static str) -> io::Error {
@@ -695,6 +702,7 @@ impl Disk {
             mounted: BTreeMap::new(),
             mounts: 0,
             links_refused: false,
+            collected: 1,
         }
     }
 
@@ -1398,6 +1406,9 @@ impl Disk {
                 self.collect_garbage();
             }
             SyncPoint::Everything { before } => {
+                // It walks every node, and says which operations it made durable: those of
+                // nodes nothing reaches go first, as after each change.
+                self.collect_all_garbage();
                 // Operations are numbered in the order they were made: what came before is a
                 // prefix of each file's pending operations, and of the journal.
                 for node in self.nodes.values_mut() {
@@ -1547,10 +1558,12 @@ impl Disk {
             .sum()
     }
 
-    fn check_growth(&self, id: NodeId, new_len: u64, capacity: Option<u64>) -> io::Result<()> {
+    fn check_growth(&mut self, id: NodeId, new_len: u64, capacity: Option<u64>) -> io::Result<()> {
         let Some(capacity) = capacity else {
             return Ok(());
         };
+        // The count walks every node: those nothing reaches go first, as after each change.
+        self.collect_all_garbage();
         let old_len = self.len(id)?;
         if new_len > old_len && self.used() + (new_len - old_len) > capacity {
             return Err(error(io::ErrorKind::StorageFull, "the disk is full"));
@@ -1656,6 +1669,8 @@ impl Disk {
         times_rng: &mut SimRng,
         mode: CrashMode,
     ) -> String {
+        // It walks every node: those nothing reaches go first, as after each change.
+        self.collect_all_garbage();
         let issued = |number: u64| !never_issued.iter().any(|ops| ops.contains(&number));
         let journal = std::mem::take(&mut self.journal);
         self.journal_consumed += journal.len() as u64;
@@ -1824,9 +1839,24 @@ impl Disk {
         report
     }
 
+    /// Forgets the nodes nothing can reach any more, once it holds twice as many nodes as
+    /// it did the last time, and at least [`GARBAGE_MIN`]: each walk of every node costs as
+    /// much as the disk holds, too much after each change of a disk of thousands.
+    ///
+    /// A node nothing reaches is never reached again: no entry names it, no handle holds
+    /// it, and only a change of something reached can name a node. So keeping it a while
+    /// changes no answer, but where every node is walked: a crash, a sync of the whole
+    /// disk, and the count of the bytes it holds forget them first
+    /// ([`Disk::collect_all_garbage`]), and see the nodes an eager collection leaves.
+    fn collect_garbage(&mut self) {
+        if self.nodes.len() >= self.collected.saturating_mul(2).max(GARBAGE_MIN) {
+            self.collect_all_garbage();
+        }
+    }
+
     /// Forgets the nodes nothing can reach any more: not the live or durable tree, not the
     /// journal, not an open handle.
-    fn collect_garbage(&mut self) {
+    fn collect_all_garbage(&mut self) {
         let mut reachable = std::collections::BTreeSet::new();
         let mut stack = vec![ROOT];
         for change in &self.journal {
@@ -1849,6 +1879,7 @@ impl Disk {
         }
         self.nodes.retain(|id, _| reachable.contains(id));
         self.mounted.retain(|id, _| reachable.contains(id));
+        self.collected = self.nodes.len();
     }
 }
 
