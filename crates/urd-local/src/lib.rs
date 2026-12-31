@@ -232,12 +232,13 @@
 //! [`Local`] keeps bubbles ([`urd_store::Namespace::Bubble`] and
 //! [`urd_store::Namespace::BubbleRegion`]), as it keeps regions: each namespace of a bubble
 //! is a store of objects of its own, made by the first put in it, never by a read, opened at
-//! the first call that needs it, synced by a barrier and closed by the close. A bubble's
-//! stores are in its folder, `bubbles/<id>/`: its public part in `objects/`, a region's
-//! namespace in it in `regions/<region>/`. Their indexes live in the metadata store under
-//! the keys that start with [`BUBBLE_INDEX_PREFIX`], the bubble's id, `/`, then the same
-//! names: `objects/` or `regions/<region>/`. A bubble's records are records like the others,
-//! under `once/` and the bubble's prefix ([`urd_store::bubble_records_prefix`]).
+//! the first call that needs it, synced by a barrier if it was put in since the last one,
+//! and closed by the close. A bubble's stores are in its folder, `bubbles/<id>/`: its
+//! public part in `objects/`, a region's namespace in it in `regions/<region>/`. Their
+//! indexes live in the metadata store under the keys that start with
+//! [`BUBBLE_INDEX_PREFIX`], the bubble's id, `/`, then the same names: `objects/` or
+//! `regions/<region>/`. A bubble's records are records like the others, under `once/` and
+//! the bubble's prefix ([`urd_store::bubble_records_prefix`]).
 //!
 //! A bubble goes through a trash, and the key [`BUBBLE_TRASH_PREFIX`] and its id, in the
 //! metadata store, says that it is there: while the key is there, no store of the bubble
@@ -1266,6 +1267,9 @@ impl<E: Env> Local<E> {
             Some(frame) => objects.put_frame(id, ty.tag(), &bytes, frame).await,
             None => objects.put(id, ty.tag(), &bytes).await,
         };
+        // A put in a bubble is noted before it is answered: a barrier that begins after
+        // the answer syncs its store.
+        stores.bubbles.put_in(ns);
         match put {
             Ok(urd_segstore::Put::Stored) => Ok(Put::Stored),
             Ok(urd_segstore::Put::AlreadyPresent) => Ok(Put::AlreadyThere),

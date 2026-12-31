@@ -19,7 +19,7 @@
 //! removes the folder, wherever a crash left it, then the keys of its indexes, its records,
 //! and the key last. Each step can be done again after a crash, and finishes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use urd_env::{EntryKind, Env, Fs};
 use urd_meta::{KeyRange, MetaBackend, Txn, Write};
 use urd_segstore::SegStore;
-use urd_store::{BubbleId, RegionId, StoreError, bubble_records_prefix};
+use urd_store::{BubbleId, Namespace, RegionId, StoreError, bubble_records_prefix};
 
 use crate::meta::Meta;
 use crate::regions::{is_dir, remove_tree};
@@ -55,6 +55,9 @@ pub(crate) struct Bubbles<E: Env> {
     writing: bool,
     /// The stores opened, by namespace.
     open: RwLock<BTreeMap<Space, SegStore<E>>>,
+    /// The namespaces put in since the last sync: the next syncs their stores alone, as a
+    /// repository may hold thousands of bubbles, each written now and then.
+    written: std::sync::Mutex<BTreeSet<Space>>,
     /// Held while a store opens, and while bubbles go to the trash, come back or are
     /// removed ([`Moving`]); and by the close. It holds whether the repository is closed.
     moving: Mutex<bool>,
@@ -76,6 +79,7 @@ impl<E: Env> Bubbles<E> {
             meta,
             writing,
             open: RwLock::default(),
+            written: std::sync::Mutex::default(),
             moving: Mutex::new(false),
         }
     }
@@ -189,23 +193,45 @@ impl<E: Env> Bubbles<E> {
             .collect())
     }
 
-    /// Syncs what each store open wrote, and has its index take their entries: the first
-    /// failure, once each was asked.
-    pub(crate) async fn sync(&self) -> Result<(), StoreError> {
-        let all: Vec<(Space, SegStore<E>)> = self
-            .open
-            .read()
+    /// Notes a put in `ns`, once made and before it is answered, if `ns` is a bubble's:
+    /// the next sync syncs its store.
+    pub(crate) fn put_in(&self, ns: &Namespace) {
+        let space = match ns {
+            Namespace::Bubble(bubble) => (*bubble, None),
+            Namespace::BubbleRegion(bubble, region) => (*bubble, Some(region.clone())),
+            Namespace::Public | Namespace::Region(_) => return,
+        };
+        self.written
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .insert(space);
+    }
+
+    /// Syncs what each store put in since the last sync wrote, and has its index take their
+    /// entries: the first failure, once each was asked. A put answered before the sync
+    /// began was noted before its answer ([`Bubbles::put_in`]), so its store is synced; one
+    /// noted after was answered after, and waits for the next. A store closed since synced
+    /// as it closed. After a failure, the stores are noted again, for the next sync to try.
+    pub(crate) async fn sync(&self) -> Result<(), StoreError> {
+        let written =
+            std::mem::take(&mut *self.written.lock().unwrap_or_else(PoisonError::into_inner));
+        let stores: Vec<(Space, SegStore<E>)> = written
             .iter()
-            .map(|(space, store)| (space.clone(), store.clone()))
+            .filter_map(|space| Some((space.clone(), self.opened(space)?)))
             .collect();
         let mut first = Ok(());
-        for ((bubble, _), store) in all {
+        for ((bubble, _), store) in stores {
             if let Err(error) = store.sync().await
                 && first.is_ok()
             {
                 first = Err(bubble_failed(&bubble, error));
             }
+        }
+        if first.is_err() {
+            self.written
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(written);
         }
         first
     }
@@ -287,8 +313,10 @@ impl<E: Env> Bubbles<E> {
     }
 
     /// Takes the stores open of `bubbles` out of those open, and closes each, synced first:
-    /// what a put answered before is durable then, as a barrier would have made it. The
-    /// first failure, once each was closed.
+    /// what a put answered before is durable then, as a barrier would have made it. They
+    /// close [`CLOSING_AT_ONCE`] at a time, each on a task of its own, so that the metadata
+    /// store takes the last entries of their indexes in few commits, and the calls of others
+    /// still get the disk meanwhile. The first failure, once each was closed.
     async fn close_stores_of(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
         let closing: Vec<(BubbleId, SegStore<E>)> = {
             let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
@@ -303,14 +331,27 @@ impl<E: Env> Bubbles<E> {
                 .collect()
         };
         let mut first = Ok(());
-        for (bubble, store) in closing {
-            let synced = store.sync().await;
-            store.close().await;
-            if let Err(error) = synced
-                && first.is_ok()
-            {
-                first = Err(bubble_failed(&bubble, error));
+        let mut note = |joined: Result<Result<(), StoreError>, tokio::task::JoinError>| {
+            let closed = joined.unwrap_or_else(|panic| Err(StoreError::failed(panic)));
+            if closed.is_err() && first.is_ok() {
+                first = closed;
             }
+        };
+        let mut syncs = tokio::task::JoinSet::new();
+        for (bubble, store) in closing {
+            if syncs.len() == CLOSING_AT_ONCE
+                && let Some(joined) = syncs.join_next().await
+            {
+                note(joined);
+            }
+            syncs.spawn(async move {
+                let synced = store.sync().await;
+                store.close().await;
+                synced.map_err(|error| bubble_failed(&bubble, error))
+            });
+        }
+        while let Some(joined) = syncs.join_next().await {
+            note(joined);
         }
         first
     }
@@ -386,33 +427,40 @@ impl<E: Env> Bubbles<E> {
         removed
             .await
             .map_err(|(bubble, error)| bubble_io_failed(&bubble, error))?;
+        // The keys of every bubble's indexes and records, deleted together, before any key
+        // of the trash: a crash in between leaves each key there, and the removal again
+        // finds what is left.
+        let mut deletes = Vec::new();
         for bubble in bubbles {
-            self.delete_prefix(&bubble_prefix(bubble)).await?;
+            deletes.extend(self.keys_under(&bubble_prefix(bubble)).await?);
             let records = [RECORD_PREFIX, &bubble_records_prefix(bubble)].concat();
-            self.delete_prefix(&records).await?;
+            deletes.extend(self.keys_under(&records).await?);
         }
+        self.commit(deletes.into_iter().map(Write::Delete).collect())
+            .await?;
         let keys = bubbles
             .iter()
             .map(|bubble| Write::Delete(trash_key(bubble)));
         self.commit(keys.collect()).await
     }
 
-    /// Deletes every key of the metadata store that starts with `prefix`, a transaction of
-    /// at most [`DELETES`] keys at a time.
-    async fn delete_prefix(&self, prefix: &[u8]) -> Result<(), StoreError> {
+    /// Every key of the metadata store that starts with `prefix`, read [`DELETES`] at a
+    /// time.
+    async fn keys_under(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, StoreError> {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let range = KeyRange::prefix(prefix);
         loop {
-            let found = self.meta.scan(KeyRange::prefix(prefix), DELETES).await;
+            let from = match keys.last() {
+                Some(last) => range.after(last),
+                None => range.clone(),
+            };
+            let found = self.meta.scan(from, DELETES).await;
             let found = found.map_err(meta_failed)?.value;
-            if found.is_empty() {
-                return Ok(());
+            let full = found.len() == DELETES;
+            keys.extend(found.into_iter().map(|(key, _)| key));
+            if !full {
+                return Ok(keys);
             }
-            self.commit(
-                found
-                    .into_iter()
-                    .map(|(key, _)| Write::Delete(key))
-                    .collect(),
-            )
-            .await?;
         }
     }
 
@@ -476,6 +524,10 @@ pub(crate) const DROPPED: &[u8] = b"dropped";
 
 /// The value of the key of the trash of a bubble whose removal began: it is never restored.
 pub(crate) const REMOVING: &[u8] = b"removing";
+
+/// How many stores of bubbles close at once: enough for the metadata store to take the
+/// entries of their indexes in few commits, few enough for other calls to get the disk.
+const CLOSING_AT_ONCE: usize = 16;
 
 /// The name of the folder, in a bubble's, of the store of its public part.
 const OBJECTS_IN_BUBBLE: &str = "objects";
