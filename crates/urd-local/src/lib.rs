@@ -231,9 +231,12 @@
 //!
 //! [`Local`] keeps bubbles ([`urd_store::Namespace::Bubble`] and
 //! [`urd_store::Namespace::BubbleRegion`]), as it keeps regions: each namespace of a bubble
-//! is a store of objects of its own, made by the first put in it, never by a read, opened at
-//! the first call that needs it, synced by a barrier if it was put in since the last one,
-//! and closed by the close. A bubble's stores are in its folder, `bubbles/<id>/`: its
+//! is a store of objects of its own, made by the first put in it or by
+//! [`ObjectBackend::make_bubble`], never by a read, opened at the first call that needs it,
+//! synced by a barrier if it was put in since the last one, and closed by the close. At most
+//! [`Options::open_bubbles`] stores stay open: past that, opening one closes, each synced
+//! first, those no call took for the longest time, never one a call holds. A bubble's stores
+//! are in its folder, `bubbles/<id>/`: its
 //! public part in `objects/`, a region's namespace in it in `regions/<region>/`. Their
 //! indexes live in the metadata store under the keys that start with
 //! [`BUBBLE_INDEX_PREFIX`], the bubble's id, `/`, then the same names: `objects/` or
@@ -407,7 +410,7 @@ pub use layout::{
 pub use lock::LOCK_RETRY;
 #[cfg(feature = "bugs")]
 pub use options::Bug;
-pub use options::{Options, TREE_LEVEL};
+pub use options::{OPEN_BUBBLES, Options, TREE_LEVEL};
 
 use bubbles::{Bubbles, bubble_failed};
 use layout::MAX_FOUND;
@@ -1022,6 +1025,12 @@ impl<E: Env> Local<E> {
         self.inner.stores.meta.converted()
     }
 
+    /// How many stores of bubbles are open now: at most [`Options::open_bubbles`], but for
+    /// those calls hold.
+    pub fn open_bubble_stores(&self) -> usize {
+        self.inner.stores.bubbles.open_count()
+    }
+
     /// The metadata store, for the state that is not a set-once record: references,
     /// workspaces, logs. Nothing may write under [`RECORD_PREFIX`], where the records live,
     /// nor under [`OBJECT_INDEX_PREFIX`] and [`REGION_INDEX_PREFIX`], where the indexes of
@@ -1303,8 +1312,8 @@ impl<E: Env> Local<E> {
     async fn store_of(&self, ns: &Namespace, make: bool) -> Result<Option<Objects<E>>, StoreError> {
         let stores = &self.inner.stores;
         let store = match ns {
-            Namespace::Public => Some(stores.objects.clone()),
-            Namespace::Region(region) => stores.regions.store(region, make).await?,
+            Namespace::Public => Some(Arc::new(stores.objects.clone())),
+            Namespace::Region(region) => stores.regions.store(region, make).await?.map(Arc::new),
             Namespace::Bubble(bubble) => stores.bubbles.store(&(*bubble, None), make).await?,
             Namespace::BubbleRegion(bubble, region) => {
                 let space = (*bubble, Some(region.clone()));
@@ -1333,7 +1342,9 @@ impl<E: Env> Local<E> {
 /// A store of objects of a repository, the public one, a region's or a bubble's, with its
 /// namespace.
 struct Objects<E: Env> {
-    store: SegStore<E>,
+    /// Shared, as a store of a bubble is with the stores open: it is never closed while a
+    /// call holds it.
+    store: Arc<SegStore<E>>,
     ns: Namespace,
 }
 
@@ -1607,6 +1618,18 @@ impl<E: Env> ObjectBackend for Local<E> {
         .await?;
         stores.barrier().await?;
         stores.regions.remove_aside(region).await
+    }
+
+    /// Makes the store of the public part of `bubble` in its folder, durably, and opens it,
+    /// as its first put would. See [Bubbles](crate#bubbles).
+    async fn make_bubble(&self, bubble: &BubbleId) -> Result<(), StoreError> {
+        self.check_writable()?;
+        let bubbles = &self.inner.stores.bubbles;
+        bubbles.store(&(*bubble, None), true).await?;
+        // In a repository that defers, the next barrier syncs the new store's segment and
+        // folder, as it would after a put: so the first put in it has nothing more to sync.
+        bubbles.put_in(&Namespace::PUBLIC.in_bubble(*bubble));
+        Ok(())
     }
 
     /// Writes the key of the trash of each bubble, and makes it durable with all that came

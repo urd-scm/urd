@@ -2,9 +2,16 @@
 //!
 //! Each namespace of a bubble is a [`SegStore`] of its own, in the bubble's folder
 //! `bubbles/<id>/`: its public part in `objects/`, the namespace of a region in it in
-//! `regions/<region>/`. Each store is made by the first put in it, opened at the first call
-//! that needs it, and closed with the rest. Their indexes live in the metadata store under
-//! the same names: `bubbles/<id>/objects/` and `bubbles/<id>/regions/<region>/`.
+//! `regions/<region>/`. Each store is made by the first put in it, or when its workspace is
+//! made ([`urd_store::ObjectBackend::make_bubble`]), opened at the first call that needs
+//! it, and closed with the rest. Their indexes live in the metadata store under the same
+//! names: `bubbles/<id>/objects/` and `bubbles/<id>/regions/<region>/`.
+//!
+//! At most [`Options::open_bubbles`] stores stay open: past that, opening one closes those
+//! no call took for the longest time, each synced first, as a drop closes a bubble's. A
+//! store a call holds is never closed under it: a call takes a store as a share of it
+//! ([`Arc`]), and only a store nobody shares is closed. So a server with thousands of
+//! workspaces keeps open the files of those in use, not of all.
 //!
 //! A bubble dropped goes to the trash whole: its folder is renamed `trash/<id>/`, and the
 //! key `bubbletrash/<id>` of the metadata store says it is there. The key is the truth. It
@@ -23,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use tokio::sync::{Mutex, MutexGuard};
@@ -54,13 +62,22 @@ pub(crate) struct Bubbles<E: Env> {
     /// writing then, for reading only else.
     writing: bool,
     /// The stores opened, by namespace.
-    open: RwLock<BTreeMap<Space, SegStore<E>>>,
+    open: RwLock<BTreeMap<Space, Open<E>>>,
+    /// The clock of the uses of the stores open: a tick each time a call takes one.
+    uses: AtomicU64,
     /// The namespaces put in since the last sync: the next syncs their stores alone, as a
     /// repository may hold thousands of bubbles, each written now and then.
     written: std::sync::Mutex<BTreeSet<Space>>,
     /// Held while a store opens, and while bubbles go to the trash, come back or are
     /// removed ([`Moving`]); and by the close. It holds whether the repository is closed.
     moving: Mutex<bool>,
+}
+
+/// A store of a bubble open: shared with the calls that took it, and when one last did.
+struct Open<E: Env> {
+    store: Arc<SegStore<E>>,
+    /// The tick of [`Bubbles::uses`] when a call last took it.
+    used: AtomicU64,
 }
 
 /// The right to move bubbles: no store of a bubble opens while it is held, and no other
@@ -79,6 +96,7 @@ impl<E: Env> Bubbles<E> {
             meta,
             writing,
             open: RwLock::default(),
+            uses: AtomicU64::new(0),
             written: std::sync::Mutex::default(),
             moving: Mutex::new(false),
         }
@@ -128,7 +146,7 @@ impl<E: Env> Bubbles<E> {
         &self,
         space: &Space,
         make: bool,
-    ) -> Result<Option<SegStore<E>>, StoreError> {
+    ) -> Result<Option<Arc<SegStore<E>>>, StoreError> {
         if let Some(store) = self.opened(space) {
             return Ok(Some(store));
         }
@@ -161,21 +179,65 @@ impl<E: Env> Bubbles<E> {
             SegStore::open_reading(self.env.clone(), &dir, options).await
         };
         let (store, _recovery) = opened.map_err(|error| bubble_failed(&bubble, error))?;
-        self.open
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(space.clone(), store.clone());
+        let store = Arc::new(store);
+        let unused = {
+            let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
+            let used = AtomicU64::new(self.uses.fetch_add(1, Ordering::Relaxed));
+            let entry = Open {
+                store: Arc::clone(&store),
+                used,
+            };
+            open.insert(space.clone(), entry);
+            self.unused_beyond(&mut open, space)
+        };
+        // Closed before another call may open one of them again: it waits for `moving`.
+        let closed = self.close_synced(unused).await;
         drop(moving);
+        closed?;
         Ok(Some(store))
     }
 
-    /// The store of `space`, if it is open.
-    fn opened(&self, space: &Space) -> Option<SegStore<E>> {
+    /// How many stores are open.
+    pub(crate) fn open_count(&self) -> usize {
         self.open
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(space)
-            .cloned()
+            .len()
+    }
+
+    /// The store of `space`, if it is open, taken by a call: its use is noted.
+    fn opened(&self, space: &Space) -> Option<Arc<SegStore<E>>> {
+        let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
+        let entry = open.get(space)?;
+        entry
+            .used
+            .store(self.uses.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        Some(Arc::clone(&entry.store))
+    }
+
+    /// Takes out of `open`, past [`Options::open_bubbles`] stores, those no call shares,
+    /// those taken longest ago first, never the store of `kept`, just opened.
+    fn unused_beyond(
+        &self,
+        open: &mut BTreeMap<Space, Open<E>>,
+        kept: &Space,
+    ) -> Vec<(BubbleId, Arc<SegStore<E>>)> {
+        let past = open.len().saturating_sub(self.options.open_bubbles());
+        if past == 0 {
+            return Vec::new();
+        }
+        // Nobody else holds a share: `open` is held alone, so nobody takes one meanwhile.
+        let mut unused: Vec<(u64, Space)> = open
+            .iter()
+            .filter(|(space, entry)| *space != kept && Arc::strong_count(&entry.store) == 1)
+            .map(|(space, entry)| (entry.used.load(Ordering::Relaxed), space.clone()))
+            .collect();
+        unused.sort_unstable();
+        unused
+            .into_iter()
+            .take(past)
+            .filter_map(|(_, space)| Some((space.0, open.remove(&space)?.store)))
+            .collect()
     }
 
     /// Those of `bubbles` the metadata store says are in the trash, in the order of their
@@ -215,7 +277,7 @@ impl<E: Env> Bubbles<E> {
     pub(crate) async fn sync(&self) -> Result<(), StoreError> {
         let written =
             std::mem::take(&mut *self.written.lock().unwrap_or_else(PoisonError::into_inner));
-        let stores: Vec<(Space, SegStore<E>)> = written
+        let stores: Vec<(Space, Arc<SegStore<E>>)> = written
             .iter()
             .filter_map(|space| Some((space.clone(), self.opened(space)?)))
             .collect();
@@ -312,13 +374,10 @@ impl<E: Env> Bubbles<E> {
             .map_err(|(bubble, error)| bubble_io_failed(&bubble, error))
     }
 
-    /// Takes the stores open of `bubbles` out of those open, and closes each, synced first:
-    /// what a put answered before is durable then, as a barrier would have made it. They
-    /// close [`CLOSING_AT_ONCE`] at a time, each on a task of its own, so that the metadata
-    /// store takes the last entries of their indexes in few commits, and the calls of others
-    /// still get the disk meanwhile. The first failure, once each was closed.
+    /// Takes the stores open of `bubbles` out of those open, and closes each, synced first
+    /// ([`Bubbles::close_synced`]).
     async fn close_stores_of(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
-        let closing: Vec<(BubbleId, SegStore<E>)> = {
+        let closing: Vec<(BubbleId, Arc<SegStore<E>>)> = {
             let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
             let spaces: Vec<Space> = open
                 .keys()
@@ -327,9 +386,23 @@ impl<E: Env> Bubbles<E> {
                 .collect();
             spaces
                 .into_iter()
-                .filter_map(|space| Some((space.0, open.remove(&space)?)))
+                .filter_map(|space| Some((space.0, open.remove(&space)?.store)))
                 .collect()
         };
+        self.close_synced(closing).await
+    }
+
+    /// Closes each of `closing`, stores taken out of those open, synced first: what a put
+    /// answered before is durable then, as a barrier would have made it. They close
+    /// [`CLOSING_AT_ONCE`] at a time, each on a task of its own, so that the metadata store
+    /// takes the last entries of their indexes in few commits, and the calls of others still
+    /// get the disk meanwhile. The first failure, once each was closed: the metadata store
+    /// is abandoned then, as after a failed barrier, since the entries a store wrote to its
+    /// index as it closed may name what is not durable.
+    async fn close_synced(
+        &self,
+        closing: Vec<(BubbleId, Arc<SegStore<E>>)>,
+    ) -> Result<(), StoreError> {
         let mut first = Ok(());
         let mut note = |joined: Result<Result<(), StoreError>, tokio::task::JoinError>| {
             let closed = joined.unwrap_or_else(|panic| Err(StoreError::failed(panic)));
@@ -352,6 +425,9 @@ impl<E: Env> Bubbles<E> {
         }
         while let Some(joined) = syncs.join_next().await {
             note(joined);
+        }
+        if first.is_err() {
+            self.meta.abandon();
         }
         first
     }
@@ -513,8 +589,8 @@ impl<E: Env> Bubbles<E> {
         *closed = true;
         let all = std::mem::take(&mut *self.open.write().unwrap_or_else(PoisonError::into_inner));
         drop(closed);
-        for store in all.into_values() {
-            store.close().await;
+        for open in all.into_values() {
+            open.store.close().await;
         }
     }
 }
