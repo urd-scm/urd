@@ -225,6 +225,10 @@ message HeldConflict {
   // Why the other side changed the path, as the sync that held the conflict in this
   // working copy answered.
   repeated Why why = 6;
+  // Whether `why` is all the server keeps for the conflict at the head, as the daemon was
+  // told: where it is empty, the server knows none, and need not be asked. When not, a
+  // client asks the server for why where it is empty.
+  bool why_complete = 7;
 }
 
 // A changeset of the other side that touched the path of a conflict.
@@ -407,8 +411,8 @@ message MoveRequest {
   // program and every argument.
   repeated AllowedCommand commands = 7;
   // Every conflict the changeset holds, as the server says, each with why the other side
-  // changed its path where a sync on the server said: the record of the working copy keeps
-  // them, as it shows them. None: the changeset holds none.
+  // changed its path where a sync on the server said, all the server keeps: the record of
+  // the working copy keeps them, as it shows them. None: the changeset holds none.
   repeated HeldWhy held = 8;
 }
 
