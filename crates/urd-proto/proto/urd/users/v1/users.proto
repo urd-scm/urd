@@ -14,9 +14,12 @@
 //   removes one of its keys, with the proof that the user holds another key on its list.
 //
 // A key has a scope, the repositories a token of a sign-in with it reaches (`*` for every
-// one), and may have a cap, the most such a token does there. A sign-in's token holds the
-// user's grants within its key's scope, lowered to its cap; and the users right only from
-// a key capped at `admin` or not at all, since that right is an admin's to give. A key an
+// one), and may have a cap, the most such a token does there. A sign-in's token allows, at
+// each call, the user's grants within its key's scope as they are then, lowered to its cap;
+// and the users right only from a key capped at `admin` or not at all, since that right is
+// an admin's to give. A change made here holds from the next call of every token of the
+// user: a grant taken away refuses it, a grant given lets it through, and a key removed
+// refuses every token of a sign-in with that key. A key an
 // admin adds has the scope `*` and no cap; one a holder of the users right adds, the
 // repositories of that right and the cap `write`, so that it never signs in above writing,
 // even once its user is made an admin; one a user adds with a proof, the scope and the cap
