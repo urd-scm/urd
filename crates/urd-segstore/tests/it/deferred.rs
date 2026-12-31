@@ -14,14 +14,19 @@
 
 use crate::support;
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use support::{DIR, Machine, Object, segment_path};
 use urd_env::sim::{CrashMode, DirSync, DiskFaults, SimEnv};
 use urd_env::{Env, File, Fs, OpenOptions};
-use urd_meta::{LocalMeta, LocalOptions};
+use urd_meta::{
+    Entry as MetaEntry, Key, KeyRange, LocalMeta, LocalOptions, MetaBackend, MetaError, Outcome,
+    Read, Txn,
+};
 use urd_segstore::{
     Index, IndexerDoing, Options, Put, Recovery, SegStore, StoreError, WriterDoing, segment,
 };
@@ -465,10 +470,10 @@ fn cut_while_syncing(seed: u64, mode: CrashMode, steps: u64) -> Option<Vec<Objec
     });
     machine.set_faults(DiskFaults {
         crash_mode: mode,
-        min_latency: std::time::Duration::from_millis(1),
-        max_latency: std::time::Duration::from_millis(2),
-        min_sync_latency: std::time::Duration::from_millis(2),
-        max_sync_latency: std::time::Duration::from_millis(5),
+        min_latency: Duration::from_millis(1),
+        max_latency: Duration::from_millis(2),
+        min_sync_latency: Duration::from_millis(2),
+        max_sync_latency: Duration::from_millis(5),
         ..DiskFaults::default()
     });
     for _ in 0..steps {
@@ -572,8 +577,8 @@ fn a_sync_with_the_index_due_at_once_writes_no_entry_before_the_segment_is_synce
     let mut machine = Machine::new(
         7,
         DiskFaults {
-            min_sync_latency: std::time::Duration::from_millis(5),
-            max_sync_latency: std::time::Duration::from_millis(5),
+            min_sync_latency: Duration::from_millis(5),
+            max_sync_latency: Duration::from_millis(5),
             ..DiskFaults::default()
         },
     );
@@ -601,4 +606,65 @@ fn a_sync_with_the_index_due_at_once_writes_no_entry_before_the_segment_is_synce
         .rposition(|event| event.starts_with("sync /store") || event.starts_with("sync_dir /store"))
         .unwrap();
     assert!(last_object_sync < first_entry, "{events:#?}");
+}
+
+/// An index's store whose transactions never end, as a log that syncs the objects before
+/// its entries waits on that sync: reads pass through.
+#[derive(Clone)]
+struct Stuck(LocalMeta<SimEnv>);
+
+impl MetaBackend for Stuck {
+    fn txn(&self, _txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
+        std::future::pending()
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Read<Option<MetaEntry>>, MetaError>> + Send {
+        self.0.get(key)
+    }
+
+    fn scan(
+        &self,
+        range: KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Read<Vec<(Key, MetaEntry)>>, MetaError>> + Send {
+        self.0.scan(range, limit)
+    }
+}
+
+#[test]
+fn a_sync_of_the_segments_makes_the_puts_durable_without_waiting_for_the_index() {
+    let objects: Vec<Object> = (0..8).map(|n| Object::numbered(n, 400)).collect();
+    for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
+        let mut machine = Machine::new(5, DiskFaults::default());
+        let written = objects.clone();
+        machine.run(move |env| async move {
+            let meta = local_meta(&env).await;
+            let options = Options::default()
+                .with_index(Index::new(Stuck(meta), b"objects/".to_vec()))
+                .with_defer(true)
+                .with_index_lag(1);
+            let (store, _) = open(&env, options).await;
+            for object in &written {
+                object.put(&store).await.unwrap();
+            }
+            store.sync_segments().await.unwrap();
+            // A whole sync waits for the index, which never takes the entries.
+            let whole = tokio::time::timeout(Duration::from_secs(30), store.sync()).await;
+            assert!(whole.is_err(), "a whole sync returned with the index stuck");
+        });
+        machine.set_faults(DiskFaults {
+            crash_mode: mode,
+            ..DiskFaults::default()
+        });
+        machine.crash();
+        let synced = objects.clone();
+        machine.run(move |env| async move {
+            let meta = local_meta(&env).await;
+            let (store, _) = open(&env, deferred(&meta)).await;
+            assert_eq!(present(&store, &synced).await, synced, "{mode:?}");
+        });
+    }
 }

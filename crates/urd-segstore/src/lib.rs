@@ -1181,19 +1181,9 @@ impl<E: Env> SegStore<E> {
     /// [`StoreError::Closed`] if the store stopped before. A failure of the index's store
     /// fails nothing, as for a put.
     pub async fn sync(&self) -> Result<(), StoreError> {
-        if let Some(stopped) = self.shared.state().stopped() {
-            return Err(stopped);
-        }
-        if !self.writable {
+        if !self.sync_writer().await? {
             return Ok(());
         }
-        let counts = &self.shared.counts;
-        Counts::add(&counts.syncs_asked);
-        let (done, synced) = oneshot::channel();
-        if self.queue.send(Msg::Sync(done)).is_err() {
-            return Err(self.writer_gone());
-        }
-        synced.await.unwrap_or_else(|_| Err(self.writer_gone()))?;
         if let Some(indexer) = &self.indexer {
             let (written, wait) = oneshot::channel();
             if indexer.send(Flush::Tell(written)).is_ok() {
@@ -1201,8 +1191,42 @@ impl<E: Env> SegStore<E> {
                 let _ = wait.await;
             }
         }
-        Counts::add(&counts.syncs_answered);
+        Counts::add(&self.shared.counts.syncs_answered);
         Ok(())
+    }
+
+    /// Makes every put answered before it durable, as [`SegStore::sync`] does, without
+    /// waiting for the index to take the entries of their frames: for a caller whose index's
+    /// store waits on this very sync, as a log that syncs the objects before its entries
+    /// does. The index takes the entries later, and an opening finds the frames after its
+    /// mark (see [Opening, and recovery](crate#opening-and-recovery)).
+    ///
+    /// # Errors
+    ///
+    /// As for [`SegStore::sync`].
+    pub async fn sync_segments(&self) -> Result<(), StoreError> {
+        if self.sync_writer().await? {
+            Counts::add(&self.shared.counts.syncs_answered);
+        }
+        Ok(())
+    }
+
+    /// Has the writer sync what it wrote; says whether it was asked, which a store open for
+    /// reading never is.
+    async fn sync_writer(&self) -> Result<bool, StoreError> {
+        if let Some(stopped) = self.shared.state().stopped() {
+            return Err(stopped);
+        }
+        if !self.writable {
+            return Ok(false);
+        }
+        Counts::add(&self.shared.counts.syncs_asked);
+        let (done, synced) = oneshot::channel();
+        if self.queue.send(Msg::Sync(done)).is_err() {
+            return Err(self.writer_gone());
+        }
+        synced.await.unwrap_or_else(|_| Err(self.writer_gone()))?;
+        Ok(true)
     }
 
     /// What the writer and the indexer were asked and did, and what each waits on: for a
