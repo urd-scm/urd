@@ -3563,6 +3563,7 @@ dependencies = [
  "hyper-util",
  "protox",
  "rustls",
+ "rustls-webpki",
  "serde",
  "sha2",
  "tokio",

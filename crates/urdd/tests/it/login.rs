@@ -1,7 +1,8 @@
 //! Signing in with an SSH key: a challenge, signed, gives a token of the user's rights
 //! within the key's scope; a challenge serves once, for its user, its key and its address;
 //! every refusal that depends on the server's users looks the same, and waits; the users
-//! changed by a command hold from the next sign-in; and the real `ssh-keygen` signs in.
+//! changed by a command hold from the next sign-in; a server gives challenges only for its
+//! own addresses, and none when it knows none; and the real `ssh-keygen` signs in.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,14 +17,14 @@ use std::collections::BTreeSet;
 use std::time::{Duration, UNIX_EPOCH};
 
 use common::keys::{TestKey, login_message};
-use common::signin::{challenge, failure, sign_in, sign_in_with};
-use common::{Running, folder_with, run};
-use urd_auth::{Call, Op, Repos, Target, Verifier};
+use common::signin::{add_key, challenge, failure, sign_in, sign_in_with};
+use common::{Running, folder_with, raw, run};
+use urd_auth::{Call, Op, Repos, Rights, Target, Verifier};
 use urd_engine::TransportKind;
 use urd_env::{Env as _, RealEnv};
 use urdd::config::Login;
 use urdd::users::{self, Access};
-use urdd::{Config, Server, tokens};
+use urdd::{Config, Server, folder, tokens};
 
 fn scope(repos: &[&str]) -> BTreeSet<String> {
     repos.iter().map(|repo| (*repo).to_owned()).collect()
@@ -56,7 +57,7 @@ async fn served_with(
     users::grant(&env, &dir, "ada", "*", Access::Op(Op::Read), "urdd")
         .await
         .unwrap();
-    let running = Running::start(&dir).await;
+    let running = Running::start_known(&dir).await;
     (scratch, dir, running)
 }
 
@@ -68,6 +69,22 @@ fn allows(verifier: &Verifier, token: &str, target: Target<'_>, op: Op) -> bool 
     verifier
         .check(token, &Call { target, op }, RealEnv::new().now())
         .is_ok()
+}
+
+/// The answer to `Auth/<method>`, its request the JSON `body`, sent over HTTP/1.1 to
+/// `port` of the loopback as if the server were called by the address `host`.
+async fn call_as(port: u16, host: &str, method: &str, body: &str) -> String {
+    let request = format!(
+        "POST /urd.auth.v1.Auth/{method} HTTP/1.1\r\nhost: {host}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    raw(port, request.as_bytes(), Duration::from_secs(10)).await
+}
+
+/// The JSON of a request of a challenge for ada and `key`.
+fn challenge_body(key: &TestKey) -> String {
+    format!("{{\"user\":\"ada\",\"publicKey\":\"{}\"}}", key.line())
 }
 
 fn millis_now() -> i64 {
@@ -388,17 +405,81 @@ fn a_server_known_by_its_addresses_gives_no_challenge_for_another() {
     run(async {
         let config = Config {
             login: Login {
-                addresses: vec!["urd.example".to_owned()],
+                addresses: vec!["real.example:7700".to_owned()],
                 ..Login::default()
             },
             ..Config::default()
         };
         let key = TestKey::new(1, "ada@laptop");
         let (_scratch, _dir, running) = served_with(&config, &key, &["*"]).await;
+        let body = challenge_body(&key);
+        let real = call_as(running.port, "real.example:7700", "Challenge", &body).await;
+        assert!(real.starts_with("HTTP/1.1 200"), "{real}");
+        assert!(real.contains("\"address\":\"real.example:7700\""), "{real}");
+        // A server in the middle that passes its own address for this one's gets no
+        // challenge to relay, nor a sign-in.
+        let evil = call_as(running.port, "evil.example:7700", "Challenge", &body).await;
+        assert!(
+            evil.contains("permission_denied") && evil.contains("real.example:7700"),
+            "{evil}"
+        );
+        let signing = "{\"user\":\"ada\",\"challenge\":\"AAAA\",\"signature\":\"x\"}";
+        let evil = call_as(running.port, "evil.example:7700", "SignIn", signing).await;
+        assert!(evil.contains("permission_denied"), "{evil}");
+        // Nor a client that calls it by another address, as 127.0.0.1.
         let (kind, text) =
             failure(challenge(&running.bare_client("mono"), "ada", &key.line()).await);
         assert_eq!(kind, TransportKind::Denied, "{text}");
-        assert!(text.contains("urd.example"), "{text}");
+        assert!(text.contains("real.example:7700"), "{text}");
+    });
+}
+
+#[test]
+fn a_server_that_knows_no_address_of_its_own_takes_no_sign_in() {
+    run(async {
+        let env = RealEnv::new();
+        let key = TestKey::new(1, "ada@laptop");
+        // No `[login] addresses`, and no certificate whose names would give them.
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        users::add(&env, &dir, "ada", "urdd").await.unwrap();
+        users::add_key(&env, &dir, "ada", &key.line(), scope(&["*"]), None, "urdd")
+            .await
+            .unwrap();
+        let running = Running::start(&dir).await;
+        let off =
+            |text: &str| text.contains("failed_precondition") && text.contains("[login] addresses");
+        let client = running.bare_client("mono");
+        let (kind, text) = failure(challenge(&client, "ada", &key.line()).await);
+        assert_eq!(kind, TransportKind::Rejected, "{text}");
+        assert!(off(&text), "{text}");
+        let (kind, text) = failure(sign_in_with(&client, "ada", &[0; 32], "x").await);
+        assert_eq!(kind, TransportKind::Rejected, "{text}");
+        assert!(off(&text), "{text}");
+        // Whatever address the call names.
+        for host in ["127.0.0.1", "real.example:7700"] {
+            let answer = call_as(running.port, host, "Challenge", &challenge_body(&key)).await;
+            assert!(off(&answer), "{host}: {answer}");
+        }
+        // Nor does the service of users take a proof.
+        let token = folder::read_key(&env, &dir)
+            .await
+            .unwrap()
+            .mint_rights(
+                &env,
+                &Rights {
+                    user: "ada".to_owned(),
+                    grants: vec![],
+                    users: vec![],
+                    expires: env.now() + Duration::from_hours(1),
+                },
+            )
+            .unwrap();
+        let ada = running.bare_client("mono").with_token(&token);
+        let phone = TestKey::new(2, "ada@phone");
+        let proof = Some((vec![0; 32], "x".to_owned()));
+        let (kind, text) = failure(add_key(&ada, "", &phone.line(), proof).await);
+        assert_eq!(kind, TransportKind::Rejected, "{text}");
+        assert!(off(&text), "{text}");
     });
 }
 

@@ -1,5 +1,6 @@
 //! TLS: the server's certificate chain and private key, read from the files the
-//! configuration names, into what accepts each connection.
+//! configuration names, into what accepts each connection; and the DNS names of its
+//! certificate, the addresses a client may name the server by.
 //!
 //! The server offers HTTP/2 and HTTP/1.1 by ALPN, so that gRPC, which needs HTTP/2, and
 //! clients of HTTP/1.1 all reach it. TLS 1.2 and 1.3, with rustls's safe defaults and the
@@ -20,7 +21,7 @@ use crate::config::Tls;
 const MAX_FILE_LEN: u64 = 1 << 20;
 
 /// What accepts the connections of TLS, from the files `tls` names, relative to the data
-/// folder `dir`.
+/// folder `dir`; and the DNS names of the server's certificate (see [`dns_names`]).
 ///
 /// # Errors
 ///
@@ -30,7 +31,7 @@ pub(crate) async fn acceptor<E: Env>(
     env: &E,
     dir: &Path,
     tls: &Tls,
-) -> Result<TlsAcceptor, String> {
+) -> Result<(TlsAcceptor, Vec<String>), String> {
     let (cert_file, key_file) = (dir.join(&tls.cert), dir.join(&tls.key));
     let cert = read(env, &cert_file).await?;
     let key = read(env, &key_file).await?;
@@ -40,6 +41,7 @@ pub(crate) async fn acceptor<E: Env>(
     if certs.is_empty() {
         return Err(format!("{}: no certificate in it", cert_file.display()));
     }
+    let names = certs.first().map_or_else(Vec::new, dns_names);
     let key = PrivateKeyDer::from_pem_slice(&key)
         .map_err(|error| format!("{}: no private key: {error}", key_file.display()))?;
     #[allow(
@@ -61,7 +63,20 @@ pub(crate) async fn acceptor<E: Env>(
             )
         })?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    Ok((TlsAcceptor::from(Arc::new(config)), names))
+}
+
+/// The DNS names of the certificate `cert`, in lower case, as its subject's alternative
+/// names give them: none of a wildcard, which names no one address, nor any address of IP.
+/// None if the certificate does not read.
+fn dns_names(cert: &CertificateDer<'_>) -> Vec<String> {
+    let Ok(cert) = webpki::EndEntityCert::try_from(cert) else {
+        return Vec::new();
+    };
+    cert.valid_dns_names()
+        .filter(|name| !name.starts_with('*'))
+        .map(str::to_ascii_lowercase)
+        .collect()
 }
 
 /// The bytes of the file `path`.

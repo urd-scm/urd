@@ -60,6 +60,10 @@
 //! The server reads a user's file for each call that needs it, so a change by a command of
 //! the program holds from the next sign-in, with no restart; and it reads every file at its
 //! start, so that a file broken by hand stops it there rather than at a sign-in.
+//!
+//! The users sign in only at the addresses the server knows as its own:
+//! `[login] addresses` in `urdd.toml`, or else the DNS names of its certificate of TLS. A
+//! server that knows none takes no sign-in (see [`crate::login`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};

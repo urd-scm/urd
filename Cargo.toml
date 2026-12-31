@@ -37,6 +37,7 @@ protox = "0.10.0"
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = "0.8.5"
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc"] }
 rustix = "1.1.6"
 seccompiler = { version = "0.5.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }

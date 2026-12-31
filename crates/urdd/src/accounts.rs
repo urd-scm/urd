@@ -36,7 +36,7 @@ use urd_auth::{Call, Op, Refusal, Repos, Target, Verifier};
 use urd_env::Env;
 use urd_proto::users::v1 as pb;
 
-use crate::login::{Authority, Login, Proven};
+use crate::login::{Login, Proven};
 use crate::users::{self, Access, User, UserKey, UserName, UsersError};
 
 /// Who calls, as the token of the call says.
@@ -297,13 +297,9 @@ impl<E: Env> Service<E> {
         user: &str,
         proof: &pb::Proof,
     ) -> Result<Proven, ConnectError> {
-        let Some(Authority(address)) = context.extensions().get::<Authority>() else {
-            return Err(ConnectError::invalid_argument(
-                "the call names no address of the server",
-            ));
-        };
+        let address = self.login.address(context)?;
         self.login
-            .prove(user, &proof.challenge, &proof.signature, address)
+            .prove(user, &proof.challenge, &proof.signature, &address)
             .await
     }
 

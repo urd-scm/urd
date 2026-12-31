@@ -1,6 +1,7 @@
 //! TLS: a server whose configuration names a certificate and a key serves its repositories
-//! over TLS only, offers HTTP/2 and HTTP/1.1, and refuses at its start a certificate or a key
-//! it can't use.
+//! over TLS only, offers HTTP/2 and HTTP/1.1, refuses at its start a certificate or a key
+//! it can't use, and takes sign-ins at the names of its certificate alone when it is given
+//! no addresses.
 //!
 //! The certificates in `tests/fixtures/` are for these tests only: an authority, and a
 //! certificate it signed for `localhost` and `127.0.0.1`, with its key, valid until 2126.
@@ -22,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::keys::TestKey;
+use common::signin::sign_in;
 use common::{Running, folder_with, raw, run, write_file};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -29,6 +32,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use urd_engine::{RefName, RepoApi};
 use urd_env::{Env, Net, RealEnv};
 use urd_rpc::RemoteClient;
+use urdd::users;
 use urdd::{Config, Options, ServeError, Server, Tls};
 
 /// The file `name` of the fixtures.
@@ -257,5 +261,58 @@ fn a_file_of_tls_is_read_up_to_a_mebibyte_and_no_further() {
             matches!(&error, ServeError::Tls(why) if why.ends_with(&too_large)),
             "{error:?}"
         );
+    });
+}
+
+/// The answer to a request of a challenge for ada and `key`, sent over TLS to `port` as if
+/// the server were called by the address `host`.
+async fn challenge_as(port: u16, host: &str, key: &TestKey) -> String {
+    let body = format!("{{\"user\":\"ada\",\"publicKey\":\"{}\"}}", key.line());
+    let request = format!(
+        "POST /urd.auth.v1.Auth/Challenge HTTP/1.1\r\nhost: {host}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    over_tls(port, request.as_bytes()).await
+}
+
+#[test]
+fn a_server_of_tls_takes_sign_ins_at_the_names_of_its_certificate_alone() {
+    run(async {
+        let (_scratch, dir) = folder().await;
+        let env = RealEnv::new();
+        let key = TestKey::new(1, "ada@laptop");
+        users::add(&env, &dir, "ada", "urdd").await.unwrap();
+        users::add_key(
+            &env,
+            &dir,
+            "ada",
+            &key.line(),
+            ["*".to_owned()].into(),
+            None,
+            "urdd",
+        )
+        .await
+        .unwrap();
+        // No `[login] addresses`: the certificate names `localhost`.
+        let server = Running::start(&dir).await;
+        let port = server.port;
+        let url = format!("https://localhost:{port}/mono");
+        let client = RemoteClient::with_roots(&env, &url, fixture_roots()).unwrap();
+        let signed = sign_in(&client, "ada", &key).await.unwrap();
+        assert_eq!(signed.fingerprint, key.fingerprint());
+        // The name alone, as the URL of the port of HTTPS names it.
+        let bare = challenge_as(port, "localhost", &key).await;
+        assert!(bare.starts_with("HTTP/1.1 200"), "{bare}");
+        assert!(bare.contains("\"address\":\"localhost\""), "{bare}");
+        // Neither another name nor an address of IP, which no name of it is.
+        for host in [format!("evil.example:{port}"), format!("127.0.0.1:{port}")] {
+            let answer = challenge_as(port, &host, &key).await;
+            assert!(
+                answer.contains("permission_denied") && answer.contains("localhost"),
+                "{host}: {answer}"
+            );
+        }
+        server.stop().await;
     });
 }

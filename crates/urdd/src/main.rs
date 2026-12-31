@@ -17,7 +17,10 @@
 //! ```
 //!
 //! The commands of users change the folder's `users/` whether a server serves it or not:
-//! a server reads a user's file at each sign-in.
+//! a server reads a user's file at each sign-in. A server takes sign-ins only at the
+//! addresses it knows as its own: `[login] addresses` in `urdd.toml`, or else the DNS names
+//! of its certificate of TLS. One that knows none, plain HTTP with no `[login] addresses`,
+//! takes no sign-in, and says so in its log at its start.
 //!
 //! `urdd serve` reads the folder's list of revoked tokens again on SIGHUP.
 //!
@@ -83,6 +86,12 @@ enum Command {
     },
     /// The users who sign in with an SSH key: made, shown, granted repositories, given and
     /// taken keys, on the data folder, whether a server serves it or not.
+    ///
+    /// The server takes sign-ins only at the addresses it knows as its own, so that no
+    /// server in the middle relays a user's signature in its own name: `[login] addresses`
+    /// in `urdd.toml`, as clients name the server in their URLs (`host` or `host:port`), or
+    /// else the DNS names of its certificate of TLS. A server of plain HTTP with no
+    /// `[login] addresses` takes no sign-in, and says so in its log at its start.
     User {
         #[command(subcommand)]
         command: UserCommand,

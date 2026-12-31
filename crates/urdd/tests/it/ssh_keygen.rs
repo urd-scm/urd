@@ -77,7 +77,7 @@ fn keys_of_ssh_keygen_sign_in_with_its_signatures() {
         let keys = scratch.dir.join("keys");
         std::fs::create_dir_all(&keys).unwrap();
         users::add(&env, &dir, "ada", "urdd").await.unwrap();
-        let running = Running::start(&dir).await;
+        let running = Running::start_known(&dir).await;
         let client = running.bare_client("mono");
         for (name, args) in [
             ("ed25519", &["-t", "ed25519"][..]),

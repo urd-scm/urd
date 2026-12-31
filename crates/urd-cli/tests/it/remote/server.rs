@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 use urd_auth::{Op, Repos, Token};
-use urd_env::{Env, Listener, Net, RealEnv};
+use urd_env::{Env, File as _, Fs as _, Listener, Net, OpenOptions, RealEnv};
 use urd_rpc::RemoteClient;
 use urdd::{Config, Options, Server, admin, folder, tokens};
 
@@ -33,6 +33,22 @@ pub(crate) async fn data_folder<E: Env>(env: &E, dir: &Path) {
         Ok(_) | Err(urdd::CommandError::Create(urdd::CreateError::Exists { .. })) => {}
         Err(error) => panic!("can't make the repository: {error}"),
     }
+}
+
+/// Makes the data folder at `dir` known by `127.0.0.1:<port>` alone, as
+/// `[login] addresses`: the address its clients on the loopback call it by.
+async fn known_at<E: Env>(env: &E, dir: &Path, port: u16) {
+    let mut config = folder::read_config(env, dir).await.unwrap();
+    config.login.addresses = vec![format!("127.0.0.1:{port}")];
+    let file = dir.join(urdd::config::FILE_NAME);
+    let (fs, text) = (env.fs().clone(), config.to_toml());
+    env.blocking(move || {
+        let out = fs.open(&file, &OpenOptions::create())?;
+        out.set_len(0)?;
+        out.write_all_at(text.as_bytes(), 0)
+    })
+    .await
+    .unwrap();
 }
 
 /// A token of the data folder at `dir`, for `op` on every repository, for a day.
@@ -64,19 +80,22 @@ pub(crate) struct Running {
 }
 
 impl Running {
-    /// Makes a data folder of [`REPO`] in `dir`, and serves it on free ports of the loopback.
-    /// Runs on the current runtime, which must be able to run it while the test waits.
+    /// Makes a data folder of [`REPO`] in `dir`, and serves it on free ports of the loopback,
+    /// known by its address there, `127.0.0.1:<port>`, as `[login] addresses`, so that it
+    /// takes sign-ins. Runs on the current runtime, which must be able to run it while the
+    /// test waits.
     pub(crate) async fn start(dir: &Path) -> Self {
         let env = RealEnv::new();
         data_folder(&env, dir).await;
         let write = token(&env, dir, Op::Write).await;
         let read = token(&env, dir, Op::Read).await;
-        let server = Server::open(env.clone(), dir, Options::default())
-            .await
-            .unwrap();
         let listener = env.net().bind(0).await.unwrap();
         let admin = env.net().bind(0).await.unwrap();
         let port = listener.local_port().unwrap();
+        known_at(&env, dir, port).await;
+        let server = Server::open(env.clone(), dir, Options::default())
+            .await
+            .unwrap();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.run(listener, admin, async move {
             drop(stopped.await);
