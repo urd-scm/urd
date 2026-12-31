@@ -90,7 +90,8 @@
 //! # Safety
 //!
 //! - A result that has a parse error no side has is [`NotHandled::ResultUnparsable`] (see
-//!   *Parse errors* below: when the inputs parse without error, the result must too).
+//!   *Parse errors* below: when the sides parse without error, the result must too, even
+//!   where the error is a token the parser supposed that the grammar shows in no node).
 //! - A clean result never drops a side's change: the algorithm takes every element a side
 //!   added and every change a side made, and leaves a conflict where it can't. The result
 //!   is checked once more, token by token (a token is a word, a run of letters, digits and

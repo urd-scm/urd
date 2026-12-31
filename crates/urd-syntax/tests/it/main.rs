@@ -4,6 +4,7 @@
 
 mod api;
 mod corpus;
+mod lines;
 mod props;
 mod regressions;
 mod speed;

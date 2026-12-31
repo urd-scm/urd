@@ -95,6 +95,10 @@ pub(crate) fn merge(
     let tree = parse_after(&mut parser, &trees[1], texts[1], &result, &mut merger.work)
         .ok_or(NotHandled::ResultUnparsable)?;
     if tree.root_node().has_error() {
+        // No error at all when neither side has one, whatever the parser made of it.
+        if !trees[1].root_node().has_error() && !trees[2].root_node().has_error() {
+            return Err(NotHandled::ResultUnparsable);
+        }
         // Only errors that a side has too, the same on the same line: none the merge made.
         let mut sides = BTreeMap::new();
         for at in [1, 2] {
@@ -115,16 +119,25 @@ pub(crate) fn merge(
 
 /// The nodes of a tree that the grammar couldn't parse, outermost first: an `ERROR` node,
 /// or a token the parser had to suppose (a missing node, of no length), with nothing
-/// below them.
-fn for_each_error<'t>(tree: &'t Tree, work: &mut u64, mut each: impl FnMut(Node<'t>)) {
+/// below them. A token the grammar hides is no node, even supposed (in C, the line break
+/// that ends a line of the preprocessor): the innermost node that holds such an error and
+/// shows none below it stands for it, and `each` is told so.
+fn for_each_error<'t>(tree: &'t Tree, work: &mut u64, mut each: impl FnMut(Node<'t>, Hidden)) {
     let root = tree.root_node();
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
         *work += 1;
-        let error = node.is_error() || node.is_missing();
+        let mut error = node.is_error() || node.is_missing();
         if error {
-            each(node);
+            each(node, Hidden::No);
+        } else if node.has_error() {
+            let mut children = node.walk();
+            *work += u64::from(node.child_count());
+            if !node.children(&mut children).any(|child| child.has_error()) {
+                each(node, Hidden::Within);
+                error = true;
+            }
         }
         // Into the node, if errors lie below; else on to the next one.
         if !error && node.has_error() && cursor.goto_first_child() {
@@ -142,24 +155,35 @@ fn for_each_error<'t>(tree: &'t Tree, work: &mut u64, mut each: impl FnMut(Node<
     }
 }
 
-/// How many bytes of a parsed text lie in errors, a missing node counting one.
+/// Whether an error [`for_each_error`] finds is the node itself, or a token hidden within it.
+#[derive(Clone, Copy)]
+enum Hidden {
+    No,
+    Within,
+}
+
+/// How many bytes of a parsed text lie in errors, a missing node counting one, and so a
+/// hidden one (a missing token is all that a grammar can hide).
 fn unparsed(tree: &Tree, work: &mut u64) -> usize {
     let mut bytes = 0;
-    for_each_error(tree, work, |node| {
-        bytes += (node.end_byte() - node.start_byte()).max(1);
+    for_each_error(tree, work, |node, hidden| {
+        bytes += match hidden {
+            Hidden::No => (node.end_byte() - node.start_byte()).max(1),
+            Hidden::Within => 1,
+        };
     });
     bytes
 }
 
-/// Counts the errors of a parsed text, each told by its kind (the token missing, or
-/// `ERROR`), its text and the line it starts on.
+/// Counts the errors of a parsed text, each told by its kind (the token missing, `ERROR`,
+/// or the kind of the node that hides it), its text and the line it starts on.
 fn errors(
     tree: &Tree,
     text: &[u8],
     counts: &mut BTreeMap<(u16, Vec<u8>, Vec<u8>), usize>,
     work: &mut u64,
 ) {
-    for_each_error(tree, work, |node| {
+    for_each_error(tree, work, |node, _| {
         let (start, end) = (node.start_byte(), node.end_byte().max(node.start_byte()));
         let line_start = text[..start]
             .iter()
@@ -1837,7 +1861,11 @@ fn render(texts: &[&[u8]; 3], pieces: Vec<Piece>) -> Vec<Chunk> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bounds, starts_like};
+    use std::collections::BTreeMap;
+
+    use tree_sitter::Parser;
+
+    use super::{bounds, errors, starts_like, unparsed};
 
     /// The bounds, by trying every way of keeping and adding.
     fn slowly(base: i64, ours: i64, theirs: i64) -> (i64, i64) {
@@ -1882,5 +1910,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A token the parser supposed is an error, even one that no node shows: in C, the line
+    /// break after the name of a macro, a token the grammar hides, which a blank before it
+    /// pushes out of reach.
+    #[test]
+    fn errors_that_no_node_shows_are_found() {
+        let Some(grammar) = crate::Language::C.grammar() else {
+            return;
+        };
+        let mut parser = Parser::new();
+        parser.set_language(&grammar).unwrap();
+        let text = b"int a;\n#define X \n";
+        let tree = parser.parse(text, None).unwrap();
+        assert!(tree.root_node().has_error());
+        let mut work = 0;
+        let mut counts = BTreeMap::new();
+        errors(&tree, text, &mut counts, &mut work);
+        assert_eq!(counts.into_values().sum::<usize>(), 1);
+        assert_eq!(unparsed(&tree, &mut work), 1);
     }
 }
