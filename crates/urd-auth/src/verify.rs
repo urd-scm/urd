@@ -31,14 +31,20 @@ const ANSWERS: usize = 16;
 /// crate's documentation): a grant by hand (`repo` and `op`), or a right of a user's
 /// (`right`), that allows the call's operation on its resource; the users right of the
 /// resource, for a call that manages users; the mint right of the resource, for a call that
-/// mints; or the account of the token's user.
+/// mints; the create right, for a call that makes a repository; or the account of the
+/// token's user. A right on `+created` reaches the resource if the checker adds the fact
+/// `made($resource)`: the token's user made it.
 ///
-/// An operation allows itself and those below it; neither `users`, `mint` nor `account` is
-/// below `admin`.
+/// An operation allows itself and those below it; neither `users`, `mint`, `create` nor
+/// `account` is below `admin`.
 const POLICY: &str = r#"allow if user($user), op($have), operation($need), repo($repo), resource($resource), ($repo == "*" || $repo == $resource), ($have == $need || ($have == "admin" && ($need == "write" || $need == "read")) || ($have == "write" && $need == "read"))
     or user($user), right($repo, $have), operation($need), resource($resource), ($repo == "*" || $repo == $resource), ($have == $need || ($have == "admin" && ($need == "write" || $need == "read")) || ($have == "write" && $need == "read"))
+    or user($user), right("+created", $have), made($resource), operation($need), resource($resource), ($have == $need || ($have == "write" && $need == "read"))
     or user($user), users($repo), operation("users"), resource($resource), ($repo == "*" || $repo == $resource)
+    or user($user), users("+created"), made($resource), operation("users"), resource($resource)
     or user($user), mint($repo), operation("mint"), resource($resource), ($repo == "*" || $repo == $resource)
+    or user($user), mint("+created"), made($resource), operation("mint"), resource($resource)
+    or user($user), create("*"), operation("create"), resource("*")
     or user($user), operation("account"), resource("*")"#;
 
 /// The policy of a person's token (see the crate's documentation): what the server's
@@ -59,6 +65,8 @@ enum Need {
     Account,
     /// To have the server mint tokens for its people: `mint`.
     Mint,
+    /// To make a repository: `create`.
+    Create,
 }
 
 impl Need {
@@ -69,6 +77,7 @@ impl Need {
             Self::Users => "users",
             Self::Account => "account",
             Self::Mint => "mint",
+            Self::Create => "create",
         }
     }
 }
@@ -110,6 +119,11 @@ pub trait People: Send + Sync {
     /// [`Gone`] if the user, or the key of the sign-in, is no longer the server's, or the
     /// user can't be read.
     fn rights(&self, user: &str, via: &Via) -> Result<Held, Gone>;
+
+    /// Whether `user` made the repository `repo`, as the server records who made each: what
+    /// a right on [`Repos::Created`](crate::Repos::Created) reaches. Read with
+    /// [`People::version`] as the rights are.
+    fn made(&self, user: &str, repo: &str) -> bool;
 }
 
 /// What a person may do at a call, as the server's [`People`] say it.
@@ -186,6 +200,9 @@ struct Verified {
     /// The rights of its person as last read, and the version of the people they were read
     /// at.
     live: Mutex<Option<(u64, Read)>>,
+    /// Whether one of its rights is on the repositories its user made (`+created`), which
+    /// the people say at each call.
+    created: bool,
     /// The answers of its checks in the last second it was checked in.
     answers: Mutex<Answers>,
 }
@@ -380,7 +397,9 @@ impl Verifier {
 
     /// The repositories whose users the token `token` manages at the time `now`: those of
     /// its users right that its checks allow, in the order of their names, `*` first if it
-    /// covers every repository; none for a token without the right.
+    /// covers every repository, [`Repos::Created`](crate::Repos::Created) for those its user
+    /// made, which the caller asks the server's records of; none for a token without the
+    /// right.
     ///
     /// A token narrowed to a repository keeps the right of that repository, if it holds it
     /// by name; the right of every repository, narrowed so, is not given here, and
@@ -412,12 +431,10 @@ impl Verifier {
             } else {
                 Target::Repo(&name)
             };
+            // `+created` stands for itself here, as no repository is named so: allowed
+            // unless the token is narrowed to repositories by name.
             match self.decide(token, target, Need::Users, now) {
-                Ok(_) => scope.push(if name == ALL_REPOS {
-                    crate::Repos::All
-                } else {
-                    crate::Repos::One(name.clone())
-                }),
+                Ok(_) => scope.push(name.parse().unwrap_or(crate::Repos::One(name.clone()))),
                 Err(Refusal::Denied(_)) => {}
                 Err(refusal @ Refusal::Unauthenticated(_)) => return Err(refusal),
             }
@@ -450,6 +467,17 @@ impl Verifier {
         now: SystemTime,
     ) -> Result<Caller, Refusal> {
         self.decide(token, target, Need::Mint, now)
+    }
+
+    /// Checks the token `token` for a call that makes a repository, at the time `now`. Only
+    /// the create right allows it ([`Rights::create`](crate::Rights::create)), as the
+    /// token's checks allow: no operation holds it, `admin` neither.
+    ///
+    /// # Errors
+    ///
+    /// As [`Verifier::check`].
+    pub fn check_create(&self, token: &str, now: SystemTime) -> Result<Caller, Refusal> {
+        self.decide(token, Target::Server, Need::Create, now)
     }
 
     /// Checks the token `token` for a call on the account of its own user, at the time
@@ -550,12 +578,30 @@ impl Verifier {
             Target::Repo(repo) => repo,
             Target::Server => ALL_REPOS,
         };
-        let version = live.as_ref().map_or(0, |(version, _)| *version);
+        // What the people say of the repositories the token's user made, if one of its
+        // rights is on them: the answer holds for their version.
+        let made = match (&self.people, verified.created) {
+            (Some(people), true) => {
+                let version = people.version();
+                Some((version, people.made(&verified.caller.user, resource)))
+            }
+            _ => None,
+        };
+        let version = live
+            .as_ref()
+            .map(|(version, _)| *version)
+            .or(made.map(|(version, _)| version))
+            .unwrap_or(0);
         if let Some(answer) = verified.answer(resource, need, now, version) {
             return answer.map(|()| verified.caller.clone());
         }
         let held = live.as_ref().map(|(_, held)| &**held);
-        let call = (resource, need, held);
+        let call = Asked {
+            resource,
+            need,
+            held,
+            made: made.is_some_and(|(_, made)| made),
+        };
         let answer = match self.authorize(&verified.token, call, now) {
             Ok(()) => Ok(()),
             // Past a limit, which a busy machine may reach and an idle one not: never kept.
@@ -628,6 +674,7 @@ impl Verifier {
             .map_err(unauthenticated)?
             .unzip();
         let via = self.via(&mut authorizer).map_err(unauthenticated)?;
+        let created = self.created(&mut authorizer).map_err(unauthenticated)?;
         let caller = Caller {
             user,
             token: ids.first().map_or_else(String::new, |id| hex(id)),
@@ -642,6 +689,7 @@ impl Verifier {
             expires: seconds(expiry),
             via,
             live: Mutex::default(),
+            created,
             answers: Mutex::default(),
         });
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -691,6 +739,24 @@ impl Verifier {
         Ok(Some((MintedBy { token, agent }, id)))
     }
 
+    /// Whether the first block of the token of `authorizer` holds a right on the
+    /// repositories its user made: `right`, `users` or `mint` of `+created`.
+    fn created(&self, authorizer: &mut biscuit_auth::Authorizer) -> Result<bool, String> {
+        for rule in [
+            "found($op) <- right($repo, $op), $repo == \"+created\" trusting authority",
+            "found($repo) <- users($repo), $repo == \"+created\" trusting authority",
+            "found($repo) <- mint($repo), $repo == \"+created\" trusting authority",
+        ] {
+            let found: Vec<(String,)> = authorizer
+                .query_with_limits(rule, self.run.clone())
+                .map_err(|error| error.to_string())?;
+            if !found.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// How the person of the token of `authorizer` came to hold it, as its first block says:
     /// the key of a sign-in, or what a mint asked; `None` for a token that is no person's.
     fn via(&self, authorizer: &mut biscuit_auth::Authorizer) -> Result<Option<Via>, String> {
@@ -724,14 +790,14 @@ impl Verifier {
         }
     }
 
-    /// Whether `token` allows a call that needs `need` of `resource`, at `now`, in seconds
-    /// since 1970: for a person's token, with what its person `held` at the call.
-    fn authorize(
-        &self,
-        token: &Biscuit,
-        (resource, need, held): (&str, Need, Option<&Held>),
-        now: u64,
-    ) -> Result<(), Failed> {
+    /// Whether `token` allows the call `asked`, at `now`, in seconds since 1970.
+    fn authorize(&self, token: &Biscuit, asked: Asked<'_>, now: u64) -> Result<(), Failed> {
+        let Asked {
+            resource,
+            need,
+            held,
+            made,
+        } = asked;
         let policy = match held {
             Some(_) => self.person_policy.clone(),
             None => self.policy.clone(),
@@ -742,6 +808,13 @@ impl Verifier {
             .fact(fact("time", &[Term::Date(now)]))
             .and_then(|builder| builder.fact(fact("resource", &[string(resource)])))
             .and_then(|builder| builder.fact(fact("operation", &[string(need.as_str())])))
+            .and_then(|builder| {
+                if made {
+                    builder.fact(fact("made", &[string(resource)]))
+                } else {
+                    Ok(builder)
+                }
+            })
             .and_then(|builder| held_facts(builder, held, resource))
             .and_then(|builder| builder.policy(policy))
             .and_then(|builder| builder.build(token));
@@ -760,6 +833,20 @@ impl Verifier {
 /// What a person's token holds at a call, read when it was checked: `None` for a token
 /// that is no person's.
 type Live = Option<(u64, Arc<Held>)>;
+
+/// A call, as the policy is asked of it.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    /// The repository it is for, or `*` for the server.
+    resource: &'a str,
+    /// What it needs.
+    need: Need,
+    /// What a person's token holds at the call; `None` for another.
+    held: Option<&'a Held>,
+    /// Whether the token's user made the resource, as the people say: for a token with a
+    /// right on `+created`.
+    made: bool,
+}
 
 /// What the people said of a person's token when last asked.
 type Read = Result<Arc<Held>, Gone>;
@@ -813,6 +900,7 @@ fn denied(target: Target<'_>, need: Need) -> Refusal {
         (Need::Mint, Target::Server) => {
             "the token does not mint tokens for every repository".to_owned()
         }
+        (Need::Create, _) => "the token does not make repositories".to_owned(),
     })
 }
 
