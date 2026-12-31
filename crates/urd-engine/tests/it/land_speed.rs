@@ -168,7 +168,10 @@ where
     M: MetaBackend,
 {
     let workspace = WorkspaceName::new(name).unwrap();
-    let info = engine.make_workspace(&workspace, Some(base)).await.unwrap();
+    let info = engine
+        .make_workspace(&workspace, Some(base), None)
+        .await
+        .unwrap();
     let mut parent = base;
     let mut contents = Vec::new();
     let mut nodes = Vec::new();

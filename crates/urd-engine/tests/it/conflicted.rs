@@ -80,7 +80,7 @@ async fn repository() -> (Repo, ChangesetId, u64) {
         .unwrap();
     let info = repo
         .engine
-        .make_workspace(&ws("w"), Some(root_id))
+        .make_workspace(&ws("w"), Some(root_id), None)
         .await
         .unwrap();
     (repo, root_id, info.version)

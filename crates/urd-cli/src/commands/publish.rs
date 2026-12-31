@@ -294,10 +294,11 @@ async fn following(
         return Ok((Follows::Ref(reference.clone()), 0));
     }
     let Some(name) = &wanted.workspace else {
-        let (name, info) = personal(client, location, wanted.fallback.clone(), base, true).await?;
+        let fallback = wanted.fallback.clone();
+        let (name, info) = personal(client, location, fallback, (base, None), true).await?;
         return Ok((Follows::Workspace(name), info.version));
     };
-    let info = match client.make_workspace(name, base).await {
+    let info = match client.make_workspace(name, base, None).await {
         Ok(info) => info,
         Err(Error::Refused(Refusal::WorkspaceExists { owner, .. })) => {
             let info = client

@@ -32,27 +32,31 @@
 //!    changed with the rebase. A workspace whose head is in the ref already is up to date:
 //!    nothing moves.
 //!
-//! `--onto` is `main` unless given: a workspace keeps no record of the ref its work
-//! started from.
+//! Without `--onto`, the stack lands onto the ref the workspace's work goes onto (the ref
+//! it was made from, or set since with `urd ws set-onto`: `urd ws show` names it), else
+//! onto `main`; the answer says which (`reference_from`: `given`, `workspace` or
+//! `default`), and so does its text for the workspace's own. A ref given that is not there
+//! is `no-such-reference`, as is the workspace's own or `main`.
 //!
 //! In a virtual working copy, the daemon moves the working copy to the landed changeset as
 //! a sync does, merging into it the changes the working copy holds (see
 //! [`sync`](crate::commands::sync)).
 //!
-//! The answer is the document `urd.land.v1`: the workspace and the ref, the ref's head
-//! before and after the land, each changeset of the stack with the changeset it became,
-//! whether it landed squashed, what was done (`landed` or `up-to-date`), the attachments
-//! kept on the change, the changesets the working copy was and is at, the files written and
-//! removed, the files the server merged (`merged_on_server`: each path and the step that
-//! settled it, `null` when the lines merged alone), and, in a virtual working copy, what
-//! `urd.sync.v1` gives of the daemon's merge.
+//! The answer is the document `urd.land.v1`: the workspace and the ref, where the ref came
+//! from, the ref's head before and after the land, each changeset of the stack with the
+//! changeset it became, whether it landed squashed, what was done (`landed` or
+//! `up-to-date`), the attachments kept on the change, the changesets the working copy was
+//! and is at, the files written and removed, the files the server merged
+//! (`merged_on_server`: each path and the step that settled it, `null` when the lines
+//! merged alone), and, in a virtual working copy, what `urd.sync.v1` gives of the daemon's
+//! merge.
 
 use std::io;
 
 use serde::Serialize;
 use urd_engine::{
     ConflictKind, Error, KeepAttachments, LandRefusal, LandRequest, Landed, RefName, Refusal,
-    RepoApi, Step, WorkspaceName,
+    RepoApi, Step, WorkspaceInfo, WorkspaceName,
 };
 use urd_env::Env;
 use urd_meta::MetaBackend;
@@ -77,8 +81,97 @@ use crate::repo::{self, Access, Opened, engine_failure};
 use crate::repository::Location;
 use crate::url::RepoUrl;
 
-/// The ref a land goes onto when none is given.
+/// The ref a land or a sync goes onto when none is given and the workspace has none.
 pub const DEFAULT_ONTO: &str = "main";
+
+/// Where the ref a land or a sync of a workspace goes onto came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OntoFrom {
+    /// `--onto`.
+    Given,
+    /// The workspace's own ([`WorkspaceInfo::onto`]).
+    Workspace,
+    /// [`DEFAULT_ONTO`]: none was given, and the workspace has none.
+    Default,
+}
+
+impl OntoFrom {
+    /// The word a document says it with: `given`, `workspace` or `default`.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Given => "given",
+            Self::Workspace => "workspace",
+            Self::Default => "default",
+        }
+    }
+
+    /// What a person is told of it, after the ref's name: the workspace's own only.
+    pub const fn note(self) -> &'static str {
+        match self {
+            Self::Workspace => " (the workspace's ref)",
+            Self::Given | Self::Default => "",
+        }
+    }
+}
+
+/// The ref a land or a sync of a workspace goes onto, and where it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Onto {
+    /// The ref.
+    pub reference: RefName,
+    /// Where it came from.
+    pub from: OntoFrom,
+}
+
+impl Onto {
+    /// The ref `given`, else the workspace's own, `kept`, else [`DEFAULT_ONTO`]; none only
+    /// if that were not the name of a ref.
+    pub fn of(given: Option<&RefName>, kept: Option<&RefName>) -> Option<Self> {
+        match (given, kept) {
+            (Some(given), _) => Some((given.clone(), OntoFrom::Given)),
+            (None, Some(kept)) => Some((kept.clone(), OntoFrom::Workspace)),
+            (None, None) => RefName::new(DEFAULT_ONTO)
+                .ok()
+                .map(|main| (main, OntoFrom::Default)),
+        }
+        .map(|(reference, from)| Self { reference, from })
+    }
+}
+
+/// The ref a land of the workspace `name` goes onto, read through `api` at `location`:
+/// `given`, else the workspace's own, else [`DEFAULT_ONTO`]. The workspace is read only
+/// when none is given; one that is not there has none.
+///
+/// # Errors
+///
+/// `usage` if [`DEFAULT_ONTO`] were not a name of a ref; the failures of the repository.
+async fn onto_of<A: RepoApi>(
+    api: &A,
+    location: &Location,
+    name: &WorkspaceName,
+    given: Option<&RefName>,
+) -> Result<Onto, Failure> {
+    let kept = match given {
+        Some(_) => None,
+        None => api
+            .workspace_info(name)
+            .await
+            .map_err(|error| engine_failure(&error, location))?
+            .and_then(|info: WorkspaceInfo| info.onto),
+    };
+    Onto::of(given, kept.as_ref()).ok_or_else(|| {
+        Failure::new(
+            format!("the ref {DEFAULT_ONTO} is not a name of a ref"),
+            None,
+            Details::Usage {
+                problem: "invalid-value",
+                argument: Some("--onto".to_owned()),
+                value: None,
+                suggestions: Vec::new(),
+            },
+        )
+    })
+}
 
 /// The answer of `urd land`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -87,6 +180,9 @@ pub struct Land {
     pub workspace: String,
     /// The ref it landed onto.
     pub reference: String,
+    /// Where the ref came from: `given` by `--onto`, the `workspace`'s own, or `default`,
+    /// `main`, for a workspace of none.
+    pub reference_from: &'static str,
     /// The ref's head before the land.
     pub before: String,
     /// The ref's head after it.
@@ -158,10 +254,15 @@ impl Answer for Land {
                 .take(crate::commands::commit::SHORT_ID_DIGITS)
                 .collect::<String>()
         };
+        let note = if self.reference_from == OntoFrom::Workspace.word() {
+            OntoFrom::Workspace.note()
+        } else {
+            ""
+        };
         if self.action == "up-to-date" {
             return writeln!(
                 out,
-                "{}: up to date with {} at {}",
+                "{}: up to date with {}{note} at {}",
                 self.workspace,
                 self.reference,
                 short(&self.after)
@@ -180,7 +281,7 @@ impl Answer for Land {
         };
         writeln!(
             out,
-            "{}: landed {what} onto {}, {how}: {} at {}",
+            "{}: landed {what} onto {}{note}, {how}: {} at {}",
             self.workspace,
             self.reference,
             self.reference,
@@ -228,10 +329,10 @@ impl Answer for Land {
     }
 }
 
-/// What a land asks: the ref, whether it squashes, the message of a squash, and the
+/// What a land asks: the ref given, whether it squashes, the message of a squash, and the
 /// attachments it keeps.
 struct Asked {
-    onto: RefName,
+    onto: Option<RefName>,
     squash: bool,
     message: Option<String>,
     keep: KeepAttachments,
@@ -256,21 +357,7 @@ pub async fn run<E: Env>(
     let agent = crate::agent::agent(&args.provenance, context.vars())?;
     let asked = Asked {
         agent,
-        onto: match &args.onto {
-            Some(onto) => onto.clone(),
-            None => RefName::new(DEFAULT_ONTO).map_err(|error| {
-                Failure::new(
-                    format!("the ref {DEFAULT_ONTO} is not a name of a ref: {error}"),
-                    None,
-                    Details::Usage {
-                        problem: "invalid-value",
-                        argument: Some("--onto".to_owned()),
-                        value: None,
-                        suggestions: Vec::new(),
-                    },
-                )
-            })?,
-        },
+        onto: args.onto.clone(),
         squash: args.squash,
         message,
         keep: if args.keep_attachments {
@@ -328,19 +415,19 @@ async fn land<E: Env, M: MetaBackend>(
     clean(&scanned, "a land", true)?;
     let expected = scanned.workspace.version;
     let from = scanned.workspace.head;
-    let onto = asked.onto.clone();
+    let onto = onto_of(&opened.engine, location, &name, asked.onto.as_ref()).await?;
     let keep = asked.keep;
     let request = LandRequest {
         workspace: name.clone(),
         expected,
-        onto: asked.onto,
+        onto: onto.reference.clone(),
         squash: asked.squash,
         message: asked.message,
         agent: asked.agent.map(Box::new),
     };
     let landed = land_again_if_busy(&opened.engine, request)
         .await
-        .map_err(|error| failure(&error, (&name, expected), &onto, location, remote))?;
+        .map_err(|error| failure(&error, (&name, expected), &onto.reference, location, remote))?;
     let attachments = kept(&opened.engine, &name, &landed, keep, warnings).await;
     let moved = if landed.up_to_date() {
         Moved::default()
@@ -381,19 +468,27 @@ async fn of_mounted<E: Env>(
         Follows::Ref(reference) => return Err(not_a_workspace(reference)),
     };
     let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
-    let onto = asked.onto.clone();
+    let onto = onto_of(&client, &location, &name, asked.onto.as_ref()).await?;
     let keep = asked.keep;
     let request = LandRequest {
         workspace: name.clone(),
         expected: kept.version,
-        onto: asked.onto,
+        onto: onto.reference.clone(),
         squash: asked.squash,
         message: asked.message,
         agent: asked.agent.map(Box::new),
     };
     let landed = land_again_if_busy(&client, request)
         .await
-        .map_err(|error| failure(&error, (&name, kept.version), &onto, &location, true))?;
+        .map_err(|error| {
+            failure(
+                &error,
+                (&name, kept.version),
+                &onto.reference,
+                &location,
+                true,
+            )
+        })?;
     let mut answer = answer(&name, &onto, &landed, Some(kept.changeset));
     answer.mounted = true;
     answer.attachments = self::kept(&client, &name, &landed, keep, warnings).await;
@@ -461,12 +556,7 @@ async fn land_again_if_busy<A: RepoApi>(api: &A, request: LandRequest) -> Result
 
 /// The answer of a land of the workspace `name` onto `onto` that did `landed`, from a
 /// working copy at `from`; no file moved yet.
-fn answer(
-    name: &WorkspaceName,
-    onto: &RefName,
-    landed: &Landed,
-    from: Option<ChangesetId>,
-) -> Land {
+fn answer(name: &WorkspaceName, onto: &Onto, landed: &Landed, from: Option<ChangesetId>) -> Land {
     let to = if landed.up_to_date() {
         from
     } else {
@@ -474,7 +564,8 @@ fn answer(
     };
     Land {
         workspace: name.to_string(),
-        reference: onto.to_string(),
+        reference: onto.reference.to_string(),
+        reference_from: onto.from.word(),
         before: landed.before.head.to_string(),
         after: landed.after.head.to_string(),
         landed: landed

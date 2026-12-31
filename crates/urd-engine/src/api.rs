@@ -359,6 +359,12 @@ pub struct WorkspaceInfo {
     pub made: Option<i64>,
     /// When its head last moved, in milliseconds since the Unix epoch, if that is known.
     pub moved: Option<i64>,
+    /// The ref its work goes onto: given at its making
+    /// ([`RepoApi::make_workspace`]), or set since
+    /// ([`RepoApi::set_workspace_onto`]). What a working copy's sync and land of it take
+    /// when they are not given one. `None` for a workspace made without one, or before the
+    /// ref was kept: the caller takes a ref of its own then.
+    pub onto: Option<RefName>,
 }
 
 impl WorkspaceInfo {
@@ -1045,7 +1051,9 @@ pub trait RepoApi: Send + Sync {
     }
 
     /// Makes the workspace `name` at the known changeset `base` (`None` for a workspace
-    /// with no head, in a repository without history), owned by the caller, and gives it.
+    /// with no head, in a repository without history), owned by the caller, its work going
+    /// onto the ref `onto` if given ([`WorkspaceInfo::onto`]), and gives it. The ref need
+    /// not be there yet: the repository's first land may make it.
     ///
     /// One transaction, on the condition that there is no workspace `name`: it puts the
     /// workspace, notes it among its owner's, and appends the first entry of its log.
@@ -1061,6 +1069,7 @@ pub trait RepoApi: Send + Sync {
         &self,
         name: &WorkspaceName,
         base: Option<ChangesetId>,
+        onto: Option<&RefName>,
     ) -> impl Future<Output = Result<WorkspaceInfo, Error>> + Send;
 
     /// The workspace `name` with its owner, its base and its times, or `None` if there is
@@ -1181,6 +1190,33 @@ pub trait RepoApi: Send + Sync {
         name: &WorkspaceName,
         expected: u64,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Sets the ref the work of the workspace `name` goes onto ([`WorkspaceInfo::onto`]),
+    /// `onto` or none, if the workspace is at version `expected`, as a new version: one
+    /// transaction, which puts the workspace and appends the entry of the setting to its
+    /// log ([`Cause::Retargeted`](crate::state::Cause::Retargeted)), whose heads before and
+    /// after are its head. The head does not move, nor the times of the workspace. The ref
+    /// need not be there. A ref the workspace has already changes nothing: the answer is
+    /// the workspace as it is, at its version.
+    ///
+    /// A restore or an undo puts back a head, never the ref: an undo of a setting moves
+    /// nothing but the version.
+    ///
+    /// Who may set it is checked as for the other writes of a workspace: a server lets its
+    /// owner, and a token that administers the repository, or any writer for a workspace of
+    /// no owner.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Moved`] with the workspace as it is if it is not at version `expected`, or
+    /// with none if there is no workspace `name`; [`Error::Failed`] if the store fails;
+    /// [`Error::Damaged`] if its value does not decode.
+    fn set_workspace_onto(
+        &self,
+        name: &WorkspaceName,
+        onto: Option<&RefName>,
+        expected: u64,
+    ) -> impl Future<Output = Result<WorkspaceInfo, Error>> + Send;
 
     /// The ref `name`, or `None` if there is none. One read of the metadata store.
     ///

@@ -107,7 +107,10 @@ async fn made<M: MetaBackend>(env: SimEnv, local: &Local<SimEnv>, meta: M) -> (S
         .unwrap();
     let mut versions = Vec::new();
     for (name, millis) in [("a", 1), ("b", 2)] {
-        let info = engine.make_workspace(&ws(name), Some(root)).await.unwrap();
+        let info = engine
+            .make_workspace(&ws(name), Some(root), None)
+            .await
+            .unwrap();
         let (bytes, _) = work(root, IN_THE_STACK, millis);
         let created = engine
             .create_changesets(&ws(name), vec![bytes], info.version)

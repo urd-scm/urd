@@ -449,6 +449,8 @@ pub enum Cause {
     /// Its stack was rebased onto a newer base: its head is the last changeset rebased, or
     /// the base for a workspace of no changesets of its own.
     CAUSE_SYNCED = 8i32,
+    /// The ref its work goes onto was set: its head did not move.
+    CAUSE_RETARGETED = 9i32,
 }
 impl Cause {
     ///Idiomatic alias for [`Self::CAUSE_UNSPECIFIED`]; `Debug` prints the variant name.
@@ -478,6 +480,9 @@ impl Cause {
     ///Idiomatic alias for [`Self::CAUSE_SYNCED`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const Synced: Self = Self::CAUSE_SYNCED;
+    ///Idiomatic alias for [`Self::CAUSE_RETARGETED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Retargeted: Self = Self::CAUSE_RETARGETED;
 }
 impl ::core::default::Default for Cause {
     fn default() -> Self {
@@ -582,6 +587,7 @@ impl ::buffa::Enumeration for Cause {
             6i32 => ::core::option::Option::Some(Self::CAUSE_AMENDED),
             7i32 => ::core::option::Option::Some(Self::CAUSE_UNDONE),
             8i32 => ::core::option::Option::Some(Self::CAUSE_SYNCED),
+            9i32 => ::core::option::Option::Some(Self::CAUSE_RETARGETED),
             _ => ::core::option::Option::None,
         }
     }
@@ -599,6 +605,7 @@ impl ::buffa::Enumeration for Cause {
             Self::CAUSE_AMENDED => "CAUSE_AMENDED",
             Self::CAUSE_UNDONE => "CAUSE_UNDONE",
             Self::CAUSE_SYNCED => "CAUSE_SYNCED",
+            Self::CAUSE_RETARGETED => "CAUSE_RETARGETED",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -612,6 +619,7 @@ impl ::buffa::Enumeration for Cause {
             "CAUSE_AMENDED" => ::core::option::Option::Some(Self::CAUSE_AMENDED),
             "CAUSE_UNDONE" => ::core::option::Option::Some(Self::CAUSE_UNDONE),
             "CAUSE_SYNCED" => ::core::option::Option::Some(Self::CAUSE_SYNCED),
+            "CAUSE_RETARGETED" => ::core::option::Option::Some(Self::CAUSE_RETARGETED),
             _ => ::core::option::Option::None,
         }
     }
@@ -626,6 +634,7 @@ impl ::buffa::Enumeration for Cause {
             Self::CAUSE_AMENDED,
             Self::CAUSE_UNDONE,
             Self::CAUSE_SYNCED,
+            Self::CAUSE_RETARGETED,
         ]
     }
 }

@@ -150,6 +150,7 @@ impl RepoApi for Fails {
         &self,
         _: &WorkspaceName,
         _: Option<ChangesetId>,
+        _: Option<&RefName>,
     ) -> Result<WorkspaceInfo, Error> {
         self.fail().await
     }
@@ -176,6 +177,14 @@ impl RepoApi for Fails {
         &self,
         _: &WorkspaceName,
         _: u64,
+        _: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.fail().await
+    }
+    async fn set_workspace_onto(
+        &self,
+        _: &WorkspaceName,
+        _: Option<&RefName>,
         _: u64,
     ) -> Result<WorkspaceInfo, Error> {
         self.fail().await

@@ -285,7 +285,10 @@ mod tests {
         n: u64,
     ) -> LandRequest {
         let workspace = WorkspaceName::new(name).unwrap();
-        let info = engine.make_workspace(&workspace, Some(base)).await.unwrap();
+        let info = engine
+            .make_workspace(&workspace, Some(base), None)
+            .await
+            .unwrap();
         let (bytes, _) = changeset(Some(base), file, n);
         let created = engine
             .create_changesets(&workspace, vec![bytes], info.version)

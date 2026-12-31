@@ -73,7 +73,10 @@ impl Setup {
             .unwrap();
         // The workspace's stack.
         let w = WorkspaceName::new("w").unwrap();
-        let info = engine.make_workspace(&w, Some(root_id)).await.unwrap();
+        let info = engine
+            .make_workspace(&w, Some(root_id), None)
+            .await
+            .unwrap();
         let one = changeset(
             &[root_id],
             changes([("w1", write(&content(2)))]),

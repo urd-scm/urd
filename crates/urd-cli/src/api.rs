@@ -269,10 +269,11 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         &self,
         name: &WorkspaceName,
         base: Option<ChangesetId>,
+        onto: Option<&RefName>,
     ) -> Result<WorkspaceInfo, Error> {
         match self {
-            Self::Local(api, _) => api.make_workspace(name, base).await,
-            Self::Remote(api) => Box::pin(api.make_workspace(name, base)).await,
+            Self::Local(api, _) => api.make_workspace(name, base, onto).await,
+            Self::Remote(api) => Box::pin(api.make_workspace(name, base, onto)).await,
         }
     }
 
@@ -316,6 +317,18 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         match self {
             Self::Local(api, _) => api.restore_workspace(name, version, expected).await,
             Self::Remote(api) => Box::pin(api.restore_workspace(name, version, expected)).await,
+        }
+    }
+
+    async fn set_workspace_onto(
+        &self,
+        name: &WorkspaceName,
+        onto: Option<&RefName>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        match self {
+            Self::Local(api, _) => api.set_workspace_onto(name, onto, expected).await,
+            Self::Remote(api) => Box::pin(api.set_workspace_onto(name, onto, expected)).await,
         }
     }
 

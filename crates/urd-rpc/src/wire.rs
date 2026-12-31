@@ -274,7 +274,7 @@ pub(crate) fn workspace(message: &pb::Workspace) -> Read<Workspace> {
     })
 }
 
-/// A workspace with its owner, its base and its times, for the wire.
+/// A workspace with its owner, its base, its times and its ref, for the wire.
 pub(crate) fn workspace_info_message(info: &WorkspaceInfo) -> pb::WorkspaceInfo {
     pb::WorkspaceInfo {
         head: info.head.map(id_bytes),
@@ -283,11 +283,12 @@ pub(crate) fn workspace_info_message(info: &WorkspaceInfo) -> pb::WorkspaceInfo 
         base: info.base.map(id_bytes),
         made: info.made,
         moved: info.moved,
+        onto: info.onto.as_ref().map(|onto| onto.as_str().to_owned()),
         ..Default::default()
     }
 }
 
-/// A workspace with its owner, its base and its times, from the wire.
+/// A workspace with its owner, its base, its times and its ref, from the wire.
 pub(crate) fn workspace_info(message: &pb::WorkspaceInfo) -> Read<WorkspaceInfo> {
     Ok(WorkspaceInfo {
         head: maybe_id(message.head.as_deref(), "head")?,
@@ -296,6 +297,7 @@ pub(crate) fn workspace_info(message: &pb::WorkspaceInfo) -> Read<WorkspaceInfo>
         base: maybe_id(message.base.as_deref(), "base")?,
         made: message.made,
         moved: message.moved,
+        onto: maybe_ref_name(message.onto.as_deref(), "onto")?,
     })
 }
 
@@ -347,6 +349,7 @@ pub(crate) fn log_entry_message(entry: &LogEntry) -> pb::WorkspaceMove {
         Cause::Amended => (pb::Cause::CAUSE_AMENDED, None),
         Cause::Undone { version } => (pb::Cause::CAUSE_UNDONE, Some(version)),
         Cause::Synced => (pb::Cause::CAUSE_SYNCED, None),
+        Cause::Retargeted => (pb::Cause::CAUSE_RETARGETED, None),
     };
     pb::WorkspaceMove {
         version: entry.version,
@@ -373,6 +376,7 @@ pub(crate) fn log_entry(message: &pb::WorkspaceMove) -> Read<LogEntry> {
         (buffa::EnumValue::Known(pb::Cause::CAUSE_LANDED), None) => Cause::Landed,
         (buffa::EnumValue::Known(pb::Cause::CAUSE_AMENDED), None) => Cause::Amended,
         (buffa::EnumValue::Known(pb::Cause::CAUSE_SYNCED), None) => Cause::Synced,
+        (buffa::EnumValue::Known(pb::Cause::CAUSE_RETARGETED), None) => Cause::Retargeted,
         (buffa::EnumValue::Known(pb::Cause::CAUSE_UNDONE), Some(version)) => {
             Cause::Undone { version }
         }

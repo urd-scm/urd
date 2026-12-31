@@ -917,10 +917,12 @@ impl RepoApi for RemoteClient {
         &self,
         name: &WorkspaceName,
         base: Option<ChangesetId>,
+        onto: Option<&RefName>,
     ) -> Result<WorkspaceInfo, Error> {
         let request = pb::MakeWorkspaceRequest {
             name: name.as_str().to_owned(),
             base: base.map(id_bytes),
+            onto: onto.map(|onto| onto.as_str().to_owned()),
             ..Default::default()
         };
         let answer = self
@@ -1009,6 +1011,28 @@ impl RepoApi for RemoteClient {
             .call(
                 self.client
                     .restore_workspace_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(required_workspace(&answer.workspace))
+    }
+
+    async fn set_workspace_onto(
+        &self,
+        name: &WorkspaceName,
+        onto: Option<&RefName>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        let request = pb::SetWorkspaceOntoRequest {
+            name: name.as_str().to_owned(),
+            onto: onto.map(|onto| onto.as_str().to_owned()),
+            expected,
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .set_workspace_onto_with_options(request, self.options()),
             )
             .await?
             .into_owned();

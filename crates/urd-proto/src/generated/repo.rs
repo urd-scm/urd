@@ -26,6 +26,8 @@ pub enum Cause {
     /// Its stack was rebased onto a newer base: its head is the last changeset rebased, or
     /// the base for a workspace of no changesets of its own.
     CAUSE_SYNCED = 8i32,
+    /// The ref its work goes onto was set: its head did not move.
+    CAUSE_RETARGETED = 9i32,
 }
 impl Cause {
     ///Idiomatic alias for [`Self::CAUSE_UNSPECIFIED`]; `Debug` prints the variant name.
@@ -55,6 +57,9 @@ impl Cause {
     ///Idiomatic alias for [`Self::CAUSE_SYNCED`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const Synced: Self = Self::CAUSE_SYNCED;
+    ///Idiomatic alias for [`Self::CAUSE_RETARGETED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Retargeted: Self = Self::CAUSE_RETARGETED;
 }
 impl ::core::default::Default for Cause {
     fn default() -> Self {
@@ -159,6 +164,7 @@ impl ::buffa::Enumeration for Cause {
             6i32 => ::core::option::Option::Some(Self::CAUSE_AMENDED),
             7i32 => ::core::option::Option::Some(Self::CAUSE_UNDONE),
             8i32 => ::core::option::Option::Some(Self::CAUSE_SYNCED),
+            9i32 => ::core::option::Option::Some(Self::CAUSE_RETARGETED),
             _ => ::core::option::Option::None,
         }
     }
@@ -176,6 +182,7 @@ impl ::buffa::Enumeration for Cause {
             Self::CAUSE_AMENDED => "CAUSE_AMENDED",
             Self::CAUSE_UNDONE => "CAUSE_UNDONE",
             Self::CAUSE_SYNCED => "CAUSE_SYNCED",
+            Self::CAUSE_RETARGETED => "CAUSE_RETARGETED",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -189,6 +196,7 @@ impl ::buffa::Enumeration for Cause {
             "CAUSE_AMENDED" => ::core::option::Option::Some(Self::CAUSE_AMENDED),
             "CAUSE_UNDONE" => ::core::option::Option::Some(Self::CAUSE_UNDONE),
             "CAUSE_SYNCED" => ::core::option::Option::Some(Self::CAUSE_SYNCED),
+            "CAUSE_RETARGETED" => ::core::option::Option::Some(Self::CAUSE_RETARGETED),
             _ => ::core::option::Option::None,
         }
     }
@@ -203,6 +211,7 @@ impl ::buffa::Enumeration for Cause {
             Self::CAUSE_AMENDED,
             Self::CAUSE_UNDONE,
             Self::CAUSE_SYNCED,
+            Self::CAUSE_RETARGETED,
         ]
     }
 }
@@ -1515,6 +1524,11 @@ pub struct WorkspaceInfo {
         skip_serializing_if = "::core::option::Option::is_none"
     )]
     pub moved: ::core::option::Option<i64>,
+    /// The name of the ref its work goes onto; absent if it has none.
+    ///
+    /// Field 7: `onto`
+    #[serde(rename = "onto", skip_serializing_if = "::core::option::Option::is_none")]
+    pub onto: ::core::option::Option<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -1528,6 +1542,7 @@ impl ::core::fmt::Debug for WorkspaceInfo {
             .field("base", &self.base)
             .field("made", &self.made)
             .field("moved", &self.moved)
+            .field("onto", &self.onto)
             .finish()
     }
 }
@@ -1577,6 +1592,16 @@ impl WorkspaceInfo {
         self.moved = Some(value);
         self
     }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::onto`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_onto(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.onto = Some(value.into());
+        self
+    }
 }
 ::buffa::impl_default_instance!(WorkspaceInfo);
 impl ::buffa::MessageName for WorkspaceInfo {
@@ -1616,6 +1641,9 @@ impl ::buffa::Message for WorkspaceInfo {
         if let Some(v) = self.moved {
             size += 1u64 + ::buffa::types::int64_encoded_len(v) as u64;
         }
+        if let Some(ref v) = self.onto {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -1643,6 +1671,9 @@ impl ::buffa::Message for WorkspaceInfo {
         }
         if let Some(v) = self.moved {
             ::buffa::types::put_int64_field(6u32, v, buf);
+        }
+        if let Some(ref v) = self.onto {
+            ::buffa::types::put_string_field(7u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1712,6 +1743,16 @@ impl ::buffa::Message for WorkspaceInfo {
                     ::buffa::types::decode_int64(buf)?,
                 );
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.onto.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1726,6 +1767,7 @@ impl ::buffa::Message for WorkspaceInfo {
         self.base = ::core::option::Option::None;
         self.made = ::core::option::Option::None;
         self.moved = ::core::option::Option::None;
+        self.onto = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -12956,6 +12998,11 @@ pub struct MakeWorkspaceRequest {
         skip_serializing_if = "::core::option::Option::is_none"
     )]
     pub base: ::core::option::Option<::buffa::alloc::vec::Vec<u8>>,
+    /// The name of the ref its work goes onto; absent for none.
+    ///
+    /// Field 3: `onto`
+    #[serde(rename = "onto", skip_serializing_if = "::core::option::Option::is_none")]
+    pub onto: ::core::option::Option<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -12965,6 +13012,7 @@ impl ::core::fmt::Debug for MakeWorkspaceRequest {
         f.debug_struct("MakeWorkspaceRequest")
             .field("name", &self.name)
             .field("base", &self.base)
+            .field("onto", &self.onto)
             .finish()
     }
 }
@@ -12981,6 +13029,16 @@ impl MakeWorkspaceRequest {
     ///Sets [`Self::base`] to `Some(value)`, consuming and returning `self`.
     pub fn with_base(mut self, value: impl Into<::buffa::alloc::vec::Vec<u8>>) -> Self {
         self.base = Some(value.into());
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::onto`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_onto(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.onto = Some(value.into());
         self
     }
 }
@@ -13010,6 +13068,9 @@ impl ::buffa::Message for MakeWorkspaceRequest {
         if let Some(ref v) = self.base {
             size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
         }
+        if let Some(ref v) = self.onto {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -13025,6 +13086,9 @@ impl ::buffa::Message for MakeWorkspaceRequest {
         }
         if let Some(ref v) = self.base {
             ::buffa::types::put_shared_bytes_field(2u32, v, buf);
+        }
+        if let Some(ref v) = self.onto {
+            ::buffa::types::put_string_field(3u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -13056,6 +13120,16 @@ impl ::buffa::Message for MakeWorkspaceRequest {
                     buf,
                 )?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.onto.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -13066,6 +13140,7 @@ impl ::buffa::Message for MakeWorkspaceRequest {
     fn clear(&mut self) {
         self.name.clear();
         self.base = ::core::option::Option::None;
+        self.onto = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -14970,6 +15045,336 @@ pub const __DELETE_WORKSPACE_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyE
     type_url: "type.googleapis.com/urd.repo.v1.DeleteWorkspaceResponse",
     to_json: ::buffa::type_registry::any_to_json::<DeleteWorkspaceResponse>,
     from_json: ::buffa::type_registry::any_from_json::<DeleteWorkspaceResponse>,
+    is_wkt: false,
+};
+/// What `SetWorkspaceOnto` is given.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct SetWorkspaceOntoRequest {
+    /// The name of the workspace.
+    ///
+    /// Field 1: `name`
+    #[serde(
+        rename = "name",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub name: ::buffa::alloc::string::String,
+    /// The name of the ref its work goes onto; absent for none.
+    ///
+    /// Field 2: `onto`
+    #[serde(rename = "onto", skip_serializing_if = "::core::option::Option::is_none")]
+    pub onto: ::core::option::Option<::buffa::alloc::string::String>,
+    /// The version the workspace must be at.
+    ///
+    /// Field 3: `expected`
+    #[serde(
+        rename = "expected",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub expected: u64,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for SetWorkspaceOntoRequest {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("SetWorkspaceOntoRequest")
+            .field("name", &self.name)
+            .field("onto", &self.onto)
+            .field("expected", &self.expected)
+            .finish()
+    }
+}
+impl SetWorkspaceOntoRequest {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.SetWorkspaceOntoRequest";
+}
+impl SetWorkspaceOntoRequest {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::onto`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_onto(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.onto = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(SetWorkspaceOntoRequest);
+impl ::buffa::MessageName for SetWorkspaceOntoRequest {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "SetWorkspaceOntoRequest";
+    const FULL_NAME: &'static str = "urd.repo.v1.SetWorkspaceOntoRequest";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.SetWorkspaceOntoRequest";
+}
+impl ::buffa::Message for SetWorkspaceOntoRequest {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.name.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
+        }
+        if let Some(ref v) = self.onto {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        if self.expected != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.expected) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.name.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.name, buf);
+        }
+        if let Some(ref v) = self.onto {
+            ::buffa::types::put_string_field(2u32, v, buf);
+        }
+        if self.expected != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.expected, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.name, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.onto.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.expected = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.name.clear();
+        self.onto = ::core::option::Option::None;
+        self.expected = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for SetWorkspaceOntoRequest {
+    const PROTO_FQN: &'static str = "urd.repo.v1.SetWorkspaceOntoRequest";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for SetWorkspaceOntoRequest {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __SET_WORKSPACE_ONTO_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.repo.v1.SetWorkspaceOntoRequest",
+    to_json: ::buffa::type_registry::any_to_json::<SetWorkspaceOntoRequest>,
+    from_json: ::buffa::type_registry::any_from_json::<SetWorkspaceOntoRequest>,
+    is_wkt: false,
+};
+/// What `SetWorkspaceOnto` answers.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct SetWorkspaceOntoResponse {
+    /// The workspace.
+    ///
+    /// Field 1: `workspace`
+    #[serde(
+        rename = "workspace",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub workspace: ::buffa::MessageField<WorkspaceInfo, ::buffa::Inline<WorkspaceInfo>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for SetWorkspaceOntoResponse {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("SetWorkspaceOntoResponse")
+            .field("workspace", &self.workspace)
+            .finish()
+    }
+}
+impl SetWorkspaceOntoResponse {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.SetWorkspaceOntoResponse";
+}
+::buffa::impl_default_instance!(SetWorkspaceOntoResponse);
+impl ::buffa::MessageName for SetWorkspaceOntoResponse {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "SetWorkspaceOntoResponse";
+    const FULL_NAME: &'static str = "urd.repo.v1.SetWorkspaceOntoResponse";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.SetWorkspaceOntoResponse";
+}
+impl ::buffa::Message for SetWorkspaceOntoResponse {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.workspace.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.workspace.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.workspace.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                1u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.workspace.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.workspace.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.workspace = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for SetWorkspaceOntoResponse {
+    const PROTO_FQN: &'static str = "urd.repo.v1.SetWorkspaceOntoResponse";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for SetWorkspaceOntoResponse {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __SET_WORKSPACE_ONTO_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.repo.v1.SetWorkspaceOntoResponse",
+    to_json: ::buffa::type_registry::any_to_json::<SetWorkspaceOntoResponse>,
+    from_json: ::buffa::type_registry::any_from_json::<SetWorkspaceOntoResponse>,
     is_wkt: false,
 };
 /// What `Reference` is given.
@@ -32417,6 +32822,10 @@ pub mod __buffa {
             ///
             /// Field 6: `moved`
             pub moved: ::core::option::Option<i64>,
+            /// The name of the ref its work goes onto; absent if it has none.
+            ///
+            /// Field 7: `onto`
+            pub onto: ::core::option::Option<&'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for WorkspaceInfoView<'a> {
@@ -32497,6 +32906,13 @@ pub mod __buffa {
                         )?;
                         view.moved = Some(::buffa::types::decode_int64(&mut cur)?);
                     }
+                    7u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.onto = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -32532,6 +32948,7 @@ pub mod __buffa {
                     base: self.base.map(|b| (b).to_vec()),
                     made: self.made,
                     moved: self.moved,
+                    onto: self.onto.map(|s| s.to_string()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -32566,6 +32983,9 @@ pub mod __buffa {
                 if let Some(v) = self.moved {
                     size += 1u64 + ::buffa::types::int64_encoded_len(v) as u64;
                 }
+                if let Some(ref v) = self.onto {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -32594,6 +33014,9 @@ pub mod __buffa {
                 }
                 if let Some(v) = self.moved {
                     ::buffa::types::put_int64_field(6u32, v, buf);
+                }
+                if let Some(ref v) = self.onto {
+                    ::buffa::types::put_string_field(7u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -32653,6 +33076,9 @@ pub mod __buffa {
                             "moved",
                             &::buffa::json_helpers::ProtoJson(&__v),
                         )?;
+                }
+                if let ::core::option::Option::Some(__v) = self.onto {
+                    __map.serialize_entry("onto", __v)?;
                 }
                 __map.end()
             }
@@ -32790,6 +33216,13 @@ pub mod __buffa {
             #[must_use]
             pub fn moved(&self) -> ::core::option::Option<i64> {
                 self.0.reborrow().moved
+            }
+            /// The name of the ref its work goes onto; absent if it has none.
+            ///
+            /// Field 7: `onto`
+            #[must_use]
+            pub fn onto(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().onto
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<WorkspaceInfoView<'static>>>
@@ -52028,6 +52461,10 @@ pub mod __buffa {
             ///
             /// Field 2: `base`
             pub base: ::core::option::Option<&'a [u8]>,
+            /// The name of the ref its work goes onto; absent for none.
+            ///
+            /// Field 3: `onto`
+            pub onto: ::core::option::Option<&'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for MakeWorkspaceRequestView<'a> {
@@ -52080,6 +52517,13 @@ pub mod __buffa {
                         )?;
                         view.base = Some(::buffa::types::borrow_bytes(&mut cur)?);
                     }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.onto = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -52111,6 +52555,7 @@ pub mod __buffa {
                 ::core::result::Result::Ok(super::super::MakeWorkspaceRequest {
                     name: self.name.to_string(),
                     base: self.base.map(|b| (b).to_vec()),
+                    onto: self.onto.map(|s| s.to_string()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -52131,6 +52576,9 @@ pub mod __buffa {
                 if let Some(ref v) = self.base {
                     size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
                 }
+                if let Some(ref v) = self.onto {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -52147,6 +52595,9 @@ pub mod __buffa {
                 }
                 if let Some(ref v) = self.base {
                     ::buffa::types::put_shared_bytes_field(2u32, v, buf);
+                }
+                if let Some(ref v) = self.onto {
+                    ::buffa::types::put_string_field(3u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -52178,6 +52629,9 @@ pub mod __buffa {
                             "base",
                             &::buffa::json_helpers::BytesJson(__v),
                         )?;
+                }
+                if let ::core::option::Option::Some(__v) = self.onto {
+                    __map.serialize_entry("onto", __v)?;
                 }
                 __map.end()
             }
@@ -52287,6 +52741,13 @@ pub mod __buffa {
             #[must_use]
             pub fn base(&self) -> ::core::option::Option<&'_ [u8]> {
                 self.0.reborrow().base
+            }
+            /// The name of the ref its work goes onto; absent for none.
+            ///
+            /// Field 3: `onto`
+            #[must_use]
+            pub fn onto(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().onto
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<MakeWorkspaceRequestView<'static>>>
@@ -56133,6 +56594,669 @@ pub mod __buffa {
             type ViewHandle = DeleteWorkspaceResponseOwnedView;
         }
         impl ::serde::Serialize for DeleteWorkspaceResponseOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        /// What `SetWorkspaceOnto` is given.
+        #[derive(Clone, Debug, Default)]
+        pub struct SetWorkspaceOntoRequestView<'a> {
+            /// The name of the workspace.
+            ///
+            /// Field 1: `name`
+            pub name: &'a str,
+            /// The name of the ref its work goes onto; absent for none.
+            ///
+            /// Field 2: `onto`
+            pub onto: ::core::option::Option<&'a str>,
+            /// The version the workspace must be at.
+            ///
+            /// Field 3: `expected`
+            pub expected: u64,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for SetWorkspaceOntoRequestView<'a> {
+            type Owned = super::super::SetWorkspaceOntoRequest;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.name = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.onto = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.expected = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::SetWorkspaceOntoRequest,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::SetWorkspaceOntoRequest,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::SetWorkspaceOntoRequest {
+                    name: self.name.to_string(),
+                    onto: self.onto.map(|s| s.to_string()),
+                    expected: self.expected,
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for SetWorkspaceOntoRequestView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.name.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
+                }
+                if let Some(ref v) = self.onto {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                if self.expected != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.expected) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.name.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.name, buf);
+                }
+                if let Some(ref v) = self.onto {
+                    ::buffa::types::put_string_field(2u32, v, buf);
+                }
+                if self.expected != 0u64 {
+                    ::buffa::types::put_uint64_field(3u32, self.expected, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for SetWorkspaceOntoRequestView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.name) {
+                    __map.serialize_entry("name", self.name)?;
+                }
+                if let ::core::option::Option::Some(__v) = self.onto {
+                    __map.serialize_entry("onto", __v)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.expected) {
+                    __map
+                        .serialize_entry(
+                            "expected",
+                            &::buffa::json_helpers::ProtoJson(&self.expected),
+                        )?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for SetWorkspaceOntoRequestView<'a> {
+            const PACKAGE: &'static str = "urd.repo.v1";
+            const NAME: &'static str = "SetWorkspaceOntoRequest";
+            const FULL_NAME: &'static str = "urd.repo.v1.SetWorkspaceOntoRequest";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.SetWorkspaceOntoRequest";
+        }
+        ::buffa::impl_default_view_instance!(SetWorkspaceOntoRequestView);
+        ::buffa::impl_view_reborrow!(SetWorkspaceOntoRequestView);
+        /** Self-contained, `'static` owned view of a `SetWorkspaceOntoRequest` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`SetWorkspaceOntoRequestView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`SetWorkspaceOntoRequestView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct SetWorkspaceOntoRequestOwnedView(
+            ::buffa::OwnedView<SetWorkspaceOntoRequestView<'static>>,
+        );
+        impl SetWorkspaceOntoRequestOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    SetWorkspaceOntoRequestOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    SetWorkspaceOntoRequestOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::SetWorkspaceOntoRequest,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    SetWorkspaceOntoRequestOwnedView(
+                        ::buffa::OwnedView::from_owned(msg)?,
+                    ),
+                )
+            }
+            /// Borrow the full [`SetWorkspaceOntoRequestView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &SetWorkspaceOntoRequestView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::SetWorkspaceOntoRequest {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The name of the workspace.
+            ///
+            /// Field 1: `name`
+            #[must_use]
+            pub fn name(&self) -> &'_ str {
+                self.0.reborrow().name
+            }
+            /// The name of the ref its work goes onto; absent for none.
+            ///
+            /// Field 2: `onto`
+            #[must_use]
+            pub fn onto(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().onto
+            }
+            /// The version the workspace must be at.
+            ///
+            /// Field 3: `expected`
+            #[must_use]
+            pub fn expected(&self) -> u64 {
+                self.0.reborrow().expected
+            }
+        }
+        impl ::core::convert::From<
+            ::buffa::OwnedView<SetWorkspaceOntoRequestView<'static>>,
+        > for SetWorkspaceOntoRequestOwnedView {
+            fn from(
+                inner: ::buffa::OwnedView<SetWorkspaceOntoRequestView<'static>>,
+            ) -> Self {
+                SetWorkspaceOntoRequestOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<SetWorkspaceOntoRequestOwnedView>
+        for ::buffa::OwnedView<SetWorkspaceOntoRequestView<'static>> {
+            fn from(wrapper: SetWorkspaceOntoRequestOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<
+            ::buffa::OwnedView<SetWorkspaceOntoRequestView<'static>>,
+        > for SetWorkspaceOntoRequestOwnedView {
+            fn as_ref(
+                &self,
+            ) -> &::buffa::OwnedView<SetWorkspaceOntoRequestView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::SetWorkspaceOntoRequest {
+            type View<'a> = SetWorkspaceOntoRequestView<'a>;
+            type ViewHandle = SetWorkspaceOntoRequestOwnedView;
+        }
+        impl ::serde::Serialize for SetWorkspaceOntoRequestOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        /// What `SetWorkspaceOnto` answers.
+        #[derive(Clone, Debug, Default)]
+        pub struct SetWorkspaceOntoResponseView<'a> {
+            /// The workspace.
+            ///
+            /// Field 1: `workspace`
+            pub workspace: ::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceInfoView<'a>,
+            >,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for SetWorkspaceOntoResponseView<'a> {
+            type Owned = super::super::SetWorkspaceOntoResponse;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.workspace.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.workspace = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::WorkspaceInfoView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::SetWorkspaceOntoResponse,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::SetWorkspaceOntoResponse,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::SetWorkspaceOntoResponse {
+                    workspace: match self.workspace.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::WorkspaceInfo,
+                                ::buffa::Inline<super::super::WorkspaceInfo>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for SetWorkspaceOntoResponseView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if self.workspace.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.workspace.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                __cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if self.workspace.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.workspace.write_to(__cache, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for SetWorkspaceOntoResponseView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                {
+                    if let ::core::option::Option::Some(__v) = self.workspace.as_option()
+                    {
+                        __map.serialize_entry("workspace", __v)?;
+                    }
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for SetWorkspaceOntoResponseView<'a> {
+            const PACKAGE: &'static str = "urd.repo.v1";
+            const NAME: &'static str = "SetWorkspaceOntoResponse";
+            const FULL_NAME: &'static str = "urd.repo.v1.SetWorkspaceOntoResponse";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.SetWorkspaceOntoResponse";
+        }
+        ::buffa::impl_default_view_instance!(SetWorkspaceOntoResponseView);
+        ::buffa::impl_view_reborrow!(SetWorkspaceOntoResponseView);
+        /** Self-contained, `'static` owned view of a `SetWorkspaceOntoResponse` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`SetWorkspaceOntoResponseView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`SetWorkspaceOntoResponseView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct SetWorkspaceOntoResponseOwnedView(
+            ::buffa::OwnedView<SetWorkspaceOntoResponseView<'static>>,
+        );
+        impl SetWorkspaceOntoResponseOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    SetWorkspaceOntoResponseOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    SetWorkspaceOntoResponseOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::SetWorkspaceOntoResponse,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    SetWorkspaceOntoResponseOwnedView(
+                        ::buffa::OwnedView::from_owned(msg)?,
+                    ),
+                )
+            }
+            /// Borrow the full [`SetWorkspaceOntoResponseView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &SetWorkspaceOntoResponseView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::SetWorkspaceOntoResponse {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The workspace.
+            ///
+            /// Field 1: `workspace`
+            #[must_use]
+            pub fn workspace(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceInfoView<'_>,
+            > {
+                &self.0.reborrow().workspace
+            }
+        }
+        impl ::core::convert::From<
+            ::buffa::OwnedView<SetWorkspaceOntoResponseView<'static>>,
+        > for SetWorkspaceOntoResponseOwnedView {
+            fn from(
+                inner: ::buffa::OwnedView<SetWorkspaceOntoResponseView<'static>>,
+            ) -> Self {
+                SetWorkspaceOntoResponseOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<SetWorkspaceOntoResponseOwnedView>
+        for ::buffa::OwnedView<SetWorkspaceOntoResponseView<'static>> {
+            fn from(wrapper: SetWorkspaceOntoResponseOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<
+            ::buffa::OwnedView<SetWorkspaceOntoResponseView<'static>>,
+        > for SetWorkspaceOntoResponseOwnedView {
+            fn as_ref(
+                &self,
+            ) -> &::buffa::OwnedView<SetWorkspaceOntoResponseView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::SetWorkspaceOntoResponse {
+            type View<'a> = SetWorkspaceOntoResponseView<'a>;
+            type ViewHandle = SetWorkspaceOntoResponseOwnedView;
+        }
+        impl ::serde::Serialize for SetWorkspaceOntoResponseOwnedView {
             fn serialize<__S: ::serde::Serializer>(
                 &self,
                 __s: __S,
@@ -87762,6 +88886,14 @@ pub use self::__buffa::view::DeleteWorkspaceResponseView;
 #[doc(inline)]
 pub use self::__buffa::view::DeleteWorkspaceResponseOwnedView;
 #[doc(inline)]
+pub use self::__buffa::view::SetWorkspaceOntoRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::SetWorkspaceOntoRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::SetWorkspaceOntoResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::SetWorkspaceOntoResponseOwnedView;
+#[doc(inline)]
 pub use self::__buffa::view::ReferenceRequestView;
 #[doc(inline)]
 pub use self::__buffa::view::ReferenceRequestOwnedView;
@@ -88241,6 +89373,14 @@ pub type OwnedDeleteWorkspaceRequestView = ::buffa::view::OwnedView<
 ///Shorthand for `OwnedView<DeleteWorkspaceResponseView<'static>>`.
 pub type OwnedDeleteWorkspaceResponseView = ::buffa::view::OwnedView<
     __buffa::view::DeleteWorkspaceResponseView<'static>,
+>;
+///Shorthand for `OwnedView<SetWorkspaceOntoRequestView<'static>>`.
+pub type OwnedSetWorkspaceOntoRequestView = ::buffa::view::OwnedView<
+    __buffa::view::SetWorkspaceOntoRequestView<'static>,
+>;
+///Shorthand for `OwnedView<SetWorkspaceOntoResponseView<'static>>`.
+pub type OwnedSetWorkspaceOntoResponseView = ::buffa::view::OwnedView<
+    __buffa::view::SetWorkspaceOntoResponseView<'static>,
 >;
 ///Shorthand for `OwnedView<ReferenceRequestView<'static>>`.
 pub type OwnedReferenceRequestView = ::buffa::view::OwnedView<
@@ -89020,6 +90160,38 @@ for __buffa::view::DeleteWorkspaceResponseView<'_> {
 }
 impl ::connectrpc::Encodable<DeleteWorkspaceResponse>
 for ::buffa::view::OwnedView<__buffa::view::DeleteWorkspaceResponseView<'static>> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self.reborrow(), codec)
+    }
+    /// An `OwnedView` still holds the buffer it was decoded from, so
+    /// its large fields can be handed to the response body by
+    /// reference count instead of copied. The bare view impl above
+    /// cannot do this: it has borrows but no buffer to name.
+    fn encode_segments(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::connectrpc::EncodedBody, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body_segments(
+            self.reborrow(),
+            self.bytes(),
+            codec,
+        )
+    }
+}
+impl ::connectrpc::Encodable<SetWorkspaceOntoResponse>
+for __buffa::view::SetWorkspaceOntoResponseView<'_> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self, codec)
+    }
+}
+impl ::connectrpc::Encodable<SetWorkspaceOntoResponse>
+for ::buffa::view::OwnedView<__buffa::view::SetWorkspaceOntoResponseView<'static>> {
     fn encode(
         &self,
         codec: ::connectrpc::CodecFormat,
@@ -90281,6 +91453,12 @@ pub const REPO_DELETE_WORKSPACE_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::s
         ::connectrpc::StreamType::Unary,
     )
     .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
+/// Static [`Spec`](::connectrpc::Spec) for the `SetWorkspaceOnto` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
+pub const REPO_SET_WORKSPACE_ONTO_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
+        "/urd.repo.v1.Repo/SetWorkspaceOnto",
+        ::connectrpc::StreamType::Unary,
+    )
+    .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
 /// Static [`Spec`](::connectrpc::Spec) for the `Reference` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
 pub const REPO_REFERENCE_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
         "/urd.repo.v1.Repo/Reference",
@@ -90866,6 +92044,26 @@ pub trait Repo: ::std::marker::Send + ::std::marker::Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 DeleteWorkspaceResponse,
+            > + ::std::marker::Send + use<'a, Self>,
+        >,
+    > + ::std::marker::Send;
+    /// Sets the ref the work of a workspace goes onto, if it is at the version expected.
+    ///
+    /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
+    ///
+    /// `request` is borrowed from the request body and is valid for the
+    /// duration of the call; message fields are read directly on it
+    /// (zero-copy). The response cannot borrow from `request` — use
+    /// `.to_owned_message()` (or copy the specific fields) for anything
+    /// returned, stored, or moved into `tokio::spawn`.
+    fn set_workspace_onto<'a>(
+        &'a self,
+        ctx: ::connectrpc::RequestContext,
+        request: ::connectrpc::ServiceRequest<'_, SetWorkspaceOntoRequest>,
+    ) -> impl ::std::future::Future<
+        Output = ::connectrpc::ServiceResult<
+            impl ::connectrpc::Encodable<
+                SetWorkspaceOntoResponse,
             > + ::std::marker::Send + use<'a, Self>,
         >,
     > + ::std::marker::Send;
@@ -92029,6 +93227,31 @@ impl<S: Repo> RepoExt for S {
             .with_spec(REPO_DELETE_WORKSPACE_SPEC)
             .route_view(
                 REPO_SERVICE_NAME,
+                "SetWorkspaceOnto",
+                {
+                    let svc = ::std::sync::Arc::clone(&self);
+                    ::connectrpc::view_handler_fn(move |
+                        ctx,
+                        req: ::buffa::view::OwnedView<
+                            __buffa::view::SetWorkspaceOntoRequestView<'static>,
+                        >,
+                        format|
+                    {
+                        let svc = ::std::sync::Arc::clone(&svc);
+                        async move {
+                            let sreq = ::connectrpc::ServiceRequest::<
+                                SetWorkspaceOntoRequest,
+                            >::from_parts(req.reborrow(), req.bytes());
+                            svc.set_workspace_onto(ctx, sreq)
+                                .await?
+                                .encode::<SetWorkspaceOntoResponse>(format)
+                        }
+                    })
+                },
+            )
+            .with_spec(REPO_SET_WORKSPACE_ONTO_SPEC)
+            .route_view(
+                REPO_SERVICE_NAME,
                 "Reference",
                 {
                     let svc = ::std::sync::Arc::clone(&self);
@@ -93058,6 +94281,12 @@ impl<T: Repo> ::connectrpc::Dispatcher for RepoServer<T> {
                         .with_spec(REPO_DELETE_WORKSPACE_SPEC),
                 )
             }
+            "SetWorkspaceOnto" => {
+                ::std::option::Option::Some(
+                    ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
+                        .with_spec(REPO_SET_WORKSPACE_ONTO_SPEC),
+                )
+            }
             "Reference" => {
                 ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
@@ -93570,6 +94799,24 @@ impl<T: Repo> ::connectrpc::Dispatcher for RepoServer<T> {
                     svc.delete_workspace(ctx, req)
                         .await?
                         .encode::<DeleteWorkspaceResponse>(format)
+                })
+            }
+            "SetWorkspaceOnto" => {
+                let svc = ::std::sync::Arc::clone(&self.inner);
+                ::std::boxed::Box::pin(async move {
+                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
+                        SetWorkspaceOntoRequest,
+                    >(request.encoded()?, format)?;
+                    let req: __buffa::view::SetWorkspaceOntoRequestView<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
+                        &body,
+                        ctx.decode_options(),
+                    )?;
+                    let req = ::connectrpc::ServiceRequest::<
+                        SetWorkspaceOntoRequest,
+                    >::from_parts(&req, &body);
+                    svc.set_workspace_onto(ctx, req)
+                        .await?
+                        .encode::<SetWorkspaceOntoResponse>(format)
                 })
             }
             "Reference" => {
@@ -94896,6 +96143,47 @@ where
                 &self.transport,
                 &self.config,
                 REPO_DELETE_WORKSPACE_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
+                request,
+                options,
+            )
+            .await
+    }
+    /// Call the SetWorkspaceOnto RPC. Sends a request to /urd.repo.v1.Repo/SetWorkspaceOnto.
+    pub async fn set_workspace_onto(
+        &self,
+        request: SetWorkspaceOntoRequest,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<
+                __buffa::view::SetWorkspaceOntoResponseView<'static>,
+            >,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        self.set_workspace_onto_with_options(
+                request,
+                ::connectrpc::client::CallOptions::default(),
+            )
+            .await
+    }
+    /// Call the SetWorkspaceOnto RPC with explicit per-call options. Options override [`ClientConfig`](::connectrpc::client::ClientConfig) defaults.
+    pub async fn set_workspace_onto_with_options(
+        &self,
+        request: SetWorkspaceOntoRequest,
+        options: ::connectrpc::client::CallOptions,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<
+                __buffa::view::SetWorkspaceOntoResponseView<'static>,
+            >,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        ::connectrpc::client::call_unary(
+                &self.transport,
+                &self.config,
+                REPO_SET_WORKSPACE_ONTO_SPEC
+                    .with_origin(::connectrpc::SpecOrigin::Client),
                 request,
                 options,
             )

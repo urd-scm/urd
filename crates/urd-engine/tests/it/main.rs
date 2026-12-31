@@ -69,5 +69,6 @@ mod tag_changesets;
 mod tree_id;
 mod tree_id_cache;
 mod tree_id_speed;
+mod workspace_onto;
 mod workspace_sync;
 mod workspaces;

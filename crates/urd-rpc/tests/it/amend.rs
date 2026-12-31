@@ -58,7 +58,10 @@ fn an_amend_through_a_server_answers_what_the_engine_made() {
             .make_ref(&main, root, RefRules::default())
             .await
             .unwrap();
-        let info = client.make_workspace(&ws("w"), Some(root)).await.unwrap();
+        let info = client
+            .make_workspace(&ws("w"), Some(root), None)
+            .await
+            .unwrap();
         let (one_bytes, one) = encoded(&known(&client, Some(root), "a", 2).await);
         let (two_bytes, two) = encoded(&known(&client, Some(one), "b", 3).await);
         let created = client

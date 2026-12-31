@@ -38,6 +38,8 @@ message WorkspaceInfo {
   optional int64 made = 5;
   // When its head last moved, in milliseconds since the Unix epoch; absent if not known.
   optional int64 moved = 6;
+  // The name of the ref its work goes onto; absent if it has none.
+  optional string onto = 7;
 }
 
 // Why the head of a workspace moved.
@@ -63,6 +65,8 @@ enum Cause {
   // Its stack was rebased onto a newer base: its head is the last changeset rebased, or
   // the base for a workspace of no changesets of its own.
   CAUSE_SYNCED = 8;
+  // The ref its work goes onto was set: its head did not move.
+  CAUSE_RETARGETED = 9;
 }
 
 // One version of a workspace, as its log keeps it: the move that made it.

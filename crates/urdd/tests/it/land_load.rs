@@ -371,7 +371,7 @@ async fn make_stacks(
     let mut stacks = Vec::new();
     for stack in 0..lands {
         let workspace = WorkspaceName::new(format!("w{one}-{stack}")).unwrap();
-        let made = on_its_way(again, || repo.make_workspace(&workspace, Some(base))).await;
+        let made = on_its_way(again, || repo.make_workspace(&workspace, Some(base), None)).await;
         let version = if let Ok(info) = made {
             info.version
         } else {

@@ -190,7 +190,7 @@ impl Setup {
         let engine = &self.engine;
         let workspace = WorkspaceName::new(format!("{phase}-{name}")).unwrap();
         let info = engine
-            .make_workspace(&workspace, Some(self.base))
+            .make_workspace(&workspace, Some(self.base), None)
             .await
             .unwrap();
         let mut parent = self.base;
@@ -451,7 +451,10 @@ async fn made_at(
     millis: i64,
 ) -> LandRequest {
     let workspace = WorkspaceName::new(name).unwrap();
-    let info = engine.make_workspace(&workspace, Some(base)).await.unwrap();
+    let info = engine
+        .make_workspace(&workspace, Some(base), None)
+        .await
+        .unwrap();
     let bytes = work(engine, base, files, millis).await;
     let created = engine
         .create_changesets(&workspace, vec![bytes], info.version)

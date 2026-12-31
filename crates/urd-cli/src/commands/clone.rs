@@ -1,6 +1,7 @@
 //! `urd clone [--materialized] URL [DIR]`: a working copy of a repository on a server, in a
-//! workspace of the user's own made at the head of `main`: a virtual one that the machine's
-//! daemon mounts, or with `--materialized`, one with its files.
+//! workspace of the user's own made at the head of `main`, its work going onto `main` (see
+//! [`ws`](crate::commands::ws)): a virtual one that the machine's daemon mounts, or with
+//! `--materialized`, one with its files.
 //!
 //! The workspace is named `<user>-<folder>`, the user the server takes the token for, the
 //! folder the last name of the working copy's top; numbered (`-2`, `-3`, …) if a workspace
@@ -373,8 +374,9 @@ fn reference_of(args: &CloneArgs) -> Result<Option<RefName>, Failure> {
 
 /// What the working copy at `location`, cloned as `args` says through `client`, follows:
 /// the ref `reference` if given; the workspace `--workspace` names, which must be there;
-/// else a workspace of the user's own made at the head of `main`, the user the server takes
-/// the token for, or `fallback`.
+/// else a workspace of the user's own made at the head of `main`, its work going onto
+/// `main` (which a repository with no history has not yet), the user the server takes the
+/// token for, or `fallback`.
 ///
 /// # Errors
 ///
@@ -398,15 +400,16 @@ async fn follows(
             .ok_or_else(|| no_such_workspace(name))?;
         return Ok(Follows::Workspace(name.clone()));
     }
-    let base = match RefName::new(MAIN) {
-        Ok(main) => client
-            .reference(&main)
+    let main = RefName::new(MAIN).ok();
+    let base = match &main {
+        Some(main) => client
+            .reference(main)
             .await
             .map_err(|e| failed(&e))?
             .map(|found| found.head),
-        Err(_) => None,
+        None => None,
     };
-    let (name, _) = personal(client, location, fallback, base, false).await?;
+    let (name, _) = personal(client, location, fallback, (base, main.as_ref()), false).await?;
     Ok(Follows::Workspace(name))
 }
 

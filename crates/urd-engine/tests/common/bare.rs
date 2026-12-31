@@ -70,8 +70,9 @@ impl<A: RepoApi> RepoApi for Bare<'_, A> {
         &self,
         name: &WorkspaceName,
         base: Option<ChangesetId>,
+        onto: Option<&RefName>,
     ) -> Result<WorkspaceInfo, Error> {
-        self.0.make_workspace(name, base).await
+        self.0.make_workspace(name, base, onto).await
     }
 
     async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
@@ -103,6 +104,15 @@ impl<A: RepoApi> RepoApi for Bare<'_, A> {
         expected: u64,
     ) -> Result<WorkspaceInfo, Error> {
         self.0.restore_workspace(name, version, expected).await
+    }
+
+    async fn set_workspace_onto(
+        &self,
+        name: &WorkspaceName,
+        onto: Option<&RefName>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.0.set_workspace_onto(name, onto, expected).await
     }
 
     async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {

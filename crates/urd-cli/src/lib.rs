@@ -121,7 +121,7 @@
 //! | `not-a-git-repository` | 1 | the path given as a repository of git is none, or not its top |
 //! | `git-failed` | 1 | git could not be run, is too old, refuses the repository or can't read it whole, or failed while reading it |
 //! | `other-configuration` | 3 | the source of an import was imported with another configuration: nothing was written |
-//! | `no-such-reference` | 1 | a branch or a tag named with `--ref` or `--tag`, or the ref `urd sync --onto` names, is not there |
+//! | `no-such-reference` | 1 | a branch or a tag named with `--ref` or `--tag`, or the ref `urd sync --onto`, `urd land --onto`, `urd ws new --onto` or `urd ws set-onto` names, is not there |
 //! | `unknown-source` | 1 | nothing was imported from the source named |
 //! | `import-failed` | 1 | a commit or a tag of the history can't be imported as it is; what was imported before it stays |
 //! | `not-verified` | 1 | a commit checked again does not give its tree: the mismatches are listed |
@@ -136,7 +136,7 @@
 //! | `cannot-sign` | 1 | `urd login`, `urd key add` or `urd key remove` found no SSH key that signs in, only keys of other types than Ed25519 and ECDSA P-256, no `ssh-keygen`, or `ssh-keygen` could not sign: a passphrase not given, a key the agent does not hold, a security key not touched |
 //! | `unreachable` | 4 | the server could not be reached, the connection broke during a call, or no answer came in time |
 //! | `unauthenticated` | 1 | the server takes no call without a good token, and the command had none: none kept for the server, or one expired, revoked or of another server |
-//! | `denied` | 3 | the token is good, and does not allow the call: a write with a token that reads, a call of another repository, a change of the regions without a token that administers the repository, a read of a region by a user who is not of its readers, a write by one not of its writers, the revocation of another's attestation without a token that administers the repository, a write of an attachment of another's workspace, or of the repository or a redaction without a token that administers it |
+//! | `denied` | 3 | the token is good, and does not allow the call: a write with a token that reads, a call of another repository, a change of the regions without a token that administers the repository, a read of a region by a user who is not of its readers, a write by one not of its writers, the revocation of another's attestation without a token that administers the repository, a write of another's workspace (a commit, `urd undo`, `urd ws delete`, `urd ws set-onto`) or of an attachment of it, or of the repository or a redaction, without a token that administers it |
 //! | `server-failed` | 1 | the server has no repository of the URL's name, refused the call for a reason of its own, or gave an answer the command can't read |
 //! | `already-remote` | 1 | `urd publish` in a repository that has a server already |
 //! | `not-remote` | 1 | `urd sync` or `urd region` in a repository without a server |
@@ -662,7 +662,9 @@ async fn dispatch_ws<E: Env>(
 ) -> Result<Given, Stop> {
     use commands::ws;
     match command {
-        WsCommand::New { name, from } => reply(ws::new(&name, &from, context).await),
+        WsCommand::New { name, from, onto } => {
+            reply(ws::new(&name, &from, onto.as_ref(), context).await)
+        }
         WsCommand::List { mine, after, limit } => {
             let args = ws::ListArgs { mine, after, limit };
             if json {
@@ -672,6 +674,9 @@ async fn dispatch_ws<E: Env>(
             }
         }
         WsCommand::Show { name } => reply(ws::show(name.as_ref(), context).await),
+        WsCommand::SetOnto { name, reference } => {
+            reply(Box::pin(ws::set_onto(&name, &reference, context)).await)
+        }
         WsCommand::Log {
             name,
             before,

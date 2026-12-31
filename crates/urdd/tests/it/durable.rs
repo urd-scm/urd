@@ -857,7 +857,7 @@ async fn lander(repo: &RemoteClient, shared: &Shared, which: usize) {
         };
         let name = format!("l{which}-{n}");
         let workspace = WorkspaceName::new(name.as_str()).unwrap();
-        let Ok(info) = repo.make_workspace(&workspace, Some(now.head)).await else {
+        let Ok(info) = repo.make_workspace(&workspace, Some(now.head), None).await else {
             shared.failed().await;
             continue;
         };

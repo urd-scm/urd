@@ -50,7 +50,10 @@ async fn work(
     file: &str,
     n: u64,
 ) -> (ChangesetId, u64) {
-    let info = client.make_workspace(&ws(name), Some(base)).await.unwrap();
+    let info = client
+        .make_workspace(&ws(name), Some(base), None)
+        .await
+        .unwrap();
     let bytes = known(client, Some(base), file, n).await;
     let created = client
         .create_changesets(&ws(name), vec![bytes], info.version)
@@ -244,7 +247,10 @@ async fn work_on(
     files: &[(&str, &[u8])],
     millis: i64,
 ) -> u64 {
-    let info = client.make_workspace(&ws(name), Some(base)).await.unwrap();
+    let info = client
+        .make_workspace(&ws(name), Some(base), None)
+        .await
+        .unwrap();
     client
         .put_contents(files.iter().map(|(_, bytes)| bytes.to_vec()).collect())
         .await

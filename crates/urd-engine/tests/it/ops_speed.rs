@@ -182,7 +182,7 @@ async fn timed<A: RepoApi>(engine: &A, history: &History, run: usize) -> [Durati
     let mut versions = Vec::new();
     for what in ["revert", "graft", "files", "built"] {
         let made = engine
-            .make_workspace(&at_head(what), Some(history.head))
+            .make_workspace(&at_head(what), Some(history.head), None)
             .await
             .unwrap();
         versions.push(made.workspace().version);

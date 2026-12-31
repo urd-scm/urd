@@ -8,19 +8,20 @@
 //! 3. The regions are asked of the server: where the user reads others than the working
 //!    copy knew, its files are moved to them first, at the base (see
 //!    [`follow`]).
-//! 4. A workspace is read on the server. Where `main`, or the ref `--onto` names, moved
-//!    past the base of its stack, the server first rebases the stack onto it, by the merge
-//!    a land makes: what doesn't settle is held as a conflict in the changeset where it
-//!    arises, the changesets above carrying on from it, and the working copy writes it
-//!    (see [`crate::conflicts`]) for `urd resolve`; the server keeps why the other side
-//!    changed each path with the changeset that holds it, for every working copy of the
-//!    workspace. A ref `--onto` names that is not there is `no-such-reference`, and nothing
-//!    changes; `main` not there is no rebase. A server that refuses, as for a workspace the
-//!    user doesn't write or a stack it can't rebase, leaves the workspace where it is, with
-//!    a warning. At the base: nothing to do, but to take its version. Elsewhere, wherever
-//!    it is (another working copy committed on it, or put it back to an older version): the
-//!    tree of its head is fetched into the cache, the
-//!    checkout names it as its target, the files that differ are written or removed (see
+//! 4. A workspace is read on the server. Where the ref its work goes onto moved past the
+//!    base of its stack (the ref `--onto` names, else the workspace's own, which `urd ws
+//!    show` names, else `main`), the server first rebases the stack onto it, by the merge a
+//!    land makes: what doesn't settle is held as a conflict in the changeset where it
+//!    arises, the changesets above carrying on from it, and the working copy writes it (see
+//!    [`crate::conflicts`]) for `urd resolve`; the server keeps why the other side changed
+//!    each path with the changeset that holds it, for every working copy of the workspace.
+//!    A ref `--onto` names that is not there is `no-such-reference`, and nothing changes;
+//!    the workspace's own, or `main`, not there is no rebase. A server that refuses, as for
+//!    a workspace the user doesn't write or a stack it can't rebase, leaves the workspace
+//!    where it is, with a warning. At the base: nothing to do, but to take its version.
+//!    Elsewhere, wherever it is (another working copy committed on it, or put it back to an
+//!    older version): the tree of its head is fetched into the cache, the checkout names it
+//!    as its target, the files that differ are written or removed (see
 //!    [`materialize`](crate::materialize)), then the checkout moves to it, at its version.
 //!    A workspace no longer there is `no-such-workspace`.
 //! 5. A ref is read on the server. At the base: nothing to do. Ahead of the base: the files
@@ -39,19 +40,20 @@
 //!
 //! The answer is the document `urd.sync.v1`: the ref, or the workspace, the changesets the
 //! working copy was and is at, what was done (`up-to-date`, `forward` when the files moved,
-//! `ahead` or `made`), the files written and removed, the ref the server rebased onto and
-//! the conflicts it held (each with its path, the changeset that holds it, its object, its
-//! kind and why the other side changed it), and, in a virtual working copy, the
-//! files whose changes were merged and the conflicts (each with its path, its kind, and the
-//! file at the base, in the working copy and in the changeset moved to), what each step of
-//! the merge settled without a person (`resolved`: each file, the step and how many
-//! conflicts), the files a command made again (`regenerated`: each file, its command,
-//! whether it ran and why not), and the commands not run as the user's file does not allow
-//! them (`refused`: each file and its command). The merge settles what conflicts it can by
-//! the rules of the repository's attributes file, `.urdattributes`, the formatters and
-//! commands the user's file allows, each whole, its program and every argument
-//! (`merge.commands`, see [`crate::config`]), and the resolutions the daemon learned from
-//! the conflicts committed after earlier moves.
+//! `ahead` or `made`), the files written and removed, for a workspace the ref its work goes
+//! onto and where it came from (`toward`; `toward_from`: `given`, `workspace` or
+//! `default`), the ref the server rebased onto and the conflicts it held (each with its
+//! path, the changeset that holds it, its object, its kind and why the other side changed
+//! it), and, in a virtual working copy, the files whose changes were merged and the
+//! conflicts (each with its path, its kind, and the file at the base, in the working copy
+//! and in the changeset moved to), what each step of the merge settled without a person
+//! (`resolved`: each file, the step and how many conflicts), the files a command made again
+//! (`regenerated`: each file, its command, whether it ran and why not), and the commands
+//! not run as the user's file does not allow them (`refused`: each file and its command).
+//! The merge settles what conflicts it can by the rules of the repository's attributes
+//! file, `.urdattributes`, the formatters and commands the user's file allows, each whole,
+//! its program and every argument (`merge.commands`, see [`crate::config`]), and the
+//! resolutions the daemon learned from the conflicts committed after earlier moves.
 
 use std::io;
 
@@ -69,7 +71,7 @@ use urd_wc::Change;
 use crate::checkout::{Checkout, Follows};
 use crate::cli::SyncArgs;
 use crate::commands::export::no_such;
-use crate::commands::land::DEFAULT_ONTO;
+use crate::commands::land::{Onto, OntoFrom};
 use crate::conflicts::{self, HeldEntry, WhyEntry};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
@@ -117,8 +119,16 @@ pub struct Sync {
     pub regenerated: Vec<RegeneratedEntry>,
     /// The commands that merge did not run, as the user's file does not allow them.
     pub refused: Vec<RefusedEntry>,
-    /// The ref the server rebased the workspace's stack onto first, as `main` had moved
-    /// past its base: the workspace's own changesets were not on it.
+    /// The ref the server rebases the workspace's stack onto when it moved past its base:
+    /// `--onto`, else the workspace's own, else `main`. In a working copy that follows a
+    /// workspace only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toward: Option<String>,
+    /// Where `toward` came from: `given`, `workspace` or `default`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toward_from: Option<&'static str>,
+    /// The ref the server rebased the workspace's stack onto first, as it had moved past
+    /// its base: the workspace's own changesets were not on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub onto: Option<String>,
     /// The conflicts that rebase held in the changesets of the stack, each written in the
@@ -143,7 +153,12 @@ impl Answer for Sync {
             .or(self.workspace.as_deref())
             .unwrap_or_default();
         if let Some(onto) = &self.onto {
-            writeln!(out, "{name}: rebased onto {onto} on the server")?;
+            let note = if self.toward_from == Some(OntoFrom::Workspace.word()) {
+                OntoFrom::Workspace.note()
+            } else {
+                ""
+            };
+            writeln!(out, "{name}: rebased onto {onto}{note} on the server")?;
         }
         match self.action {
             "forward" if self.mounted => writeln!(out, "{name}: moved to {at}")?,
@@ -362,6 +377,8 @@ pub async fn sync<E: Env>(
         resolved: Vec::new(),
         regenerated: Vec::new(),
         refused: Vec::new(),
+        toward: rebased.toward_text(),
+        toward_from: rebased.toward.as_ref().map(|toward| toward.from.word()),
         onto: rebased.onto.as_ref().map(ToString::to_string),
         held: rebased.held,
         mounted: false,
@@ -369,13 +386,24 @@ pub async fn sync<E: Env>(
 }
 
 /// What a sync on the server did to the workspace before the working copy moved: the ref
-/// it rebased the stack onto, and the conflicts it held there.
+/// its work goes onto, the ref it rebased the stack onto, and the conflicts it held there.
 #[derive(Debug, Default)]
 struct Rebased {
+    /// The ref its work goes onto, and where it came from: none for a ref followed.
+    toward: Option<Onto>,
     /// The ref, if the server rebased.
     onto: Option<RefName>,
     /// The conflicts held.
     held: Vec<HeldEntry>,
+}
+
+impl Rebased {
+    /// The name of the ref its work goes onto, if it is a workspace's.
+    fn toward_text(&self) -> Option<String> {
+        self.toward
+            .as_ref()
+            .map(|toward| toward.reference.to_string())
+    }
 }
 
 /// Refuses `onto` for a working copy that `follows` a ref: it has no stack to rebase.
@@ -400,35 +428,29 @@ fn no_stack_to_rebase(follows: &Follows, onto: Option<&RefName>) -> Result<(), F
 }
 
 /// Has the server rebase the stack of the workspace `name`, at `head` and `version`, onto
-/// the ref `asked`, or [`DEFAULT_ONTO`] if none is, if that ref moved past its base: the
-/// ref and what the server answered; `None` if the ref holds no changeset the stack lacks,
-/// or is [`DEFAULT_ONTO`] and not there. A server that refuses, as for a workspace the user
-/// doesn't write or a stack it can't rebase (a merge, a snapshot), is no failure: the
-/// working copy follows the workspace where it is, with a warning.
+/// the ref `toward`, if that ref moved past its base: what the server answered; `None` if
+/// the ref holds no changeset the stack lacks, or was not given and is not there. A server
+/// that refuses, as for a workspace the user doesn't write or a stack it can't rebase (a
+/// merge, a snapshot), is no failure: the working copy follows the workspace where it is,
+/// with a warning.
 ///
 /// # Errors
 ///
-/// `no-such-reference` if the ref asked is not there; `workspace-moved` if the workspace
+/// `no-such-reference` if the ref given is not there; `workspace-moved` if the workspace
 /// moved meanwhile; the failures of the server.
 async fn rebase(
     client: &RemoteClient,
     location: &Location,
-    (name, asked): (&WorkspaceName, Option<&RefName>),
+    (name, toward): (&WorkspaceName, &Onto),
     (head, version): (ChangesetId, u64),
     warnings: &mut Vec<String>,
-) -> Result<Option<(RefName, Synced)>, Failure> {
+) -> Result<Option<Synced>, Failure> {
     let failed = |error: &Error| engine_failure(error, location);
-    let onto = match asked {
-        Some(onto) => onto.clone(),
-        None => match RefName::new(DEFAULT_ONTO) {
-            Ok(onto) => onto,
-            Err(_) => return Ok(None),
-        },
-    };
-    let Some(target) = client.reference(&onto).await.map_err(|e| failed(&e))? else {
-        return match asked {
-            Some(onto) => Err(no_such(onto, "ref")),
-            None => Ok(None),
+    let onto = &toward.reference;
+    let Some(target) = client.reference(onto).await.map_err(|e| failed(&e))? else {
+        return match toward.from {
+            OntoFrom::Given => Err(no_such(onto, "ref")),
+            OntoFrom::Workspace | OntoFrom::Default => Ok(None),
         };
     };
     if target.head == head
@@ -446,7 +468,7 @@ async fn rebase(
         committer: None,
     };
     match client.sync(request).await {
-        Ok(synced) => Ok(Some((onto, synced))),
+        Ok(synced) => Ok(Some(synced)),
         Err(
             error @ (Error::Refused(Refusal::Sync(_) | Refusal::NotOwner { .. })
             | Error::Transport(Transport {
@@ -584,6 +606,8 @@ async fn of_mounted<E: Env>(
         resolved: moved.resolved,
         regenerated: moved.regenerated,
         refused: moved.refused,
+        toward: rebased.toward_text(),
+        toward_from: rebased.toward.as_ref().map(|toward| toward.from.word()),
         onto: rebased.onto.as_ref().map(ToString::to_string),
         held: rebased.held,
         mounted: true,
@@ -592,8 +616,8 @@ async fn of_mounted<E: Env>(
 
 /// Where the virtual working copy at `location`, at `base` and `version`, which follows the
 /// workspace `name`, moves: what is done, the head and version it moves to if it moves, and
-/// what the server's rebase onto `onto` (or `main`) did, if that ref moved past the stack's
-/// base.
+/// what the server's rebase onto the ref its work goes onto (`onto` if given) did, if that
+/// ref moved past the stack's base.
 ///
 /// # Errors
 ///
@@ -606,26 +630,20 @@ async fn mounted_workspace(
     (name, onto): (&WorkspaceName, Option<&RefName>),
     warnings: &mut Vec<String>,
 ) -> Result<(&'static str, Option<(ChangesetId, u64)>, Rebased), Failure> {
-    let mut now = client
-        .workspace(name)
-        .await
-        .map_err(|error| engine_failure(&error, location))?
-        .ok_or_else(|| no_such_workspace(name))?;
-    let mut rebased = Rebased::default();
+    let (mut now, mut rebased) = workspace_toward(client, location, name, onto).await?;
     if let Some(head) = now.head
-        && let Some((onto, synced)) = rebase(
+        && let Some(toward) = &rebased.toward
+        && let Some(synced) = rebase(
             client,
             location,
-            (name, onto),
+            (name, toward),
             (head, now.version),
             warnings,
         )
         .await?
     {
-        rebased = Rebased {
-            onto: Some(onto),
-            held: synced.conflicts.iter().map(HeldEntry::of).collect(),
-        };
+        rebased.onto = Some(toward.reference.clone());
+        rebased.held = synced.conflicts.iter().map(HeldEntry::of).collect();
         now = synced.workspace;
     }
     let (action, target) = match now.head {
@@ -732,9 +750,9 @@ async fn sync_ref<E: Env>(
 
 /// Moves the working copy at `location`, whose checkout is `checkout` and which follows the
 /// workspace `name`, to the workspace's head on the server, wherever it is, its stack
-/// rebased onto `onto` (or `main`) first, as the fourth step of the
-/// [module documentation](self) says; the files it moved, or `None` if the working copy was
-/// at the head.
+/// rebased onto the ref its work goes onto (`onto` if given) first, as the fourth step of
+/// the [module documentation](self) says; the files it moved, or `None` if the working copy
+/// was at the head.
 ///
 /// # Errors
 ///
@@ -748,27 +766,20 @@ async fn sync_workspace<E: Env>(
     line: &mut Line<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<(Option<Moved>, Rebased), Failure> {
-    let mut now = remote
-        .client()
-        .workspace(name)
-        .await
-        .map_err(|error| engine_failure(&error, location))?
-        .ok_or_else(|| no_such_workspace(name))?;
-    let mut rebased = Rebased::default();
+    let (mut now, mut rebased) = workspace_toward(remote.client(), location, name, onto).await?;
     if let Some(head) = now.head
-        && let Some((onto, synced)) = rebase(
+        && let Some(toward) = &rebased.toward
+        && let Some(synced) = rebase(
             remote.client(),
             location,
-            (name, onto),
+            (name, toward),
             (head, now.version),
             warnings,
         )
         .await?
     {
-        rebased = Rebased {
-            onto: Some(onto),
-            held: synced.conflicts.iter().map(HeldEntry::of).collect(),
-        };
+        rebased.onto = Some(toward.reference.clone());
+        rebased.held = synced.conflicts.iter().map(HeldEntry::of).collect();
         now = synced.workspace;
     }
     if now.head != checkout.base {
@@ -783,6 +794,30 @@ async fn sync_workspace<E: Env>(
         remote.set_checkout(checkout.clone()).await?;
     }
     Ok((None, rebased))
+}
+
+/// The workspace `name` as the server holds it, read through `client`, and the ref its work
+/// goes onto: `given`, else its own, else `main`; nothing rebased yet.
+///
+/// # Errors
+///
+/// `no-such-workspace` if it is not there; the failures of the server.
+async fn workspace_toward(
+    client: &RemoteClient,
+    location: &Location,
+    name: &WorkspaceName,
+    given: Option<&RefName>,
+) -> Result<(urd_engine::Workspace, Rebased), Failure> {
+    let info = client
+        .workspace_info(name)
+        .await
+        .map_err(|error| engine_failure(&error, location))?
+        .ok_or_else(|| no_such_workspace(name))?;
+    let rebased = Rebased {
+        toward: Onto::of(given, info.onto.as_ref()),
+        ..Rebased::default()
+    };
+    Ok((info.workspace(), rebased))
 }
 
 /// Refuses a working copy whose status `scanned` holds changes, which `what` would
@@ -941,6 +976,8 @@ mod tests {
             resolved: Vec::new(),
             regenerated: Vec::new(),
             refused: Vec::new(),
+            toward: None,
+            toward_from: None,
             onto: None,
             held: Vec::new(),
             mounted,

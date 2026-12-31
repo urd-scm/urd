@@ -52,8 +52,10 @@
 //!   changeset. Either way its owner is the user the engine acts for, if any.
 //! - Every move of a workspace's head is a **version** of its log, kept: who moved it,
 //!   when, from where to where, and why (made, changesets created, restored, undone,
-//!   deleted, landed, amended). [`RepoApi::restore_workspace`] puts the head back to the
-//!   head of any version, as a new version; [`RepoApi::delete_workspace`] deletes the
+//!   deleted, landed, amended, synced). A workspace may name the ref its work goes onto,
+//!   given at its making; [`RepoApi::set_workspace_onto`] sets it again, as a version of
+//!   its log whose head does not move. [`RepoApi::restore_workspace`] puts the head back to
+//!   the head of any version, as a new version; [`RepoApi::delete_workspace`] deletes the
 //!   workspace, whose changesets and log stay.
 //!
 //! # The state
@@ -65,9 +67,9 @@
 //! | Key | Value | Written |
 //! |---|---|---|
 //! | `engine/format` | the ASCII bytes `1` | once, by [`Engine::init`] |
-//! | `ws/<name>` | the workspace: canonical CBOR, the map `{0: head, 1: owner, 2: base, 3: made, 4: moved}` with the 32 bytes of the ids, the owner as text and the times in milliseconds since the Unix epoch, each left out when there is none (the empty map, `a0`, for `default` as `init` makes it) | by `init`, by its making, and by each move |
+//! | `ws/<name>` | the workspace: canonical CBOR, the map `{0: head, 1: owner, 2: base, 3: made, 4: moved, 5: onto}` with the 32 bytes of the ids, the owner as text, the times in milliseconds since the Unix epoch and the name of the ref its work goes onto as text, each left out when there is none (the empty map, `a0`, for `default` as `init` makes it) | by `init`, by its making, and by each move |
 //! | `wsown/`, a byte: the length of the owner, the owner, then the name | empty: the workspace is the owner's | in the transaction that makes the workspace, deleted with it |
-//! | `wslog/<name>/`, then 8 bytes: the revision of the transaction, big-endian | one move: the map `{0: head before, 1: head after, 2: time in milliseconds since the Unix epoch, 3: cause, 4: by, 5: previous, 6: restored}`, a head left out when there was none; cause `0` = made, `1` = changesets created, `2` = restored (with `6`, the version whose head it took), `3` = deleted; `4` the user who moved it, `5` the version before, left out for the first entry of a life of the name | in the transaction of each move |
+//! | `wslog/<name>/`, then 8 bytes: the revision of the transaction, big-endian | one move: the map `{0: head before, 1: head after, 2: time in milliseconds since the Unix epoch, 3: cause, 4: by, 5: previous, 6: restored}`, a head left out when there was none; cause `0` = made, `1` = changesets created, `2` = restored (with `6`, the version whose head it took), `3` = deleted, `4` = landed, `5` = the ref its work goes onto set, the head where it was; `4` the user who moved it, `5` the version before, left out for the first entry of a life of the name | in the transaction of each move |
 //! | `idx/cs/`, then the 32 bytes of a changeset's id | empty | once the changeset is known, before a head moves to it or past it, and before a ref, a tag or an entry names it |
 //! | `ref/<name>` | the ref: the map `{0: head, 1: rules}`, the rules the map `{0: how it moves}`, `0` only forward, `1` anywhere | by its making, and by each move |
 //! | `reflog/<name>`, the byte 0, then 8 bytes: the revision, big-endian | one move, as a workspace's: `{0: head before, 1: head after, 2: time, 3: cause}`, the head before left out when the ref was made; cause `0` = made, `1` = moved | in the transaction of each making and move |
