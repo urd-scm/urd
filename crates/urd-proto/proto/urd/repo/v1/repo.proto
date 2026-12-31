@@ -1181,6 +1181,9 @@ message CommitFilesRequest {
   // The ref to land the workspace onto once the changeset is made, in the same call, as
   // `Land` lands it, not squashed; absent to land nothing.
   optional string land = 7;
+  // The agent that commits it for the caller, as it names itself: the changeset's
+  // provenance names it; absent for none.
+  Agent agent = 8;
 }
 
 // What `CommitFiles` answers.

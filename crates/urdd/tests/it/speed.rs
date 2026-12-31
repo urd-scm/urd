@@ -686,6 +686,7 @@ fn a_land_alone_and_a_commit_of_ten_files_alone() {
                 message: format!("commit {run}\n"),
                 author: None,
                 land: None,
+                agent: None,
             };
             let begun = Instant::now();
             repo.commit_files(call).await.unwrap();

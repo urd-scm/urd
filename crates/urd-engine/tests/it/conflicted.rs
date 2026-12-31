@@ -329,6 +329,7 @@ fn no_ref_takes_a_conflicted_changeset_nor_its_descendants() {
             message: "c".to_owned(),
             author: None,
             land: Some(main_ref()),
+            agent: None,
         };
         assert!(
             matches!(

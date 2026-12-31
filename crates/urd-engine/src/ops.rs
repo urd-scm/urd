@@ -442,6 +442,10 @@ async fn made<E: Env, O: ObjectBackend, M: MetaBackend>(
             let author = call.author.clone().unwrap_or_else(|| caller(engine));
             let mut changeset = Changeset::new(author, time);
             changeset.message.clone_from(&call.message);
+            changeset.provenance = call
+                .agent
+                .as_deref()
+                .map(urd_types::agent::Agent::provenance);
             (changes, Vec::new(), changeset)
         }
         Op::Revert(call) => {

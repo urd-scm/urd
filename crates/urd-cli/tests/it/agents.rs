@@ -1,8 +1,8 @@
 //! Work an agent does for a user, on the command line, in a local repository: `urd commit`,
-//! `commit --amend`, `urd attest` and `urd land` take the agent's model with `--provenance`
-//! (its id and program beside it), or from the environment, the option winning; `urd show`,
-//! `urd log` and `urd attestations` name the agent beside the person; and the rule of
-//! approvals of a ref says whose approvals count, and how.
+//! `commit --amend`, `urd commit-files`, `urd attest` and `urd land` take the agent's model
+//! with `--provenance` (its id and program beside it), or from the environment, the option
+//! winning; `urd show`, `urd log` and `urd attestations` name the agent beside the person;
+//! and the rule of approvals of a ref says whose approvals count, and how.
 
 #![allow(
     clippy::unwrap_used,
@@ -253,6 +253,62 @@ fn an_amend_names_the_agent_and_one_without_keeps_the_provenance() {
         write(&env, Path::new("/w/a"), b"a once more\n").await;
         ok(&env, &["commit", "--amend"]).await;
         assert_eq!(provenance(&env).await["model"], "acme,large,2.1");
+    });
+}
+
+#[test]
+fn a_commit_of_files_names_the_agent_as_a_commit_does() {
+    in_sim(|env: SimEnv| async move {
+        repository(&env).await;
+        write(&env, Path::new("/in/a"), b"a\n").await;
+        let put = ["commit-files", "--put", "a=/in/a", "-m", "by a bot"];
+
+        // All three by options.
+        let mut line = put.to_vec();
+        line.extend([
+            "--provenance",
+            "acme,large,2.1",
+            "--agent-id",
+            "run-7",
+            "--agent-program",
+            "acme-cli/3.1",
+        ]);
+        ok(&env, &line).await;
+        let found = provenance(&env).await;
+        assert_eq!(found["model"], "acme,large,2.1", "{found}");
+        assert_eq!(found["agent"], "acme-cli/3.1", "{found}");
+        assert_eq!(found["session"], "run-7", "{found}");
+
+        // From the environment, the option winning.
+        write(&env, Path::new("/in/a"), b"a again\n").await;
+        let vars = with(&[
+            ("URD_PROVENANCE", "example,base,1.0"),
+            ("URD_AGENT_PROGRAM", "env-cli/1"),
+        ]);
+        let mut line = put.to_vec();
+        line.extend(["--agent-id", "opt-id"]);
+        ok_as(&env, &vars, &line).await;
+        let found = provenance(&env).await;
+        assert_eq!(found["model"], "example,base,1.0", "{found}");
+        assert_eq!(found["agent"], "env-cli/1", "{found}");
+        assert_eq!(found["session"], "opt-id", "{found}");
+
+        // Checked as a commit checks it, before anything is sent.
+        let before = head(&env).await;
+        let mut line = put.to_vec();
+        line.extend(["--provenance", "acme,large", "--json"]);
+        let failure = usage(&ran_as(&env, &identity(), &line).await);
+        assert_eq!(failure["details"]["argument"], "--provenance", "{failure}");
+        let mut line = put.to_vec();
+        line.extend(["--agent-id", "run-7", "--json"]);
+        let failure = usage(&ran_as(&env, &identity(), &line).await);
+        assert_eq!(failure["details"]["argument"], "--provenance", "{failure}");
+        assert_eq!(head(&env).await, before);
+
+        // A person's commit of files has none.
+        write(&env, Path::new("/in/a"), b"a by hand\n").await;
+        ok(&env, &put).await;
+        assert_eq!(provenance(&env).await, Value::Null);
     });
 }
 

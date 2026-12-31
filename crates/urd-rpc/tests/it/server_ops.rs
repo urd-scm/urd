@@ -290,6 +290,7 @@ fn commit(
         message: "edit files\n\nby a bot".to_owned(),
         author: None,
         land: None,
+        agent: None,
     }
 }
 

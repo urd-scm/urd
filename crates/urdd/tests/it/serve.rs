@@ -912,6 +912,7 @@ fn a_graft_and_its_land_in_the_same_call_are_committed_as_the_server() {
                 message: "h".to_owned(),
                 author: None,
                 land: Some(main.clone()),
+                agent: None,
             })
             .await
             .unwrap();

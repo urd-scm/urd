@@ -2448,6 +2448,10 @@ pub struct CommitFiles {
     /// The ref to land the workspace onto once the changeset is made, in the same call, as
     /// [`RepoApi::land`] lands its stack, not squashed: none to land nothing.
     pub land: Option<RefName>,
+    /// The agent that commits it for the caller, as it names itself, declared, not
+    /// checked: the changeset's provenance is then the agent's ([`Agent::provenance`]);
+    /// none for no provenance. Boxed, as [`Amend::agent`] is.
+    pub agent: Option<Box<Agent>>,
 }
 
 /// What [`RepoApi::revert`] is given: the changeset to undo, and where.

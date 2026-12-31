@@ -761,6 +761,9 @@ pub struct CommitFilesArgs {
         action = ArgAction::Append
     )]
     pub messages: Vec<String>,
+    /// The agent that commits for the user
+    #[command(flatten)]
+    pub provenance: ProvenanceArgs,
 }
 
 /// The arguments of `urd status`.

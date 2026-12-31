@@ -233,6 +233,7 @@ async fn timed<A: RepoApi>(engine: &A, history: &History, run: usize) -> [Durati
             message: "ten small files".to_owned(),
             author: None,
             land: None,
+            agent: None,
         })
         .await
         .unwrap();
