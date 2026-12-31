@@ -30,9 +30,10 @@
 //! time at the 50th and 99th percentiles, the sizes of the batches, every answer that was not
 //! a land, the lands of the manifest that took more than [`BUDGET_SENDS`] sends (budget
 //! none), the calls of the setup sent again (budget none), the limit of open files, and what
-//! the server warned of in its log. It fails if a rule is broken or a land is lost for
-//! another reason than `busy`, never on a time. `URD_LOAD_CLIENTS` and `URD_LOAD_LANDS` set
-//! the clients and the lands of each.
+//! the server warned of in its log. It fails if a rule is broken, a land is lost for another
+//! reason than `busy`, or a run lands fewer a second than its budget, once both runs are
+//! printed. `URD_LOAD_CLIENTS` and `URD_LOAD_LANDS` set the clients and the lands of each;
+//! a run of other sizes than the full one is held to no budget.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -832,6 +833,19 @@ impl Measured {
         self.landing.answered.len() as f64 / self.landing.elapsed.as_secs_f64()
     }
 
+    /// The lands a second its run must reach.
+    fn budget(&self) -> f64 {
+        match self.mix {
+            Mix::Disjoint => BUDGET,
+            Mix::Merging => BUDGET_MERGING,
+        }
+    }
+
+    /// Whether it lands fewer a second than its budget.
+    fn over(&self) -> bool {
+        self.rate() < self.budget()
+    }
+
     fn mean_batch(&self) -> f64 {
         let (lands, entries) = self
             .batches
@@ -845,12 +859,11 @@ impl Measured {
     /// One line, for a person.
     fn line(&self) -> String {
         let times = &self.landing.times;
-        let budget = match self.mix {
-            Mix::Disjoint if self.rate() >= BUDGET => " (budget 300: within)",
-            Mix::Disjoint => " (budget 300: OVER)",
-            Mix::Merging if self.rate() >= BUDGET_MERGING => " (budget 500: within)",
-            Mix::Merging => " (budget 500: OVER)",
-        };
+        let budget = format!(
+            " (budget {:.0}: {})",
+            self.budget(),
+            if self.over() { "OVER" } else { "within" }
+        );
         format!(
             "{:?}: {} lands of {} clients at once in {:.1?}, {:.0} lands/s{budget}; each land p50 \
              {:.1} ms, p99 {:.1} ms, max {:.1} ms; {} merged a file; batches of {:.1} lands on \
@@ -1072,4 +1085,20 @@ fn a_thousand_clients_land_at_once_onto_one_ref_and_every_land_keeps_the_rules()
         problems.is_empty(),
         "the rules of landing broken: {problems:#?}"
     );
+    // The budgets hold for the full size, which the job runs.
+    let full = sized("URD_LOAD_CLIENTS", CLIENTS) == CLIENTS
+        && sized("URD_LOAD_LANDS", LANDS_EACH) == LANDS_EACH;
+    let over: Vec<String> = runs
+        .iter()
+        .filter(|run| run.over())
+        .map(|run| {
+            format!(
+                "{:?}: {:.0} lands/s, budget {:.0}",
+                run.mix,
+                run.rate(),
+                run.budget()
+            )
+        })
+        .collect();
+    assert!(!full || over.is_empty(), "over budget: {over:#?}");
 }
