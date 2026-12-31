@@ -31,6 +31,7 @@ bugs = ["urd-meta/bugs", "urd-segstore/bugs"]
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 urd-env.workspace = true
 urd-meta.workspace = true
+urd-raft.workspace = true
 urd-segstore.workspace = true
 urd-store.workspace = true
 urd-types.workspace = true

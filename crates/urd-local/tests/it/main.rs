@@ -10,6 +10,7 @@ mod contract;
 mod deferred;
 mod determinism;
 mod dir;
+mod group;
 mod index;
 mod init;
 mod levels;

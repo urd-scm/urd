@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use urd_env::{EntryKind, Env, Fs};
-use urd_meta::LocalMeta;
 use urd_segstore::SegStore;
 use urd_store::{RegionId, StoreError};
 
+use crate::meta::Meta;
 use crate::{CallError, Options, REGION_INDEX_PREFIX, REGIONS_DIR};
 
 /// The stores of objects of the regions of a repository, opened as calls come.
@@ -20,7 +20,7 @@ pub(crate) struct Regions<E: Env> {
     dir: PathBuf,
     options: Options,
     /// The metadata store, which holds the index of each.
-    meta: LocalMeta<E>,
+    meta: Meta<E>,
     /// Whether the repository was opened for writing: a store of a region is opened for
     /// writing then, for reading only else.
     writing: bool,
@@ -32,13 +32,7 @@ pub(crate) struct Regions<E: Env> {
 
 impl<E: Env> Regions<E> {
     /// None opened yet, for the repository in `dir`, whose metadata store is `meta`.
-    pub(crate) fn new(
-        env: E,
-        dir: &Path,
-        options: &Options,
-        meta: LocalMeta<E>,
-        writing: bool,
-    ) -> Self {
+    pub(crate) fn new(env: E, dir: &Path, options: &Options, meta: Meta<E>, writing: bool) -> Self {
         Self {
             env,
             dir: dir.to_path_buf(),
@@ -127,6 +121,24 @@ impl<E: Env> Regions<E> {
             .iter()
             .map(|(region, store)| (region.clone(), store.clone()))
             .collect()
+    }
+
+    /// Syncs what each store open wrote, without waiting for their indexes: the first
+    /// failure, once each was asked. A store closed has nothing more to sync: its close
+    /// synced what it wrote.
+    pub(crate) async fn sync_segments(&self) -> Result<(), StoreError> {
+        let mut first = Ok(());
+        for (region, store) in self.all() {
+            match store.sync_segments().await {
+                Ok(()) | Err(urd_segstore::StoreError::Closed) => {}
+                Err(error) => {
+                    if first.is_ok() {
+                        first = Err(region_failed(&region, error));
+                    }
+                }
+            }
+        }
+        first
     }
 
     /// Syncs what each store open wrote, and has its index take their entries: the first

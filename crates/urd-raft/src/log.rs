@@ -235,17 +235,23 @@ impl<E: Env> LogStore<E> {
             .ok_or_else(|| io::Error::other("the log is closed"))
     }
 
-    /// Runs `work` on the database, in blocking work.
-    async fn with_db<T: Send + 'static>(
+    /// Runs `work` on the database, in blocking work. The future borrows nothing.
+    fn with_db<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Database) -> io::Result<T> + Send + 'static,
-    ) -> io::Result<T> {
-        let db = self.db()?;
-        self.inner.env.blocking(move || work(&db)).await
+    ) -> impl Future<Output = io::Result<T>> + Send + 'static {
+        let (db, env) = (self.db(), self.inner.env.clone());
+        async move {
+            let db = db?;
+            env.blocking(move || work(&db)).await
+        }
     }
 
     /// One value of the table `state`.
-    async fn state_value(&self, key: &'static str) -> io::Result<Option<Vec<u8>>> {
+    fn state_value(
+        &self,
+        key: &'static str,
+    ) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'static {
         self.with_db(move |db| {
             let read = db.begin_read().map_err(io)?;
             let state = read.open_table(STATE).map_err(io)?;
@@ -254,7 +260,6 @@ impl<E: Env> LogStore<E> {
                 .map_err(io)?
                 .map(|value| value.value().to_vec()))
         })
-        .await
     }
 }
 

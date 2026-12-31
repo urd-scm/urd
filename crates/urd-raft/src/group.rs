@@ -199,6 +199,12 @@ impl<E: Env> RaftMeta<E> {
         self.inner.converted
     }
 
+    /// What the store's committer was asked and did: for a caller that wants to say why the
+    /// store stopped answering. Reads memory only.
+    pub fn activity(&self) -> urd_meta::Activity {
+        self.inner.meta.activity()
+    }
+
     /// The node of this server in the group.
     pub fn node(&self) -> u64 {
         self.inner.log.node()
@@ -444,4 +450,28 @@ fn internal(error: impl fmt::Display) -> MetaError {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use urd_env::RealEnv;
+
+    fn is_send<T: Send>(_: &T) {}
+
+    /// The futures of a group are `Send` for any lifetime of their arguments: a server
+    /// spawns them on tasks of a runtime of many threads.
+    #[allow(dead_code, reason = "only compiled")]
+    fn futures_are_send(env: &RealEnv, dir: &Path, group: &RaftMeta<RealEnv>, key: &[u8]) {
+        is_send(&RaftMeta::open(env.clone(), dir, GroupOptions::new(1)));
+        is_send(&exists(env, dir));
+        is_send(&group.get(key));
+        is_send(&group.close());
+        is_send(&group.snapshot());
+    }
+
+    #[allow(dead_code, reason = "only compiled")]
+    fn elect_is_send(raft: &Raft<GroupTypes, StateMachine<RealEnv>>) {
+        is_send(&elect(raft, 1));
+    }
 }
