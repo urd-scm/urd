@@ -6,7 +6,10 @@
 //! The workspace is named `<user>-<folder>`, the user the server takes the token for, the
 //! folder the last name of the working copy's top; numbered (`-2`, `-3`, …) if a workspace
 //! has the name. `--workspace NAME` follows a workspace that is there instead, and
-//! `--ref NAME` follows a ref, whose commits move it forward on the server.
+//! `--ref NAME` follows a ref, whose commits move it forward on the server. With no token
+//! for the server, as for a public repository that anyone reads, it follows `main`: a
+//! workspace is a write, which a call with no token never makes. It reads as any clone,
+//! and `urd sync` brings what lands; a commit asks for a token.
 //!
 //! It makes the directory, which must be missing or empty (`not-empty` otherwise), then
 //! `.urd` in it: the store, as the cache of what is read from the server; the
@@ -154,11 +157,14 @@ pub async fn run<E: Env>(
     let reference = reference_of(args)?;
     let top = top_of(args, &url, context.cwd());
     let location = Location::of_top(top.clone());
-    let clients = repo::clients(context, &url).await?;
+    let (client, token) = repo::with_token(context, &url).await?;
+    let route = crate::node::route(context, &url, token.as_ref()).await;
+    let clients = (client, route);
     let env = context.env().clone();
     check_empty(&env, &top).await?;
     let fallback = context.identity().await.ok().map(|person| person.name);
-    let follows = follows(&clients.0, &location, args, reference, fallback).await?;
+    let signed = token.is_some();
+    let follows = follows(&clients.0, &location, args, (reference, signed), fallback).await?;
     let (fs, made) = (env.fs().clone(), location.clone());
     env.blocking(move || make_dirs(&fs, &made)).await?;
     let local = make_store(&env, &location).await?;
@@ -288,9 +294,10 @@ async fn mount<E: Env>(args: &CloneArgs, context: &mut Context<E>) -> Result<Clo
         .ok_or_else(|| mounted::no_daemon(None, "a virtual working copy"))?;
     let control = mounted::control(&env, &node).await?;
     check_empty(&env, &top).await?;
-    let client = repo::client(context, &url).await?;
+    let (client, token) = repo::with_token(context, &url).await?;
     let fallback = context.identity().await.ok().map(|person| person.name);
-    let follows = follows(&client, &location, args, reference, fallback).await?;
+    let signed = token.is_some();
+    let follows = follows(&client, &location, args, (reference, signed), fallback).await?;
     let failed = |error: &urd_engine::Error| repo::engine_failure(error, &location);
     // A ref's version counts the moves of the working copy, from none.
     let (head, version) = match &follows {
@@ -374,9 +381,10 @@ fn reference_of(args: &CloneArgs) -> Result<Option<RefName>, Failure> {
 
 /// What the working copy at `location`, cloned as `args` says through `client`, follows:
 /// the ref `reference` if given; the workspace `--workspace` names, which must be there;
-/// else a workspace of the user's own made at the head of `main`, its work going onto
-/// `main` (which a repository with no history has not yet), the user the server takes the
-/// token for, or `fallback`.
+/// `main` with no token (`signed` false), since a workspace is a write; else a workspace
+/// of the user's own made at the head of `main`, its work going onto `main` (which a
+/// repository with no history has not yet), the user the server takes the token for, or
+/// `fallback`.
 ///
 /// # Errors
 ///
@@ -385,7 +393,7 @@ async fn follows(
     client: &urd_rpc::RemoteClient,
     location: &Location,
     args: &CloneArgs,
-    reference: Option<RefName>,
+    (reference, signed): (Option<RefName>, bool),
     fallback: Option<String>,
 ) -> Result<Follows, Failure> {
     let failed = |error: &urd_engine::Error| repo::engine_failure(error, location);
@@ -401,6 +409,12 @@ async fn follows(
         return Ok(Follows::Workspace(name.clone()));
     }
     let main = RefName::new(MAIN).ok();
+    if !signed && let Some(main) = main {
+        // Read first, so that a repository that is not public is refused before anything
+        // is made.
+        client.reference(&main).await.map_err(|e| failed(&e))?;
+        return Ok(Follows::Ref(main));
+    }
     let base = match &main {
         Some(main) => client
             .reference(main)
