@@ -29,8 +29,8 @@ mod mounts;
 mod node;
 mod node_speed;
 mod onto;
-#[cfg(target_os = "linux")]
 mod public;
+#[cfg(target_os = "linux")]
 mod redirect;
 mod regions;
 mod restricted;
