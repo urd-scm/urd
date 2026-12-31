@@ -3,8 +3,10 @@
 //!
 //! A client asks a challenge for a user and the public key it signs with; it signs the
 //! bytes of [`message`] with the key, as `ssh-keygen -Y sign -n urd-login` signs a file;
-//! the server checks the signature and gives a token of the user's rights within the key's
-//! scope, signed by the folder's key, for `login.ttl` (8 hours by default).
+//! the server checks the signature and gives a token of the user and the key, signed by the
+//! folder's key, for `login.ttl` (8 hours by default). The token holds no right: at each
+//! call, it allows what the user may do then within the key's scope and under its cap, and
+//! nothing once the user no longer holds the key ([`crate::roster`]).
 //!
 //! A challenge is 32 random bytes, kept in memory only, for one use and 60 seconds, for the
 //! user, the key and the address the client called the server by: at most
@@ -44,11 +46,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
 use tokio::time::Instant;
 use urd_auth::ssh::{Key, KeyLine, Signature, SshError};
-use urd_auth::{Rights, RootKey};
+use urd_auth::{Person, RootKey, Via};
 use urd_env::Env;
 use urd_proto::auth::v1 as pb;
 
 use crate::config::Login as LoginConfig;
+use crate::roster::Roster;
 use crate::users::{self, User, UserName};
 
 /// The namespace of the signatures of sign-ins.
@@ -172,6 +175,8 @@ pub(crate) struct Proven {
 pub(crate) struct Login<E: Env> {
     env: E,
     dir: std::path::PathBuf,
+    /// The users, read at each sign-in from their files.
+    roster: Arc<Roster>,
     key: Arc<RootKey>,
     config: LoginConfig,
     /// The addresses it takes sign-ins at: none if empty.
@@ -192,11 +197,12 @@ fn refused(error: &SshError) -> ConnectError {
 }
 
 impl<E: Env> Login<E> {
-    /// The sign-ins of the data folder `dir`, whose tokens `key` signs, taken at
-    /// `addresses` (see [`addresses`]).
+    /// The sign-ins of the data folder `dir`, of the users of `roster`, whose tokens `key`
+    /// signs, taken at `addresses` (see [`addresses`]).
     pub(crate) fn new(
         env: E,
         dir: &std::path::Path,
+        roster: Arc<Roster>,
         key: Arc<RootKey>,
         config: LoginConfig,
         addresses: Vec<String>,
@@ -204,6 +210,7 @@ impl<E: Env> Login<E> {
         Self {
             env,
             dir: dir.to_path_buf(),
+            roster,
             key,
             addresses,
             open: Mutex::new(VecDeque::new()),
@@ -374,7 +381,9 @@ impl<E: Env> Login<E> {
             Err(error) => return Err(unauthenticated(&error.to_string())),
         }
         let name = UserName::new(user).map_err(|_| unauthenticated("not a user's name"))?;
-        let held = users::read(&self.env, &self.dir, &name)
+        let held = self
+            .roster
+            .fresh(&self.env, &self.dir, &name)
             .await
             .map_err(|error| {
                 tracing::error!(target: "urdd::login", user, %error, "can't read the user");
@@ -391,28 +400,26 @@ impl<E: Env> Login<E> {
         Ok(Proven { user: held, key })
     }
 
-    /// The token of a sign-in of `proven`: the user's rights within its key's scope and
-    /// under its cap ([`User::rights_with`]), for the configured time; and when it expires.
+    /// The token of a sign-in of `proven`, for the configured time, and when it expires: a
+    /// token of the user and its key, which allows at each call the user's rights within the
+    /// key's scope and under its cap, as they are then ([`crate::roster`]).
     fn mint(
         &self,
         proven: &Proven,
     ) -> Result<(urd_auth::Token, std::time::SystemTime), ConnectError> {
-        let (grants, users) = proven.user.rights_with(&proven.key);
         // To the second, as the token holds it.
         let now = self.env.now();
         let seconds = now
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
         let expires = UNIX_EPOCH + Duration::from_secs(seconds) + self.config.ttl;
-        let rights = Rights {
+        let person = Person {
             user: proven.user.name.as_str().to_owned(),
-            grants,
-            users,
-            mint: Vec::new(),
+            via: Via::Key(proven.key.line.key.fingerprint()),
             by: None,
             expires,
         };
-        let token = self.key.mint_rights(&self.env, &rights).map_err(|error| {
+        let token = self.key.mint_person(&self.env, &person).map_err(|error| {
             tracing::error!(target: "urdd::login", %error, "can't mint a token");
             ConnectError::unavailable(format!("can't mint a token: {error}"))
         })?;

@@ -37,6 +37,7 @@ use urd_env::Env;
 use urd_proto::users::v1 as pb;
 
 use crate::login::{Login, Proven};
+use crate::roster::Roster;
 use crate::users::{self, Access, User, UserKey, UserName, UsersError};
 
 /// Who calls, as the token of the call says.
@@ -230,17 +231,27 @@ pub(crate) fn bearer(context: &RequestContext) -> Option<&str> {
 pub(crate) struct Service<E: Env> {
     env: E,
     dir: PathBuf,
+    /// The users in memory, which each change of the service changes in the same step as
+    /// the file.
+    roster: Arc<Roster>,
     verifier: Arc<Verifier>,
     login: Arc<Login<E>>,
 }
 
 impl<E: Env> Service<E> {
-    /// The service of the users of the data folder `dir`, whose tokens `verifier` checks
-    /// and whose proofs `login` checks.
-    pub(crate) fn new(env: E, dir: &Path, verifier: Arc<Verifier>, login: Arc<Login<E>>) -> Self {
+    /// The service of the users of the data folder `dir`, kept in step with `roster`, whose
+    /// tokens `verifier` checks and whose proofs `login` checks.
+    pub(crate) fn new(
+        env: E,
+        dir: &Path,
+        roster: Arc<Roster>,
+        verifier: Arc<Verifier>,
+        login: Arc<Login<E>>,
+    ) -> Self {
         Self {
             env,
             dir: dir.to_path_buf(),
+            roster,
             verifier,
             login,
         }
@@ -310,7 +321,8 @@ impl<E: Env> Service<E> {
         C: FnOnce(User) -> Result<(User, T), UsersError> + Send + 'static,
     {
         let missing = name.as_str().to_owned();
-        users::change(&self.env, &self.dir, name, move |user| {
+        let roster = Some(Arc::clone(&self.roster));
+        users::change_kept(&self.env, &self.dir, name, roster, move |user| {
             change(user.ok_or(UsersError::NoUser(missing))?)
         })
         .await
@@ -337,7 +349,9 @@ impl<E: Env> pb::Users for Service<E> {
                     "a user without the users right shows only its own user",
                 ));
             }
-            let user = users::read(&self.env, &self.dir, &name)
+            let user = self
+                .roster
+                .fresh(&self.env, &self.dir, &name)
                 .await
                 .map_err(failed)?
                 .ok_or_else(|| failed(UsersError::NoUser(name.as_str().to_owned())))?;
@@ -371,7 +385,8 @@ impl<E: Env> pb::Users for Service<E> {
         async move {
             let caller = self.caller(&context)?;
             Self::manager(&caller)?;
-            let user = users::add(&self.env, &self.dir, &request.name, caller.user())
+            let roster = Some(Arc::clone(&self.roster));
+            let user = users::add_kept(&self.env, &self.dir, &request.name, caller.user(), roster)
                 .await
                 .map_err(failed)?;
             Response::ok(pb::AddResponse {

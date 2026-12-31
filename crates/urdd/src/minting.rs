@@ -7,11 +7,15 @@
 //! with the token is stamped and checked as that user: an approval names them, a land
 //! checks their rights. No operation holds the mint right, `admin` neither.
 //!
-//! **What a minted token holds** is [`rights`]: on each repository asked that the caller's
-//! mint right covers, the user's own grant there ([`User::rights_capped`], as a sign-in
-//! reads it), lowered to the operation asked, `read` or `write`. Never `admin`, never the
-//! users right, never the mint right: a service never gets through a person more than the
-//! person may do, nor more than reading and writing.
+//! **What a minted token allows**, at each call, is on each repository asked that the
+//! caller's mint right covered, the user's own grant there as it is then
+//! ([`User::rights_capped`], as a sign-in reads it), lowered to the operation asked, `read`
+//! or `write` ([`crate::roster`]). Never `admin`, never the users right, never the mint
+//! right: a service never gets through a person more than the person may do, nor more than
+//! reading and writing. The token holds the repositories and the operation, never the
+//! grants: a grant taken away refuses its next call. A mint is refused if the user holds no
+//! grant on any of them when it is asked ([`rights`]), and its answer says what the token
+//! allows then.
 //!
 //! **A minted token lasts [`MAX_TTL`] at most**, 15 minutes, the default. It names its user,
 //! and the token that asked for it, by the id of its first block ([`MintedBy`]), with the
@@ -38,7 +42,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
-use urd_auth::{Agent, MintedBy, Op, Refusal, Repos, Rights, RootKey, Target, Verifier};
+use urd_auth::{Agent, MintedBy, Op, Person, Refusal, Repos, RootKey, Target, Verifier, Via};
 use urd_env::Env;
 use urd_proto::auth::v1 as pb;
 use urd_types::agent::{AgentId, AgentProgram, Model};
@@ -46,7 +50,8 @@ use urd_types::agent::{AgentId, AgentProgram, Model};
 use crate::accounts::bearer;
 use crate::login::millis;
 use crate::names::RepoName;
-use crate::users::{self, User, UserName};
+use crate::roster::Roster;
+use crate::users::{User, UserName};
 
 /// The longest a minted token lasts, and how long it lasts unless asked for less.
 pub const MAX_TTL: Duration = Duration::from_mins(15);
@@ -101,19 +106,22 @@ pub fn rights(
     Ok(grants)
 }
 
-/// The rights of the token minted for `user` with `grants`, at the call of `by`, until
-/// `expires`: `grants`, and nothing else.
+/// The token minted for `user`, asked for the repositories `scope` that the asking token
+/// covers and the operation `op`, at the call of `by`, until `expires`: it holds no right,
+/// and allows at each call the user's grants on `scope` then, lowered to `op`.
 pub fn minted(
     user: &UserName,
-    grants: Vec<(Repos, Op)>,
+    scope: &BTreeSet<RepoName>,
+    op: Op,
     by: MintedBy,
     expires: SystemTime,
-) -> Rights {
-    Rights {
+) -> Person {
+    Person {
         user: user.as_str().to_owned(),
-        grants,
-        users: Vec::new(),
-        mint: Vec::new(),
+        via: Via::Asked {
+            repos: scope.iter().map(|repo| repo.as_str().to_owned()).collect(),
+            op,
+        },
         by: Some(by),
         expires,
     }
@@ -229,16 +237,26 @@ fn shown(grants: &[(Repos, Op)]) -> String {
 pub(crate) struct Minter<E: Env> {
     env: E,
     dir: PathBuf,
+    /// The users, each read from its file at a mint for it.
+    roster: Arc<Roster>,
     key: Arc<RootKey>,
     verifier: Arc<Verifier>,
 }
 
 impl<E: Env> Minter<E> {
-    /// The mints of the data folder `dir`, whose tokens `key` signs and `verifier` checks.
-    pub(crate) fn new(env: E, dir: &Path, key: Arc<RootKey>, verifier: Arc<Verifier>) -> Self {
+    /// The mints of the data folder `dir`, for the users of `roster`, whose tokens `key`
+    /// signs and `verifier` checks.
+    pub(crate) fn new(
+        env: E,
+        dir: &Path,
+        roster: Arc<Roster>,
+        key: Arc<RootKey>,
+        verifier: Arc<Verifier>,
+    ) -> Self {
         Self {
             env,
             dir: dir.to_path_buf(),
+            roster,
             key,
             verifier,
         }
@@ -300,7 +318,9 @@ impl<E: Env> Minter<E> {
         let caller = by.insert(caller).clone();
         let asked = Asked::read(request)?;
         let covered = self.covered(token, &asked.repos, now)?;
-        let user = users::read(&self.env, &self.dir, &asked.user)
+        let user = self
+            .roster
+            .fresh(&self.env, &self.dir, &asked.user)
             .await
             .map_err(|error| {
                 tracing::error!(target: "urdd::mint", %error, "can't read the user");
@@ -317,8 +337,9 @@ impl<E: Env> Minter<E> {
             token: caller.token.clone(),
             agent: asked.agent.clone(),
         };
-        let rights = minted(&asked.user, grants.clone(), maker, expires);
-        let token = self.key.mint_rights(&self.env, &rights).map_err(|error| {
+        let scope = asked.repos.intersection(&covered).cloned().collect();
+        let person = minted(&asked.user, &scope, asked.op, maker, expires);
+        let token = self.key.mint_person(&self.env, &person).map_err(|error| {
             tracing::error!(target: "urdd::mint", %error, "can't mint a token");
             ConnectError::unavailable(format!("can't mint a token: {error}"))
         })?;
