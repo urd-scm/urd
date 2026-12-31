@@ -3,8 +3,7 @@
 //!
 //! The rule it keeps: every object reachable from a ref is in the permanent store, so that
 //! dropping a bubble, and sweeping it, never takes away an object a ref names. A round of
-//! lands promotes, for each member landing, before it writes what it made and before its
-//! transaction:
+//! lands promotes, for each member landing, before its transaction:
 //!
 //! - for each changeset of the stack, in order, the objects of its tree that its parent's
 //!   tree does not share. The parent's tree is in the permanent store whole, or will be
@@ -17,14 +16,28 @@
 //!
 //! The walk reads; the writes come after it, in three steps, each joined over all it
 //! writes so that a store that groups its writes syncs once a step, and each started once
-//! the step before is durable: the objects (nodes of trees and of file changes, and
+//! the step before is done: the objects (nodes of trees and of file changes, and
 //! contents), then the records (of the contents, of the trees and the graphs of the
-//! changesets), then the aliases of the contents' git ids and the changesets. So a crash
-//! part way leaves objects that nobody names yet, and no changeset or record that names
-//! what is missing: a changeset found in the permanent store has its tree, its file changes
-//! and its records there, and the walk, which takes nothing else as proof, always goes down
-//! the whole difference again. A walk that holds more than [`BATCH_BYTES`] writes what it
-//! holds, the three steps, before it goes on.
+//! changesets), then the aliases of the contents' git ids and the changesets. A store that
+//! answers each write once durable has each step durable before the next; one that defers
+//! durability to a barrier makes durable, at each barrier, the objects written before it
+//! first and the records with them, so a record is never durable before the objects
+//! written before it. So a crash part way leaves objects that nobody names yet, and no
+//! record that names what is missing.
+//!
+//! An object alone proves nothing, though: in a store that defers, a frame written after
+//! the last barrier may outlive a power cut while the records written with it do not. So
+//! the walk takes a changeset in the permanent store as promoted whole only with the
+//! records of its tree and its graph there too, and then skips it; else it goes down the
+//! whole difference again, and writes the changeset again with its records. A content is
+//! taken as there by its info, which is written once the content is durable, and the
+//! alias of its git id is written again if it lacks it. A walk that holds more than
+//! [`BATCH_BYTES`] writes what it holds, the three steps, before it goes on.
+//!
+//! A round walks the promotion of all its members first ([`Walk`]), then writes it in the
+//! same three steps as what it made: the objects of both, the records of both, then the
+//! promoted aliases and changesets. So the lands of a round wait for the store three
+//! times, however many land, and a land alone no more than before for what it made.
 //!
 //! A changeset the round made, rebased, squashed or merged, the round writes to the
 //! permanent store itself, after the promotion: its tree names only what the ref's tree,
@@ -42,8 +55,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use urd_derive::{GraphRecord, RootTree, derived, mapping_key};
+use urd_derive::{
+    ContentInfo, GraphRecord, RecordError, RootTree, alias_key_in, derived, info_key_in,
+    mapping_key,
+};
 use urd_env::Env;
+use urd_git::oid::Oid;
 use urd_meta::{MetaBackend, Txn, Write};
 use urd_store::{BubbleId, Namespace, ObjectBackend, StoreError};
 use urd_types::Hash;
@@ -84,31 +101,59 @@ pub(crate) struct Member {
 }
 
 /// Promotes what each of `members` lands, its contents each to the namespace `regions`
-/// put its path in: see the [module documentation](self).
+/// put its path in, in three steps of its own: see the [module documentation](self).
 pub(crate) async fn promote<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
     members: &[Member],
 ) -> Result<(), Error> {
-    let mut writes = Writes::default();
+    let mut walk = Walk::new(engine, regions);
     for member in members {
-        let mut promotion = Promotion {
+        Box::pin(walk.member(member)).await?;
+    }
+    Box::pin(walk.into_writes().write(engine)).await
+}
+
+/// The walk of the promotion of the members of a round of lands, one after the other, into
+/// one set of writes, which the round makes in the same three steps as its own: so the
+/// lands of a round share their waits for the store, however many land. See the
+/// [module documentation](self).
+pub(crate) struct Walk<'a, E, O, M>(Promotion<'a, E, O, M>);
+
+impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Walk<'a, E, O, M> {
+    /// Nothing walked yet, for a round of `engine` whose regions are `regions`.
+    pub(crate) fn new(engine: &Engine<E, O, M>, regions: &'a RegionMap) -> Self {
+        let to = engine.in_bubble(None);
+        Self(Promotion {
             store: engine.objects.inner().clone(),
-            from: engine.in_bubble(Some(member.bubble)),
-            to: engine.in_bubble(None),
+            from: to.clone(),
+            to,
             regions,
-            bubbles: vec![member.bubble],
+            bubbles: Vec::new(),
             written: BTreeSet::new(),
             trees: BTreeMap::new(),
             done: BTreeSet::new(),
             current: None,
-            writes: std::mem::take(&mut writes),
-        };
+            writes: Writes::default(),
+        })
+    }
+
+    /// Walks what `member` lands, out of its bubble.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Refused`] for a snapshot, or a tree that holds a conflict: the writes found
+    /// for the members before it, and for part of it, stay to write, each whole below it,
+    /// and nothing names them; the failures of reading.
+    pub(crate) async fn member(&mut self, member: &Member) -> Result<(), Error> {
+        let promotion = &mut self.0;
+        promotion.from = promotion.to.in_bubble(Some(member.bubble));
+        promotion.bubbles = vec![member.bubble];
         for &(stacked, landed) in &member.pairs {
             Box::pin(promotion.stacked(stacked)).await?;
             if landed == stacked {
                 Box::pin(promotion.changeset(stacked)).await?;
-            } else if !member.made.contains(&landed) && !promotion.held(landed.hash()).await? {
+            } else if !member.made.contains(&landed) && !promotion.whole(landed).await? {
                 // Made before, out of this round, and kept in the bubble: whole.
                 let tree = promotion.from.tree_of(landed).await?;
                 promotion.current = Some(landed);
@@ -116,9 +161,13 @@ pub(crate) async fn promote<E: Env, O: ObjectBackend, M: MetaBackend>(
                 Box::pin(promotion.changeset(landed)).await?;
             }
         }
-        writes = promotion.writes;
+        Ok(())
     }
-    Box::pin(writes.write(engine)).await
+
+    /// What the walk found to write.
+    pub(crate) fn into_writes(self) -> Writes {
+        self.0.writes
+    }
 }
 
 /// Copies to the permanent store what it lacks of each of `made`, in order, changesets a
@@ -246,10 +295,11 @@ struct Promotion<'a, E, O, M> {
     writes: Writes,
 }
 
-/// What a promotion writes to the permanent store, once its walk found it: see the
-/// [module documentation](self).
+/// What a promotion writes to the permanent store, once its walk found it, in three steps,
+/// each started once the one before is done: [`Writes::objects`], [`Writes::records`],
+/// [`Writes::last`]. See the [module documentation](self).
 #[derive(Default)]
-struct Writes {
+pub(crate) struct Writes {
     /// The nodes of trees and of file changes, by id, with their types and bytes.
     nodes: BTreeMap<Hash, (ObjectType, Vec<u8>)>,
     /// The contents, each in the namespace of its path, read: their bytes, their records.
@@ -271,10 +321,21 @@ impl Writes {
     }
 
     /// Writes what it holds to the permanent store of `engine`, in three steps, each
-    /// joined and started once the one before is durable: the objects, the records, the
+    /// joined and started once the one before is done: the objects, the records, the
     /// aliases and the changesets.
     async fn write<E: Env, O: ObjectBackend, M: MetaBackend>(
         mut self,
+        engine: &Engine<E, O, M>,
+    ) -> Result<(), Error> {
+        self.objects(engine).await?;
+        self.records(engine).await?;
+        self.last(engine).await
+    }
+
+    /// The first step: the nodes of trees and of file changes, and the contents' objects,
+    /// to the permanent store of `engine`, joined.
+    pub(crate) async fn objects<E: Env, O: ObjectBackend, M: MetaBackend>(
+        &mut self,
         engine: &Engine<E, O, M>,
     ) -> Result<(), Error> {
         let store = engine.objects.inner();
@@ -293,7 +354,16 @@ impl Writes {
                 put.put_object(store).await.map_err(Error::content)
             }));
         }
-        first(join_all(objects).await)?;
+        first(join_all(objects).await)
+    }
+
+    /// The second step, once the first is done: the contents' records, and those of the
+    /// trees and the graphs of the changesets, joined.
+    pub(crate) async fn records<E: Env, O: ObjectBackend, M: MetaBackend>(
+        &mut self,
+        engine: &Engine<E, O, M>,
+    ) -> Result<(), Error> {
+        let store = engine.objects.inner();
         let mut records: Vec<Step<'_>> = Vec::new();
         for put in &self.contents {
             records.push(Box::pin(async move {
@@ -310,7 +380,17 @@ impl Writes {
                     .map_err(Error::objects)
             }));
         }
-        first(join_all(records).await)?;
+        first(join_all(records).await)
+    }
+
+    /// The last step, once the second is done: the aliases of the contents' git ids and the
+    /// changesets, joined; then the public copies of the contents, withdrawn before, are
+    /// public again.
+    pub(crate) async fn last<E: Env, O: ObjectBackend, M: MetaBackend>(
+        &mut self,
+        engine: &Engine<E, O, M>,
+    ) -> Result<(), Error> {
+        let store = engine.objects.inner();
         let mut last: Vec<Step<'_>> = Vec::new();
         for put in &self.contents {
             last.push(Box::pin(async move {
@@ -406,7 +486,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
     /// Promotes the changeset `id` itself, its tree promoted: its nodes of file changes,
     /// the records of its tree and its graph, then it.
     async fn changeset(&mut self, id: ChangesetId) -> Result<(), Error> {
-        if self.held(id.hash()).await? {
+        if self.whole(id).await? {
             return Ok(());
         }
         let (ty, bytes) = self.read(id.hash()).await?;
@@ -447,12 +527,19 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
         self.put_missing(nodes).await
     }
 
-    /// Whether the permanent store holds the object `id`, in its public namespace.
-    async fn held(&self, id: Hash) -> Result<bool, Error> {
-        if self.written.contains(&id) {
+    /// Whether the permanent store holds the changeset `id` promoted whole: it, with the
+    /// records of its tree and its graph, which are durable only once its tree is. One the
+    /// round wrote, with its records, is.
+    async fn whole(&self, id: ChangesetId) -> Result<bool, Error> {
+        if self.written.contains(&id.hash()) {
             return Ok(true);
         }
-        self.store.has(id).await.map_err(Error::objects)
+        if !self.store.has(id.hash()).await.map_err(Error::objects)? {
+            return Ok(false);
+        }
+        let keys = [mapping_key::<RootTree>(id), mapping_key::<GraphRecord>(id)];
+        let records = self.store.records(&keys).await.map_err(Error::objects)?;
+        Ok(records.iter().all(Option::is_some))
     }
 
     /// The type and bytes of the object `id`, in the bubble's public part or the permanent
@@ -596,7 +683,8 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
     }
 
     /// Takes to write each of `ids` that the permanent store lacks in `ns`, from the
-    /// first bubble whose part of `ns` holds it, with what its records in `ns` hold.
+    /// first bubble whose part of `ns` holds it, with what its records in `ns` lack. One
+    /// with its info there is stored ([`Promotion::stored`]).
     async fn contents_in(&mut self, ns: &Namespace, ids: &[ContentId]) -> Result<(), Error> {
         let written = |id: &ContentId| ns.is_public() && self.written.contains(&id.hash());
         let fresh: Vec<ContentId> = ids
@@ -607,21 +695,61 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
         if fresh.is_empty() {
             return Ok(());
         }
-        let hashes: Vec<Hash> = fresh.iter().map(urd_types::id::Id::hash).collect();
-        let held = self.store.has_many_in(ns, &hashes).await;
-        let held = held.map_err(Error::objects)?;
-        for (id, held) in fresh.into_iter().zip(held) {
-            if held {
+        let keys: Vec<Vec<u8>> = fresh.iter().map(|&id| info_key_in(ns, id)).collect();
+        let infos = self.store.records(&keys).await.map_err(Error::objects)?;
+        let mut stored = Vec::new();
+        for ((id, key), info) in fresh.into_iter().zip(keys).zip(infos) {
+            if let Some(info) = info {
+                let info = ContentInfo::decode(&key, &info).map_err(content_record)?;
+                stored.extend(info.git.map(|blob| (id, blob)));
                 continue;
             }
             let bytes = self.content_in_bubbles(ns, id).await?;
-            self.writes.bytes += bytes.len();
-            let put = ContentPut::read_in(&self.store, ns, bytes, None).await;
-            self.writes.contents.push(put.map_err(Error::content)?);
-            self.writes.taken.insert((ns.clone(), id));
+            self.take_content(ns, bytes).await?;
+        }
+        self.stored(ns, stored).await
+    }
+
+    /// Takes to write again the alias of each of `stored`, a content with its info in `ns`
+    /// and the id of its git blob, that lacks it there: a put stopped after the info
+    /// leaves it so. Its bytes are read there, as the store holds the content.
+    async fn stored(&mut self, ns: &Namespace, stored: Vec<(ContentId, Oid)>) -> Result<(), Error> {
+        if stored.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<Vec<u8>> = stored
+            .iter()
+            .map(|&(_, blob)| alias_key_in(ns, blob))
+            .collect();
+        let aliases = self.store.records(&keys).await.map_err(Error::objects)?;
+        for ((id, _), alias) in stored.into_iter().zip(aliases) {
+            if alias.is_some() {
+                // Its own or another content's, which keeps it, as a put leaves it.
+                continue;
+            }
+            let found = self.store.get_in(ns, id.hash()).await;
+            let bytes = found
+                .map_err(Error::objects)?
+                .ok_or_else(|| missing(id.hash()))?;
+            self.take_content(ns, bytes.bytes).await?;
         }
         Ok(())
     }
+
+    /// Takes to write the content `bytes` in `ns`, with what its records there lack.
+    async fn take_content(&mut self, ns: &Namespace, bytes: Vec<u8>) -> Result<(), Error> {
+        self.writes.bytes += bytes.len();
+        let put = ContentPut::read_in(&self.store, ns, bytes, None).await;
+        let put = put.map_err(Error::content)?;
+        self.writes.taken.insert((ns.clone(), put.id()));
+        self.writes.contents.push(put);
+        Ok(())
+    }
+}
+
+/// The failure of a content's record that does not decode, read by a promotion.
+fn content_record(error: RecordError) -> Error {
+    Error::content(ContentError::Record(error))
 }
 
 impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {

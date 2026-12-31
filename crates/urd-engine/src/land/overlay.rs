@@ -312,15 +312,33 @@ impl<O: ObjectBackend> Overlay<O> {
     ///
     /// The store's: what was not written is dropped, and the round that wrote it fails.
     pub(crate) async fn flush(&self) -> Result<(), StoreError> {
-        let (objects, records) = {
-            let mut state = self.lock();
-            state.waiting_bytes = 0;
-            (
-                std::mem::take(&mut state.waiting),
-                std::mem::take(&mut state.unwritten),
-            )
-        };
-        let objects: Vec<_> = objects.into_iter().collect();
+        let waiting = self.take();
+        self.write_objects(waiting.objects).await?;
+        self.write_records(waiting.records).await
+    }
+
+    /// What waits, taken out to be written, in two steps: [`Overlay::write_objects`], then,
+    /// once it is done, [`Overlay::write_records`]. A round joins each step with a step of
+    /// the promotion, so that both share the store's syncs.
+    pub(crate) fn take(&self) -> Waiting {
+        let mut state = self.lock();
+        state.waiting_bytes = 0;
+        Waiting {
+            objects: std::mem::take(&mut state.waiting).into_iter().collect(),
+            records: std::mem::take(&mut state.unwritten),
+        }
+    }
+
+    /// Writes `objects`, taken out of those waiting: every one at the same time, at most
+    /// [`PUTS_AT_ONCE`] at once.
+    ///
+    /// # Errors
+    ///
+    /// The store's: the round that wrote them fails.
+    pub(crate) async fn write_objects(
+        &self,
+        objects: Vec<(Hash, (ObjectType, Vec<u8>))>,
+    ) -> Result<(), StoreError> {
         for turn in objects.chunks(PUTS_AT_ONCE) {
             let puts = join_all(
                 turn.iter()
@@ -332,6 +350,19 @@ impl<O: ObjectBackend> Overlay<O> {
             }
             self.lock().written.extend(turn.iter().map(|(id, _)| *id));
         }
+        Ok(())
+    }
+
+    /// Writes `records`, taken out of those waiting, in one call, in the order they were
+    /// set: once the objects they may name are written.
+    ///
+    /// # Errors
+    ///
+    /// The store's: the round that wrote them fails.
+    pub(crate) async fn write_records(
+        &self,
+        records: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
         if !records.is_empty() {
             self.inner.set_records(records.clone()).await?;
             // The store holds each now, as set: it answered stored or the same.
@@ -341,6 +372,14 @@ impl<O: ObjectBackend> Overlay<O> {
         }
         Ok(())
     }
+}
+
+/// What an overlay held to write, taken out of it ([`Overlay::take`]).
+pub(crate) struct Waiting {
+    /// The objects, by id, with their types and bytes.
+    pub(crate) objects: Vec<(Hash, (ObjectType, Vec<u8>))>,
+    /// The records, in the order they were set.
+    pub(crate) records: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl<O: ObjectBackend> ObjectBackend for Overlay<O> {
@@ -588,6 +627,13 @@ impl<O: ObjectBackend> ObjectBackend for Overlay<O> {
         region: &RegionId,
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.inner.drop_region(region)
+    }
+
+    fn make_bubble(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.inner.make_bubble(bubble)
     }
 
     fn drop_bubbles(

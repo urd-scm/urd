@@ -97,9 +97,14 @@ const AIM_STEPS: usize = 2_000;
 /// The agents of a run: a thousand.
 const AGENTS: usize = 1_000;
 
-/// The lands after which the agents of the run in CI stop: they finish what they sent, so
-/// that the run lands well over a thousand, within a few minutes of a debug build.
+/// The lands after which the agents of the run in CI stop, once a land was settled by a
+/// resolution the server learned ([`Config::until_known`]): they finish what they sent,
+/// within a few minutes of a debug build.
 const LANDS: usize = 200;
+
+/// How many times its lands a run that waits for a land settled by a resolution learned
+/// lands at most: then it stops all the same, and the test that waited fails.
+const UNTIL_KNOWN_AT_MOST: usize = 4;
 
 /// The lands of the run at full size, in release, for a scheduled job: about 2 GB and three
 /// minutes. The simulation's trace keeps every event, and the events grow faster than the
@@ -126,6 +131,11 @@ pub(crate) struct Config {
     pub(crate) faults: bool,
     /// Whether the metadata of the repository is a group of one voter, as a server's is.
     pub(crate) group: bool,
+    /// Whether the agents go on past `lands` until a land is settled by a resolution the
+    /// server learned, up to [`UNTIL_KNOWN_AT_MOST`] times `lands`. When the codemods meet
+    /// a clash the server learned depends on the pace of the rounds: a run that stops at a
+    /// count of lands alone may stop before.
+    pub(crate) until_known: bool,
 }
 
 impl Config {
@@ -144,6 +154,15 @@ impl Config {
             lands: number("URD_LAND_DST_LANDS", lands),
             faults: true,
             group: number("URD_LAND_DST_GROUP", 0) == 1,
+            until_known: false,
+        }
+    }
+
+    /// The same run, going on until a land is settled by a resolution learned.
+    pub(crate) fn until_known(self) -> Self {
+        Self {
+            until_known: true,
+            ..self
         }
     }
 
@@ -378,9 +397,13 @@ impl Record {
         }
     }
 
-    /// Whether the agents landed what the run asks for.
+    /// Whether the agents landed what the run asks for, and, if it waits for one, a land
+    /// settled by a resolution learned, or as many lands as it waits for at most.
     pub(crate) fn enough(&self) -> bool {
-        self.stats.landed >= self.config().lands
+        let config = self.config();
+        let (landed, known) = (self.stats.landed, self.stats.known_lands);
+        landed >= config.lands
+            && (!config.until_known || known >= 1 || landed >= config.lands * UNTIL_KNOWN_AT_MOST)
     }
 }
 
@@ -669,7 +692,7 @@ fn did_enough(config: Config, stats: &Stats) {
 
 #[test]
 fn a_thousand_agents_land_at_once_under_faults_and_each_step_keeps_the_rules() {
-    let config = Config::sized(SEED, AGENTS, LANDS);
+    let config = Config::sized(SEED, AGENTS, LANDS).until_known();
     let outcome = checked(config);
     did_enough(config, &outcome.stats);
     // The codemods met a clash the server had learned, and it settled it.
@@ -772,6 +795,7 @@ fn the_seeds_that_found_bugs_keep_the_rules() {
             lands,
             faults: true,
             group: false,
+            until_known: false,
         };
         checked(config);
     }
@@ -814,5 +838,7 @@ fn replay() {
         .expect("URD_LAND_DST_SEED names the seed to run")
         .parse()
         .expect("a seed is a number");
-    checked(Config::sized(seed, AGENTS, LANDS));
+    // As the run in CI, whose command it is; a seed of the sweep runs the same up to its
+    // last land, and may go on after it.
+    checked(Config::sized(seed, AGENTS, LANDS).until_known());
 }

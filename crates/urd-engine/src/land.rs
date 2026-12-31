@@ -1133,12 +1133,22 @@ fn bubbles_of(workspaces: &[Result<Option<(WorkspaceRecord, u64)>, Error>]) -> V
         .collect()
 }
 
-/// Stores what the members of `landing` land, before the round's transaction: what lands
-/// out of their bubbles, promoted to the permanent store before what the round made names
-/// it; then what the round made, held in `overlay`, stored before anything names it (also
-/// that of a member refused, whose changesets stay stored: a tree to attest is read by its
-/// id); then what the round made checked whole in the permanent store, as the round did not
-/// write what it found in one of `bubbles`, those it read. Gives the members still landing.
+/// Stores what the members of `landing` land, before the round's transaction, in three
+/// steps for the whole round, each started once the one before is done, so that the lands
+/// of a round share their waits for the store however many land:
+///
+/// 1. the objects: what lands out of the members' bubbles ([`promoted`]: the nodes of its
+///    trees and of its file changes, and its contents), and those the round made, held in
+///    `overlay` (also those of a member refused, whose changesets stay stored: a tree to
+///    attest is read by its id);
+/// 2. the records: the promoted contents' and changesets', and those the round set;
+/// 3. the aliases of the promoted contents, and the promoted changesets.
+///
+/// So no record and no promoted changeset is written before what it names; a changeset
+/// the round made is written beside its tree, as before, and only the transaction names
+/// it. Then what the round made is checked whole in the permanent store, as the round did
+/// not write what it found in one of `bubbles`, those it read. Gives the members still
+/// landing.
 async fn stored<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
@@ -1146,8 +1156,25 @@ async fn stored<E: Env, O: ObjectBackend, M: MetaBackend>(
     done: &mut Round,
     (overlay, bubbles): (&Overlay<Scoped<O>>, Vec<BubbleId>),
 ) -> Result<Vec<(usize, Prepared)>, Error> {
-    let landing = promoted(engine, regions, landing, done).await?;
-    overlay.flush().await.map_err(Error::objects)?;
+    let (landing, mut promotion) = Box::pin(promoted(engine, regions, landing, done)).await?;
+    let waiting = overlay.take();
+    let objects: [Writing<'_>; 2] = [
+        Box::pin(promotion.objects(engine)),
+        Box::pin(async move {
+            let written = overlay.write_objects(waiting.objects).await;
+            written.map_err(Error::objects)
+        }),
+    ];
+    first_failure(join_all(objects).await)?;
+    let records: [Writing<'_>; 2] = [
+        Box::pin(promotion.records(engine)),
+        Box::pin(async move {
+            let written = overlay.write_records(waiting.records).await;
+            written.map_err(Error::objects)
+        }),
+    ];
+    first_failure(join_all(records).await)?;
+    promotion.last(engine).await?;
     if landing.is_empty() {
         return Ok(landing);
     }
@@ -1160,15 +1187,25 @@ async fn stored<E: Env, O: ObjectBackend, M: MetaBackend>(
     Ok(landing)
 }
 
-/// Promotes what each member of `landing` lands out of its workspace's bubble, in order
-/// (see [`promote`](crate::bubbles::promote)). A member whose promotion is refused is
-/// answered so, and the members after it, prepared on its tip, go to the next round.
+/// A step of the writes of a round, boxed, so that writes of two kinds join.
+type Writing<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+
+/// The first failure of `answers`, if any.
+fn first_failure(answers: Vec<Result<(), Error>>) -> Result<(), Error> {
+    answers.into_iter().collect()
+}
+
+/// Walks what each member of `landing` lands out of its workspace's bubble, in order, into
+/// the writes of the round's promotion (see [`promote`](crate::bubbles::promote)). A member
+/// whose promotion is refused is answered so, and the members after it, prepared on its
+/// tip, go to the next round. Gives the members still landing, and the writes.
 async fn promoted<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
     landing: Vec<(usize, Prepared)>,
     done: &mut Round,
-) -> Result<Vec<(usize, Prepared)>, Error> {
+) -> Result<(Vec<(usize, Prepared)>, crate::bubbles::promote::Writes), Error> {
+    let mut walk = crate::bubbles::promote::Walk::new(engine, regions);
     let mut kept = Vec::with_capacity(landing.len());
     let mut rest = landing.into_iter();
     while let Some((index, prepared)) = rest.next() {
@@ -1181,9 +1218,7 @@ async fn promoted<E: Env, O: ObjectBackend, M: MetaBackend>(
             pairs: prepared.pairs.clone(),
             made: prepared.made.clone(),
         };
-        let members = [member];
-        let promotion = crate::bubbles::promote::promote(engine, regions, &members);
-        match Box::pin(promotion).await {
+        match Box::pin(walk.member(&member)).await {
             Ok(()) => kept.push((index, prepared)),
             Err(error @ Error::Refused(_)) => {
                 done.answered
@@ -1195,7 +1230,7 @@ async fn promoted<E: Env, O: ObjectBackend, M: MetaBackend>(
             Err(error) => return Err(error),
         }
     }
-    Ok(kept)
+    Ok((kept, walk.into_writes()))
 }
 
 /// What a round reads first, in one read: the ref, the regions with their version, and the
