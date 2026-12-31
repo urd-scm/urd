@@ -202,6 +202,27 @@ fn errors(
     });
 }
 
+/// Where the text of an element that starts at `start` and whose node ends at `end` ends:
+/// before the line break that ends the node (a line comment may hold its line break, and a
+/// line of the C preprocessor does) and the spaces after it, which go to the text after the
+/// element, where every side has them. The blanks before that line break stay with the
+/// element: they may belong to its last token (the value of a C macro may end in blanks,
+/// which may stand nowhere else on its line). `start` if the node holds spaces only.
+fn element_end(text: &[u8], start: usize, end: usize) -> usize {
+    let end = end.max(start);
+    let mut written = end;
+    while written > start && text[written - 1].is_ascii_whitespace() {
+        written -= 1;
+    }
+    if written == start {
+        return start;
+    }
+    text[written..end]
+        .iter()
+        .position(|&byte| byte == b'\n' || byte == b'\r')
+        .map_or(end, |at| written + at)
+}
+
 /// A text without its spaces.
 fn without_spaces(text: &[u8]) -> Vec<u8> {
     text.iter()
@@ -487,7 +508,8 @@ impl<'t> Kinds<'t> {
 #[derive(Clone, Copy)]
 struct Element<'t> {
     node: Node<'t>,
-    /// Where its text starts and ends: the node's range, without the spaces that end it.
+    /// Where its text starts and ends: the node's range, without the line break that ends
+    /// it and the spaces after (see [`element_end`]).
     start: usize,
     end: usize,
     kind: u16,
@@ -798,16 +820,10 @@ impl<'n> Merger<'_, '_> {
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
-                // The spaces that end a node (a line comment may hold its line break) go
-                // to the text after it, where every side has them. A node of spaces only,
-                // or of no text (a token the parser supposed), is no element: its spaces
-                // are text between elements.
+                // A node of spaces only, or of no text (a token the parser supposed), is
+                // no element: its spaces are text between elements.
                 let start = child.start_byte();
-                let text = self.texts[index(side)];
-                let mut end = child.end_byte().max(start);
-                while end > start && text[end - 1].is_ascii_whitespace() {
-                    end -= 1;
-                }
+                let end = element_end(self.texts[index(side)], start, child.end_byte());
                 if child.is_named() && end > start {
                     let kind = child.kind_id();
                     let element_text = self.text(side, start, end);
