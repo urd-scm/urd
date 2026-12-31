@@ -15,8 +15,8 @@ use crate::common;
 
 use common::{EPOCH_MILLIS, Repo, changes, changeset, encoded, path, refusal, write, ws};
 use urd_engine::{
-    ChangesetRefusal, CommitFiles, Contents, Edit, LandRefusal, LandRequest, NoGitTree, RefName,
-    RefRules, Refusal, Region, RepoApi,
+    Amend, ChangesetRefusal, CommitFiles, Contents, Edit, LandRefusal, LandRequest, NoGitTree,
+    RefName, RefRules, Refusal, Region, RepoApi,
 };
 use urd_store::{Namespace, ObjectBackendExt, RegionId};
 use urd_types::changeset::{FileChange, FileKind};
@@ -703,5 +703,81 @@ fn a_region_removed_copies_its_conflicts_out_with_their_files() {
                 Some(side.to_vec())
             );
         }
+    });
+}
+
+#[test]
+fn an_amend_settles_the_conflicts_a_changeset_holds_with_a_file_or_none() {
+    common::run(async {
+        let (repo, root, version) = repository().await;
+        let one = both_changed(b"a\n", b"ours\n", b"theirs\n");
+        // Added on both sides: the parent holds no file there.
+        let two = Conflict::new(
+            Kind::AddedTwice,
+            None,
+            Some(file_of(b"ours\n")),
+            Some(file_of(b"theirs\n")),
+        );
+        repo.objects.put_object(&one).await.unwrap();
+        repo.objects.put_object(&two).await.unwrap();
+        let held = changeset(
+            &[root],
+            changes([
+                ("a", conflicted(&one)),
+                ("b", write(b"fixed\n")),
+                ("n", conflicted(&two)),
+            ]),
+            1,
+        );
+        let (_, held_id) = encoded(&held);
+        let (_, version) = create(&repo, version, vec![held]).await;
+
+        let amended = repo
+            .engine
+            .amend(Amend {
+                workspace: ws("w"),
+                expected: version,
+                onto: Some(main_ref()),
+                target: held_id,
+                edits: [
+                    (
+                        path("a"),
+                        Edit::Put {
+                            contents: Contents::Bytes(b"fixed\n".to_vec()),
+                            kind: FileKind::Regular,
+                        },
+                    ),
+                    (path("n"), Edit::Delete),
+                ]
+                .into_iter()
+                .collect(),
+                message: None,
+                committer: None,
+                agent: None,
+            })
+            .await
+            .unwrap();
+        let fixed = file_of(b"fixed\n");
+        for name in ["a", "b"] {
+            assert_eq!(
+                repo.engine.entry(amended.new, &path(name)).await.unwrap(),
+                Some(Entry::File {
+                    content: fixed.content,
+                    size: fixed.size,
+                    kind: fixed.kind,
+                }),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            repo.engine.entry(amended.new, &path("n")).await.unwrap(),
+            None
+        );
+        assert_eq!(repo.engine.conflicts(amended.new).await.unwrap(), []);
+        let other = RefName::new("other").unwrap();
+        repo.engine
+            .make_ref(&other, amended.new, RefRules::default())
+            .await
+            .unwrap();
     });
 }
