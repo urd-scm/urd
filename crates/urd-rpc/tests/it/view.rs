@@ -32,7 +32,7 @@ use urd_env::{Env, Net, RealEnv};
 use urd_proto::view::v1 as pv;
 use urd_proto::view::v1::resolve_response::Outcome;
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
-use urd_types::id::{ChangesetId, ContentId};
+use urd_types::id::{ChangeId, ChangesetId, ContentId};
 use urd_types::path::RepoPath;
 
 /// A client of the generated code alone.
@@ -140,6 +140,7 @@ struct Case {
     author_time: Timestamp,
     committer: Option<(Person, Timestamp)>,
     message: String,
+    change: Option<[u8; ChangeId::LEN]>,
 }
 
 fn case() -> impl Strategy<Value = Case> {
@@ -151,15 +152,17 @@ fn case() -> impl Strategy<Value = Case> {
         time(),
         prop::option::of((person(), time())),
         "\\PC{0,30}(\n\n\\PC{0,30})?",
+        prop::option::of(any::<[u8; ChangeId::LEN]>()),
     )
         .prop_map(
-            |(parent, changes, author, author_time, committer, message)| Case {
+            |(parent, changes, author, author_time, committer, message, change)| Case {
                 parent,
                 changes,
                 author,
                 author_time,
                 committer,
                 message,
+                change,
             },
         )
 }
@@ -206,6 +209,7 @@ impl Case {
         child.parents = vec![parent_id];
         child.message.clone_from(&self.message);
         child.file_changes = FileChanges::Inline(self.file_changes());
+        child.change_id = self.change.map(ChangeId::from_bytes);
         if let Some((committer, time)) = &self.committer {
             child.committer = Some(committer.clone());
             child.commit_time = Some(*time);
@@ -278,6 +282,15 @@ async fn check_decoded(
         held.commit_time.unwrap_or(held.author_time),
     );
     assert_eq!(decoded.message, held.message);
+    // The change it is a version of, with its letters, if it records one.
+    match held.change_id {
+        Some(change) => {
+            let decoded = decoded.change.as_option().unwrap();
+            assert_eq!(decoded.value, change.as_bytes());
+            assert_eq!(decoded.text, change.to_string());
+        }
+        None => assert!(decoded.change.as_option().is_none()),
+    }
     let files = decoded.files.as_option().unwrap();
     assert_eq!(
         (files.modified, files.added, files.removed),
