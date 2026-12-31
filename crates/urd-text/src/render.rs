@@ -3,7 +3,7 @@
 use std::iter;
 use std::ops::Range;
 
-use crate::{Merge, TextError};
+use crate::{Merge, TextError, merge};
 
 /// The names written after the conflict markers, to tell the reader where each side comes
 /// from. A label must not hold a line break; an empty label writes the marker alone.
@@ -148,4 +148,35 @@ pub(crate) fn line_ending(files: [&[u8]; 3]) -> &'static [u8] {
         }
     }
     b"\n"
+}
+
+/// The labels of the markers of a conflict a changeset holds, as a working copy writes it:
+/// our side (the work rebased), the base, their side (what it was rebased onto).
+pub const HELD_LABELS: Labels<'static> = Labels {
+    left: "ours",
+    base: "base",
+    right: "theirs",
+};
+
+/// The file a working copy writes for a conflict a changeset holds between the files
+/// `base`, `ours` and `theirs` (a side that holds no file is empty): their merge, each
+/// conflict between markers labelled [`HELD_LABELS`], the base's lines included; `None` if
+/// a file is not text or has too many lines, whose sides a working copy writes whole.
+pub fn held_markers(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+    merge(base, ours, theirs).ok()?.render(&HELD_LABELS).ok()
+}
+
+/// Whether `bytes` still hold conflict markers: a line that opens a conflict (7 `<` or
+/// more, then the end of the line or a space) and, after it, one that closes it (as many
+/// `>` or more). What resolves a file takes its markers out.
+pub fn has_markers(bytes: &[u8]) -> bool {
+    let mut lines = bytes.split(|&b| b == b'\n');
+    lines.any(|line| marker_line(line, b'<')) && lines.any(|line| marker_line(line, b'>'))
+}
+
+/// Whether `line` is a marker of `c`: at least [`MARKER_LEN`] of it, then nothing, a space
+/// or a carriage return.
+fn marker_line(line: &[u8], c: u8) -> bool {
+    let run = line.iter().take_while(|&&b| b == c).count();
+    run >= MARKER_LEN && matches!(line.get(run), None | Some(b' ' | b'\r'))
 }

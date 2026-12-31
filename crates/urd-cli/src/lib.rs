@@ -164,6 +164,7 @@
 //! | `merge-needs-parent` | 1 | `urd graft` or `urd revert` of a merge without `--parent`, which names the parent its changes are taken against |
 //! | `not-in-stack` | 1 | `urd commit --amend --into` of a changeset that is not in the workspace's stack: not below its head, or in the ref the stack lands onto |
 //! | `rebase-conflict` | 2 | `urd commit --amend` lower in the stack, where a changeset above changed a file the amend changes and the merge does not settle it, or `--into` with changes to files that changesets above it changed: nothing changed, and each path is named with the changesets above that changed it |
+//! | `conflicted` | 2 | `urd commit` or `urd commit --amend` of a change at a path the head holds a conflict at, or at a side file written for one: `urd resolve` settles it, in the changeset that holds it; nothing was sent |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -332,6 +333,7 @@ pub mod checkout;
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod conflicts;
 pub mod context;
 pub mod failure;
 pub mod follow;

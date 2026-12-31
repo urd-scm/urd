@@ -52,7 +52,7 @@ use urd_meta::MetaBackend;
 use urd_rpc::RemoteClient;
 use urd_store::RegionId;
 use urd_types::Hash;
-use urd_types::id::{ChangesetId, TreeId};
+use urd_types::id::{ChangesetId, ConflictId, TreeId};
 use urd_types::path::{Name, RepoPath};
 use urd_types::tree::Entry;
 use urd_wc::{
@@ -527,6 +527,9 @@ pub struct Scanned {
     /// The regions it went by ([`RepoApi::region_access`]): the folders of those the user
     /// doesn't read were left out of the base, and nothing of them is said removed.
     pub access: RegionAccess,
+    /// The conflicts the working copy shows, whose files the status took for the head's
+    /// (see [`conflicts`](crate::conflicts)).
+    pub conflicts: crate::conflicts::Record,
 }
 
 impl Scanned {
@@ -577,12 +580,25 @@ pub async fn scan<E: Env, A: RepoApi>(
         .region_access()
         .await
         .map_err(|error| engine_failure(&error, location))?;
-    let base = (workspace.head, true, &access);
-    let status = scan_base(env, api, location, base, rules, warnings).await?;
+    let conflicts = crate::conflicts::read(env, location).await?;
+    let base = Base {
+        base: workspace.head,
+        head: true,
+    };
+    let status = scan_base(
+        env,
+        api,
+        location,
+        (base, &conflicts, &access),
+        rules,
+        warnings,
+    )
+    .await?;
     Ok(Scanned {
         workspace,
         status,
         access,
+        conflicts,
     })
 }
 
@@ -612,32 +628,54 @@ pub async fn scan_against<E: Env, A: RepoApi>(
         .region_access()
         .await
         .map_err(|error| engine_failure(&error, location))?;
+    // Against the head, the files of its conflicts are those the working copy wrote.
+    let conflicts = if base == head {
+        crate::conflicts::read(env, location).await?
+    } else {
+        crate::conflicts::Record::default()
+    };
+    let base = Base {
+        base,
+        head: base == head,
+    };
     scan_base(
         env,
         api,
         location,
-        (base, base == head, &access),
+        (base, &conflicts, &access),
         rules,
         warnings,
     )
     .await
 }
 
-/// The status of [`scan_against`] against `base`, which is the head if `head`, the folders
-/// of the regions `access` says the user doesn't read left out.
+/// The changeset a status compares the working copy with: `None` for the tree of no file;
+/// and whether it is the head.
+#[derive(Clone, Copy, Debug)]
+struct Base {
+    base: Option<ChangesetId>,
+    head: bool,
+}
+
+/// The status of [`scan_against`] against `base`, the folders of the regions `access` says
+/// the user doesn't read left out; against the head, the files of the conflicts the
+/// working copy wrote, `conflicts`, taken for the head's.
 async fn scan_base<E: Env, A: RepoApi>(
     env: &E,
     api: &A,
     location: &Location,
-    (base, head, access): (Option<ChangesetId>, bool, &RegionAccess),
+    (base, conflicts, access): (Base, &crate::conflicts::Record, &RegionAccess),
     rules: &IgnoreRules,
     warnings: &mut Vec<String>,
 ) -> Result<urd_wc::Status, Failure> {
+    let Base { base, head } = base;
     let path = stat_cache(location);
     let mut cache = StatCache::load(env, &path)
         .await
         .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
-    let base = Hiding::new(ApiBase::new(api, base), access);
+    let mut tree = ApiBase::new(api, base);
+    tree.conflicts = conflicts.clone();
+    let base = Hiding::new(tree, access);
     let options = WcOptions::default().with_clock_file(&wc_dir(location).join(CLOCK_FILE));
     let options = rules.options(env, &location.top, options, warnings).await?;
     let options = if head {
@@ -723,12 +761,56 @@ pub struct ApiBase<'a, A> {
     pub api: &'a A,
     /// The changeset whose tree it is: `None` for the empty tree.
     pub head: Option<ChangesetId>,
+    /// The conflicts the working copy wrote: a conflict of the tree recorded there lists as
+    /// the files written for it, one unrecorded not at all.
+    pub conflicts: crate::conflicts::Record,
 }
 
 impl<'a, A> ApiBase<'a, A> {
-    /// The tree of `head` (the empty tree if `None`), read through `api`.
+    /// The tree of `head` (the empty tree if `None`), read through `api`, with no conflict
+    /// recorded.
     pub fn new(api: &'a A, head: Option<ChangesetId>) -> Self {
-        Self { api, head }
+        Self {
+            api,
+            head,
+            conflicts: crate::conflicts::Record::default(),
+        }
+    }
+
+    /// The entries the working copy wrote for the conflict `id` named `name` in the
+    /// directory `dir`, if it recorded that conflict there.
+    fn written(
+        &self,
+        dir: Option<&RepoPath>,
+        name: &Name,
+        id: ConflictId,
+    ) -> Vec<(Name, BaseEntry)> {
+        let path = match dir {
+            Some(dir) => dir.join(name),
+            None => RepoPath::new(name.as_str()),
+        };
+        let Some(shown) = path
+            .ok()
+            .and_then(|path| Some((self.conflicts.held.get(&path)?, path)))
+            .filter(|(shown, _)| shown.conflict == id)
+        else {
+            return Vec::new();
+        };
+        let (shown, path) = shown;
+        shown
+            .form
+            .files(&path)
+            .into_iter()
+            .filter_map(|(written, file)| {
+                let name = Name::new(written.as_str().rsplit('/').next()?).ok()?;
+                let state = FileState {
+                    content: file.content,
+                    size: file.size,
+                    kind: file.kind,
+                };
+                Some((name, BaseEntry::File(state)))
+            })
+            .collect()
     }
 }
 
@@ -748,24 +830,48 @@ impl<A: RepoApi> BaseTree for ApiBase<'_, A> {
             .and(token)
             .map(|token| TreeId::from_hash(Hash::from_bytes(token.to_bytes())));
         let mut entries: Vec<(Name, BaseEntry)> = Vec::new();
+        // The files written for conflicts, whose names may sort anywhere.
+        let mut written: Vec<(Name, BaseEntry)> = Vec::new();
+        let mut last: Option<Name> = None;
         loop {
-            let after = entries.last().map(|(name, _)| name);
             let listing = match tree {
-                Some(tree) => self.api.list_tree(tree, after, MAX_LISTING).await?,
-                None => self.api.list_dir(head, dir, after, MAX_LISTING).await?,
+                Some(tree) => self.api.list_tree(tree, last.as_ref(), MAX_LISTING).await?,
+                None => {
+                    self.api
+                        .list_dir(head, dir, last.as_ref(), MAX_LISTING)
+                        .await?
+                }
             };
             // A page that is empty can't say where the next one starts.
             let more = listing.more && !listing.entries.is_empty();
-            entries.extend(
-                listing
-                    .entries
-                    .into_iter()
-                    .filter_map(|(name, entry)| Some((name, base_entry(entry)?))),
-            );
+            last = listing
+                .entries
+                .last()
+                .map(|(name, _)| name.clone())
+                .or(last);
+            for (name, entry) in listing.entries {
+                match entry {
+                    Entry::Conflict { conflict } => {
+                        written.extend(self.written(dir, &name, conflict));
+                    }
+                    entry => entries.extend(base_entry(entry).map(|entry| (name, entry))),
+                }
+            }
             if !more {
-                return Ok(entries);
+                break;
             }
         }
+        if !written.is_empty() {
+            // A name the tree holds is its own.
+            written.retain(|(name, _)| {
+                entries
+                    .binary_search_by(|(other, _)| other.cmp(name))
+                    .is_err()
+            });
+            entries.extend(written);
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
+        Ok(entries)
     }
 
     async fn root_token(&self) -> Result<Option<Token>, EngineError> {

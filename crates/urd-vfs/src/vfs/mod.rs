@@ -8,13 +8,17 @@ mod ops;
 mod state;
 mod walk;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use urd_env::{Env, FileOf};
-use urd_types::id::TreeId;
+use urd_types::changeset::FileKind;
+use urd_types::conflict::{Conflict, OURS_SUFFIX, THEIRS_SUFFIX};
+use urd_types::id::{ConflictId, ContentId, TreeId};
+use urd_types::object::Object as _;
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::CheckedNodes;
-use urd_types::tree::Tree;
+use urd_types::tree::{Entry, Tree};
 
 use crate::cache::FileCache;
 use crate::error::{Errno, VfsError};
@@ -128,6 +132,9 @@ pub struct Vfs<E: Env, S, O> {
     /// The conflicts the moves left in files, to learn from once committed; kept only for
     /// a move given known resolutions.
     records: Mutex<Records>,
+    /// The files shown for the conflicts of the base's trees, which no source holds: both
+    /// sides between markers, by the id of their bytes.
+    rendered: Mutex<BTreeMap<ContentId, Arc<[u8]>>>,
 }
 
 impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
@@ -160,6 +167,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             status: tokio::sync::Mutex::new(None),
             checked: Mutex::new(CheckedNodes::new(CHECKED_NODES)),
             records: Mutex::new(Records::default()),
+            rendered: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -232,12 +240,21 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             Stop::Fail(errno) => Err(errno),
             Stop::Tree(id) => self.tree_listing(id).await.map(|_| ()),
             Stop::Content(id) => {
-                let bytes = self
-                    .source
-                    .content(id)
-                    .await
-                    .map_err(|_| Errno::Io)?
-                    .ok_or(Errno::Io)?;
+                let rendered = self
+                    .rendered
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&id)
+                    .map(|bytes| bytes.to_vec());
+                let bytes = match rendered {
+                    Some(bytes) => bytes,
+                    None => self
+                        .source
+                        .content(id)
+                        .await
+                        .map_err(|_| Errno::Io)?
+                        .ok_or(Errno::Io)?,
+                };
                 self.cache
                     .put(id, bytes)
                     .await
@@ -254,13 +271,29 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         let tree = Tree::read_async(id, self.nodes())
             .await
             .map_err(|_| Errno::Io)?;
-        // A working copy shows no conflict.
-        let listing: Arc<Listing> = tree
-            .entries
-            .into_iter()
-            .filter(|(_, entry)| !matches!(entry, urd_types::tree::Entry::Conflict { .. }))
-            .collect::<Vec<_>>()
-            .into();
+        let mut entries = Vec::with_capacity(tree.entries.len());
+        // A conflict shows as a materialized working copy writes it, under names that may
+        // sort anywhere.
+        let mut shown = Vec::new();
+        for (name, entry) in tree.entries {
+            match entry {
+                Entry::Conflict { conflict } => {
+                    shown.extend(self.conflict_entries(&name, conflict).await?);
+                }
+                entry => entries.push((name, entry)),
+            }
+        }
+        if !shown.is_empty() {
+            // A name the tree holds is its own.
+            shown.retain(|(name, _)| {
+                entries
+                    .binary_search_by(|(other, _)| other.cmp(name))
+                    .is_err()
+            });
+            entries.extend(shown);
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
+        let listing: Arc<Listing> = entries.into();
         let mut state = self.lock();
         if state.trees.len() >= self.options.max_trees {
             state
@@ -269,6 +302,83 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         }
         state.trees.insert(id, Arc::clone(&listing));
         Ok(listing)
+    }
+
+    /// The entries the conflict `id`, named `name`, shows as: a file named `name` holding
+    /// both sides between markers ([`urd_text::held_markers`]), of our side's kind, or
+    /// theirs where ours holds none; or, for sides shown whole
+    /// ([`Kind::shown_whole`](urd_types::conflict::Kind::shown_whole)), links, or
+    /// files that do not merge as text, each side that holds a file beside it, named with
+    /// [`OURS_SUFFIX`] or [`THEIRS_SUFFIX`]. None if the source lacks the conflict.
+    async fn conflict_entries(
+        &self,
+        name: &Name,
+        id: ConflictId,
+    ) -> Result<Vec<(Name, Entry)>, Errno> {
+        let Some(bytes) = self.source.conflict(id).await.map_err(|_| Errno::Io)? else {
+            return Ok(Vec::new());
+        };
+        let conflict = Conflict::from_bytes(&bytes)
+            .ok()
+            .filter(|conflict| conflict.id() == id)
+            .ok_or(Errno::Io)?;
+        let (base, ours, theirs) = (conflict.base, conflict.ours(), conflict.theirs());
+        let link = [base, ours, theirs]
+            .iter()
+            .flatten()
+            .any(|file| file.kind == FileKind::Symlink);
+        if !conflict.kind.shown_whole() && !link {
+            let mut sides = Vec::with_capacity(3);
+            for file in [base, ours, theirs] {
+                sides.push(match file {
+                    Some(file) => self.checked_content(file.content).await?,
+                    None => Vec::new(),
+                });
+            }
+            if let [base_bytes, ours_bytes, theirs_bytes] = sides.as_slice()
+                && let Some(markers) = urd_text::held_markers(base_bytes, ours_bytes, theirs_bytes)
+            {
+                let content = ContentId::of(&markers);
+                let entry = Entry::File {
+                    content,
+                    size: markers.len() as u64,
+                    kind: ours.or(theirs).map_or(FileKind::Regular, |file| file.kind),
+                };
+                self.rendered
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(content, markers.into());
+                return Ok(vec![(name.clone(), entry)]);
+            }
+        }
+        Ok([(ours, OURS_SUFFIX), (theirs, THEIRS_SUFFIX)]
+            .into_iter()
+            .filter_map(|(file, suffix)| {
+                let file = file?;
+                let side = Name::new(format!("{name}{suffix}")).ok()?;
+                let entry = Entry::File {
+                    content: file.content,
+                    size: file.size,
+                    kind: file.kind,
+                };
+                Some((side, entry))
+            })
+            .collect())
+    }
+
+    /// The bytes of the content `id`, from the source, checked against the id.
+    async fn checked_content(&self, id: ContentId) -> Result<Vec<u8>, Errno> {
+        let bytes = self
+            .source
+            .content(id)
+            .await
+            .map_err(|_| Errno::Io)?
+            .ok_or(Errno::Io)?;
+        if ContentId::of(&bytes) == id {
+            Ok(bytes)
+        } else {
+            Err(Errno::Io)
+        }
     }
 
     /// Makes every change recorded so far durable: the times that writes changed, then the

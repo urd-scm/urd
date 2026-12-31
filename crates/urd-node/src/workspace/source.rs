@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use urd_env::Env;
 use urd_store::{Namespace, ObjectBackend};
 use urd_types::Hash;
-use urd_types::id::ContentId;
+use urd_types::id::{ConflictId, ContentId};
 use urd_types::tree::Tree;
 use urd_vfs::Source;
 
@@ -166,6 +166,18 @@ impl<E: Env> Source for CacheSource<E> {
         if let Some(bytes) = &found {
             let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             self.shared.origins.room.fetched(len);
+        }
+        Ok(found)
+    }
+
+    async fn conflict(&self, id: ConflictId) -> io::Result<Option<Vec<u8>>> {
+        // In the namespace of its path, as contents are.
+        let mut found = self.object(Namespace::PUBLIC, id.hash()).await?;
+        for ns in &self.regions {
+            if found.is_some() {
+                break;
+            }
+            found = self.object(ns, id.hash()).await?;
         }
         Ok(found)
     }

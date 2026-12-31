@@ -182,11 +182,13 @@ pub enum Code {
     NotInStack,
     /// An amend lower in a stack whose rebase of the changesets above does not settle files.
     RebaseConflict,
+    /// A commit or an amend of a path that holds a conflict of the head.
+    Conflicted,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 67] = [
+    pub const ALL: [Self; 68] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -254,6 +256,7 @@ impl Code {
         Self::MergeNeedsParent,
         Self::NotInStack,
         Self::RebaseConflict,
+        Self::Conflicted,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -326,6 +329,7 @@ impl Code {
             Self::MergeNeedsParent => "merge-needs-parent",
             Self::NotInStack => "not-in-stack",
             Self::RebaseConflict => "rebase-conflict",
+            Self::Conflicted => "conflicted",
         }
     }
 
@@ -390,7 +394,8 @@ impl Code {
             | Self::RegionsChanged
             | Self::Conflict
             | Self::MergeConflicts
-            | Self::RebaseConflict => Exit::Conflict,
+            | Self::RebaseConflict
+            | Self::Conflicted => Exit::Conflict,
             Self::Rejected | Self::OtherConfiguration | Self::Denied | Self::NotForward => {
                 Exit::Rejected
             }
@@ -972,6 +977,11 @@ pub enum Details {
         /// changesets above that changed each, newest first.
         conflicts: Vec<LandConflictEntry>,
     },
+    /// Of `conflicted`.
+    Conflicted {
+        /// The paths that hold a conflict of the head, the first 10, in the order of paths.
+        paths: Vec<String>,
+    },
 }
 
 /// A path of a land's stack that clashes with the ref, as a document writes it.
@@ -1122,6 +1132,7 @@ impl Details {
             Self::MergeNeedsParent { .. } => Code::MergeNeedsParent,
             Self::NotInStack { .. } => Code::NotInStack,
             Self::RebaseConflict { .. } => Code::RebaseConflict,
+            Self::Conflicted { .. } => Code::Conflicted,
         }
     }
 }

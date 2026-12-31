@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use urd_types::Hash;
-use urd_types::id::ContentId;
+use urd_types::conflict::Conflict;
+use urd_types::id::{ConflictId, ContentId};
+use urd_types::object::Object as _;
 use urd_types::shard::{Checked, CheckedNodes, Fetch, NewObject};
 
 /// The objects of the base: the nodes of its trees, and the contents of its files.
@@ -30,6 +32,18 @@ pub trait Source: Send + Sync + 'static {
     ///
     /// If the source fails.
     fn content(&self, id: ContentId) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send;
+
+    /// The bytes of the conflict object `id`, which a tree of a workspace's changeset may
+    /// name, or `None` if the source lacks it: the conflict is then not shown. The default
+    /// lacks every one.
+    ///
+    /// # Errors
+    ///
+    /// If the source fails.
+    fn conflict(&self, id: ConflictId) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send {
+        let _ = id;
+        future::ready(Ok(None))
+    }
 }
 
 /// The most nodes of trees a workspace remembers having checked: 16,384, which take 528 KiB
@@ -83,6 +97,7 @@ pub struct MemSource {
 struct Shared {
     nodes: Mutex<BTreeMap<Hash, Arc<[u8]>>>,
     contents: Mutex<BTreeMap<ContentId, Arc<[u8]>>>,
+    conflicts: Mutex<BTreeMap<ConflictId, Arc<[u8]>>>,
     node_reads: AtomicU64,
     content_reads: AtomicU64,
 }
@@ -116,6 +131,16 @@ impl MemSource {
         id
     }
 
+    /// Keeps `conflict`, by its id.
+    pub fn put_conflict(&self, conflict: &Conflict) {
+        let mut conflicts = self
+            .shared
+            .conflicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        conflicts.insert(conflict.id(), conflict.to_bytes().into());
+    }
+
     /// The number of reads of nodes of trees so far.
     pub fn node_reads(&self) -> u64 {
         self.shared.node_reads.load(Ordering::SeqCst)
@@ -146,6 +171,15 @@ impl Source for MemSource {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         future::ready(Ok(contents.get(&id).map(|bytes| bytes.to_vec())))
+    }
+
+    fn conflict(&self, id: ConflictId) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send {
+        let conflicts = self
+            .shared
+            .conflicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        future::ready(Ok(conflicts.get(&id).map(|bytes| bytes.to_vec())))
     }
 }
 

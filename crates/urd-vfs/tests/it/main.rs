@@ -7,6 +7,7 @@ mod support;
 
 mod access;
 mod changed;
+mod conflicts;
 mod core;
 mod crash;
 mod durable;
