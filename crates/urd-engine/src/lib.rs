@@ -295,10 +295,53 @@
 //! regions are read and written by who is in them all. The command line acts for its
 //! configured user on a repository it holds, and checks nothing.
 //!
+//! # Bubbles
+//!
+//! A workspace made now keeps its unlanded objects in a **bubble** of its own: a namespace
+//! of the store of objects ([`urd_store::Namespace::Bubble`]) whose id its record holds
+//! ([`WorkspaceInfo::bubble`]), so that dropping the workspace drops them whole, without
+//! reading them. A workspace made before bubbles has none, and writes the permanent store
+//! as it always did.
+//!
+//! - **Acting in a workspace.** An engine acts in a workspace only when told
+//!   ([`Engine::in_workspace`]), as a server does for a call that names one, and the command
+//!   line for the workspace a checkout on a server follows. What it puts then goes to the
+//!   bubble, what it reads is looked for there and then in the permanent store, and the
+//!   records it sets (derived values) go under the bubble's prefix. Otherwise it reads and
+//!   writes the permanent store alone, and never sees a bubble. A call that writes a
+//!   workspace, made by an engine in another, acts in the workspace it names.
+//! - **The index.** The entry of a changeset made in a bubble names the bubble
+//!   ([`state::decode_index`]): the changeset is known to the engines that read the bubble,
+//!   unknown to the others. Two workspaces may make the same changeset: its entry names the
+//!   first, and the other knows it by its own copy. An entry is never written over by a
+//!   bubble's name: a changeset of the permanent store stays known to all, whoever makes it
+//!   again. A round of lands knows the changesets of the bubbles of the workspaces landing.
+//!   A ref, a tag, an entry of a map and the base of a new workspace name only changesets
+//!   of the permanent store.
+//! - **Landing promotes.** A land copies what lands out of the bubble of each workspace
+//!   landing into the permanent store, before its transaction: for each changeset of the
+//!   stack, what its tree holds and its parent's does not, the contents each to the
+//!   namespace of its path; then a changeset that lands as it is, its lists of changes and
+//!   its records. Its transaction writes the index entries of those anew, empty. A ref or a
+//!   tag made or moved by an engine in a workspace promotes its work the same way first.
+//!   A snapshot, and a changeset whose tree holds a conflict, are refused: neither leaves
+//!   its bubble. So every object a ref reaches is in the permanent store, and stays when
+//!   the bubble goes.
+//! - **No expiry unless set.** A workspace is dropped only when someone deletes it
+//!   ([`RepoApi::delete_workspace`]), or once an expiry someone set passes
+//!   ([`RepoApi::set_workspace_expiry`], [`Engine::drop_expired`]).
+//! - **Dropping** keeps the workspace's record, marked dropped, and moves its bubble to the
+//!   store's trash, where reads find nothing and puts are refused.
+//!   [`RepoApi::undelete_workspace`] brings back both until [`Engine::trash_days`] days
+//!   have passed ([`TRASH_DAYS`] by default); [`Engine::sweep_trash`] then removes the
+//!   bubble for good, and an undeletion is refused after it
+//!   ([`Refusal::WorkspaceDropped`]), as is a call that writes a workspace dropped.
+//!
 //! # The order of writes, and crashes
 //!
 //! Objects first, then derived values, then index entries, then the state. Nothing is ever
-//! undone or deleted. So after a crash at any point, or after any error:
+//! undone or deleted, but the bubble of a workspace dropped once its days in the trash are
+//! over (see [Bubbles](#bubbles)). So after a crash at any point, or after any error:
 //!
 //! - every head is a known changeset: the head moves only after its changeset and every
 //!   changeset before it in the batch are known, by the transaction that moves it;
@@ -310,7 +353,10 @@
 //!   entry (a creation stopped between the two) gets it before a changeset names it, and so
 //!   does a changeset a ref, a tag or an entry of a map is to name;
 //! - every ref, tag and entry of a map names a known changeset, with its index entry, and
-//!   every log of a ref chains to its head, for the same reasons as a workspace's.
+//!   every log of a ref chains to its head, for the same reasons as a workspace's;
+//! - every object a ref reaches is in the permanent store: what a land or a move of a ref
+//!   promotes out of a bubble is copied, what a node names before the node, before the
+//!   transaction that moves the ref.
 //!
 //! A crash before the head moves leaves known changesets that nothing names, and perhaps
 //! objects and derived values of a changeset not yet known: the same call again finishes
@@ -526,6 +572,7 @@ mod api;
 mod approvals;
 mod attach;
 mod attest;
+mod bubbles;
 mod bug;
 mod conflicted;
 mod create;
@@ -542,6 +589,7 @@ mod refs;
 mod region_copy;
 mod region_ops;
 mod regions;
+mod scope;
 pub mod state;
 mod withdrawn;
 mod workspace;
@@ -572,6 +620,7 @@ pub use attest::{
     About, Attestation, AttestationKind, AttestationLogEntry, AttestationLogPage,
     AttestationRefusal, Attestations, MAX_NOTE, Revoked, Subject,
 };
+pub use bubbles::{SWEEP_BATCH, TRASH_DAYS};
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
 pub use engine::{Engine, GIT_CACHE_BYTES, Initialised};

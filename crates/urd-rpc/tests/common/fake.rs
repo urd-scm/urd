@@ -192,6 +192,17 @@ impl RepoApi for Fails {
     async fn delete_workspace(&self, _: &WorkspaceName, _: u64) -> Result<(), Error> {
         self.fail().await
     }
+    async fn undelete_workspace(&self, _: &WorkspaceName) -> Result<WorkspaceInfo, Error> {
+        self.fail().await
+    }
+    async fn set_workspace_expiry(
+        &self,
+        _: &WorkspaceName,
+        _: Option<i64>,
+        _: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.fail().await
+    }
     async fn reference(&self, _: &RefName) -> Result<Option<Ref>, Error> {
         self.fail().await
     }

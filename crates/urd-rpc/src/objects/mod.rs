@@ -53,6 +53,14 @@
 //! falls back to it, finds them missing. A repository that withdrew nothing costs each
 //! call one look at its metadata.
 //!
+//! # Bubbles
+//!
+//! A call made in a workspace ([`InWorkspace`](crate::InWorkspace)) whose record names a
+//! bubble reads each object in the bubble's part of the namespace it names first, then as
+//! a call in no workspace does, and puts there: the objects of the workspace's unlanded
+//! work, which the server drops with the workspace. A call in no workspace, or in one made
+//! before bubbles, never reads a bubble.
+//!
 //! [`RepoApi::regions`]: urd_engine::RepoApi::regions
 //! [`RepoApi::withdrawn`]: urd_engine::RepoApi::withdrawn
 //! [`RegionState::Copying`]: urd_engine::RegionState::Copying
@@ -71,7 +79,7 @@ use std::sync::Arc;
 
 use connectrpc::ConnectError;
 use urd_engine::{Error, MAX_ITEMS, Refusal, RegionMap, RepoApi};
-use urd_store::{Namespace, ObjectBackend, Put, RegionId, StoreError};
+use urd_store::{BubbleId, Namespace, ObjectBackend, Put, RegionId, StoreError};
 use urd_types::Hash;
 use urd_types::id::ContentId;
 use urd_types::object::{Object as _, ObjectType};
@@ -110,6 +118,9 @@ pub struct ObjectStore {
     regions: RegionMap,
     /// The repository that says which public copies it withdrew, if any.
     withdrawn: Option<Arc<dyn Withdrawn>>,
+    /// The bubble of the workspace the call is made in, if it has one: read first, and
+    /// where the call puts.
+    bubble: Option<BubbleId>,
 }
 
 impl ObjectStore {
@@ -120,7 +131,37 @@ impl ObjectStore {
             store: Arc::new(store),
             regions: RegionMap::new(),
             withdrawn: None,
+            bubble: None,
         }
+    }
+
+    /// The same store, for a call made in a workspace whose bubble is `bubble`: each read
+    /// looks in the bubble first, and each put goes there. `None` reads and writes outside
+    /// any bubble.
+    pub(crate) fn in_bubble(mut self, bubble: Option<BubbleId>) -> Self {
+        self.bubble = bubble;
+        self
+    }
+
+    /// `outside`, the read of the object `id` in the namespace `ns` outside any bubble,
+    /// after a look in the bubble's part of `ns`, for a store in a bubble.
+    fn bubble_first(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+        outside: Boxed<Option<Vec<u8>>>,
+    ) -> Boxed<Option<Vec<u8>>> {
+        let Some(bubble) = self.bubble else {
+            return outside;
+        };
+        // Neither read starts before it is polled: the second only if the first misses.
+        let first = self.store.frame(ns.in_bubble(bubble), id);
+        Box::pin(async move {
+            match first.await? {
+                Some(frame) => Ok(Some(frame)),
+                None => outside.await,
+            }
+        })
     }
 
     /// The same store, of the repository `repo`, which says which public copies it
@@ -168,16 +209,24 @@ impl ObjectStore {
         Ok(Some(withdrawn))
     }
 
-    /// The frame of the object `id` in the namespace `ns`, for a reader: none in the public
-    /// namespace if `withdrawn`; in the namespace of a region copying the history of its
-    /// folder, the bytes of a file it lacks are read where it copies from, the region around
-    /// it, then the public namespace unless `withdrawn`.
+    /// The frame of the object `id` in the namespace `ns`, for a reader: in the store's
+    /// bubble first, if it is in one; then none in the public namespace if `withdrawn`; in
+    /// the namespace of a region copying the history of its folder, the bytes of a file it
+    /// lacks are read where it copies from, the region around it, then the public namespace
+    /// unless `withdrawn`.
     pub(crate) fn read_in(
         &self,
         ns: &Namespace,
         id: Hash,
         withdrawn: bool,
     ) -> Boxed<Option<Vec<u8>>> {
+        let outside = self.read_outside(ns, id, withdrawn);
+        self.bubble_first(ns, id, outside)
+    }
+
+    /// The frame of the object `id` in the namespace `ns`, as [`read_in`](Self::read_in)
+    /// reads it outside any bubble.
+    fn read_outside(&self, ns: &Namespace, id: Hash, withdrawn: bool) -> Boxed<Option<Vec<u8>>> {
         match ns.region() {
             None if withdrawn => Box::pin(std::future::ready(Ok(None))),
             None => self.store.frame(Namespace::Public, id),
@@ -212,6 +261,16 @@ impl ObjectStore {
     /// Whether a read of the object `id` in the namespace `ns` finds it, as
     /// [`read_in`](Self::read_in) does.
     pub(crate) fn holds_in(&self, ns: &Namespace, id: Hash, withdrawn: bool) -> Boxed<bool> {
+        let outside = self.holds_outside(ns, id, withdrawn);
+        let Some(bubble) = self.bubble else {
+            return outside;
+        };
+        let first = self.store.has(ns.in_bubble(bubble), id);
+        Box::pin(async move { Ok(first.await? || outside.await?) })
+    }
+
+    /// Whether a read of the object `id` in the namespace `ns` outside any bubble finds it.
+    fn holds_outside(&self, ns: &Namespace, id: Hash, withdrawn: bool) -> Boxed<bool> {
         match ns.region() {
             None if withdrawn => Box::pin(std::future::ready(Ok(false))),
             Some(region) if self.regions.is_copying(region) => {
@@ -254,13 +313,15 @@ impl ObjectStore {
         }
     }
 
-    /// The frame of the object `id` in the namespace `ns`, as the store holds it; see
-    /// [`ObjectBackend::frame_in`].
+    /// The frame of the object `id` in the namespace `ns`, as the store holds it, in its
+    /// bubble first if it is in one; see [`ObjectBackend::frame_in`].
     pub(crate) fn frame_in(&self, ns: &Namespace, id: Hash) -> Boxed<Option<Vec<u8>>> {
-        self.store.frame(ns.clone(), id)
+        let outside = self.store.frame(ns.clone(), id);
+        self.bubble_first(ns, id, outside)
     }
 
-    /// Stores the object `id`, of type `ty`, whose bytes are `bytes`, in the namespace `ns`.
+    /// Stores the object `id`, of type `ty`, whose bytes are `bytes`, in the namespace `ns`:
+    /// in the bubble's part of it, if the store is in a bubble.
     pub(crate) fn put_in(
         &self,
         ns: &Namespace,
@@ -268,7 +329,11 @@ impl ObjectStore {
         id: Hash,
         bytes: Vec<u8>,
     ) -> Boxed<Put> {
-        self.store.put(ns.clone(), ty, id, bytes)
+        let ns = match self.bubble {
+            Some(bubble) => ns.in_bubble(bubble),
+            None => ns.clone(),
+        };
+        self.store.put(ns, ty, id, bytes)
     }
 }
 
@@ -276,6 +341,7 @@ impl fmt::Debug for ObjectStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ObjectStore")
             .field("regions", &self.regions)
+            .field("bubble", &self.bubble)
             .finish_non_exhaustive()
     }
 }

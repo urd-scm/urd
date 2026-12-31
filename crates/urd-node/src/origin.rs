@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::JoinHandle;
+use urd_engine::WorkspaceName;
 use urd_env::{Env, Fs};
 use urd_local::{Local, OpenError};
 use urd_rpc::RemoteClient;
@@ -329,6 +330,21 @@ impl<E: Env> Origin<E> {
         })?;
         Ok(match token {
             Some(token) => client.with_token(token),
+            None => client,
+        })
+    }
+
+    /// The client of the repository `repo`, as [`client`](Self::client) gives it, making
+    /// each call in the workspace `workspace` if one is given: a caller's, passed on.
+    pub(crate) fn client_in(
+        &self,
+        repo: &str,
+        token: Option<&urd_auth::Token>,
+        workspace: Option<&WorkspaceName>,
+    ) -> Result<RemoteClient, connectrpc::ConnectError> {
+        let client = self.client(repo, token)?;
+        Ok(match workspace {
+            Some(name) => client.in_workspace(name),
             None => client,
         })
     }

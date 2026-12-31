@@ -932,8 +932,14 @@ fn a_graft_and_its_land_in_the_same_call_are_committed_as_the_server() {
         assert_ne!(tip, grafted.head);
         assert_eq!(repo.reference(&main).await.unwrap().unwrap().head, tip);
         assert_eq!(repo.workspace(&pick).await.unwrap(), Some(landed.workspace));
-        let made = repo.changesets(&[grafted.head, tip]).await.unwrap();
-        for changeset in made {
+        // The graft stays in its workspace's bubble: it reads there; what landed reads with
+        // no workspace's context.
+        let in_pick = repo.clone().in_workspace(&pick);
+        let made = [
+            in_pick.changesets(&[grafted.head]).await.unwrap(),
+            repo.changesets(&[tip]).await.unwrap(),
+        ];
+        for changeset in made.into_iter().flatten() {
             assert_eq!(changeset.unwrap().committer, Some(config.committer.clone()));
         }
         server.stop().await;

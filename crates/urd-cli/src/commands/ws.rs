@@ -8,9 +8,12 @@
 //! writes it); anyone who reads the repository reads every workspace. Its log keeps every
 //! version: the head, who moved it there, when, and why.
 //!
-//! - `urd ws new NAME [--from REVISION] [--onto REF]` makes a workspace at a changeset, `@`
-//!   if none is given, owned by the user: on a server, the user of the token; in a local
-//!   repository, the configured `user.name`. It does not switch to it (`urd switch` does).
+//! - `urd ws new NAME [--from REVISION] [--onto REF] [--expires SPAN]` makes a workspace at
+//!   a changeset, `@` if none is given, owned by the user: on a server, the user of the
+//!   token; in a local repository, the configured `user.name`. It does not switch to it
+//!   (`urd switch` does). It never expires, unless `--expires` gives a span from now, as
+//!   `30d` (minutes `m`, hours `h`, days `d`, weeks `w`), after which it is dropped as a
+//!   deletion drops it.
 //!   Its work goes onto the ref `--onto` names, which must be there (`no-such-reference`);
 //!   else onto the ref `--from` names, if it names one: a name or `ref#NAME`, with no `~`,
 //!   not the start of an id nor a tag. `urd sync` and `urd land` take that ref when they
@@ -23,9 +26,13 @@
 //!   working copy that follows it at its head takes the new version; another takes it at
 //!   its next `urd sync`, as after any move of the workspace. An undo puts back a head,
 //!   never the ref.
-//! - `urd ws list [--mine]` lists the workspaces in the order of names, each with its owner
-//!   and its head; the one the working copy follows is marked `*`. For a program, a page of
-//!   at most `--limit` (100 if absent), after `--after`, and `more`.
+//! - `urd ws list [--mine] [--unused-for SPAN]` lists the workspaces in the order of names,
+//!   each with its owner, its head, its size (the bytes of its bubble, the objects its
+//!   unlanded work wrote) and its last use (the last move of its head); the one the working
+//!   copy follows is marked `*`. `--unused-for` keeps those whose head has not moved for
+//!   that long. For a program, a page of at most `--limit` (100 if absent), after
+//!   `--after`, and `more`: a page left with fewer than `--limit` by `--unused-for` still
+//!   says whether more follow.
 //! - `urd ws show [NAME]` shows a workspace: its owner, where it started, the ref its work
 //!   goes onto, its head, its version, when it was made and last moved.
 //! - `urd ws log [NAME]` lists its versions, newest first: for a program, a page of at most
@@ -36,13 +43,23 @@
 //!   server tells the moves (`not-remote` in a local repository). A watch the server cuts,
 //!   as at its stop, starts again by itself from the last version printed of each, and
 //!   prints every move since, once.
-//! - `urd ws delete NAME` deletes it; its changesets and its log stay. The one the working
-//!   copy follows is not deleted (`followed`).
+//! - `urd ws set-expiry NAME SPAN|never` sets when it is dropped, a span from now, or takes
+//!   its expiry away: one version of its log (`retargeted`). Only its owner sets it on a
+//!   server, or a token that administers the repository.
+//! - `urd ws delete NAME` drops it: its log stays, and its unlanded work stays in the trash
+//!   for the days the repository keeps it there (`bubbles.trash_days` of the server, 7 by
+//!   default); a set expiry passing drops it the same way. The one the working copy follows
+//!   is not deleted (`followed`).
+//! - `urd ws undelete NAME` brings it back from the trash, its head, its owner and its work,
+//!   as it was: `workspace-exists` if a workspace has the name again, `workspace-dropped`
+//!   once the trash no longer holds it. An expiry that passed is taken away.
 //!
 //! The answers are the documents `urd.ws-new.v1`, `urd.ws-list.v1`, `urd.ws-show.v1`,
-//! `urd.ws-set-onto.v1`, `urd.ws-log.v1`, `urd.ws.move.v1` and `urd.ws-delete.v1`; a
-//! workspace in them names the ref its work goes onto (`onto`, `null` for none). Times are
-//! milliseconds since the Unix epoch.
+//! `urd.ws-set-onto.v1`, `urd.ws-set-expiry.v1`, `urd.ws-log.v1`, `urd.ws.move.v1`,
+//! `urd.ws-delete.v1` and `urd.ws-undelete.v1`; a workspace in them names the ref its work
+//! goes onto (`onto`, `null` for none) and when it expires (`expires`, `null` for never);
+//! in a listing, its size in bytes (`bytes`). Times are milliseconds since the Unix
+//! epoch.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -91,6 +108,11 @@ pub struct WorkspaceEntry {
     pub made: Option<i64>,
     /// When its head last moved, if that is known.
     pub moved: Option<i64>,
+    /// When it is dropped, if someone set it to expire.
+    pub expires: Option<i64>,
+    /// The bytes of its bubble, in a listing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 impl WorkspaceEntry {
@@ -106,8 +128,43 @@ impl WorkspaceEntry {
             version: info.version,
             made: info.made,
             moved: info.moved,
+            expires: info.expires,
+            bytes: info.bytes,
         }
     }
+
+    /// When it was last used, as far as is known: the last move of its head, else its
+    /// making.
+    fn used(&self) -> Option<i64> {
+        self.moved.or(self.made)
+    }
+}
+
+/// When a workspace expires, as `urd ws set-expiry` takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expiry {
+    /// Never: it stays until someone deletes it.
+    Never,
+    /// This long from now.
+    After(Duration),
+}
+
+/// The time, in milliseconds since the Unix epoch, `span` from `now`, the time of `env`.
+fn from_now<E: Env>(env: &E, span: Duration) -> i64 {
+    let now = env
+        .now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from((now + span).as_millis()).unwrap_or(i64::MAX)
+}
+
+/// The time, in milliseconds since the Unix epoch, `span` before now, the time of `env`.
+fn before_now<E: Env>(env: &E, span: Duration) -> i64 {
+    let now = env
+        .now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(now.saturating_sub(span).as_millis()).unwrap_or(i64::MAX)
 }
 
 /// A time for a person, in the local offset if it is known: see [`time_text`].
@@ -139,6 +196,9 @@ pub struct Made {
     /// The workspace.
     #[serde(flatten)]
     pub workspace: WorkspaceEntry,
+    /// The offset of the local time zone, for the text: not in the document.
+    #[serde(skip)]
+    pub offset: Option<i16>,
 }
 
 impl Document for Made {
@@ -152,15 +212,24 @@ impl Answer for Made {
             .onto
             .as_deref()
             .map_or_else(String::new, |onto| format!(", onto {onto}"));
+        let expires = ws.expires.map_or_else(String::new, |expires| {
+            format!(", dropped from {}", when(expires, self.offset))
+        });
         match &ws.head {
-            Some(head) => writeln!(out, "made {} at {}{onto}", ws.name, short_text(Some(head))),
-            None => writeln!(out, "made {}, with no changeset{onto}", ws.name),
+            Some(head) => writeln!(
+                out,
+                "made {} at {}{onto}{expires}",
+                ws.name,
+                short_text(Some(head))
+            ),
+            None => writeln!(out, "made {}, with no changeset{onto}{expires}", ws.name),
         }
     }
 }
 
 /// Runs `urd ws new`: the workspace `name` made at `from`, its work going onto `onto`, else
-/// the ref `from` names.
+/// the ref `from` names; dropped `expires` from now, if given. The expiry is set once the
+/// workspace is made: where that fails, the workspace stays, with no expiry.
 ///
 /// # Errors
 ///
@@ -168,13 +237,29 @@ impl Answer for Made {
 /// is not there; the failures of resolving `from`, and of the repository.
 pub async fn new<E: Env>(
     name: &WorkspaceName,
-    from: &str,
-    onto: Option<&RefName>,
+    (from, onto): (&str, Option<&RefName>),
+    expires: Option<Duration>,
     context: &mut Context<E>,
 ) -> Result<Made, Failure> {
     let location = context.repository().await?;
+    let offset = context.utc_offset();
+    let expires = expires.map(|span| from_now(context.env(), span));
     let opened = repo::open_api(context, &location, Access::Writing).await?;
-    let made = make(&opened.engine, &location, name, (from, onto)).await;
+    let made = async {
+        let mut made = make(&opened.engine, &location, name, (from, onto)).await?;
+        if let Some(expires) = expires {
+            let version = made.workspace.version;
+            let set = opened
+                .engine
+                .set_workspace_expiry(name, Some(expires), version)
+                .await
+                .map_err(|error| workspace_failure(&error, name, &location))?;
+            made.workspace = WorkspaceEntry::of(name, &set);
+        }
+        made.offset = offset;
+        Ok(made)
+    }
+    .await;
     opened.close(context).await;
     made
 }
@@ -207,6 +292,7 @@ async fn make<A: RepoApi>(
         .map_err(|error| workspace_failure(&error, name, location))?;
     Ok(Made {
         workspace: WorkspaceEntry::of(name, &info),
+        offset: None,
     })
 }
 
@@ -296,9 +382,38 @@ pub(crate) fn workspace_failure(
                 version: *version,
             },
         ),
+        Error::Refused(urd_engine::Refusal::WorkspaceDropped { removed, .. }) => {
+            workspace_dropped(name, *removed)
+        }
         Error::Moved { now: None } => no_such_workspace(name),
         _ => engine_failure(error, location),
     }
+}
+
+/// The failure of a call on the workspace `name`, which was dropped: `workspace-dropped`,
+/// its objects `removed` from the trash, or not yet.
+pub(crate) fn workspace_dropped(name: &WorkspaceName, removed: bool) -> Failure {
+    let (message, hint) = if removed {
+        (
+            format!("{name} was dropped, and the trash no longer holds its work"),
+            None,
+        )
+    } else {
+        (
+            format!("{name} was dropped"),
+            Some(format!(
+                "`urd ws undelete {name}` brings it back while it is in the trash"
+            )),
+        )
+    };
+    Failure::new(
+        message,
+        hint,
+        Details::WorkspaceDropped {
+            workspace: name.to_string(),
+            removed,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -328,6 +443,8 @@ pub struct ListArgs {
     pub after: Option<WorkspaceName>,
     /// At most this many.
     pub limit: Option<usize>,
+    /// Those not used for this long only.
+    pub unused_for: Option<Duration>,
 }
 
 /// The owner whose workspaces `args` asks for: the caller's own for `--mine`.
@@ -356,9 +473,11 @@ pub async fn list_document<E: Env>(
     context: &mut Context<E>,
 ) -> Result<Listed, Failure> {
     let location = context.repository().await?;
+    let unused = args.unused_for.map(|span| before_now(context.env(), span));
     let opened = repo::open_api(context, &location, Access::Reading).await?;
     let followed = opened.follows().workspace().map(ToString::to_string);
-    let page = list_page(&opened.engine, &location, args, document_limit(args.limit)).await;
+    let limit = document_limit(args.limit);
+    let page = list_page(&opened.engine, &location, (args, unused), limit).await;
     opened.close(context).await;
     let (workspaces, more) = page?;
     Ok(Listed {
@@ -368,11 +487,13 @@ pub async fn list_document<E: Env>(
     })
 }
 
-/// A page of at most `limit` workspaces that `args` asks for, read through `api`.
+/// A page of at most `limit` workspaces that `args` asks for, read through `api`; of those
+/// last used at `unused` or before only, if given. The last workspace read, kept or not,
+/// comes too, for the next page to start after it.
 async fn list_page<A: RepoApi>(
     api: &A,
     location: &Location,
-    args: &ListArgs,
+    (args, unused): (&ListArgs, Option<i64>),
     limit: usize,
 ) -> Result<(Vec<WorkspaceEntry>, bool), Failure> {
     let owner = match owner_of(api, location, args).await? {
@@ -389,6 +510,7 @@ async fn list_page<A: RepoApi>(
         .workspaces
         .iter()
         .map(|(name, info)| WorkspaceEntry::of(name, info))
+        .filter(|entry| unused.is_none_or(|unused| entry.used().is_none_or(|used| used <= unused)))
         .collect();
     Ok((workspaces, page.more))
 }
@@ -404,13 +526,15 @@ pub async fn list_text<E: Env>(
     parts: &mut Parts<'_>,
 ) -> Result<(), Stop> {
     let location = context.repository().await?;
+    let unused = args.unused_for.map(|span| before_now(context.env(), span));
+    let offset = context.utc_offset();
     let opened = repo::open_api(context, &location, Access::Reading).await?;
     let followed = opened.follows().workspace().cloned();
     let mut warnings = Vec::new();
     let written = list_write(
         &opened.engine,
-        &location,
-        args,
+        (&location, offset),
+        (args, unused),
         followed.as_ref(),
         parts,
         &mut warnings,
@@ -423,12 +547,13 @@ pub async fn list_text<E: Env>(
     written
 }
 
-/// Writes the workspaces `args` asks for, read through `api`, to `parts`; warnings go to
+/// Writes the workspaces `args` asks for, read through `api`, to `parts`, those last used at
+/// `unused` or before only if given, times in the local `offset`; warnings go to
 /// `warnings`.
 async fn list_write<A: RepoApi>(
     api: &A,
-    location: &Location,
-    args: &ListArgs,
+    (location, offset): (&Location, Option<i16>),
+    (args, unused): (&ListArgs, Option<i64>),
     followed: Option<&WorkspaceName>,
     parts: &mut Parts<'_>,
     warnings: &mut Vec<String>,
@@ -436,27 +561,28 @@ async fn list_write<A: RepoApi>(
     let mut args = args.clone();
     let mut left = args.limit;
     loop {
-        let (page, more) = list_page(api, location, &args, person_page(left)).await?;
+        // Read without the filter, which may keep few of a page: the last name read is
+        // where the next page starts.
+        let all = ListArgs {
+            unused_for: None,
+            ..args.clone()
+        };
+        let (read, more) = list_page(api, location, (&all, None), person_page(left)).await?;
+        let page: Vec<&WorkspaceEntry> = read
+            .iter()
+            .filter(|entry| {
+                unused.is_none_or(|unused| entry.used().is_none_or(|used| used <= unused))
+            })
+            .collect();
         parts.write(|out| {
             let mut text = String::new();
             for entry in &page {
-                let mark = if followed.is_some_and(|name| name.as_str() == entry.name) {
-                    '*'
-                } else {
-                    ' '
-                };
-                let _ = writeln!(
-                    text,
-                    "{mark} {}  {}  {}",
-                    short_text(entry.head.as_deref()),
-                    entry.name,
-                    entry.owner.as_deref().unwrap_or("-")
-                );
+                let _ = writeln!(text, "{}", list_line(entry, followed, offset));
             }
             out.write_all(text.as_bytes())
         })?;
         left = left.map(|left| left.saturating_sub(page.len()));
-        let Some(last) = page.last() else {
+        let Some(last) = read.last() else {
             return Ok(());
         };
         if !more {
@@ -471,6 +597,34 @@ async fn list_write<A: RepoApi>(
         }
         args.after = WorkspaceName::new(last.name.as_str()).ok();
     }
+}
+
+/// The line of `urd ws list` for a person of the workspace `entry`: marked `*` if it is the
+/// one `followed`, then its head, its name, its owner, its size and its last use, times in
+/// the local `offset`.
+fn list_line(
+    entry: &WorkspaceEntry,
+    followed: Option<&WorkspaceName>,
+    offset: Option<i16>,
+) -> String {
+    let mark = if followed.is_some_and(|name| name.as_str() == entry.name) {
+        '*'
+    } else {
+        ' '
+    };
+    let size = entry
+        .bytes
+        .map_or_else(|| "-".to_owned(), crate::progress::size);
+    let used = entry.used().map_or_else(
+        || "-".to_owned(),
+        |used| format!("used {}", when(used, offset)),
+    );
+    format!(
+        "{mark} {}  {}  {}  {size}  {used}",
+        short_text(entry.head.as_deref()),
+        entry.name,
+        entry.owner.as_deref().unwrap_or("-")
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -510,6 +664,10 @@ impl Answer for Shown {
         let _ = writeln!(text, "version   {}", ws.version);
         let _ = writeln!(text, "made      {}", time(ws.made));
         let _ = writeln!(text, "moved     {}", time(ws.moved));
+        let expires = ws
+            .expires
+            .map_or_else(|| "never".to_owned(), |expires| when(expires, self.offset));
+        let _ = writeln!(text, "expires   {expires}");
         out.write_all(text.as_bytes())
     }
 }
@@ -584,8 +742,8 @@ pub struct LogEntryDoc {
     /// The version.
     pub version: u64,
     /// Why the head moved: `made`, `created`, `restored`, `deleted`, `landed`, `amended`,
-    /// `synced`, `undone`, or `retargeted` for the ref its work goes onto set, the head
-    /// where it was.
+    /// `synced`, `undone`, or `retargeted` for the ref its work goes onto or its expiry
+    /// set, the head where it was.
     pub cause: &'static str,
     /// The head before, if any.
     pub before: Option<String>,
@@ -1133,9 +1291,11 @@ impl Answer for Deleted {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         writeln!(
             out,
-            "deleted {}, which was at {}: its changesets and its log stay",
+            "deleted {}, which was at {}: `urd ws undelete {}` brings it back while it is in \
+             the trash",
             self.name,
-            short_text(self.head.as_deref())
+            short_text(self.head.as_deref()),
+            self.name
         )
     }
 }
@@ -1186,6 +1346,156 @@ pub async fn delete<E: Env>(
     .await;
     opened.close(context).await;
     deleted
+}
+
+// ---------------------------------------------------------------------------------------
+// `urd ws set-expiry`.
+
+/// The answer of `urd ws set-expiry`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExpirySet {
+    /// The workspace.
+    pub name: String,
+    /// When it is dropped now: `null` for never.
+    pub expires: Option<i64>,
+    /// When it was to be dropped before: `null` for never.
+    pub before: Option<i64>,
+    /// Its version now.
+    pub version: u64,
+    /// The offset of the local time zone, for the text: not in the document.
+    #[serde(skip)]
+    pub offset: Option<i16>,
+}
+
+impl Document for ExpirySet {
+    const SCHEMA: &'static str = "urd.ws-set-expiry.v1";
+}
+
+impl Answer for ExpirySet {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        match self.expires {
+            None => writeln!(out, "{} never expires now", self.name),
+            Some(expires) => writeln!(
+                out,
+                "{} is dropped from {} now",
+                self.name,
+                when(expires, self.offset)
+            ),
+        }
+    }
+}
+
+/// Runs `urd ws set-expiry`: the workspace `name` dropped as `expiry` says, from now.
+///
+/// # Errors
+///
+/// `no-such-workspace`; `workspace-dropped` for one dropped; `denied` for a workspace of
+/// another; `workspace-moved` if others moved it each time; the failures of the
+/// repository.
+pub async fn set_expiry<E: Env>(
+    name: &WorkspaceName,
+    expiry: Expiry,
+    context: &mut Context<E>,
+) -> Result<ExpirySet, Failure> {
+    let location = context.repository().await?;
+    let offset = context.utc_offset();
+    let expires = match expiry {
+        Expiry::Never => None,
+        Expiry::After(span) => Some(from_now(context.env(), span)),
+    };
+    let opened = repo::open_api(context, &location, Access::Writing).await?;
+    let set = expire(&opened.engine, &location, name, expires).await;
+    opened.close(context).await;
+    set.map(|set| ExpirySet { offset, ..set })
+}
+
+/// Sets when the workspace `name` is dropped, `expires`, through `api`: read again and set
+/// again where another moved it in between, as the expiry does not depend on the head.
+async fn expire<A: RepoApi>(
+    api: &A,
+    location: &Location,
+    name: &WorkspaceName,
+    expires: Option<i64>,
+) -> Result<ExpirySet, Failure> {
+    let mut tries = 1;
+    loop {
+        let info = api
+            .workspace_info(name)
+            .await
+            .map_err(|error| engine_failure(&error, location))?
+            .ok_or_else(|| no_such_workspace(name))?;
+        match api.set_workspace_expiry(name, expires, info.version).await {
+            Ok(set) => {
+                return Ok(ExpirySet {
+                    name: name.to_string(),
+                    expires: set.expires,
+                    before: info.expires,
+                    version: set.version,
+                    offset: None,
+                });
+            }
+            Err(Error::Moved { now: Some(_) }) if tries < SET_ONTO_TRIES => tries += 1,
+            Err(Error::Moved { now: Some(now) }) => {
+                return Err(crate::commands::commit::moved(
+                    name,
+                    info.version,
+                    Some(now),
+                ));
+            }
+            Err(error) => return Err(workspace_failure(&error, name, location)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// `urd ws undelete`.
+
+/// The answer of `urd ws undelete`: the workspace brought back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Undeleted {
+    /// The workspace.
+    #[serde(flatten)]
+    pub workspace: WorkspaceEntry,
+}
+
+impl Document for Undeleted {
+    const SCHEMA: &'static str = "urd.ws-undelete.v1";
+}
+
+impl Answer for Undeleted {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        let ws = &self.workspace;
+        writeln!(
+            out,
+            "brought back {}, at {}, with its work",
+            ws.name,
+            short_text(ws.head.as_deref())
+        )
+    }
+}
+
+/// Runs `urd ws undelete`: the workspace `name` brought back from the trash.
+///
+/// # Errors
+///
+/// `no-such-workspace` if none was dropped under the name; `workspace-exists` if a
+/// workspace has it now; `workspace-dropped` once the trash no longer holds it; the
+/// failures of the repository.
+pub async fn undelete<E: Env>(
+    name: &WorkspaceName,
+    context: &mut Context<E>,
+) -> Result<Undeleted, Failure> {
+    let location = context.repository().await?;
+    let opened = repo::open_api(context, &location, Access::Writing).await?;
+    let back = opened
+        .engine
+        .undelete_workspace(name)
+        .await
+        .map_err(|error| workspace_failure(&error, name, &location));
+    opened.close(context).await;
+    Ok(Undeleted {
+        workspace: WorkspaceEntry::of(name, &back?),
+    })
 }
 
 // ---------------------------------------------------------------------------------------

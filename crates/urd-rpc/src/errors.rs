@@ -98,6 +98,7 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             | R::MapUnknown(_)
             | R::MapConflict(_)
             | R::WorkspaceExists(_)
+            | R::WorkspaceDropped(_)
             | R::NoSuchVersion(_)
             | R::Region(_)
             | R::Land(_)
@@ -693,6 +694,7 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         Refusal::WorkspaceExists { .. }
         | Refusal::NoSuchVersion { .. }
         | Refusal::NotOwner { .. }
+        | Refusal::WorkspaceDropped { .. }
         | Refusal::OwnerTooLong { .. } => workspace_refusal_message(refusal)?,
         Refusal::NotReader { .. }
         | Refusal::NotWriter { .. }
@@ -1087,6 +1089,13 @@ fn workspace_refusal_message(refusal: &Refusal) -> Option<pe::refusal::Refusal> 
             max: count(*max),
             ..Default::default()
         })),
+        Refusal::WorkspaceDropped { name, removed } => {
+            R::WorkspaceDropped(Box::new(pe::WorkspaceDropped {
+                name: name.as_ref().map(|name| name.as_str().to_owned()),
+                removed: *removed,
+                ..Default::default()
+            }))
+        }
         _ => return None,
     })
 }
@@ -1185,6 +1194,14 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
         R::OwnerTooLong(too) => Refusal::OwnerTooLong {
             len: size(too.count),
             max: size(too.max),
+        },
+        R::WorkspaceDropped(dropped) => Refusal::WorkspaceDropped {
+            name: dropped
+                .name
+                .as_deref()
+                .map(wire::workspace_name)
+                .transpose()?,
+            removed: dropped.removed,
         },
         R::NotReader(region) => Refusal::NotReader {
             region: wire::region(region)?,

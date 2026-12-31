@@ -9,7 +9,9 @@ use connectrpc::{ConnectError, Interceptor, RequestContext, RequestHead};
 use http::Uri;
 use http::header::AUTHORIZATION;
 use urd_auth::Token;
+use urd_engine::WorkspaceName;
 use urd_env::Env;
+use urd_rpc::RemoteClient;
 
 use crate::Shared;
 use crate::origin::Origin;
@@ -21,12 +23,17 @@ pub(crate) struct Gate<E: Env> {
     pub(crate) shared: Arc<Shared<E>>,
 }
 
-/// Who a call is from, as the gate let it in: the server it is for, and its token.
+/// Who a call is from, as the gate let it in: the server it is for, its token, and the
+/// workspace it is made in.
 pub(crate) struct Caller<E: Env> {
     /// The server, its cache and its watches.
     pub(crate) origin: Arc<Origin<E>>,
     /// The token the call carried, sent on with every call upstream.
     pub(crate) token: Option<Token>,
+    /// The workspace the call is made in, as its header named it
+    /// ([`urd_rpc::WORKSPACE_HEADER`]): sent on with every call upstream, so that the server
+    /// reads and writes the workspace's bubble for it.
+    pub(crate) workspace: Option<WorkspaceName>,
 }
 
 impl<E: Env> Clone for Caller<E> {
@@ -34,6 +41,7 @@ impl<E: Env> Clone for Caller<E> {
         Self {
             origin: Arc::clone(&self.origin),
             token: self.token.clone(),
+            workspace: self.workspace.clone(),
         }
     }
 }
@@ -63,6 +71,13 @@ impl<E: Env> Caller<E> {
     /// The key of its token, for the trust of the daemon.
     pub(crate) fn key(&self) -> TokenKey {
         trust::key(self.token.as_ref())
+    }
+
+    /// The client of the repository `repo` on the server, with the caller's token, in the
+    /// caller's workspace.
+    pub(crate) fn client(&self, repo: &str) -> Result<RemoteClient, ConnectError> {
+        self.origin
+            .client_in(repo, self.token.as_ref(), self.workspace.as_ref())
     }
 }
 
@@ -99,7 +114,15 @@ impl<E: Env> Interceptor for Gate<E> {
             .open(&origin)
             .await
             .map_err(ConnectError::unavailable)?;
-        head.extensions_mut().insert(Caller::<E> { origin, token });
+        let workspace = head
+            .header(urd_rpc::WORKSPACE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|name| WorkspaceName::new(name).ok());
+        head.extensions_mut().insert(Caller::<E> {
+            origin,
+            token,
+            workspace,
+        });
         Ok(())
     }
 }

@@ -7,14 +7,15 @@ use std::ops::Bound;
 
 use urd_env::Env;
 use urd_meta::{Cond, KeyRange, MetaBackend, Outcome, Txn, Write, append_key};
-use urd_store::ObjectBackend;
+use urd_store::{BubbleId, ObjectBackend};
 use urd_types::id::ChangesetId;
 
 use crate::engine::Engine;
 use crate::query::page_limit;
 use crate::state::{
-    Cause, DIR_VALUE, MAX_OWNER_LEN, Move, WORKSPACE_PREFIX, WorkspaceRecord, decode_workspace,
-    encode_workspace, land_conflicts_key, log_prefix, owner_key, owner_prefix, workspace_key,
+    Cause, DIR_VALUE, DropCause, DroppedWorkspace, MAX_OWNER_LEN, Move, WORKSPACE_PREFIX,
+    WorkspaceRecord, decode_workspace, dropped_key, encode_dropped, encode_workspace, expiry_key,
+    land_conflicts_key, log_prefix, owner_key, owner_prefix, trash_key, workspace_key,
 };
 use crate::{
     Damage, Error, LogEntry, LogPage, MovesPage, RefName, Refusal, Workspace, WorkspaceInfo,
@@ -28,6 +29,31 @@ const MAKE_TRIES: usize = 8;
 /// How many times a deletion of a workspace reads its attachments again, when a write of
 /// one came between its read and its write.
 const DELETE_TRIES: usize = 16;
+
+/// What a drop of the workspace `name`, which held `record`, writes besides its deletion,
+/// at `millis`: what it was, its bubble noted in the trash, its expiry gone.
+pub(crate) fn dropped_writes(
+    name: &WorkspaceName,
+    record: &WorkspaceRecord,
+    millis: i64,
+    cause: DropCause,
+) -> Vec<Write> {
+    let dropped = DroppedWorkspace {
+        record: record.clone(),
+        dropped: millis,
+        cause,
+        removed: None,
+    };
+    let mut writes = vec![Write::Put(dropped_key(name), encode_dropped(&dropped))];
+    if let Some(bubble) = &record.bubble {
+        let noted = name.as_str().as_bytes().to_vec();
+        writes.push(Write::Put(trash_key(millis, bubble), noted));
+    }
+    if let Some(expires) = record.expires {
+        writes.push(Write::Delete(expiry_key(expires, name)));
+    }
+    writes
+}
 
 /// How many entries of a log are read at a time to find the entry before one that does not
 /// name it: an entry written before the versions were kept.
@@ -43,6 +69,9 @@ pub(crate) fn info(record: WorkspaceRecord, version: u64) -> WorkspaceInfo {
         made: record.made,
         moved: record.moved,
         onto: record.onto,
+        bubble: record.bubble,
+        expires: record.expires,
+        bytes: None,
     }
 }
 
@@ -75,6 +104,8 @@ pub(crate) fn made_by<E: Env, O: ObjectBackend, M: MetaBackend>(
         made: Some(millis),
         moved: Some(millis),
         onto: None,
+        bubble: Some(engine.new_bubble()?),
+        expires: None,
     };
     Ok((record, note))
 }
@@ -87,8 +118,10 @@ pub(crate) async fn make<E: Env, O: ObjectBackend, M: MetaBackend>(
     base: Option<ChangesetId>,
     onto: Option<&RefName>,
 ) -> Result<WorkspaceInfo, Error> {
+    // A workspace starts from what the permanent store holds: its bubble does not see
+    // another's.
     if let Some(base) = base
-        && !engine.known_named(base).await?
+        && !Box::pin(engine.in_bubble(None).known_named(base)).await?
     {
         return Err(Error::Refused(Refusal::UnknownChangeset(base)));
     }
@@ -161,7 +194,8 @@ pub(crate) async fn list<E: Env, O: ObjectBackend, M: MetaBackend>(
                 let record = decode_workspace(&key, &entry.value)?;
                 Ok((name, info(record, entry.version)))
             })
-            .collect::<Result<_, Error>>()?;
+            .collect::<Result<Vec<_>, Error>>()?;
+        let workspaces = with_bytes(engine, workspaces).await?;
         return Ok(WorkspacesPage { workspaces, more });
     };
     // No workspace has an owner whose name no key holds.
@@ -195,7 +229,28 @@ pub(crate) async fn list<E: Env, O: ObjectBackend, M: MetaBackend>(
             workspaces.push((name, info(record, entry.version)));
         }
     }
+    let workspaces = with_bytes(engine, workspaces).await?;
     Ok(WorkspacesPage { workspaces, more })
+}
+
+/// `workspaces`, each with the bytes its bubble takes, if it has one: asked of the store
+/// at once.
+pub(crate) async fn with_bytes<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    mut workspaces: Vec<(WorkspaceName, WorkspaceInfo)>,
+) -> Result<Vec<(WorkspaceName, WorkspaceInfo)>, Error> {
+    let store = engine.objects.inner();
+    let counted = crate::join::join_all(workspaces.iter().map(|(_, info)| async move {
+        match &info.bubble {
+            Some(bubble) => store.bubble_bytes(bubble).await.map(Some),
+            None => Ok(None),
+        }
+    }))
+    .await;
+    for ((_, info), bytes) in workspaces.iter_mut().zip(counted) {
+        info.bytes = bytes.map_err(Error::objects)?;
+    }
+    Ok(workspaces)
 }
 
 /// The name of the workspace whose key, under `prefix`, is `key`.
@@ -480,56 +535,35 @@ pub(crate) async fn set_onto<E: Env, O: ObjectBackend, M: MetaBackend>(
     }
 }
 
-/// Deletes the workspace `name`, and its attachments with it. See
+/// Drops the workspace `name`, deleted, and its attachments with it. See
 /// [`RepoApi::delete_workspace`](crate::RepoApi::delete_workspace).
 pub(crate) async fn delete<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     name: &WorkspaceName,
     expected: u64,
 ) -> Result<(), Error> {
-    let key = workspace_key(name);
+    drop_workspace(engine, name, expected, DropCause::Deleted).await
+}
+
+/// Drops the workspace `name`, at version `expected`, for `cause`: one transaction removes
+/// it, its note among its owner's, its expiry and its attachments, appends the entry of the
+/// deletion to its log, and keeps what it was under [`dropped_key`], its bubble noted in
+/// the trash ([`trash_key`]). Then its bubble goes to the store's trash: the metadata says
+/// so first, so that no workspace there is has its bubble in the trash. A failure of that
+/// last step leaves the bubble whole where it was, and the sweep puts it in the trash
+/// before it removes it.
+pub(crate) async fn drop_workspace<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    name: &WorkspaceName,
+    expected: u64,
+    cause: DropCause,
+) -> Result<(), Error> {
     for _ in 0..DELETE_TRIES {
-        let record = at_expected(engine, name, expected).await?;
-        let millis = engine.millis();
-        let by = engine.actor().map(str::to_owned);
-        let going = crate::attach::going_with(engine, name, by.as_deref(), millis).await?;
-        let moved = Move {
-            before: record.head,
-            after: None,
-            millis,
-            cause: Cause::Deleted,
-            by,
-            previous: Some(expected),
-        };
-        // With the records of its refused lands, if it has some.
-        let mut writes = vec![
-            Write::Delete(key.clone()),
-            Write::Delete(land_conflicts_key(name)),
-        ];
-        if let Some(user) = &record.owner {
-            writes.push(Write::Delete(note_of(user, name)?));
-        }
-        writes.push(Write::Append {
-            prefix: log_prefix(name),
-            value: moved.encode(),
-        });
-        writes.extend(going.writes);
-        // The workspace's own condition first: its failure is a lost race.
-        let mut conditions = vec![Cond::VersionEq(key.clone(), expected)];
-        conditions.extend(going.conditions);
-        match engine
-            .meta
-            .txn(Txn::new(conditions, writes))
-            .await
-            .map_err(Error::meta)?
-        {
+        let dropping = prepare_drop(engine, name, expected, cause).await?;
+        let txn = Txn::new(dropping.conditions.clone(), dropping.writes.clone());
+        match engine.meta.txn(txn).await.map_err(Error::meta)? {
             Outcome::Committed { revision } => {
-                engine.tell_move(name, revision, &moved);
-                // The history of its attachments, hidden by the transaction, deleted now. A
-                // failure leaves it to the next deletion of the name: the workspace is
-                // deleted all the same.
-                let _ = crate::attach::sweep(engine, name, revision).await;
-                return Ok(());
+                return finish_drops(engine, &[&dropping], revision).await;
             }
             Outcome::Conflict { failed } if failed.contains(&0) => {
                 return Err(lost(engine, name).await);
@@ -539,4 +573,95 @@ pub(crate) async fn delete<E: Env, O: ObjectBackend, M: MetaBackend>(
         }
     }
     Err(Error::Refused(Refusal::ChangedDuringCall))
+}
+
+/// The drop of a workspace, read by [`prepare_drop`]: the conditions and the writes of its
+/// transaction, the workspace's own condition first, and what it was.
+pub(crate) struct Dropping {
+    name: WorkspaceName,
+    record: WorkspaceRecord,
+    moved: Move,
+    pub(crate) conditions: Vec<Cond>,
+    pub(crate) writes: Vec<Write>,
+}
+
+/// The transaction that drops the workspace `name`, at version `expected`, for `cause`, as
+/// [`drop_workspace`] says, read now: for one transaction alone, or among the drops of
+/// others.
+///
+/// # Errors
+///
+/// [`Error::Moved`] if the workspace is not at version `expected`; the failures of reading
+/// it and its attachments.
+pub(crate) async fn prepare_drop<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    name: &WorkspaceName,
+    expected: u64,
+    cause: DropCause,
+) -> Result<Dropping, Error> {
+    let key = workspace_key(name);
+    let record = at_expected(engine, name, expected).await?;
+    let millis = engine.millis();
+    let by = engine.actor().map(str::to_owned);
+    let going = crate::attach::going_with(engine, name, by.as_deref(), millis).await?;
+    let moved = Move {
+        before: record.head,
+        after: None,
+        millis,
+        cause: Cause::Deleted,
+        by,
+        previous: Some(expected),
+    };
+    // With the records of its refused lands, if it has some.
+    let mut writes = vec![
+        Write::Delete(key.clone()),
+        Write::Delete(land_conflicts_key(name)),
+    ];
+    if let Some(user) = &record.owner {
+        writes.push(Write::Delete(note_of(user, name)?));
+    }
+    writes.push(Write::Append {
+        prefix: log_prefix(name),
+        value: moved.encode(),
+    });
+    writes.extend(dropped_writes(name, &record, millis, cause));
+    writes.extend(going.writes);
+    // The workspace's own condition first: its failure is a lost race.
+    let mut conditions = vec![Cond::VersionEq(key, expected)];
+    conditions.extend(going.conditions);
+    Ok(Dropping {
+        name: name.clone(),
+        record,
+        moved,
+        conditions,
+        writes,
+    })
+}
+
+/// What follows the transaction, committed at `revision`, that dropped the workspaces of
+/// `drops`: each move told, the history of each one's attachments deleted, then their
+/// bubbles moved to the store's trash, in one call.
+pub(crate) async fn finish_drops<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    drops: &[&Dropping],
+    revision: u64,
+) -> Result<(), Error> {
+    for dropping in drops {
+        engine.tell_move(&dropping.name, revision, &dropping.moved);
+        // The history of its attachments, hidden by the transaction, deleted now. A failure
+        // leaves it to the next deletion of the name: the workspace is dropped all the same.
+        let _ = crate::attach::sweep(engine, &dropping.name, revision).await;
+    }
+    let bubbles: Vec<BubbleId> = drops
+        .iter()
+        .filter_map(|dropping| dropping.record.bubble)
+        .collect();
+    if bubbles.is_empty() {
+        return Ok(());
+    }
+    engine
+        .objects
+        .drop_bubbles(&bubbles)
+        .await
+        .map_err(Error::objects)
 }

@@ -86,8 +86,8 @@ use urd_types::tree::Entry;
 use crate::common::files::{File, Files, apply, children, differ};
 use crate::common::history::History;
 use crate::common::rules::{
-    Problem, State, check_contents, check_known, check_logs, check_refs, content_records_in,
-    read_state,
+    Problem, State, check_contents, check_known, check_logs, check_named_permanent, check_refs,
+    content_records_in, read_state,
 };
 
 /// The host that runs the repository.
@@ -735,6 +735,10 @@ async fn check<M: MetaBackend>(
             return false;
         }
     };
+    if let Err(why) = check_named_permanent(&state) {
+        lock(record).violation(format!("after opening: {why}"));
+        return false;
+    }
     let mut named = match check_logs(&state) {
         Ok(named) => named,
         Err(why) => {

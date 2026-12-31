@@ -198,6 +198,11 @@ fn a_region_over_a_folder_with_history_copies_it_and_is_waited_for() {
         let admin = token_of(&env, &server.dir, "ada", Op::Admin).await;
         login(&env, &root, &ada, &url, &admin).await;
         published(&env, &p, &ada, &url).await;
+        // History under `docs`, landed: what a workspace has not landed is in its bubble,
+        // and goes to the regions as they are when it lands.
+        write(&env, &p.join("docs").join("a.md"), b"a\n").await;
+        ok(&env, &p, &ada, &["commit", "-m", "notes"]).await;
+        ok(&env, &p, &ada, &["land"]).await;
         write(&env, &p.join("src").join("lib.rs"), b"pub fn two() {}\n").await;
         ok(&env, &p, &ada, &["commit", "-m", "two"]).await;
 
@@ -225,8 +230,6 @@ fn a_region_over_a_folder_with_history_copies_it_and_is_waited_for() {
 
         // Not waited for, it says that the copy goes on.
         let set = ["region", "set", "notes", "--folder", "docs"];
-        write(&env, &p.join("docs").join("a.md"), b"a\n").await;
-        ok(&env, &p, &ada, &["commit", "-m", "three"]).await;
         let text = ok(&env, &p, &ada, &set).await;
         assert!(text.contains("in the background"), "{text}");
         server.stop().await;

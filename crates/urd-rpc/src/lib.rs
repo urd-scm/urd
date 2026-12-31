@@ -102,6 +102,14 @@
 //! public repositories, with no token ([`Guard::with_public`]). The tokens themselves are
 //! `urd-auth`'s.
 //!
+//! # The workspace of a call
+//!
+//! A client made for one workspace ([`RemoteClient::in_workspace`]) names it in the header
+//! [`WORKSPACE_HEADER`] of every call: the server finds it among the extensions of the call
+//! ([`InWorkspace`]), and acts in that workspace, its objects in the workspace's bubble (see
+//! `urd_engine`'s bubbles). A call with no such header acts in none, as before bubbles; a
+//! header whose value is no workspace's name is ignored.
+//!
 //! There are no retries here: a server adds its own layers to the [`router`], and a client
 //! adds its headers with [`RemoteClient::with_headers`].
 
@@ -128,7 +136,8 @@ pub use objects::{
     ObjectsClient, ObjectsError, PART_BYTES, Part, Trees, Wrong, expanded, expanded_in,
 };
 pub use server::{
-    Resolve, ServiceOptions, called_repo, router, router_with, router_with_objects, serve,
+    InWorkspace, Resolve, ServiceOptions, WORKSPACE_HEADER, called_repo, router, router_with,
+    router_with_objects, serve,
 };
 pub use view::DEFAULT_PAGE;
 pub use watch::{

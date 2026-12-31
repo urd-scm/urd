@@ -71,7 +71,7 @@ use urd_engine::{Error, Failure};
 use urd_env::Env;
 use urd_local::Local;
 use urd_meta::{Entry, Key, KeyRange, MetaBackend, MetaError, Outcome, Read, Txn};
-use urd_store::{Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored};
+use urd_store::{BubbleId, Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored};
 use urd_types::Hash;
 use urd_types::object::ObjectType;
 
@@ -576,6 +576,38 @@ impl<E: Env> ObjectBackend for Objects<E> {
         region: &RegionId,
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.write(async move { self.local.drop_region(region).await })
+    }
+
+    fn drop_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.write(async move { self.local.drop_bubbles(bubbles).await })
+    }
+
+    fn restore_bubble(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.write(async move { self.local.restore_bubble(bubble).await })
+    }
+
+    fn remove_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.write(async move { self.local.remove_bubbles(bubbles).await })
+    }
+
+    fn bubbles_in_trash(&self) -> impl Future<Output = Result<Vec<BubbleId>, StoreError>> + Send {
+        self.local.bubbles_in_trash()
+    }
+
+    fn bubble_bytes(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        self.local.bubble_bytes(bubble)
     }
 }
 

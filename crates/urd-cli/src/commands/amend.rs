@@ -84,7 +84,6 @@ use crate::output::{Answer, Document};
 use crate::repo::{self, engine_failure};
 use crate::repository::Location;
 use crate::resolve::Resolver;
-use crate::url::RepoUrl;
 
 /// The fewest letters of a change id that `--into` takes as its start.
 pub const MIN_CHANGE_LETTERS: usize = 4;
@@ -725,7 +724,7 @@ async fn of_mounted<E: Env>(
         Follows::Workspace(name) => name.clone(),
         Follows::Ref(reference) => return Err(not_a_workspace(reference)),
     };
-    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let client = mounted::client(context, mounted, &held.follows).await?;
     let (onto, base) = onto(&client, &location, asked.onto).await?;
     let target = match asked.into {
         None => held.changeset,

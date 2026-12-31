@@ -38,6 +38,7 @@ use super::{
     LandRequest, MAX_MERGE_BYTES, MAX_OPS, Mode, Nodes, Walked, check, judged, stack_of, walk,
 };
 use crate::merge::{Decision, FileMerge, How, Place, Unsettled, both, decide, read_attributes};
+use crate::scope::Scoped;
 use crate::state::RefusedFile;
 use crate::{Engine, Error, MergeConflictKind, RefName};
 
@@ -105,7 +106,7 @@ impl RoundMerge {
     pub(super) async fn file<E: Env, O: ObjectBackend, M: MetaBackend>(
         &mut self,
         context: &Context<'_, E, O, M>,
-        nodes: &mut Nodes<'_, O>,
+        nodes: &mut Nodes<'_, Scoped<O>>,
         base: Option<ChangesetId>,
         path: &RepoPath,
         sides: [&Walked; 2],
@@ -129,7 +130,7 @@ impl RoundMerge {
 /// See [`RoundMerge::file`], whose bounds this does not check.
 async fn again<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
-    nodes: &mut Nodes<'_, O>,
+    nodes: &mut Nodes<'_, Scoped<O>>,
     base: Option<ChangesetId>,
     path: &RepoPath,
     [on_tip, on_stack]: [&Walked; 2],

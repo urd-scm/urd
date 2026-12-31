@@ -19,7 +19,8 @@ use common::{MemEngine, Server, run};
 use urd_auth::{Grant, Op, Repos, RootKey, Token, Verifier};
 use urd_engine::state::Cause;
 use urd_engine::{
-    Engine, Error, RefName, Refusal, RepoApi, Transport, TransportKind, WorkspaceName,
+    Engine, Error, RefName, Refusal, RepoApi, Transport, TransportKind, WorkspaceInfo,
+    WorkspaceName,
 };
 use urd_env::{Env, RealEnv};
 use urd_meta::MemMeta;
@@ -110,8 +111,13 @@ fn the_ref_of_a_workspace_crosses_the_wire_and_only_its_owner_or_an_admin_sets_i
             ada.workspace_info(&ws("w")).await.unwrap(),
             Some(made.clone())
         );
+        // A listing says the size of its bubble too, empty.
         let page = ada.workspaces(Some("ada"), None, 10).await.unwrap();
-        assert_eq!(page.workspaces, [(ws("w"), made.clone())]);
+        let listed = WorkspaceInfo {
+            bytes: Some(0),
+            ..made.clone()
+        };
+        assert_eq!(page.workspaces, [(ws("w"), listed)]);
 
         // Its owner sets it: the answer and the log say so.
         let main = reference("main");

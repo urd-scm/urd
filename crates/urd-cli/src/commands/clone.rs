@@ -165,6 +165,7 @@ pub async fn run<E: Env>(
     let fallback = context.identity().await.ok().map(|person| person.name);
     let signed = token.is_some();
     let follows = follows(&clients.0, &location, args, (reference, signed), fallback).await?;
+    let clients = repo::in_followed(clients, &follows);
     let (fs, made) = (env.fs().clone(), location.clone());
     env.blocking(move || make_dirs(&fs, &made)).await?;
     let local = make_store(&env, &location).await?;
@@ -298,6 +299,7 @@ async fn mount<E: Env>(args: &CloneArgs, context: &mut Context<E>) -> Result<Clo
     let fallback = context.identity().await.ok().map(|person| person.name);
     let signed = token.is_some();
     let follows = follows(&client, &location, args, (reference, signed), fallback).await?;
+    let (client, _) = repo::in_followed((client, None), &follows);
     let failed = |error: &urd_engine::Error| repo::engine_failure(error, &location);
     // A ref's version counts the moves of the working copy, from none.
     let (head, version) = match &follows {

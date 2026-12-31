@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::Value;
 use urd_auth::Token;
 use urd_cli::Exit;
-use urd_engine::RepoApi as _;
+use urd_engine::{RepoApi as _, WorkspaceName};
 use urd_env::Env;
 
 use super::common::{files, ok, on_loopback, person, urd, urd_in};
@@ -431,7 +431,10 @@ fn urd_sync_onto_a_ref_rebases_there_and_refuses_a_ref_that_is_not_there() {
         assert_eq!(now[Path::new("fix.txt")], b"fix\n");
         assert_eq!(now[Path::new("work.txt")], b"work\n");
         let head: urd_types::id::ChangesetId = synced["to"].as_str().unwrap().parse().unwrap();
-        assert!(client.is_ancestor(fixed, head).await.unwrap());
+        // Asked in the workspace, whose work only it reads until it lands.
+        let workspace = WorkspaceName::new(synced["workspace"].as_str().unwrap()).unwrap();
+        let inside = client.in_workspace(&workspace);
+        assert!(inside.is_ancestor(fixed, head).await.unwrap());
         let text = ok(&env, &b, &vars, &["sync", "--onto", "release"]).await;
         assert!(text.contains("up to date"), "{text}");
         // Without it, onto `main`, which holds nothing the stack lacks.

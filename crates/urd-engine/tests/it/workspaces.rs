@@ -159,6 +159,9 @@ fn a_workspace_is_made_by_its_owner_at_a_changeset_with_its_log() {
                 made: Some(EPOCH_MILLIS + 5),
                 moved: Some(EPOCH_MILLIS + 5),
                 onto: None,
+                bubble: made.bubble,
+                expires: None,
+                bytes: None,
             }
         );
         assert_eq!(

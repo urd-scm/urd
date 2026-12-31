@@ -379,6 +379,7 @@ pub async fn connect<E: Env>(
         )
     })?;
     let regions = crate::access::read(env, location).await?;
+    let clients = in_followed(clients, &checkout.follows);
     let remote = Remote::new(
         env.clone(),
         location.clone(),
@@ -389,6 +390,23 @@ pub async fn connect<E: Env>(
     );
     remote.hold_regions(regions);
     Ok(remote)
+}
+
+/// `clients`, the client of a repository and the way to it through the daemon, their calls
+/// made in the workspace a working copy `follows`, if it follows one: so that the server
+/// keeps what a command writes in the workspace's bubble, and reads there first. The daemon
+/// passes the workspace on.
+pub fn in_followed(
+    (client, route): (RemoteClient, Option<Route>),
+    follows: &Follows,
+) -> (RemoteClient, Option<Route>) {
+    match follows {
+        Follows::Workspace(name) => (
+            client.in_workspace(name),
+            route.map(|route| Route::new(route.client.in_workspace(name))),
+        ),
+        Follows::Ref(_) => (client, route),
+    }
 }
 
 /// The client of the repository at `url`, with the token the user keeps for its server, if
@@ -1016,6 +1034,10 @@ pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failur
         EngineError::Refused(Refusal::NotOwner { name, owner }) => {
             not_owner(name, owner.as_deref())
         }
+        EngineError::Refused(Refusal::WorkspaceDropped {
+            name: Some(name),
+            removed,
+        }) => crate::commands::ws::workspace_dropped(name, *removed),
         EngineError::Refused(
             refusal @ (Refusal::NotReader { region } | Refusal::NotWriter { region }),
         ) => not_of_region(region, refusal),

@@ -62,6 +62,10 @@
 //! 9. the copies of one land get the first one's answer: two copies on their way at once get
 //!    one answer, whatever it is, and a copy sent once another landed gets what it got, unless
 //!    its own fate is unknown;
+//! 10. every object the ref names is in the permanent store, read with no workspace's
+//!     context: each changeset landed, the record of its tree, and its tree whole, below
+//!     what it shares with its parent's; the agents write their stacks in their
+//!     workspaces' bubbles, which a land promotes;
 //!
 //! and at the end, the rules of the whole state (`common::rules`).
 //!

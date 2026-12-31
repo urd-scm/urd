@@ -40,8 +40,8 @@ use crate::conflicted::{self, Why};
 use crate::create::Batch;
 use crate::merge::read_attributes;
 use crate::state::{
-    Cause, INDEX_VALUE, KNOWN_KEY, Move, REGIONS_KEY, RecordedVersion, WorkspaceRecord,
-    encode_workspace, index_key, log_prefix, workspace_key,
+    Cause, KNOWN_KEY, Move, REGIONS_KEY, RecordedVersion, WorkspaceRecord, encode_workspace,
+    log_prefix, workspace_key,
 };
 use crate::{
     AmendMergedFile, Engine, Error, LandRefusal, RefName, Refusal, RegionMap, SyncConflict,
@@ -767,12 +767,12 @@ async fn commit<E: Env, O: ObjectBackend, M: MetaBackend>(
             None => Cond::Absent(REGIONS_KEY.to_vec()),
             Some(version) => Cond::VersionEq(REGIONS_KEY.to_vec(), version),
         });
-        writes.extend(
-            answer
-                .rebased
-                .iter()
-                .map(|&(_, made)| Write::Put(index_key(made), INDEX_VALUE.to_vec())),
-        );
+        // Made in the workspace's bubble, if it has one: the entries name it, where they
+        // are not written already.
+        let made: Vec<ChangesetId> = answer.rebased.iter().map(|&(_, made)| made).collect();
+        let (index_conds, index_writes) = engine.index_writes(&made).await?;
+        conds.extend(index_conds);
+        writes.extend(index_writes);
         // As every write of index entries does: a new region is made on its condition.
         writes.push(Write::Put(KNOWN_KEY.to_vec(), Vec::new()));
         writes.extend(crate::amend::version_writes(versions, millis));
@@ -794,7 +794,8 @@ async fn commit<E: Env, O: ObjectBackend, M: MetaBackend>(
         Outcome::Conflict { failed } if failed.contains(&0) => Err(Error::Moved {
             now: engine.read_workspace(&call.workspace).await?,
         }),
-        // The regions changed: the changesets are checked against them again.
+        // The regions changed, or an entry was written: the changesets are checked
+        // against the regions again, and the entries read again.
         Outcome::Conflict { .. } => Ok(None),
     }
 }

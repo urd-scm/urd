@@ -144,6 +144,8 @@ pub enum Code {
     NoSuchWorkspace,
     /// A workspace made where one of that name is.
     WorkspaceExists,
+    /// A workspace that was dropped, deleted or past its expiry.
+    WorkspaceDropped,
     /// A ref promoted to a changeset that does not descend from its head.
     NotForward,
     /// Another moved the ref while a promotion ran.
@@ -192,7 +194,7 @@ pub enum Code {
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 70] = [
+    pub const ALL: [Self; 71] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -242,6 +244,7 @@ impl Code {
         Self::NotEmpty,
         Self::NoSuchWorkspace,
         Self::WorkspaceExists,
+        Self::WorkspaceDropped,
         Self::NotForward,
         Self::RefMoved,
         Self::NoSuchVersion,
@@ -317,6 +320,7 @@ impl Code {
             Self::NotEmpty => "not-empty",
             Self::NoSuchWorkspace => "no-such-workspace",
             Self::WorkspaceExists => "workspace-exists",
+            Self::WorkspaceDropped => "workspace-dropped",
             Self::NotForward => "not-forward",
             Self::RefMoved => "ref-moved",
             Self::NoSuchVersion => "no-such-version",
@@ -389,6 +393,7 @@ impl Code {
             | Self::NotEmpty
             | Self::NoSuchWorkspace
             | Self::WorkspaceExists
+            | Self::WorkspaceDropped
             | Self::NoSuchVersion
             | Self::NothingToUndo
             | Self::NotAWorkspace
@@ -858,6 +863,13 @@ pub enum Details {
         /// Its owner, if it has one.
         owner: Option<String>,
     },
+    /// Of `workspace-dropped`.
+    WorkspaceDropped {
+        /// The workspace.
+        workspace: String,
+        /// Whether the trash no longer holds its work.
+        removed: bool,
+    },
     /// Of `not-forward`.
     NotForward {
         /// The ref.
@@ -1140,6 +1152,7 @@ impl Details {
             Self::NotEmpty { .. } => Code::NotEmpty,
             Self::NoSuchWorkspace { .. } => Code::NoSuchWorkspace,
             Self::WorkspaceExists { .. } => Code::WorkspaceExists,
+            Self::WorkspaceDropped { .. } => Code::WorkspaceDropped,
             Self::NotForward { .. } => Code::NotForward,
             Self::RefMoved { .. } => Code::RefMoved,
             Self::NoSuchVersion { .. } => Code::NoSuchVersion,

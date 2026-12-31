@@ -27,8 +27,9 @@ use crate::bug::Breaks;
 use crate::create::contents_in_regions;
 use crate::join::join_all;
 use crate::land::Landing;
+use crate::scope::{Scope, Scoped};
 use crate::state::{
-    Cause, FORMAT, FORMAT_KEY, INDEX_VALUE, KNOWN_KEY, Move, REGIONS_KEY, WorkspaceRecord,
+    Cause, FORMAT, FORMAT_KEY, KNOWN_KEY, Move, REGIONS_KEY, WorkspaceRecord, decode_index,
     decode_regions, decode_workspace, encode_head, index_key, log_prefix, workspace_key,
 };
 use crate::{Applied, CommitFiles, Graft, Revert};
@@ -65,7 +66,8 @@ pub const GIT_CACHE_BYTES: usize = 64 << 20;
 /// two engines over the same stores, in one process or two, are one repository.
 pub struct Engine<E, O, M> {
     env: E,
-    pub(crate) objects: O,
+    /// The store of objects, through the bubble of the workspace it acts in, if any.
+    pub(crate) objects: Scoped<O>,
     pub(crate) meta: M,
     /// Git's ids of contents and of plain directories, shared by every question of git's
     /// tree of a changeset ([`RepoApi::git_tree`]).
@@ -85,6 +87,11 @@ pub struct Engine<E, O, M> {
     pub(crate) breaks: Breaks,
     /// Who commits what it lands, the bounds of a land, the merger and the lander.
     pub(crate) landing: Landing<E, O, M>,
+    /// How many days a bubble stays in the trash before a sweep removes it.
+    pub(crate) trash_days: u32,
+    /// Whether a call that writes a workspace acts in it even when the engine acts in none
+    /// ([`serving`](Engine::serving)).
+    pub(crate) serves: bool,
 }
 
 /// What an engine tells each move of a workspace: see [`Engine::on_workspace_move`].
@@ -125,6 +132,8 @@ impl<E: Clone, O: Clone, M: Clone> Clone for Engine<E, O, M> {
             told: self.told.clone(),
             breaks: self.breaks,
             landing: self.landing.clone(),
+            trash_days: self.trash_days,
+            serves: self.serves,
         }
     }
 }
@@ -139,7 +148,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     fn new(env: E, objects: O, meta: M) -> Self {
         Self {
             env,
-            objects,
+            objects: Scoped::permanent(objects),
             meta,
             git_ids: GitIdCache::new(GIT_CACHE_BYTES),
             actor: None,
@@ -149,6 +158,8 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             told: None,
             breaks: Breaks::default(),
             landing: Landing::default(),
+            trash_days: crate::bubbles::TRASH_DAYS,
+            serves: false,
         }
     }
 
@@ -190,13 +201,14 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     }
 
     /// The same engine over the store of objects `objects`, in place of its own: what a
-    /// round of lands reads and writes through (see [`crate::land`]). It acts for the same
-    /// user, with the same rights, and commits as this one does; it hands no land to a
-    /// lander.
-    pub(crate) fn over<P: ObjectBackend>(&self, objects: P) -> Engine<E, P, M> {
+    /// round of lands reads and writes through (see [`crate::land`]), a store that reads
+    /// through the round's scope, `round`. It sees the bubbles that scope reads (see
+    /// [`Scoped::over`]). It acts for the same user, with the same rights, and commits as
+    /// this one does; it hands no land to a lander.
+    pub(crate) fn over<P: ObjectBackend>(&self, objects: P, round: Scope) -> Engine<E, P, M> {
         Engine {
             env: self.env.clone(),
-            objects,
+            objects: Scoped::over(objects, round),
             meta: self.meta.clone(),
             git_ids: self.git_ids.clone(),
             actor: self.actor.clone(),
@@ -214,6 +226,8 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
                 learning: self.landing.learning.clone(),
                 flights: self.landing.flights.clone(),
             },
+            trash_days: self.trash_days,
+            serves: self.serves,
         }
     }
 
@@ -258,7 +272,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// [`Error::Failed`] if a store fails: what was done stays done, and running it again
     /// finishes.
     pub async fn finish_region_removals(&self) -> Result<Vec<RegionId>, Error> {
-        crate::region_ops::finish(self).await
+        crate::region_ops::finish(&self.in_bubble(None)).await
     }
 
     /// Runs the copy of the history of the folder of each region that is copying it, one
@@ -278,7 +292,8 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// on from there. [`Refusal::ChangedDuringCall`] if changesets kept being made known
     /// while the last step ran: the next run goes on.
     pub async fn copy_regions(&self) -> Result<Vec<RegionId>, Error> {
-        Box::pin(crate::region_copy::run_all(self)).await
+        // In the permanent store, whatever workspace this engine acts in.
+        Box::pin(crate::region_copy::run_all(&self.in_bubble(None))).await
     }
 
     /// The same engine, calling `wake` each time it declares a region over a folder with
@@ -614,21 +629,32 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         Ok(Some((decode_workspace(&key, &entry.value)?, entry.version)))
     }
 
-    /// Whether the repository knows changeset `id`: its index entry first, which is written
-    /// only once a changeset is known; else its derived values, its tree and its graph
-    /// record, which are written only once its object is stored.
+    /// Whether the repository knows changeset `id`, as this engine sees it: its index entry
+    /// first, which is written only once a changeset is known; else its derived values, its
+    /// tree and its graph record, which are written only once its object is stored.
+    ///
+    /// The entry of a changeset made in a workspace's bubble names the bubble: it is known
+    /// only to an engine that reads the bubble (see [`Engine::sees_bubble`]), until a land
+    /// promotes it and writes its entry anew, empty.
     pub(crate) async fn known(&self, id: ChangesetId) -> Result<Known, Error> {
-        let read = self.meta.get(&index_key(id)).await.map_err(Error::meta)?;
-        if read.value.is_some() {
-            return Ok(Known::Indexed);
+        let key = index_key(id);
+        let read = self.meta.get(&key).await.map_err(Error::meta)?;
+        if let Some(entry) = read.value {
+            let seen = match decode_index(&key, &entry.value)? {
+                None => true,
+                // Boxed: the way of a changeset of a bubble, which every call that names a
+                // changeset would carry inline.
+                Some(bubble) => Box::pin(self.sees_bubble(bubble, id)).await?,
+            };
+            return Ok(if seen { Known::Indexed } else { Known::No });
         }
-        let tree = derived::<RootTree, O>(&self.objects, id)
+        let tree = derived::<RootTree, _>(&self.objects, id)
             .await
             .map_err(Error::derive)?;
         if tree.is_none() {
             return Ok(Known::No);
         }
-        let graph = derived::<GraphRecord, O>(&self.objects, id)
+        let graph = derived::<GraphRecord, _>(&self.objects, id)
             .await
             .map_err(Error::derive)?;
         Ok(if graph.is_some() {
@@ -691,8 +717,9 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
 
     /// Writes the index entries of `ids`, which are known and were checked against the
     /// regions at `regions`, their version (`None`: there was never a region): one
-    /// transaction, on the condition that the regions are still at that version. It puts
-    /// [`KNOWN_KEY`] too, whose version a new region is made on the condition of.
+    /// transaction, on the condition that the regions are still at that version, and on
+    /// those of [`Engine::index_writes`]. It puts [`KNOWN_KEY`] too, whose version a new
+    /// region is made on the condition of.
     ///
     /// # Errors
     ///
@@ -706,14 +733,12 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             None => Cond::Absent(REGIONS_KEY.to_vec()),
             Some(version) => Cond::VersionEq(REGIONS_KEY.to_vec(), version),
         };
-        let writes = ids
-            .iter()
-            .map(|&id| Write::Put(index_key(id), INDEX_VALUE.to_vec()))
-            .chain([Write::Put(KNOWN_KEY.to_vec(), Vec::new())])
-            .collect();
+        let (mut conds, mut writes) = self.index_writes(ids).await?;
+        conds.insert(0, condition);
+        writes.push(Write::Put(KNOWN_KEY.to_vec(), Vec::new()));
         match self
             .meta
-            .txn(Txn::new(vec![condition], writes))
+            .txn(Txn::new(conds, writes))
             .await
             .map_err(Error::meta)?
         {
@@ -731,7 +756,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
 
     /// The tree of changeset `id`, which is known.
     pub(crate) async fn tree_of(&self, id: ChangesetId) -> Result<TreeId, Error> {
-        match derived::<RootTree, O>(&self.objects, id).await {
+        match derived::<RootTree, _>(&self.objects, id).await {
             Ok(Some(RootTree(tree))) => Ok(tree),
             // A known changeset has its tree.
             Ok(None) => Err(Error::damaged(Damage::Derived(DeriveError::Missing {
@@ -1147,7 +1172,14 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         expected: u64,
     ) -> Result<Created, Error> {
         check_batch(changesets.len())?;
-        crate::create::create(self, workspace, changesets, expected).await
+        // Boxed, as each call that writes a workspace: it holds the engine of the
+        // workspace, and reads why it is gone if it is.
+        Box::pin(async move {
+            let engine = self.for_workspace(workspace);
+            let answer = crate::create::create(&engine, workspace, changesets, expected).await;
+            self.or_dropped(workspace, answer).await
+        })
+        .await
     }
 
     async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
@@ -1175,12 +1207,14 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         Ok(crate::RegionAccess::of(map, self.checked_user()))
     }
 
+    // A region's copies move what the permanent store holds: never into the bubble of the
+    // workspace the caller acts in, whose objects stay there until they land.
     async fn set_region(&self, region: &Region) -> Result<Region, Error> {
-        crate::region_ops::set(self, region).await
+        crate::region_ops::set(&self.in_bubble(None), region).await
     }
 
     async fn remove_region(&self, id: &RegionId) -> Result<(), Error> {
-        crate::region_ops::remove(self, id).await
+        crate::region_ops::remove(&self.in_bubble(None), id).await
     }
 
     async fn region_log(
@@ -1243,11 +1277,28 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         version: u64,
         expected: u64,
     ) -> Result<WorkspaceInfo, Error> {
-        crate::workspace::restore(self, name, version, expected).await
+        Box::pin(async move {
+            let answer = crate::workspace::restore(self, name, version, expected).await;
+            self.or_dropped(name, answer).await
+        })
+        .await
     }
 
     async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
         crate::workspace::delete(self, name, expected).await
+    }
+
+    async fn undelete_workspace(&self, name: &WorkspaceName) -> Result<WorkspaceInfo, Error> {
+        crate::bubbles::undelete(self, name).await
+    }
+
+    async fn set_workspace_expiry(
+        &self,
+        name: &WorkspaceName,
+        expires: Option<i64>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        crate::bubbles::set_expiry(self, name, expires, expected).await
     }
 
     async fn set_workspace_onto(
@@ -1256,7 +1307,11 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         onto: Option<&RefName>,
         expected: u64,
     ) -> Result<WorkspaceInfo, Error> {
-        crate::workspace::set_onto(self, name, onto, expected).await
+        Box::pin(async move {
+            let answer = crate::workspace::set_onto(self, name, onto, expected).await;
+            self.or_dropped(name, answer).await
+        })
+        .await
     }
 
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
@@ -1384,7 +1439,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         }
         // A known changeset has its tree and its ancestors': its git tree derives without a
         // refusal, which would be damage.
-        derive_with::<GitTree, O, GitIdCache>(&self.objects, at, &self.git_ids)
+        derive_with::<GitTree, _, GitIdCache>(&self.objects, at, &self.git_ids)
             .await
             .map(|value| value.id)
             .map_err(Error::derive)
@@ -1514,27 +1569,57 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     }
 
     async fn land(&self, request: LandRequest) -> Result<Landed, Error> {
-        Box::pin(crate::land::land(self, request)).await
+        Box::pin(async move {
+            let name = request.workspace.clone();
+            let answer = crate::land::land(self, request).await;
+            self.or_dropped(&name, answer).await
+        })
+        .await
     }
 
     async fn commit_files(&self, call: CommitFiles) -> Result<crate::Committed, Error> {
-        crate::ops::commit_files(self, call).await
+        Box::pin(async move {
+            let name = call.workspace.clone();
+            let answer = crate::ops::commit_files(&self.for_workspace(&name), call).await;
+            self.or_dropped(&name, answer).await
+        })
+        .await
     }
 
     async fn revert(&self, call: Revert) -> Result<Applied, Error> {
-        crate::ops::revert(self, call).await
+        Box::pin(async move {
+            let name = call.workspace.clone();
+            let answer = crate::ops::revert(&self.for_workspace(&name), call).await;
+            self.or_dropped(&name, answer).await
+        })
+        .await
     }
 
     async fn graft(&self, call: Graft) -> Result<Applied, Error> {
-        crate::ops::graft(self, call).await
+        Box::pin(async move {
+            let name = call.workspace.clone();
+            let answer = crate::ops::graft(&self.for_workspace(&name), call).await;
+            self.or_dropped(&name, answer).await
+        })
+        .await
     }
 
     async fn amend(&self, call: crate::Amend) -> Result<crate::Amended, Error> {
-        Box::pin(crate::amend::amend(self, call)).await
+        Box::pin(async move {
+            let name = call.workspace.clone();
+            let answer = crate::amend::amend(&self.for_workspace(&name), call).await;
+            self.or_dropped(&name, answer).await
+        })
+        .await
     }
 
     async fn sync(&self, call: crate::SyncRequest) -> Result<crate::Synced, Error> {
-        Box::pin(crate::land::sync::sync(self, call)).await
+        Box::pin(async move {
+            let name = call.workspace.clone();
+            let answer = crate::land::sync::sync(&self.for_workspace(&name), call).await;
+            self.or_dropped(&name, answer).await
+        })
+        .await
     }
 
     async fn read_conflict_in(

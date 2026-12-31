@@ -31,7 +31,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use urd_auth::{Op, RootKey, Verifier};
-use urd_engine::{Engine, LandLimits, LandMerger, RepoApi};
+use urd_engine::{Engine, LandLimits, LandMerger, RepoApi, WorkspaceName};
 use urd_env::{Env, Listener, LockOf};
 use urd_meta::MetaBackend;
 use urd_rpc::{Guard, ServiceOptions, WorkspaceFeed};
@@ -287,6 +287,7 @@ impl<E: Env> Server<E> {
         F: Future<Output = ()> + Send,
     {
         let (committer, land) = (self.config.committer.clone(), self.config.land.clone());
+        let trash_days = self.config.bubbles.trash_days;
         // One merger for every repository: a worker serves one land, of one of them.
         let merger: Arc<dyn LandMerger> = self.syntax.clone();
         let repos = Arc::new(Repos::new(
@@ -300,9 +301,11 @@ impl<E: Env> Server<E> {
                     committer.clone(),
                     &land,
                     Arc::clone(&merger),
+                    trash_days,
                 )
             }),
             acting,
+            in_workspace,
         ));
         self.serve(repos, listener, admin, stop).await
     }
@@ -657,7 +660,9 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
 /// each removal of a region that stopped half way finished first, or left for the next
 /// opening if the store fails; and, in the background, the copies of the history of
 /// regions' folders, each time a region needs one and at the opening, for those a stop or a
-/// failure cut, and the learning from lands, each time one leaves something to learn.
+/// failure cut, the learning from lands, each time one leaves something to learn, and the
+/// drops of workspaces past the expiry someone set and the sweeps of the trash, which keeps
+/// a workspace's bubble `trash_days` days.
 fn open_engine<E: Env>(
     env: E,
     coalescer: &Arc<Coalescer<E>>,
@@ -665,6 +670,7 @@ fn open_engine<E: Env>(
     committer: Person,
     land: &Land,
     merger: Arc<dyn LandMerger>,
+    trash_days: u32,
 ) -> Opening<Engine<E, Objects<E>, impl MetaBackend + use<E>>> {
     let (objects, meta) = (coalescer.objects(), coalescer.meta());
     let durable = Arc::clone(coalescer);
@@ -699,7 +705,9 @@ fn open_engine<E: Env>(
             .with_committer(committer)
             .with_land_limits(limits)
             .with_merger(merger)
-            .with_lander(Arc::new(Landers::new(batch, Some(durable))));
+            .with_lander(Arc::new(Landers::new(batch, Some(durable))))
+            .with_trash_days(trash_days)
+            .serving();
         match engine.finish_region_removals().await {
             Ok(dropped) => {
                 for region in dropped {
@@ -711,15 +719,65 @@ fn open_engine<E: Env>(
                  opening: {error}"
             ),
         }
-        let (copying, learning) = (engine.clone(), engine.clone());
+        let (copying, learning, sweeping) = (engine.clone(), engine.clone(), engine.clone());
         let background = Box::pin(async move {
-            tokio::join!(copies(copying, wake), learns(learning, lessons));
+            tokio::join!(
+                copies(copying, wake),
+                learns(learning, lessons),
+                sweeps(sweeping)
+            );
         });
         Ok(Opened {
             engine,
             background: Some(background),
         })
     })
+}
+
+/// How often the workspaces past their expiry are dropped, and the trash swept.
+const SWEEP_EVERY: Duration = Duration::from_mins(10);
+
+/// Drops the workspaces of `engine` past the expiry someone set, and sweeps the bubbles out
+/// of the trash once their days there are over: at the opening, then every
+/// [`SWEEP_EVERY`], until the stop ends it. Each step runs again at once while it finds a
+/// full batch. A failure is logged and left to the next turn: nothing is removed that was
+/// not dropped, and nothing dropped is lost before its days are over.
+async fn sweeps<E: Env, O: ObjectBackend, M: MetaBackend>(engine: Engine<E, O, M>) {
+    loop {
+        loop {
+            match engine.drop_expired().await {
+                Ok(dropped) => {
+                    for name in &dropped {
+                        tracing::info!(workspace = %name, "dropped a workspace past its expiry");
+                    }
+                    if dropped.len() < urd_engine::SWEEP_BATCH {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("dropping the workspaces past their expiry failed: {error}");
+                    break;
+                }
+            }
+        }
+        loop {
+            match engine.sweep_trash().await {
+                Ok(removed) => {
+                    if removed > 0 {
+                        tracing::info!(removed, "removed bubbles from the trash");
+                    }
+                    if removed < urd_engine::SWEEP_BATCH {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("sweeping the trash failed, and goes on later: {error}");
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(SWEEP_EVERY).await;
+    }
 }
 
 /// How long the copies wait after a failure before they run again, unless a region needs
@@ -796,6 +854,15 @@ fn acting<E: Env, O: ObjectBackend, M: MetaBackend>(
     writes: bool,
 ) -> Engine<E, O, M> {
     engine.clone().checked_for(user).writing(writes)
+}
+
+/// The engine `engine`, acting in the workspace `name` that a call names (see
+/// [`urd_rpc::InWorkspace`]): what it writes goes to the workspace's bubble.
+fn in_workspace<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    name: &WorkspaceName,
+) -> Engine<E, O, M> {
+    engine.in_workspace(name)
 }
 
 /// Resolves once `winding` is closed, at the stop.

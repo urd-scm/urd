@@ -206,6 +206,33 @@ impl<E: Env> Remote<E> {
         &self.inner.objects
     }
 
+    /// Takes the version of the workspace `name` that a call which kept its head set, `set`,
+    /// from the version `expected`: a checkout of the workspace at that version moves to the
+    /// new one, or its next commit would be refused as a move of another.
+    async fn head_kept(
+        &self,
+        name: &WorkspaceName,
+        expected: u64,
+        set: &WorkspaceInfo,
+    ) -> Result<(), Error> {
+        let checkout = self.checkout();
+        if checkout.follows == Follows::Workspace(name.clone())
+            && checkout.version == expected
+            && checkout.base == set.head
+            && checkout.target.is_none()
+            && set.version != expected
+        {
+            let moved = Checkout {
+                version: set.version,
+                ..checkout
+            };
+            self.set_checkout(moved)
+                .await
+                .map_err(|failure| checkout_failure(&failure))?;
+        }
+        Ok(())
+    }
+
     /// The way through the daemon of the machine, while the daemon is to be asked.
     fn route(&self) -> Option<&Route> {
         self.inner.node.as_ref().filter(|route| route.up())
@@ -314,6 +341,50 @@ impl<E: Env> Remote<E> {
         crate::access::write(&self.inner.env, &self.inner.location, &regions).await?;
         self.hold_regions(regions);
         Ok(())
+    }
+
+    /// The same repository and working copy, its calls made in the workspace `name`: for a
+    /// command that moves the working copy to that workspace, whose unlanded work only a call
+    /// made in it reads. It starts with the checkout, the regions and the cache of this one;
+    /// [`take_from`](Self::take_from) brings back the checkout it sets, what it fetches and
+    /// what it notes.
+    #[must_use]
+    pub fn in_workspace(&self, name: &WorkspaceName) -> Self {
+        let inner = &self.inner;
+        let route = inner
+            .node
+            .as_ref()
+            .map(|route| Route::new(route.client.clone()));
+        let clients = crate::repo::in_followed(
+            (inner.client.clone(), route),
+            &Follows::Workspace(name.clone()),
+        );
+        let remote = Self::new(
+            inner.env.clone(),
+            inner.location.clone(),
+            inner.url.clone(),
+            clients,
+            inner.cache.clone(),
+            self.checkout(),
+        );
+        remote.hold_regions(self.regions());
+        remote
+    }
+
+    /// Takes from `other`, made by [`in_workspace`](Self::in_workspace), the checkout it
+    /// set, what it fetched and what it noted, as if this one had done it.
+    pub fn take_from(&self, other: &Self) {
+        if Arc::ptr_eq(&self.inner, &other.inner) {
+            return;
+        }
+        let (checkout, fetched, notes) =
+            (other.checkout(), other.take_fetched(), other.take_notes());
+        *lock(&self.inner.checkout) = checkout;
+        let mut kept = lock(&self.inner.fetched);
+        kept.objects.extend(fetched.objects);
+        kept.records.extend(fetched.records);
+        drop(kept);
+        lock(&self.inner.notes).extend(notes);
     }
 
     /// What it fetched that the cache did not hold, taken: for the close, which writes it
@@ -895,28 +966,31 @@ impl<E: Env> RepoApi for Remote<E> {
             .client
             .set_workspace_onto(name, onto, expected)
             .await?;
-        // The head did not move: a checkout of the workspace at the version set from takes
-        // the new one, or its next commit would be refused as a move of another.
-        let checkout = self.checkout();
-        if checkout.follows == Follows::Workspace(name.clone())
-            && checkout.version == expected
-            && checkout.base == set.head
-            && checkout.target.is_none()
-            && set.version != expected
-        {
-            let moved = Checkout {
-                version: set.version,
-                ..checkout
-            };
-            self.set_checkout(moved)
-                .await
-                .map_err(|failure| checkout_failure(&failure))?;
-        }
+        self.head_kept(name, expected, &set).await?;
         Ok(set)
     }
 
     async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
         self.inner.client.delete_workspace(name, expected).await
+    }
+
+    async fn undelete_workspace(&self, name: &WorkspaceName) -> Result<WorkspaceInfo, Error> {
+        self.inner.client.undelete_workspace(name).await
+    }
+
+    async fn set_workspace_expiry(
+        &self,
+        name: &WorkspaceName,
+        expires: Option<i64>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        let set = self
+            .inner
+            .client
+            .set_workspace_expiry(name, expires, expected)
+            .await?;
+        self.head_kept(name, expected, &set).await?;
+        Ok(set)
     }
 
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {

@@ -47,7 +47,9 @@ use urd_engine::{
 use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv};
 use urd_env::{Env, File as _, Fs, Net, OpenOptions};
 use urd_local::{Local, Options as LocalOptions};
+use urd_meta::MetaBackend;
 use urd_rpc::{RemoteClient, WorkspaceEvent};
+use urd_store::ObjectBackend;
 use urd_types::id::{ChangesetId, ContentId};
 use urdd::{
     CommandError, Config, CreateError, FolderError, Limits, Options, Server, admin, folder, tokens,
@@ -101,7 +103,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Debug, Default)]
 struct Facts {
     contents: BTreeSet<ContentId>,
-    changesets: BTreeSet<ChangesetId>,
+    /// Each changeset made, and the workspace it was made in: it reads there, in that
+    /// workspace's bubble; none for one landed, which reads with no workspace's context.
+    changesets: BTreeMap<ChangesetId, Option<String>>,
     /// The highest version each workspace was shown at, and its head then.
     workspaces: BTreeMap<String, (u64, Option<ChangesetId>)>,
     /// The highest version each ref was shown at, and its head then.
@@ -304,7 +308,10 @@ async fn check(env: &SimEnv, shared: &Shared) {
 }
 
 /// What of `facts` is not in `repo`, and what in it is not whole.
-async fn verify<A: RepoApi>(repo: &A, facts: &Facts) -> Vec<String> {
+async fn verify<O: ObjectBackend, M: MetaBackend>(
+    repo: &Engine<SimEnv, O, M>,
+    facts: &Facts,
+) -> Vec<String> {
     let mut violations = Vec::new();
     if let Err(error) = shown(repo, facts, &mut violations).await {
         violations.push(format!("a read failed: {error}"));
@@ -315,9 +322,10 @@ async fn verify<A: RepoApi>(repo: &A, facts: &Facts) -> Vec<String> {
     violations
 }
 
-/// Pushes to `violations` what of `facts` is not in `repo`.
-async fn shown<A: RepoApi>(
-    repo: &A,
+/// Pushes to `violations` what of `facts` is not in `repo`: each changeset read in the
+/// workspace it was made in.
+async fn shown<O: ObjectBackend, M: MetaBackend>(
+    repo: &Engine<SimEnv, O, M>,
     facts: &Facts,
     violations: &mut Vec<String>,
 ) -> Result<(), Error> {
@@ -329,11 +337,21 @@ async fn shown<A: RepoApi>(
             }
         }
     }
-    let changesets: Vec<ChangesetId> = facts.changesets.iter().copied().collect();
-    for chunk in changesets.chunks(MAX_ITEMS) {
-        for (id, found) in chunk.iter().zip(repo.changesets(chunk).await?) {
-            if found.is_none() {
-                violations.push(format!("changeset {id} shown, then lost"));
+    let mut made: BTreeMap<Option<&str>, Vec<ChangesetId>> = BTreeMap::new();
+    for (id, workspace) in &facts.changesets {
+        made.entry(workspace.as_deref()).or_default().push(*id);
+    }
+    for (workspace, changesets) in made {
+        let there = match workspace {
+            Some(name) => repo.in_workspace(&WorkspaceName::new(name).unwrap()),
+            None => repo.clone(),
+        };
+        for chunk in changesets.chunks(MAX_ITEMS) {
+            for (id, found) in chunk.iter().zip(there.changesets(chunk).await?) {
+                if found.is_none() {
+                    let place = workspace.map_or("landed".to_owned(), |name| format!("in {name}"));
+                    violations.push(format!("changeset {id} shown {place}, then lost"));
+                }
             }
         }
     }
@@ -368,21 +386,24 @@ async fn shown<A: RepoApi>(
 }
 
 /// Pushes to `violations` each head of a ref or a workspace of `repo` whose changeset or
-/// tree does not read.
-async fn whole<A: RepoApi>(repo: &A, violations: &mut Vec<String>) -> Result<(), Error> {
+/// tree does not read: a ref's with no workspace's context, a workspace's in it.
+async fn whole<O: ObjectBackend, M: MetaBackend>(
+    repo: &Engine<SimEnv, O, M>,
+    violations: &mut Vec<String>,
+) -> Result<(), Error> {
     let mut heads = Vec::new();
     let refs = repo.refs(None, MAX_PAGE).await?;
     heads.extend(
         refs.refs
             .iter()
-            .map(|(name, now)| (format!("ref {name}"), now.head)),
+            .map(|(name, now)| (format!("ref {name}"), repo.clone(), now.head)),
     );
     let mut after: Option<WorkspaceName> = None;
     loop {
         let page = repo.workspaces(None, after.as_ref(), MAX_PAGE).await?;
         for (name, info) in &page.workspaces {
             if let Some(head) = info.head {
-                heads.push((format!("workspace {name}"), head));
+                heads.push((format!("workspace {name}"), repo.in_workspace(name), head));
             }
         }
         if !page.more {
@@ -390,7 +411,7 @@ async fn whole<A: RepoApi>(repo: &A, violations: &mut Vec<String>) -> Result<(),
         }
         after = page.workspaces.last().map(|(name, _)| name.clone());
     }
-    for (what, head) in heads {
+    for (what, repo, head) in heads {
         match repo.changesets(&[head]).await {
             Ok(found) if found.first().is_some_and(Option::is_some) => {}
             found => {
@@ -816,7 +837,9 @@ async fn committer(repo: &RemoteClient, shared: &Shared) {
             Ok(created) => {
                 known = Some((Some(created.head), created.version));
                 let mut facts = shared.facts();
-                facts.changesets.insert(id);
+                facts
+                    .changesets
+                    .insert(id, Some(workspace.as_str().to_owned()));
                 facts.workspace(workspace.as_str(), Some(created.head), created.version);
                 drop(facts);
                 shared.stats().commits += 1;
@@ -890,7 +913,7 @@ async fn lander(repo: &RemoteClient, shared: &Shared, which: usize) {
         };
         {
             let mut facts = shared.facts();
-            facts.changesets.insert(id);
+            facts.changesets.insert(id, Some(name.clone()));
             facts.workspace(&name, Some(created.head), created.version);
         }
         let request = LandRequest {
@@ -909,7 +932,7 @@ async fn lander(repo: &RemoteClient, shared: &Shared, which: usize) {
                 facts.workspace(&name, head, version);
                 facts
                     .changesets
-                    .extend(landed.landed.iter().map(|(_, now)| *now));
+                    .extend(landed.landed.iter().map(|(_, now)| (*now, None)));
                 drop(facts);
                 shared.stats().lands += 1;
             }
@@ -1087,7 +1110,9 @@ fn writer(sim: &mut Sim<'_>, shared: &Arc<Shared>, phase: &Arc<Mutex<Phase>>, ou
                 Ok((content, id, created)) => {
                     let mut facts = client_shared.facts();
                     facts.contents.insert(content);
-                    facts.changesets.insert(id);
+                    facts
+                        .changesets
+                        .insert(id, Some(workspace.as_str().to_owned()));
                     facts.workspace(workspace.as_str(), Some(created.head), created.version);
                     drop(facts);
                     client_shared.stats().commits += 1;

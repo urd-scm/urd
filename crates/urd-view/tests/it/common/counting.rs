@@ -252,6 +252,21 @@ impl<A: RepoApi> RepoApi for Counting<'_, A> {
         self.inner.delete_workspace(name, expected).await
     }
 
+    async fn undelete_workspace(&self, name: &WorkspaceName) -> Result<WorkspaceInfo, Error> {
+        self.inner.undelete_workspace(name).await
+    }
+
+    async fn set_workspace_expiry(
+        &self,
+        name: &WorkspaceName,
+        expires: Option<i64>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.inner
+            .set_workspace_expiry(name, expires, expected)
+            .await
+    }
+
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
         self.inner.reference(name).await
     }
