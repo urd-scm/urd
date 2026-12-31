@@ -6,7 +6,8 @@
 // - `invalid_argument` or `failed_precondition`: the call breaks a rule (`Refusal`); asking
 //   again gives the same refusal.
 // - `not_found`: a read is at a changeset the repository does not know. (A `not_found`
-//   without a `RepoError` says there is no repository of that name.)
+//   without a `RepoError` says there is no repository of that name, or none the call's
+//   token reads: a repository the caller may not read answers as one that is not there.)
 // - `aborted`: a creation or a move of a ref lost its race; the detail gives the workspace
 //   or the ref as it is now.
 // - `unavailable`: a store failed, or is busy; asking again is safe.

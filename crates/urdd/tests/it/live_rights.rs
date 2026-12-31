@@ -39,7 +39,7 @@ async fn most(client: &RemoteClient) -> String {
     let words = |result: Result<(), Error>| match result {
         Ok(()) => None,
         Err(error) => match failure(Err::<(), _>(error)) {
-            (TransportKind::Denied, _) => Some("none".to_owned()),
+            (TransportKind::Denied | TransportKind::NoRepository, _) => Some("none".to_owned()),
             (TransportKind::Unauthenticated, why) => Some(format!("unauthenticated: {why}")),
             (kind, why) => panic!("{kind:?}: {why}"),
         },

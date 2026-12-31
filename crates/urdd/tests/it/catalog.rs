@@ -18,12 +18,15 @@ use crate::common;
 use std::time::Duration;
 
 use common::keys::TestKey;
-use common::signin::{add, add_key, create_repo, failure, grant, list_repos, set_public, sign_in};
+use common::signin::{
+    add, add_key, create_repo, failure, grant, list_repos, mint, set_public, sign_in,
+};
 use common::{Running, folder_with, run};
 use connectrpc::ErrorCode;
 use urd_auth::{Op, Repos, Rights, Token};
 use urd_engine::{RepoApi, TransportKind};
 use urd_env::{Env as _, RealEnv};
+use urd_proto::auth::v1 as pa;
 use urd_rpc::RemoteClient;
 use urdd::users;
 use urdd::{Config, folder};
@@ -119,10 +122,10 @@ fn the_create_right_makes_a_repository_with_its_grants_and_administers_nothing()
         admin.refs(None, 10).await.unwrap();
         // The maker neither reads nor writes nor administers what it made.
         let made = with(&running, "ada/web", &maker);
-        assert_eq!(kind(made.refs(None, 10).await), TransportKind::Denied);
+        assert_eq!(kind(made.refs(None, 10).await), TransportKind::NoRepository);
         assert_eq!(
             kind(made.put_contents(vec![b"x".to_vec()]).await),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         let refused = set_public(&as_maker, "ada/web", true).await.unwrap_err();
         assert_eq!(refused.code, ErrorCode::NotFound);
@@ -257,7 +260,7 @@ fn the_created_scope_reaches_what_its_user_makes_after_and_never_another_makers(
         // Granted by the admin, yet out of her key's scope.
         assert_eq!(
             kind(with(&running, "elsewhere", &carol).refs(None, 10).await),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         // A repository the forge makes later is reached by the same token.
         create_repo(&as_forge, "later", false, &[("carol", "read")])
@@ -267,6 +270,23 @@ fn the_created_scope_reaches_what_its_user_makes_after_and_never_another_makers(
             .refs(None, 10)
             .await
             .unwrap();
+        // Its mint right reaches what it made, and not another's.
+        let asked = |repo: &str| pa::MintRequest {
+            user: "carol".to_owned(),
+            repositories: vec![repo.to_owned()],
+            op: "read".to_owned(),
+            ..Default::default()
+        };
+        let minted = mint(&as_forge, asked("later")).await.unwrap();
+        let minted: Token = minted.token.parse().unwrap();
+        with(&running, "later", &minted)
+            .refs(None, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            kind(mint(&as_forge, asked("elsewhere")).await),
+            TransportKind::Denied
+        );
     });
 }
 
@@ -315,7 +335,7 @@ fn read_on_created_follows_what_its_user_made_and_lists_exactly_that() {
                     .workspaces(None, None, 10)
                     .await
             ),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
     });
 }

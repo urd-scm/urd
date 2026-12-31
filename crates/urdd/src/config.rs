@@ -9,6 +9,7 @@
 //! | `limits.connections` | integer | 4,096 | connections served at once: past it, a new one waits to be accepted |
 //! | `limits.calls` | integer | 1,024 | calls in flight, in all |
 //! | `limits.calls_per_connection` | integer | 128 | calls in flight on one connection |
+//! | `limits.calls_without_token_per_address` | integer | 32 | calls with no token in flight from one address, as reads of public repositories |
 //! | `limits.request_bytes` | integer | 512 MiB | bytes of requests being read, in all |
 //! | `limits.call_ms` | integer | 60,000 | the longest a call may take, its request read included |
 //! | `limits.stop_ms` | integer | 10,000 | at a stop, how long calls in flight may take to finish |
@@ -159,6 +160,9 @@ pub struct Limits {
     pub calls: u32,
     /// Calls in flight on one connection.
     pub calls_per_connection: u32,
+    /// Calls with no token in flight from one address, as reads of public repositories
+    /// and sign-ins are: past it, another is refused.
+    pub calls_without_token_per_address: u32,
     /// Bytes of requests being read, in all: a request counts for the length it declares,
     /// or for the bytes of it read so far when it declares none, until the end of its call.
     pub request_bytes: u64,
@@ -174,6 +178,7 @@ impl Default for Limits {
             connections: 4096,
             calls: 1024,
             calls_per_connection: 128,
+            calls_without_token_per_address: 32,
             request_bytes: 512 << 20,
             call_time: Duration::from_secs(60),
             stop_time: Duration::from_secs(10),
@@ -265,6 +270,9 @@ impl Config {
                             "calls_per_connection" => {
                                 limits.calls_per_connection = small(&full, n)?;
                             }
+                            "calls_without_token_per_address" => {
+                                limits.calls_without_token_per_address = small(&full, n)?;
+                            }
                             "request_bytes" => limits.request_bytes = n,
                             "call_ms" => limits.call_time = Duration::from_millis(n),
                             "stop_ms" => limits.stop_time = Duration::from_millis(n),
@@ -352,6 +360,9 @@ impl Config {
              # Calls in flight, in all and on one connection: past them, a call is refused.\n\
              calls = {calls}\n\
              calls_per_connection = {per_connection}\n\
+             # Calls with no token in flight from one address, as reads of public\n\
+             # repositories.\n\
+             calls_without_token_per_address = {without_token}\n\
              # Bytes of requests being read at once, in all.\n\
              request_bytes = {bytes}\n\
              # The longest a call may take, its request read included, in milliseconds.\n\
@@ -390,6 +401,7 @@ impl Config {
             connections = limits.connections,
             calls = limits.calls,
             per_connection = limits.calls_per_connection,
+            without_token = limits.calls_without_token_per_address,
             bytes = limits.request_bytes,
             call = limits.call_time.as_millis(),
             stop = limits.stop_time.as_millis(),

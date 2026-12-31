@@ -220,12 +220,14 @@ fn a_good_token_that_does_not_allow_the_call_is_denied_and_changes_nothing() {
             ),
             TransportKind::Denied
         );
+        // A token that does not read the repository learns nothing of it: the answer of a
+        // repository that is not there.
         let other = checked
             .client("mono")
             .with_token(&checked.token(Repos::One("web".to_owned()), Op::Admin));
         assert_eq!(
             read_and_write(&other).await,
-            (TransportKind::Denied, TransportKind::Denied)
+            (TransportKind::NoRepository, TransportKind::NoRepository)
         );
         assert_eq!(checked.state().await, before);
         // Neither failure is worth a retry: the same token gets the same answer.
@@ -554,7 +556,10 @@ fn a_token_narrowed_by_its_holder_is_honoured_as_it_is() {
             TransportKind::Denied
         );
         let web = checked.client("web").with_token(&narrow);
-        assert_eq!(kind(web.has_contents(&[]).await), TransportKind::Denied);
+        assert_eq!(
+            kind(web.has_contents(&[]).await),
+            TransportKind::NoRepository
+        );
         // The token it came from still writes both.
         for repo in ["mono", "web"] {
             let client = checked.client(repo).with_token(&wide);

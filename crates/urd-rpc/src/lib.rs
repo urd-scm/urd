@@ -95,8 +95,12 @@
 //! from one table, [`CLASSES`]. A client sends its token with [`RemoteClient::with_token`].
 //! A call refused for its token fails with
 //! [`TransportKind::Unauthenticated`](urd_engine::TransportKind::Unauthenticated) when it
-//! has no good token, and [`TransportKind::Denied`](urd_engine::TransportKind::Denied) when
-//! its token does not allow it. The tokens themselves are `urd-auth`'s.
+//! has no good token, [`TransportKind::Denied`](urd_engine::TransportKind::Denied) when its
+//! token reads the repository and does not allow the call, and
+//! [`TransportKind::NoRepository`](urd_engine::TransportKind::NoRepository) when it does
+//! not read it, as for a repository that is not there. A server may let anyone read its
+//! public repositories, with no token ([`Guard::with_public`]). The tokens themselves are
+//! `urd-auth`'s.
 //!
 //! There are no retries here: a server adds its own layers to the [`router`], and a client
 //! adds its headers with [`RemoteClient::with_headers`].
@@ -116,7 +120,7 @@ mod view;
 mod watch;
 mod wire;
 
-pub use auth::{CLASSES, Guard, OWNED, Writes, class};
+pub use auth::{CLASSES, Guard, OWNED, Public, SIGNED, Writes, class};
 pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, RemoteClient};
 pub use errors::{RemoteCause, connect_error};
 pub use objects::{

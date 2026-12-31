@@ -320,12 +320,14 @@ impl<E: Env> Server<E> {
         // call, the token of one that comes through is checked, and only then is its
         // repository opened. Innermost, every answer waits until what it could show is
         // durable.
+        let registry = Arc::clone(self.roster.registry());
+        let public: urd_rpc::Public = Arc::new(move |name| registry.is_public(name));
         let options = ServiceOptions::default()
             .with_interceptor(Arc::clone(&admission))
-            .with_interceptor(Arc::new(Guard::repositories(
-                self.env.clone(),
-                Arc::clone(&self.verifier),
-            )))
+            .with_interceptor(Arc::new(
+                Guard::repositories(self.env.clone(), Arc::clone(&self.verifier))
+                    .with_public(public),
+            ))
             .with_interceptor(Arc::new(Opener(Arc::clone(repos))))
             .with_interceptor(Arc::new(Settle::<E>::new()))
             .with_time_limit(limits.call_time);

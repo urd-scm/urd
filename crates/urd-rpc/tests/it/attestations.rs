@@ -468,15 +468,15 @@ fn a_call_without_a_token_that_reads_the_repository_attests_nothing() {
                     .attest(head, About::Change, &approval, None, None, None)
                     .await
             ),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         assert_eq!(
             transport(elsewhere.attestations(head).await),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         assert_eq!(
             transport(elsewhere.attestation_log(None, 1).await),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         assert_eq!(
             transport(
@@ -484,7 +484,7 @@ fn a_call_without_a_token_that_reads_the_repository_attests_nothing() {
                     .revoke(head, About::Change, &approval, "ada", None)
                     .await
             ),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         let kept = checked.engine.attestations(head).await.unwrap();
         assert!(kept.of_change.is_empty() && kept.of_tree.is_empty());

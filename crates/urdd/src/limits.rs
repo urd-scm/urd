@@ -14,12 +14,20 @@
 //! and a call whose body passes the limit is refused with `resource_exhausted`, as the rest
 //! are. Its permits too go with the call, and come back when it ends.
 //!
+//! **Calls with no token** are counted by the address they come from too: a read of a
+//! public repository needs none, and one address must not take the server's calls with
+//! such reads. Past [`Limits::calls_without_token_per_address`] in flight from one address,
+//! a call with no token is refused with `resource_exhausted`, as the others are; a call
+//! with a token never counts there.
+//!
 //! The time limit of a call is the service's own (see
 //! [`ServiceOptions`](urd_rpc::ServiceOptions)).
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,7 +35,7 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use connectrpc::{ConnectError, Interceptor, RequestHead};
-use http::header::CONTENT_LENGTH;
+use http::header::{AUTHORIZATION, CONTENT_LENGTH};
 use http::{HeaderMap, Request, Response};
 use http_body::{Body, Frame, SizeHint};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -46,6 +54,53 @@ struct Admitted {
     _connection: Option<OwnedSemaphorePermit>,
     /// None for a request that declares no length, whose bytes are metered as they come.
     _bytes: Option<OwnedSemaphorePermit>,
+    /// Its place among the calls with no token of its address, if it has none.
+    _without_token: Option<WithoutToken>,
+}
+
+/// The calls with no token in flight, by the address they come from: an address is here
+/// while it has one.
+struct ByAddress {
+    most: u32,
+    calls: Mutex<BTreeMap<IpAddr, u32>>,
+}
+
+impl ByAddress {
+    /// A place for a call with no token from `address`, if it has fewer than the most.
+    fn take(self: &Arc<Self>, address: IpAddr) -> Option<WithoutToken> {
+        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = calls.get(&address).copied().unwrap_or(0);
+        if count >= self.most {
+            return None;
+        }
+        calls.insert(address, count + 1);
+        Some(WithoutToken {
+            by_address: Arc::clone(self),
+            address,
+        })
+    }
+}
+
+/// The place of a call with no token among those of its address, given back when it ends.
+struct WithoutToken {
+    by_address: Arc<ByAddress>,
+    address: IpAddr,
+}
+
+impl Drop for WithoutToken {
+    fn drop(&mut self) {
+        let mut calls = self
+            .by_address
+            .calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = calls.get_mut(&self.address) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                calls.remove(&self.address);
+            }
+        }
+    }
 }
 
 /// The unit of the semaphore of bytes: a KiB, so that a count of permits fits a `u32`.
@@ -64,6 +119,7 @@ pub(crate) struct Admission {
     calls: Arc<Semaphore>,
     calls_max: u32,
     budget: Budget,
+    without_token: Arc<ByAddress>,
 }
 
 impl Admission {
@@ -79,6 +135,10 @@ impl Admission {
                 )),
                 units,
             },
+            without_token: Arc::new(ByAddress {
+                most: limits.calls_without_token_per_address,
+                calls: Mutex::new(BTreeMap::new()),
+            }),
         }
     }
 
@@ -114,6 +174,20 @@ impl Interceptor for Admission {
             })?),
             None => None,
         };
+        let without_token = match head.peer_addr() {
+            Some(peer) if head.header(AUTHORIZATION).is_none() => Some(
+                self.without_token
+                    .take(peer.ip().to_canonical())
+                    .ok_or_else(|| {
+                        ConnectError::resource_exhausted(format!(
+                            "this address has {} calls with no token in flight, the most the \
+                             server takes from one: try again later, or with a token",
+                            self.without_token.most
+                        ))
+                    })?,
+            ),
+            _ => None,
+        };
         let bytes = match declared(head.headers()) {
             Some(declared) => {
                 let bytes = declared.min(MAX_MESSAGE_BYTES as u64);
@@ -136,6 +210,7 @@ impl Interceptor for Admission {
             _call: call,
             _connection: connection,
             _bytes: bytes,
+            _without_token: without_token,
         }));
         Ok(())
     }

@@ -7,8 +7,20 @@
 //! token against the call's repository and what the call needs, at the time of the
 //! environment, with a [`Verifier`]:
 //!
-//! - no token, or one that is not good, is refused with Connect's `unauthenticated`;
-//! - a good token that does not allow the call, with `permission_denied`.
+//! - no token, or one that is not good, is refused with Connect's `unauthenticated`, but
+//!   for a read of a public repository (see below);
+//! - a good token that does not allow the call, with `permission_denied` if it reads the
+//!   repository, and otherwise with `not_found`, in the words of a repository that is not
+//!   there (`no repository named "<name>"`): a caller learns nothing of a repository it may
+//!   not read, not even that it is there. A call with no token is refused alike whether its
+//!   repository is private or not there.
+//!
+//! **A read of a public repository** ([`Guard::with_public`]) is answered to any caller.
+//! One whose token does not read the repository, or that has none, reads it as no one: its
+//! [`Caller`](urd_auth::Caller) names the user `""`, which no region names, so that it
+//! never reads a region's folders; and it makes no attestation and revokes none
+//! ([`SIGNED`]), which record who calls. It never writes. The services of the server itself
+//! have no public calls.
 //!
 //! What each method needs is one table, [`CLASSES`], which a test holds to the definitions
 //! of the services: every method has a class there. A method the table does not class is
@@ -71,6 +83,10 @@ const ATTEST_ADMINISTERED: &[&str] = &["Revoke"];
 /// writer sets and removes those of a change (and of a workspace it writes), a token that
 /// administers the repository those of the repository, and redacts any.
 const ATTACH: &str = urd_proto::ATTACH_SERVICE;
+
+/// The methods that read alone, as [`CLASSES`] classes them, yet record who calls: a caller
+/// that reads a public repository as no one calls none of them.
+pub const SIGNED: &[(&str, &str)] = &[(ATTEST, "Attest"), (ATTEST, "Revoke")];
 
 /// The methods of the service of attachments whose handler needs to know whether the token
 /// administers the repository: a write of an attachment of the repository is an admin's,
@@ -211,11 +227,16 @@ enum Scope {
     Server(Op),
 }
 
+/// Whether the repository of a name is public: read by any caller, with a token or not.
+pub type Public = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// The interceptor that checks the token of each call, before its body is read.
 pub struct Guard<E: Env> {
     env: E,
     verifier: Arc<Verifier>,
     scope: Scope,
+    /// Which repositories are public; none if absent.
+    public: Option<Public>,
 }
 
 impl<E: Env> std::fmt::Debug for Guard<E> {
@@ -236,7 +257,16 @@ impl<E: Env> Guard<E> {
             env,
             verifier,
             scope: Scope::Repositories,
+            public: None,
         }
+    }
+
+    /// The same guard, which lets any caller read the repositories `public` says are
+    /// public, with a token or without one, as no one.
+    #[must_use]
+    pub fn with_public(mut self, public: Public) -> Self {
+        self.public = Some(public);
+        self
     }
 
     /// The guard of a service of the server itself, such as one that makes repositories:
@@ -246,6 +276,111 @@ impl<E: Env> Guard<E> {
             env,
             verifier,
             scope: Scope::Server(op),
+            public: None,
+        }
+    }
+}
+
+/// What a call is checked for: its call, and what of it the handler needs to know.
+struct Asked<'a> {
+    call: Call<'a>,
+    /// Whether the handler needs to know if the token administers the repository.
+    owned: bool,
+    /// Whether the handler needs to know if the token writes the repository.
+    attests: bool,
+    /// Whether it records who calls ([`SIGNED`]).
+    signed: bool,
+}
+
+/// The refusal of a call with no token.
+const NO_TOKEN: &str =
+    "the call carries no token: send one in a header `Authorization: Bearer <token>`";
+
+/// The answer to a call on the repository `repo` that the caller may not read: that of a
+/// repository that is not there, as a server answers it.
+fn not_found(repo: &str) -> ConnectError {
+    ConnectError::not_found(format!("no repository named {repo:?}"))
+}
+
+/// The caller of a read of a public repository by no one: a token that does not read it,
+/// or none.
+fn no_one() -> urd_auth::Caller {
+    urd_auth::Caller {
+        user: String::new(),
+        token: String::new(),
+        by: None,
+    }
+}
+
+impl<E: Env> Guard<E> {
+    /// What the call of `head` needs.
+    fn asked<'a>(&self, head: &'a RequestHead<'_>) -> Result<Asked<'a>, ConnectError> {
+        if let Scope::Server(op) = self.scope {
+            let call = Call {
+                target: Target::Server,
+                op,
+            };
+            return Ok(Asked {
+                call,
+                owned: false,
+                attests: false,
+                signed: false,
+            });
+        }
+        let (service, method) = head
+            .path()
+            .trim_start_matches('/')
+            .split_once('/')
+            .unwrap_or_default();
+        let op = class(service, method).ok_or_else(|| {
+            ConnectError::permission_denied(format!(
+                "no token allows {service}/{method}, which has no class"
+            ))
+        })?;
+        let repo = head
+            .extensions()
+            .get::<RepoName>()
+            .map_or("", |name| name.0.as_str());
+        Ok(Asked {
+            call: Call {
+                target: Target::Repo(repo),
+                op,
+            },
+            owned: (service == REPO && OWNED.contains(&method))
+                || (service == ATTEST && ATTEST_ADMINISTERED.contains(&method))
+                || (service == ATTACH && ATTACH_ADMINISTERED.contains(&method)),
+            attests: service == ATTEST && method == "Attest",
+            signed: SIGNED.contains(&(service, method)),
+        })
+    }
+
+    /// Whether the call `asked` is answered to anyone: it reads a public repository, and
+    /// records nothing of who calls.
+    fn public_read(&self, asked: &Asked<'_>) -> bool {
+        let Target::Repo(repo) = asked.call.target else {
+            return false;
+        };
+        asked.call.op == Op::Read
+            && !asked.signed
+            && self.public.as_ref().is_some_and(|public| public(repo))
+    }
+
+    /// The refusal of `call`, which the good token `token` does not allow for `why`:
+    /// `permission_denied` if the token reads the repository, or it is public; otherwise
+    /// the `not_found` of a repository that is not there.
+    fn refusal(&self, token: &str, call: &Call<'_>, why: String) -> ConnectError {
+        let Target::Repo(repo) = call.target else {
+            return ConnectError::permission_denied(why);
+        };
+        let read = Call {
+            op: Op::Read,
+            ..*call
+        };
+        let public = self.public.as_ref().is_some_and(|public| public(repo));
+        if public || self.verifier.check(token, &read, self.env.now()).is_ok() {
+            ConnectError::permission_denied(why)
+        } else {
+            not_found(repo)
         }
     }
 }
@@ -253,67 +388,42 @@ impl<E: Env> Guard<E> {
 #[connectrpc::async_trait]
 impl<E: Env> Interceptor for Guard<E> {
     async fn intercept_head(&self, head: &mut RequestHead<'_>) -> Result<(), ConnectError> {
-        let Some(token) = bearer(head) else {
-            return Err(ConnectError::unauthenticated(
-                "the call carries no token: send one in a header `Authorization: Bearer <token>`",
-            ));
-        };
-        let mut owned = false;
-        let mut attests = false;
-        let call = match self.scope {
-            Scope::Repositories => {
-                let (service, method) = head
-                    .path()
-                    .trim_start_matches('/')
-                    .split_once('/')
-                    .unwrap_or_default();
-                let op = class(service, method).ok_or_else(|| {
-                    ConnectError::permission_denied(format!(
-                        "no token allows {service}/{method}, which has no class"
-                    ))
-                })?;
-                owned = (service == REPO && OWNED.contains(&method))
-                    || (service == ATTEST && ATTEST_ADMINISTERED.contains(&method))
-                    || (service == ATTACH && ATTACH_ADMINISTERED.contains(&method));
-                attests = service == ATTEST && method == "Attest";
-                let repo = head
-                    .extensions()
-                    .get::<RepoName>()
-                    .map_or("", |name| name.0.as_str());
-                Call {
-                    target: Target::Repo(repo),
-                    op,
-                }
-            }
-            Scope::Server(op) => Call {
-                target: Target::Server,
-                op,
-            },
-        };
+        let token = bearer(head);
+        let asked = self.asked(head)?;
+        let (call, owned, attests) = (asked.call, asked.owned, asked.attests);
         let now = self.env.now();
-        match self.verifier.check(token, &call, now) {
-            Ok(caller) => {
-                // What the token allows beyond the call, checked before the call's borrow of
-                // the head ends.
-                let allows = |op| {
-                    self.verifier
-                        .check(token, &Call { op, ..call }, now)
-                        .is_ok()
-                };
-                let writes = attests.then(|| Writes(allows(Op::Write)));
-                let administers = owned.then(|| Administers(allows(Op::Admin)));
-                if let Some(writes) = writes {
-                    head.extensions_mut().insert(writes);
+        let (token, caller) =
+            match token.map(|token| (token, self.verifier.check(token, &call, now))) {
+                Some((token, Ok(caller))) => (token, caller),
+                Some((_, Err(Refusal::Unauthenticated(why)))) => {
+                    return Err(ConnectError::unauthenticated(why));
                 }
-                if let Some(administers) = administers {
-                    head.extensions_mut().insert(administers);
+                // As no one: a read, of a method that needs to know nothing more.
+                _ if self.public_read(&asked) => {
+                    head.extensions_mut().insert(no_one());
+                    return Ok(());
                 }
-                head.extensions_mut().insert(caller);
-                Ok(())
-            }
-            Err(Refusal::Unauthenticated(why)) => Err(ConnectError::unauthenticated(why)),
-            Err(Refusal::Denied(why)) => Err(ConnectError::permission_denied(why)),
+                Some((token, Err(Refusal::Denied(why)))) => {
+                    return Err(self.refusal(token, &call, why));
+                }
+                None => return Err(ConnectError::unauthenticated(NO_TOKEN)),
+            };
+        // What the token allows beyond the call.
+        let allows = |op| {
+            self.verifier
+                .check(token, &Call { op, ..call }, now)
+                .is_ok()
+        };
+        let writes = attests.then(|| Writes(allows(Op::Write)));
+        let administers = owned.then(|| Administers(allows(Op::Admin)));
+        if let Some(writes) = writes {
+            head.extensions_mut().insert(writes);
         }
+        if let Some(administers) = administers {
+            head.extensions_mut().insert(administers);
+        }
+        head.extensions_mut().insert(caller);
+        Ok(())
     }
 }
 
