@@ -70,6 +70,10 @@ urd-rpc = { path = "../urd-rpc" }
 urd-store.workspace = true
 urd-types.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# The limit of open files, raised to the hard one at the start.
+rustix = { workspace = true, features = ["process"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # The merge by syntax trees of the files the server merges, in sandboxed workers of the
 # program itself.

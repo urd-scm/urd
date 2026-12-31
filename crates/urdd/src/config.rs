@@ -147,7 +147,8 @@ pub struct Tls {
 pub struct Limits {
     /// Connections to the repositories served at once: past it, a new connection waits in
     /// the listening socket's queue until one ends, rather than being taken in and failing
-    /// for want of a file.
+    /// for want of a file. The program raises its limit of open files for them at its start,
+    /// and warns when the system's limit leaves too few (see [`open_files`](crate::open_files)).
     pub connections: u32,
     /// Calls in flight, in all.
     pub calls: u32,
