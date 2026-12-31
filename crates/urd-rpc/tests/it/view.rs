@@ -31,6 +31,7 @@ use urd_engine::{
 use urd_env::{Env, Net, RealEnv};
 use urd_proto::view::v1 as pv;
 use urd_proto::view::v1::resolve_response::Outcome;
+use urd_types::agent::{Agent, AgentId, AgentProgram, Model};
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
 use urd_types::id::{ChangeId, ChangesetId, ContentId};
 use urd_types::path::RepoPath;
@@ -141,6 +142,8 @@ struct Case {
     committer: Option<(Person, Timestamp)>,
     message: String,
     change: Option<[u8; ChangeId::LEN]>,
+    /// The agent that made it, if one did: whether it gave its id, and its program.
+    agent: Option<(bool, bool)>,
 }
 
 fn case() -> impl Strategy<Value = Case> {
@@ -153,9 +156,10 @@ fn case() -> impl Strategy<Value = Case> {
         prop::option::of((person(), time())),
         "\\PC{0,30}(\n\n\\PC{0,30})?",
         prop::option::of(any::<[u8; ChangeId::LEN]>()),
+        prop::option::of((any::<bool>(), any::<bool>())),
     )
         .prop_map(
-            |(parent, changes, author, author_time, committer, message, change)| Case {
+            |(parent, changes, author, author_time, committer, message, change, agent)| Case {
                 parent,
                 changes,
                 author,
@@ -163,6 +167,7 @@ fn case() -> impl Strategy<Value = Case> {
                 committer,
                 message,
                 change,
+                agent,
             },
         )
 }
@@ -196,6 +201,15 @@ impl Case {
         (modified, added, removed)
     }
 
+    /// The agent that made the changeset, if one did.
+    fn agent(&self) -> Option<Agent> {
+        self.agent.map(|(id, program)| Agent {
+            model: Model::new("acme,large,2.1").unwrap(),
+            id: id.then(|| AgentId::new("run-7").unwrap()),
+            program: program.then(|| AgentProgram::new("acme-cli/3.1").unwrap()),
+        })
+    }
+
     /// The parent and the changeset.
     fn changesets(&self) -> (Changeset, Changeset) {
         let files = self
@@ -210,6 +224,7 @@ impl Case {
         child.message.clone_from(&self.message);
         child.file_changes = FileChanges::Inline(self.file_changes());
         child.change_id = self.change.map(ChangeId::from_bytes);
+        child.provenance = self.agent().map(|agent| agent.provenance());
         if let Some((committer, time)) = &self.committer {
             child.committer = Some(committer.clone());
             child.commit_time = Some(*time);
@@ -290,6 +305,22 @@ async fn check_decoded(
             assert_eq!(decoded.text, change.to_string());
         }
         None => assert!(decoded.change.as_option().is_none()),
+    }
+    // The agent that made it, as it declared itself, if one did.
+    match case.agent() {
+        Some(agent) => {
+            let decoded = decoded.agent.as_option().unwrap();
+            assert_eq!(decoded.model, agent.model.as_str());
+            assert_eq!(
+                decoded.id.as_deref(),
+                agent.id.as_ref().map(AgentId::as_str)
+            );
+            assert_eq!(
+                decoded.program.as_deref(),
+                agent.program.as_ref().map(AgentProgram::as_str)
+            );
+        }
+        None => assert!(decoded.agent.as_option().is_none()),
     }
     let files = decoded.files.as_option().unwrap();
     assert_eq!(
