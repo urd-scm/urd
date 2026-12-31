@@ -71,14 +71,20 @@ pub enum Repos {
     All,
     /// One repository, by its name.
     One(String),
+    /// The repositories the token's own user made, written `+created`: which they are is
+    /// asked of the server at each call (see [`People::made`](crate::People::made)), so a
+    /// repository made after the token reaches it. Only in a token of written rights.
+    Created,
 }
 
 impl Repos {
-    /// Its value in the fact `repo`: the name, or `*`.
+    /// Its value in the facts `repo`, `right`, `users` and `mint`: the name, `*` or
+    /// `+created`.
     pub fn as_str(&self) -> &str {
         match self {
             Self::All => ALL_REPOS,
             Self::One(name) => name,
+            Self::Created => CREATED_REPOS,
         }
     }
 }
@@ -92,13 +98,15 @@ impl fmt::Display for Repos {
 impl FromStr for Repos {
     type Err = TokenError;
 
-    /// `*` for every repository, or a repository's name.
+    /// `*` for every repository, `+created` for those the token's user made, or a
+    /// repository's name.
     fn from_str(text: &str) -> Result<Self, TokenError> {
         match text {
             "" => Err(TokenError::Invalid {
                 why: "an empty name of a repository".to_owned(),
             }),
             ALL_REPOS => Ok(Self::All),
+            CREATED_REPOS => Ok(Self::Created),
             name => Ok(Self::One(name.to_owned())),
         }
     }
@@ -106,6 +114,10 @@ impl FromStr for Repos {
 
 /// The value of the facts `repo` and `resource` that stands for every repository.
 pub(crate) const ALL_REPOS: &str = "*";
+
+/// The value of the facts `right`, `users` and `mint` that stands for the repositories the
+/// token's user made: no repository's name starts with `+`.
+pub(crate) const CREATED_REPOS: &str = "+created";
 
 /// What a token grants: the facts of its first block.
 ///
@@ -128,7 +140,9 @@ pub struct Grant {
 /// grants.
 ///
 /// Its first block holds `user`, a fact `right($repo, $op)` per grant, a fact `users($repo)`
-/// per repository whose users it manages, and `expires` (see the crate's documentation).
+/// per repository whose users it manages, `mint($repo)` per repository it has tokens minted
+/// for, `create("*")` if it makes repositories, and `expires` (see the crate's
+/// documentation). A grant on [`Repos::Created`] reads at most.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rights {
     /// Who it is for.
@@ -144,6 +158,9 @@ pub struct Rights {
     /// right of a service acting for them, such as a forge. As the users right, it gives no
     /// access to a repository and an admin's token does not hold it.
     pub mint: Vec<Repos>,
+    /// Whether it makes repositories: the create right, held on the server, which gives
+    /// nothing else of admin, and an admin's token does not hold it either.
+    pub create: bool,
     /// Who asked for it, if a token of the mint right did; `None` for a sign-in's.
     pub by: Option<MintedBy>,
     /// When it expires, to the second.
@@ -330,11 +347,16 @@ impl RootKey {
     /// # Errors
     ///
     /// [`TokenError::Invalid`] for an empty user or repository name, a repository named
-    /// `*`, or an expiry before 1970; [`TokenError::Random`] if `env` has no randomness to
-    /// give.
+    /// `*`, [`Repos::Created`], or an expiry before 1970; [`TokenError::Random`] if `env`
+    /// has no randomness to give.
     pub fn mint<E: Env>(&self, env: &E, grant: &Grant) -> Result<Token, TokenError> {
         check_user(&grant.user)?;
         check_repos(&grant.repos)?;
+        if grant.repos == Repos::Created {
+            return Err(TokenError::Invalid {
+                why: "a grant by hand names its repositories, or every one".to_owned(),
+            });
+        }
         let expires = date(grant.expires)?;
         let expiry = expiry_check(grant.expires)?;
         let builder = Biscuit::builder()
@@ -347,13 +369,14 @@ impl RootKey {
         self.sign(env, builder)
     }
 
-    /// A token that grants `rights`, signed by this key: what a sign-in gives a user.
+    /// A token that grants `rights`, signed by this key: rights written in the token, which
+    /// it keeps until it expires.
     ///
     /// # Errors
     ///
     /// As [`RootKey::mint`]: [`TokenError::Invalid`] for an empty user or repository name, a
-    /// repository named `*`, or an expiry before 1970; [`TokenError::Random`] if `env` has
-    /// no randomness to give.
+    /// repository named `*`, a grant on [`Repos::Created`] above `read`, or an expiry before
+    /// 1970; [`TokenError::Random`] if `env` has no randomness to give.
     pub fn mint_rights<E: Env>(&self, env: &E, rights: &Rights) -> Result<Token, TokenError> {
         check_user(&rights.user)?;
         for repos in rights
@@ -365,11 +388,25 @@ impl RootKey {
         {
             check_repos(repos)?;
         }
+        if rights
+            .grants
+            .iter()
+            .any(|(repos, op)| *repos == Repos::Created && *op != Op::Read)
+        {
+            return Err(TokenError::Invalid {
+                why: "a right on the repositories its user made reads at most".to_owned(),
+            });
+        }
         let expires = date(rights.expires)?;
         let expiry = expiry_check(rights.expires)?;
         let mut builder = Biscuit::builder()
             .fact(fact("user", &[string(&rights.user)]))
             .map_err(|error| invalid(&error))?;
+        if rights.create {
+            builder = builder
+                .fact(fact("create", &[string(ALL_REPOS)]))
+                .map_err(|error| invalid(&error))?;
+        }
         for (repos, op) in &rights.grants {
             builder = builder
                 .fact(fact(
@@ -549,10 +586,10 @@ fn check_user(user: &str) -> Result<(), TokenError> {
     Ok(())
 }
 
-/// Checks that `repos` is `*` or names a repository: not empty, nor `*` itself.
+/// Checks that a repository `repos` names is one: not empty, nor `*` or `+created` itself.
 fn check_repos(repos: &Repos) -> Result<(), TokenError> {
     if let Repos::One(name) = repos
-        && (name.is_empty() || name == ALL_REPOS)
+        && (name.is_empty() || name == ALL_REPOS || name == CREATED_REPOS)
     {
         return Err(TokenError::Invalid {
             why: format!("{name:?} is not the name of a repository"),

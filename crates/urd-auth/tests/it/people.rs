@@ -70,6 +70,10 @@ impl People for Book {
             .cloned()
             .unwrap_or(Err(Gone::User))
     }
+
+    fn made(&self, _: &str, _: &str) -> bool {
+        false
+    }
 }
 
 /// What the people say of a person who has `grants` and manages the users of `users`.
@@ -373,6 +377,7 @@ fn a_token_of_written_rights_keeps_them_and_the_people_are_not_asked() {
                 grants: vec![(one("mono"), Op::Write)],
                 users: vec![one("mono")],
                 mint: vec![],
+                create: false,
                 by: None,
                 expires: now() + Duration::from_hours(8),
             },

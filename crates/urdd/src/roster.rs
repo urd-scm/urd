@@ -276,6 +276,11 @@ impl People for Roster {
         };
         Ok(Held { grants, users })
     }
+
+    /// The server keeps no record yet of who made a repository: none is reached as made.
+    fn made(&self, _user: &str, _repo: &str) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
