@@ -694,7 +694,15 @@ fn a_user_removes_a_lost_key_with_the_proof_of_another_and_sees_the_caps() {
         let text = urd(&env, &root, &vars, &line).await;
         assert_eq!(text.exit, Exit::Ok, "{text:?}");
         assert!(text.out.contains(&own), "{text:?}");
-        let listed = doc(&urd(&env, &root, &vars, &["key", "list", &url, "--json"]).await);
+        // The token of the desktop's sign-in is refused from the next call, saying why.
+        let listing = ["key", "list", &url, "--json"];
+        let refused = urd(&env, &root, &vars, &listing).await;
+        let (code, _) = failed(&refused);
+        assert_eq!(code, "unauthenticated");
+        assert!(refused.out.contains(&own), "{refused:?}");
+        let line = ["login", &url, "--key", tablet_arg];
+        assert_eq!(urd(&env, &root, &vars, &line).await.exit, Exit::Ok);
+        let listed = doc(&urd(&env, &root, &vars, &listing).await);
         let fingerprints: Vec<&str> = listed["keys"]
             .as_array()
             .unwrap()
