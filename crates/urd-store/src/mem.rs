@@ -10,7 +10,9 @@
 //!
 //! The objects of the public namespace are in one map, those of each region in a map of its
 //! own: so the public namespace costs what it cost before regions, and a region's objects
-//! are keyed by `(namespace, id)`.
+//! are keyed by `(namespace, id)`. A bubble is a map of its namespaces, its public part and
+//! a region's, in the map of the bubbles, or in the map of the trash: dropping it moves it
+//! from one to the other, whole.
 //!
 //! The maps are ordered, so nothing here depends on a hasher seeded at random.
 
@@ -24,13 +26,13 @@ use urd_types::Hash;
 use urd_types::object::ObjectType;
 
 use crate::{
-    Namespace, ObjectBackend, Put, REGION_RECORDS_PREFIX, RegionId, SetOnce, StoreError, Stored,
-    check_key, check_keys, check_namespace, check_object, check_record, check_records,
-    region_records_prefix,
+    BubbleId, Namespace, ObjectBackend, Put, REGION_RECORDS_PREFIX, RegionId, SetOnce, StoreError,
+    Stored, bubble_records_prefix, check_key, check_keys, check_namespace, check_object,
+    check_record, check_records, region_records_prefix,
 };
 
-/// A store in memory, and the reference model of [`ObjectBackend`]. It keeps regions: each
-/// namespace apart.
+/// A store in memory, and the reference model of [`ObjectBackend`]. It keeps regions and
+/// bubbles: each namespace apart.
 ///
 /// Clones share one store. Nothing is ever freed: it is meant for tests, and for as long
 /// as a test needs it.
@@ -58,23 +60,70 @@ struct Inner {
     objects: BTreeMap<Hash, Stored>,
     /// The objects of each region.
     regions: BTreeMap<RegionId, BTreeMap<Hash, Stored>>,
+    /// The objects of each bubble that is not in the trash.
+    bubbles: BTreeMap<BubbleId, Bubble>,
+    /// The bubbles in the trash, each with the objects it held when it was dropped.
+    trash: BTreeMap<BubbleId, Bubble>,
     records: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
+/// The objects of a bubble, by namespace: its public part under `None`, the namespace of a
+/// region in it under the region's id.
+type Bubble = BTreeMap<Option<RegionId>, BTreeMap<Hash, Stored>>;
+
 impl Inner {
     /// The objects of `ns`, if any were ever put there.
-    fn objects(&self, ns: &Namespace) -> Option<&BTreeMap<Hash, Stored>> {
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InTrash`] in a namespace of a bubble in the trash.
+    fn objects(&self, ns: &Namespace) -> Result<Option<&BTreeMap<Hash, Stored>>, StoreError> {
         match ns {
-            Namespace::Public => Some(&self.objects),
-            Namespace::Region(region) => self.regions.get(region),
+            Namespace::Public => Ok(Some(&self.objects)),
+            Namespace::Region(region) => Ok(self.regions.get(region)),
+            Namespace::Bubble(bubble) | Namespace::BubbleRegion(bubble, _) => {
+                if self.trash.contains_key(bubble) {
+                    return Err(StoreError::InTrash { bubble: *bubble });
+                }
+                let region = ns.region().cloned();
+                Ok(self.bubbles.get(bubble).and_then(|held| held.get(&region)))
+            }
         }
+    }
+
+    /// The objects of `ns`, made empty if none were ever put there, for a put.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InTrash`] in a namespace of a bubble in the trash.
+    fn objects_mut(&mut self, ns: &Namespace) -> Result<&mut BTreeMap<Hash, Stored>, StoreError> {
+        match ns {
+            Namespace::Public => Ok(&mut self.objects),
+            Namespace::Region(region) => Ok(self.regions.entry(region.clone()).or_default()),
+            Namespace::Bubble(bubble) | Namespace::BubbleRegion(bubble, _) => {
+                if self.trash.contains_key(bubble) {
+                    return Err(StoreError::InTrash { bubble: *bubble });
+                }
+                let held = self.bubbles.entry(*bubble).or_default();
+                Ok(held.entry(ns.region().cloned()).or_default())
+            }
+        }
+    }
+
+    /// Every map of objects, of every namespace, the trash included.
+    fn all(&self) -> impl Iterator<Item = &BTreeMap<Hash, Stored>> {
+        let bubbles = self.bubbles.values().chain(self.trash.values());
+        std::iter::once(&self.objects)
+            .chain(self.regions.values())
+            .chain(bubbles.flat_map(BTreeMap::values))
     }
 }
 
 /// What a [`MemObjects`] holds, as [`MemObjects::counts`] gives it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// The number of objects, in every namespace: an object in two namespaces counts twice.
+    /// The number of objects, in every namespace, the bubbles in the trash included: an
+    /// object in two namespaces counts twice.
     pub objects: usize,
     /// Their total length, in bytes.
     pub object_bytes: u64,
@@ -95,10 +144,10 @@ impl MemObjects {
     /// It counts everything each time, so it costs as much as the store is large.
     pub fn counts(&self) -> Counts {
         let inner = self.lock();
-        let all = || std::iter::once(&inner.objects).chain(inner.regions.values());
         Counts {
-            objects: all().map(BTreeMap::len).sum(),
-            object_bytes: all()
+            objects: inner.all().map(BTreeMap::len).sum(),
+            object_bytes: inner
+                .all()
                 .flat_map(BTreeMap::values)
                 .map(|o| len(&o.bytes))
                 .sum(),
@@ -184,10 +233,11 @@ impl ObjectBackend for MemObjects {
         id: Hash,
     ) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
         let inner = self.lock();
-        ready(Ok(inner
-            .objects(ns)
-            .and_then(|objects| objects.get(&id))
-            .cloned()))
+        ready(
+            inner
+                .objects(ns)
+                .map(|objects| objects.and_then(|objects| objects.get(&id)).cloned()),
+        )
     }
 
     fn has_in(
@@ -196,9 +246,11 @@ impl ObjectBackend for MemObjects {
         id: Hash,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send {
         let inner = self.lock();
-        ready(Ok(inner
-            .objects(ns)
-            .is_some_and(|objects| objects.contains_key(&id))))
+        ready(
+            inner
+                .objects(ns)
+                .map(|objects| objects.is_some_and(|objects| objects.contains_key(&id))),
+        )
     }
 
     fn regions_held(&self) -> impl Future<Output = Result<Vec<RegionId>, StoreError>> + Send {
@@ -233,6 +285,76 @@ impl ObjectBackend for MemObjects {
         ready(Ok(()))
     }
 
+    /// Each bubble moved whole from the map of the bubbles to that of the trash.
+    fn drop_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let mut inner = self.lock();
+        for bubble in bubbles {
+            let held = inner.bubbles.remove(bubble).unwrap_or_default();
+            let trashed = inner.trash.entry(*bubble).or_default();
+            // A bubble is in one of the two maps, never both: no put reaches one in the
+            // trash.
+            trashed.extend(held);
+        }
+        ready(Ok(()))
+    }
+
+    /// The bubble moved whole back from the map of the trash.
+    fn restore_bubble(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let mut inner = self.lock();
+        let restored = match inner.trash.remove(bubble) {
+            Some(held) => {
+                inner.bubbles.insert(*bubble, held);
+                true
+            }
+            None => false,
+        };
+        ready(Ok(restored))
+    }
+
+    /// Each bubble in the trash taken out of it, with its records; the others untouched.
+    fn remove_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let mut inner = self.lock();
+        for bubble in bubbles {
+            if inner.trash.remove(bubble).is_some() {
+                let prefix = bubble_records_prefix(bubble);
+                inner.records.retain(|key, _| !key.starts_with(&prefix));
+            }
+        }
+        ready(Ok(()))
+    }
+
+    fn bubbles_in_trash(&self) -> impl Future<Output = Result<Vec<BubbleId>, StoreError>> + Send {
+        ready(Ok(self.lock().trash.keys().copied().collect()))
+    }
+
+    /// The bytes of the objects of the bubble, in the trash or not.
+    fn bubble_bytes(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        let inner = self.lock();
+        let held = inner
+            .bubbles
+            .get(bubble)
+            .or_else(|| inner.trash.get(bubble));
+        let bytes = held
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .flat_map(BTreeMap::values)
+            .map(|object| len(&object.bytes))
+            .sum();
+        ready(Ok(bytes))
+    }
+
     /// Every key under one lock.
     fn records(
         &self,
@@ -260,13 +382,10 @@ impl MemObjects {
         id: Hash,
         bytes: Vec<u8>,
     ) -> Result<Put, StoreError> {
-        let Namespace::Region(region) = ns else {
-            return self.put_now(ty, id, bytes);
-        };
         check_object(ty, id, &bytes)?;
         check_namespace(ns, ty, id)?;
         let mut inner = self.lock();
-        let objects = inner.regions.entry(region.clone()).or_default();
+        let objects = inner.objects_mut(ns)?;
         Ok(Self::insert(objects, ty, id, bytes))
     }
 

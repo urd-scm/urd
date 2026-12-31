@@ -7,7 +7,7 @@ use std::sync::Arc;
 use urd_types::Hash;
 use urd_types::object::{ObjectError, ObjectType};
 
-use crate::RegionId;
+use crate::{BubbleId, RegionId};
 
 /// Why a store did not do what it was asked.
 ///
@@ -18,7 +18,8 @@ use crate::RegionId;
 ///   [`ObjectTooLong`](Self::ObjectTooLong), [`InvalidKey`](Self::InvalidKey),
 ///   [`ValueTooLong`](Self::ValueTooLong), [`RecordConflict`](Self::RecordConflict),
 ///   [`TooManyKeys`](Self::TooManyKeys), [`NotInRegion`](Self::NotInRegion),
-///   [`NoRegions`](Self::NoRegions)).
+///   [`NoRegions`](Self::NoRegions), [`NoBubbles`](Self::NoBubbles),
+///   [`InTrash`](Self::InTrash), [`BeingRemoved`](Self::BeingRemoved)).
 ///   Nothing happened, and asking again gives the same refusal.
 ///   [`is_refusal`](Self::is_refusal) is true for these, and only these.
 /// - **A failure** of the store itself ([`Failed`](Self::Failed)): a disk, a network. The
@@ -90,6 +91,26 @@ pub enum StoreError {
         /// The region.
         region: RegionId,
     },
+    /// A call in a namespace of a bubble, to a store that keeps no bubbles.
+    NoBubbles {
+        /// The bubble.
+        bubble: BubbleId,
+    },
+    /// A call in a namespace of a bubble that is in the trash
+    /// ([`ObjectBackend::drop_bubbles`](crate::ObjectBackend::drop_bubbles)): nothing is
+    /// read from it nor put in it until it is restored.
+    InTrash {
+        /// The bubble.
+        bubble: BubbleId,
+    },
+    /// A restore of a bubble whose removal from the trash began
+    /// ([`ObjectBackend::remove_bubbles`](crate::ObjectBackend::remove_bubbles)) and was
+    /// stopped: part of it may be gone, so it is never brought back. A removal again
+    /// finishes it.
+    BeingRemoved {
+        /// The bubble.
+        bubble: BubbleId,
+    },
     /// The id names an object of another type than the one asked for.
     WrongType {
         /// The id.
@@ -131,7 +152,10 @@ impl StoreError {
             | Self::RecordConflict { .. }
             | Self::TooManyKeys { .. }
             | Self::NotInRegion { .. }
-            | Self::NoRegions { .. } => true,
+            | Self::NoRegions { .. }
+            | Self::NoBubbles { .. }
+            | Self::InTrash { .. }
+            | Self::BeingRemoved { .. } => true,
             Self::WrongType { .. } | Self::Undecodable { .. } | Self::Failed(_) => false,
         }
     }
@@ -176,6 +200,14 @@ impl fmt::Display for StoreError {
             Self::NoRegions { region } => {
                 write!(f, "region {region} asked of a store that keeps no regions")
             }
+            Self::NoBubbles { bubble } => {
+                write!(f, "bubble {bubble} asked of a store that keeps no bubbles")
+            }
+            Self::InTrash { bubble } => write!(f, "bubble {bubble} is in the trash"),
+            Self::BeingRemoved { bubble } => write!(
+                f,
+                "bubble {bubble} is being removed from the trash, and can't be restored"
+            ),
             Self::WrongType {
                 id,
                 expected,

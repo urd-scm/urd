@@ -3,6 +3,7 @@
 //! links in a fraction of the time that one program per file took.
 
 mod broken;
+mod bubbles;
 mod contract;
 mod faulty;
 mod fetch;

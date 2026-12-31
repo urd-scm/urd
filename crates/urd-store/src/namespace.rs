@@ -1,4 +1,5 @@
-//! Where a store keeps an object: the public namespace, or the namespace of a region.
+//! Where a store keeps an object: the public namespace, the namespace of a region, or one of
+//! those two inside a bubble.
 
 use std::fmt;
 use std::str::FromStr;
@@ -6,9 +7,12 @@ use std::sync::Arc;
 
 use urd_types::object::ObjectType;
 
+use crate::BubbleId;
+
 /// The namespace an object is put in and read from: [`Public`](Self::Public), which every
-/// reader of the repository reads, or the namespace of a [region](RegionId), which protects
-/// the file contents of a folder.
+/// reader of the repository reads; the namespace of a [region](RegionId), which protects
+/// the file contents of a folder; or one of those two inside a [bubble](BubbleId), which
+/// holds the unlanded work of one workspace.
 ///
 /// Only the bytes of files live in a region: [contents](ObjectType::Content) and
 /// [chunks](ObjectType::Chunk), and the [conflicts](ObjectType::Conflict) that name them
@@ -17,8 +21,15 @@ use urd_types::object::ObjectType;
 /// the namespace: the same bytes have the same id in every one, and each namespace that
 /// holds them holds its own copy.
 ///
+/// A bubble has the two kinds of namespaces too: [`Bubble`](Self::Bubble), the public part
+/// of a workspace's work, which admits every type, and
+/// [`BubbleRegion`](Self::BubbleRegion), the bytes of a region's files in it, which admits
+/// what a region admits. So a region keeps its rights inside a bubble: its files' bytes
+/// are never in the bubble's public part. The namespaces outside every bubble are the
+/// **permanent** ones: what landed, and what was written before bubbles.
+///
 /// ```
-/// use urd_store::{Namespace, RegionId};
+/// use urd_store::{BubbleId, Namespace, RegionId};
 /// use urd_types::object::ObjectType;
 ///
 /// let region = Namespace::Region(RegionId::new("secrets")?);
@@ -26,6 +37,14 @@ use urd_types::object::ObjectType;
 /// assert!(!region.admits(ObjectType::Tree));
 /// assert!(Namespace::PUBLIC.admits(ObjectType::Tree));
 /// assert_eq!(region.to_string(), "region secrets");
+///
+/// let bubble = BubbleId::from_bytes([7; 16]);
+/// let inside = region.in_bubble(bubble);
+/// assert_eq!(inside.bubble(), Some(&bubble));
+/// assert_eq!(inside.region(), region.region());
+/// assert!(!inside.admits(ObjectType::Tree));
+/// assert_eq!(inside.permanent(), region);
+/// assert!(Namespace::PUBLIC.in_bubble(bubble).admits(ObjectType::Tree));
 /// # Ok::<(), urd_store::InvalidRegionId>(())
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,17 +55,31 @@ pub enum Namespace {
     Public,
     /// The namespace of a region.
     Region(RegionId),
+    /// The public part of a bubble: every object of a workspace's work but the contents of
+    /// a region's files.
+    Bubble(BubbleId),
+    /// The namespace of a region inside a bubble: the contents of the region's files that
+    /// a workspace's work holds.
+    BubbleRegion(BubbleId, RegionId),
 }
 
 impl Namespace {
     /// The public namespace, borrowed for as long as needed.
     pub const PUBLIC: &'static Self = &Self::Public;
 
-    /// The region, if it is a region's namespace.
+    /// The region, if it is a region's namespace, in a bubble or not.
     pub fn region(&self) -> Option<&RegionId> {
         match self {
-            Self::Public => None,
-            Self::Region(region) => Some(region),
+            Self::Public | Self::Bubble(_) => None,
+            Self::Region(region) | Self::BubbleRegion(_, region) => Some(region),
+        }
+    }
+
+    /// The bubble, if it is one of a bubble's namespaces.
+    pub fn bubble(&self) -> Option<&BubbleId> {
+        match self {
+            Self::Public | Self::Region(_) => None,
+            Self::Bubble(bubble) | Self::BubbleRegion(bubble, _) => Some(bubble),
         }
     }
 
@@ -55,23 +88,41 @@ impl Namespace {
         matches!(self, Self::Public)
     }
 
-    /// Whether objects of type `ty` may live in it: every type in the public namespace,
-    /// only the bytes of files (contents and chunks) and the conflicts between them in a
-    /// region's.
+    /// Whether objects of type `ty` may live in it: every type in the public namespace and
+    /// in a bubble's public part, only the bytes of files (contents and chunks) and the
+    /// conflicts between them in a region's, in a bubble or not.
     pub const fn admits(&self, ty: ObjectType) -> bool {
         match self {
-            Self::Public => true,
-            Self::Region(_) => matches!(
+            Self::Public | Self::Bubble(_) => true,
+            Self::Region(_) | Self::BubbleRegion(..) => matches!(
                 ty,
                 ObjectType::Content | ObjectType::Chunk | ObjectType::Conflict
             ),
         }
     }
 
-    /// The namespace of the region named `region`, or the public one for `None`: as a
+    /// The namespace of a region named `region`, or the public one for `None`: as a
     /// request that may name a region gives it.
     pub fn of(region: Option<RegionId>) -> Self {
         region.map_or(Self::Public, Self::Region)
+    }
+
+    /// The namespace that holds, inside `bubble`, what this one holds outside bubbles: the
+    /// bubble's public part for the public namespace, the region's namespace in the bubble
+    /// for a region's. A namespace of another bubble gives that of `bubble`.
+    #[must_use]
+    pub fn in_bubble(&self, bubble: BubbleId) -> Self {
+        match self.region() {
+            None => Self::Bubble(bubble),
+            Some(region) => Self::BubbleRegion(bubble, region.clone()),
+        }
+    }
+
+    /// The permanent namespace of the same kind: the public one for a bubble's public part,
+    /// the region's own for a region's namespace in a bubble; itself for a permanent one.
+    #[must_use]
+    pub fn permanent(&self) -> Self {
+        Self::of(self.region().cloned())
     }
 }
 
@@ -86,6 +137,8 @@ impl fmt::Display for Namespace {
         match self {
             Self::Public => f.write_str("the public namespace"),
             Self::Region(region) => write!(f, "region {region}"),
+            Self::Bubble(bubble) => write!(f, "bubble {bubble}"),
+            Self::BubbleRegion(bubble, region) => write!(f, "region {region} of bubble {bubble}"),
         }
     }
 }

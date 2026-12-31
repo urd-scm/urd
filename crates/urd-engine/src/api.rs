@@ -628,9 +628,9 @@ pub trait RepoApi: Send + Sync {
         ids: &[ContentId],
     ) -> impl Future<Output = Result<Vec<bool>, Error>> + Send {
         async move {
-            match ns {
-                Namespace::Public => self.has_contents(ids).await,
-                Namespace::Region(region) => Err(unknown_region(region)),
+            match ns.region() {
+                None => self.has_contents(ids).await,
+                Some(region) => Err(unknown_region(region)),
             }
         }
     }
@@ -654,9 +654,9 @@ pub trait RepoApi: Send + Sync {
         contents: Vec<Vec<u8>>,
     ) -> impl Future<Output = Result<Vec<ContentId>, Error>> + Send {
         async move {
-            match ns {
-                Namespace::Public => self.put_contents(contents).await,
-                Namespace::Region(region) => Err(unknown_region(region)),
+            match ns.region() {
+                None => self.put_contents(contents).await,
+                Some(region) => Err(unknown_region(region)),
             }
         }
     }
@@ -729,9 +729,9 @@ pub trait RepoApi: Send + Sync {
         id: ContentId,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, Error>> + Send {
         async move {
-            match ns {
-                Namespace::Public => self.read_content(id).await,
-                Namespace::Region(region) => Err(unknown_region(region)),
+            match ns.region() {
+                None => self.read_content(id).await,
+                Some(region) => Err(unknown_region(region)),
             }
         }
     }
@@ -754,9 +754,9 @@ pub trait RepoApi: Send + Sync {
         ids: &[ContentId],
     ) -> impl Future<Output = Result<Vec<Option<ContentInfo>>, Error>> + Send {
         async move {
-            match ns {
-                Namespace::Public => self.content_infos(ids).await,
-                Namespace::Region(region) => Err(unknown_region(region)),
+            match ns.region() {
+                None => self.content_infos(ids).await,
+                Some(region) => Err(unknown_region(region)),
             }
         }
     }
@@ -779,9 +779,9 @@ pub trait RepoApi: Send + Sync {
         blobs: &[Oid],
     ) -> impl Future<Output = Result<Vec<Option<ContentId>>, Error>> + Send {
         async move {
-            match ns {
-                Namespace::Public => self.contents_of_git_blobs(blobs).await,
-                Namespace::Region(region) => Err(unknown_region(region)),
+            match ns.region() {
+                None => self.contents_of_git_blobs(blobs).await,
+                Some(region) => Err(unknown_region(region)),
             }
         }
     }

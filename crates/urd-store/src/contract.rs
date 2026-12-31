@@ -63,8 +63,8 @@ use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::object::ObjectType;
 
 use crate::{
-    MAX_KEY_LEN, MAX_RECORDS_READ, MAX_VALUE_LEN, MemObjects, Namespace, ObjectBackend, Put,
-    RegionId, SetOnce, StoreError, Stored, check_key, check_records,
+    BubbleId, MAX_KEY_LEN, MAX_RECORDS_READ, MAX_VALUE_LEN, MemObjects, Namespace, ObjectBackend,
+    Put, RegionId, SetOnce, StoreError, Stored, bubble_records_prefix, check_key, check_records,
 };
 
 /// A promise of [`ObjectBackend`] that the contract can observe, numbered as in its
@@ -94,6 +94,11 @@ pub enum Promise {
     Namespaces,
     /// 11: a region dropped holds nothing, and the rest is as it was.
     Dropped,
+    /// 12: a store that keeps bubbles keeps each of their namespaces apart.
+    Bubbles,
+    /// 13: a bubble goes through the trash, where it is refused, and from where it is
+    /// restored whole or removed for good; nothing else is removed.
+    Trash,
 }
 
 impl Promise {
@@ -110,6 +115,8 @@ impl Promise {
             Self::Concurrent => 9,
             Self::Namespaces => 10,
             Self::Dropped => 11,
+            Self::Bubbles => 12,
+            Self::Trash => 13,
         }
     }
 }
@@ -210,6 +217,488 @@ pub async fn check_regions<B: ObjectBackend>(
     only_files_live_in_a_region(&make().await).await?;
     a_dropped_region_holds_nothing(&make().await).await?;
     Ok(())
+}
+
+/// Tests promises 12 and 13, and promises 1 to 5 in the namespaces of a bubble, on a store
+/// that keeps bubbles and regions. `make` gives a new, empty store each time it is called.
+///
+/// # Errors
+///
+/// The first [`Violation`] found.
+pub async fn check_bubbles<B: ObjectBackend>(
+    mut make: impl AsyncFnMut() -> B,
+) -> Result<(), Violation> {
+    bubbles_are_apart(&make().await).await?;
+    a_bubble_in_the_trash_is_refused_until_restored(&make().await).await?;
+    only_a_bubble_in_the_trash_is_removed(&make().await).await?;
+    a_bubble_counts_its_bytes(&make().await).await?;
+    Ok(())
+}
+
+/// Two bubbles, `x` and `y`.
+fn two_bubbles() -> (BubbleId, BubbleId) {
+    (
+        BubbleId::from_bytes([0x11; 16]),
+        BubbleId::from_bytes([0xee; 16]),
+    )
+}
+
+/// The namespaces a test of bubbles uses: the public one, a region's, and both in each of
+/// two bubbles.
+struct Spaces {
+    public: Namespace,
+    region: Namespace,
+    x: Namespace,
+    x_region: Namespace,
+    y: Namespace,
+    y_region: Namespace,
+}
+
+impl Spaces {
+    fn new() -> Result<Self, Violation> {
+        let (x, y) = two_bubbles();
+        let (region, _) = two_regions()?;
+        Ok(Self {
+            public: Namespace::Public,
+            x: Namespace::PUBLIC.in_bubble(x),
+            x_region: region.in_bubble(x),
+            y: Namespace::PUBLIC.in_bubble(y),
+            y_region: region.in_bubble(y),
+            region,
+        })
+    }
+
+    fn all(&self) -> [&Namespace; 6] {
+        [
+            &self.public,
+            &self.region,
+            &self.x,
+            &self.x_region,
+            &self.y,
+            &self.y_region,
+        ]
+    }
+}
+
+/// Puts `object` in `ns` and expects `expected`, under promise `promise`.
+async fn expect_put_as<B: ObjectBackend>(
+    store: &B,
+    (ns, object): (&Namespace, &Object),
+    expected: &Result<Put, StoreError>,
+    promise: Promise,
+    when: &str,
+) -> Result<(), Violation> {
+    let answer = store
+        .put_in(ns, object.ty, object.id, object.bytes.clone())
+        .await;
+    ensure!(
+        same(&answer, expected),
+        promise,
+        "{when}: put of {object} in {ns} answered {}, not {}",
+        result(&answer, |put| format!("{put:?}")),
+        result(expected, |put| format!("{put:?}"))
+    );
+    Ok(())
+}
+
+/// Expects every read of `object` in `ns` (`get_in`, `has_in`, `has_many_in`, `frame_in`)
+/// to be refused because the bubble of `ns` is in the trash.
+async fn expect_in_trash<B: ObjectBackend>(
+    store: &B,
+    ns: &Namespace,
+    object: &Object,
+    when: &str,
+) -> Result<(), Violation> {
+    let Some(&bubble) = ns.bubble() else {
+        return Ok(());
+    };
+    let refused =
+        |error: &StoreError| matches!(error, StoreError::InTrash { bubble: b } if *b == bubble);
+    let get = store.get_in(ns, object.id).await;
+    let has = store.has_in(ns, object.id).await;
+    let many = store.has_many_in(ns, &[object.id]).await;
+    let frame = store.frame_in(ns, object.id).await;
+    ensure!(
+        get.as_ref().is_err_and(refused)
+            && has.as_ref().is_err_and(refused)
+            && many.as_ref().is_err_and(refused)
+            && frame.as_ref().is_err_and(refused),
+        Promise::Trash,
+        "{when}: in {ns}, in the trash, get answered {}, has {}, has many {}, frame {}",
+        result(&get, |found| self::found(found.as_ref())),
+        result(&has, ToString::to_string),
+        result(&many, |held| format!("{held:?}")),
+        result(&frame, |frame| format!(
+            "{:?}",
+            frame.as_ref().map(Vec::len)
+        ))
+    );
+    expect_put_as(
+        store,
+        (ns, object),
+        &Err(StoreError::InTrash { bubble }),
+        Promise::Trash,
+        when,
+    )
+    .await
+}
+
+/// Expects the record `key` to hold `value`, or nothing for `None`.
+async fn expect_record_as<B: ObjectBackend>(
+    store: &B,
+    key: &[u8],
+    value: Option<&[u8]>,
+    when: &str,
+) -> Result<(), Violation> {
+    let answer = store.record(key).await;
+    ensure!(
+        matches!(&answer, Ok(found) if found.as_deref() == value),
+        Promise::Trash,
+        "{when}: record \"{}\" is {}, not {}",
+        key.escape_ascii(),
+        result(&answer, |found| value_or_nothing(found.as_deref())),
+        value_or_nothing(value)
+    );
+    Ok(())
+}
+
+/// Expects the bubbles in the trash to be `expected`.
+async fn expect_trash<B: ObjectBackend>(
+    store: &B,
+    expected: &[BubbleId],
+    when: &str,
+) -> Result<(), Violation> {
+    let answer = store.bubbles_in_trash().await;
+    ensure!(
+        matches!(&answer, Ok(held) if held == expected),
+        Promise::Trash,
+        "{when}: the bubbles in the trash are {}, not {expected:?}",
+        result(&answer, |held| format!("{held:?}"))
+    );
+    Ok(())
+}
+
+/// An object put in one namespace of a bubble is found there alone: not in the public
+/// namespace, nor a region's, nor the bubble's other namespace, nor another bubble's. A
+/// bubble's public part takes every type; a region's namespace in a bubble the bytes of
+/// files alone. A put in each namespace of the same object stores a copy in each.
+async fn bubbles_are_apart<B: ObjectBackend>(store: &B) -> Result<(), Violation> {
+    let spaces = Spaces::new()?;
+    for bytes in sample_bytes() {
+        let object = Object::new(ObjectType::Content, bytes);
+        for (n, ns) in spaces.all().into_iter().enumerate() {
+            expect_put_as(
+                store,
+                (ns, &object),
+                &Ok(Put::Stored),
+                Promise::Bubbles,
+                "a first put",
+            )
+            .await?;
+            expect_put_as(
+                store,
+                (ns, &object),
+                &Ok(Put::AlreadyThere),
+                Promise::Bubbles,
+                "a put again",
+            )
+            .await?;
+            for (m, other) in spaces.all().into_iter().enumerate() {
+                let when = format!("after puts in the first {} namespaces", n + 1);
+                expect_in(store, other, &object, m <= n, &when).await?;
+            }
+        }
+    }
+    let tree = Object::new(ObjectType::Tree, vec![0xa0]);
+    expect_put_as(
+        store,
+        (&spaces.x, &tree),
+        &Ok(Put::Stored),
+        Promise::Bubbles,
+        "a tree in a bubble",
+    )
+    .await?;
+    expect_in(store, &spaces.x, &tree, true, "after a tree in a bubble").await?;
+    expect_in(
+        store,
+        &spaces.public,
+        &tree,
+        false,
+        "after a tree in a bubble",
+    )
+    .await?;
+    let Some(region) = spaces.x_region.region().cloned() else {
+        return Ok(());
+    };
+    let refused = Err(StoreError::NotInRegion {
+        ty: tree.ty,
+        id: tree.id,
+        region,
+    });
+    expect_put_as(
+        store,
+        (&spaces.x_region, &tree),
+        &refused,
+        Promise::Bubbles,
+        "a tree in a region of a bubble",
+    )
+    .await?;
+    expect_in(
+        store,
+        &spaces.x_region,
+        &tree,
+        false,
+        "after a tree refused",
+    )
+    .await
+}
+
+/// A bubble dropped is in the trash: every call in its namespaces is refused, its records
+/// stay, the rest is as it was; dropped again, it stays there. Restored, it holds what it
+/// held; restored again, nothing changes. A bubble that holds nothing goes to the trash
+/// too.
+async fn a_bubble_in_the_trash_is_refused_until_restored<B: ObjectBackend>(
+    store: &B,
+) -> Result<(), Violation> {
+    let spaces = Spaces::new()?;
+    let (x, y) = two_bubbles();
+    let object = Object::new(ObjectType::Content, b"unlanded".to_vec());
+    for ns in spaces.all() {
+        expect_put_as(
+            store,
+            (ns, &object),
+            &Ok(Put::Stored),
+            Promise::Bubbles,
+            "a put",
+        )
+        .await?;
+    }
+    let record = [&bubble_records_prefix(&x)[..], b"tree/1"].concat();
+    expect_set(
+        store,
+        &record,
+        b"kept",
+        SetOnce::Stored,
+        "a record of a bubble",
+    )
+    .await?;
+    expect_trash(store, &[], "in a new store").await?;
+    for when in ["after a drop", "after a drop again"] {
+        let answer = store.drop_bubbles(&[x]).await;
+        ensure!(
+            answer.is_ok(),
+            Promise::Trash,
+            "a drop of bubble {x} answered {}",
+            result(&answer, |()| "()".to_owned())
+        );
+        expect_trash(store, &[x], when).await?;
+        expect_in_trash(store, &spaces.x, &object, when).await?;
+        expect_in_trash(store, &spaces.x_region, &object, when).await?;
+        for ns in [&spaces.public, &spaces.region, &spaces.y, &spaces.y_region] {
+            expect_in(store, ns, &object, true, when).await?;
+        }
+        expect_record_as(store, &record, Some(b"kept"), when).await?;
+    }
+    for (when, restored) in [("a restore", true), ("a restore again", false)] {
+        let answer = store.restore_bubble(&x).await;
+        ensure!(
+            matches!(answer, Ok(done) if done == restored),
+            Promise::Trash,
+            "{when} of bubble {x} answered {}, not {restored}",
+            result(&answer, ToString::to_string)
+        );
+        expect_trash(store, &[], when).await?;
+        for ns in spaces.all() {
+            expect_in(store, ns, &object, true, when).await?;
+        }
+        expect_record_as(store, &record, Some(b"kept"), when).await?;
+    }
+    // A bubble nothing was ever put in.
+    let empty = Namespace::PUBLIC.in_bubble(BubbleId::from_bytes([0x55; 16]));
+    let Some(&bubble) = empty.bubble() else {
+        return Ok(());
+    };
+    let dropped = store.drop_bubbles(&[bubble, y]).await;
+    ensure!(
+        dropped.is_ok(),
+        Promise::Trash,
+        "a drop of two bubbles answered {}",
+        result(&dropped, |()| "()".to_owned())
+    );
+    let mut both = vec![bubble, y];
+    both.sort();
+    expect_trash(store, &both, "after a drop of an empty bubble").await?;
+    expect_in_trash(store, &empty, &object, "an empty bubble dropped").await?;
+    expect_in_trash(
+        store,
+        &spaces.y_region,
+        &object,
+        "a bubble dropped with another",
+    )
+    .await?;
+    let answer = store.restore_bubble(&bubble).await;
+    ensure!(
+        matches!(answer, Ok(true)),
+        Promise::Trash,
+        "a restore of an empty bubble answered {}",
+        result(&answer, ToString::to_string)
+    );
+    expect_in(store, &empty, &object, false, "an empty bubble restored").await?;
+    expect_trash(store, &[y], "after a restore of an empty bubble").await
+}
+
+/// Removing bubbles removes those in the trash alone: a bubble not in the trash keeps its
+/// objects and its records. A bubble removed holds nothing, records included, and is no
+/// longer in the trash nor restored; a put in it afterwards stores again. The rest is as
+/// it was.
+async fn only_a_bubble_in_the_trash_is_removed<B: ObjectBackend>(
+    store: &B,
+) -> Result<(), Violation> {
+    let spaces = Spaces::new()?;
+    let (x, y) = two_bubbles();
+    let object = Object::new(ObjectType::Content, b"unlanded".to_vec());
+    for ns in spaces.all() {
+        expect_put_as(
+            store,
+            (ns, &object),
+            &Ok(Put::Stored),
+            Promise::Bubbles,
+            "a put",
+        )
+        .await?;
+    }
+    let record = |bubble: &BubbleId| [&bubble_records_prefix(bubble)[..], b"tree/1"].concat();
+    let public_record = b"tree/1".to_vec();
+    for key in [record(&x), record(&y), public_record.clone()] {
+        expect_set(store, &key, b"kept", SetOnce::Stored, "a record").await?;
+    }
+    let removed = store.remove_bubbles(&[x, y]).await;
+    ensure!(
+        removed.is_ok(),
+        Promise::Trash,
+        "a removal of two bubbles not in the trash answered {}",
+        result(&removed, |()| "()".to_owned())
+    );
+    for ns in spaces.all() {
+        expect_in(
+            store,
+            ns,
+            &object,
+            true,
+            "after a removal of bubbles not in the trash",
+        )
+        .await?;
+    }
+    for key in [record(&x), record(&y)] {
+        expect_record_as(
+            store,
+            &key,
+            Some(b"kept"),
+            "after a removal of bubbles not in the trash",
+        )
+        .await?;
+    }
+    let dropped = store.drop_bubbles(&[x]).await;
+    ensure!(
+        dropped.is_ok(),
+        Promise::Trash,
+        "a drop answered {}",
+        result(&dropped, |()| "()".to_owned())
+    );
+    for when in ["after a removal", "after a removal again"] {
+        let removed = store.remove_bubbles(&[x, y]).await;
+        ensure!(
+            removed.is_ok(),
+            Promise::Trash,
+            "{when}: it answered {}",
+            result(&removed, |()| "()".to_owned())
+        );
+        expect_trash(store, &[], when).await?;
+        expect_in(store, &spaces.x, &object, false, when).await?;
+        expect_in(store, &spaces.x_region, &object, false, when).await?;
+        for ns in [&spaces.public, &spaces.region, &spaces.y, &spaces.y_region] {
+            expect_in(store, ns, &object, true, when).await?;
+        }
+        expect_record_as(store, &record(&x), None, when).await?;
+        expect_record_as(store, &record(&y), Some(b"kept"), when).await?;
+        expect_record_as(store, &public_record, Some(b"kept"), when).await?;
+    }
+    let answer = store.restore_bubble(&x).await;
+    ensure!(
+        matches!(answer, Ok(false)),
+        Promise::Trash,
+        "a restore of a bubble removed answered {}",
+        result(&answer, ToString::to_string)
+    );
+    expect_put_as(
+        store,
+        (&spaces.x, &object),
+        &Ok(Put::Stored),
+        Promise::Trash,
+        "a put after a removal",
+    )
+    .await?;
+    expect_in(
+        store,
+        &spaces.x,
+        &object,
+        true,
+        "after a put after a removal",
+    )
+    .await
+}
+
+/// A bubble that holds nothing takes no byte; one that holds objects takes some, in the
+/// trash as out of it; removed, it takes none.
+async fn a_bubble_counts_its_bytes<B: ObjectBackend>(store: &B) -> Result<(), Violation> {
+    let spaces = Spaces::new()?;
+    let (x, _) = two_bubbles();
+    let bytes = async |when: &str, held: bool| -> Result<(), Violation> {
+        let answer = store.bubble_bytes(&x).await;
+        ensure!(
+            matches!(answer, Ok(n) if (n > 0) == held),
+            Promise::Trash,
+            "{when}: bubble {x} takes {} bytes",
+            result(&answer, ToString::to_string)
+        );
+        Ok(())
+    };
+    bytes("in a new store", false).await?;
+    let object = Object::new(ObjectType::Content, b"unlanded".to_vec());
+    expect_put_as(
+        store,
+        (&spaces.public, &object),
+        &Ok(Put::Stored),
+        Promise::Bubbles,
+        "a put",
+    )
+    .await?;
+    bytes("after a put in the public namespace", false).await?;
+    expect_put_as(
+        store,
+        (&spaces.x_region, &object),
+        &Ok(Put::Stored),
+        Promise::Bubbles,
+        "a put",
+    )
+    .await?;
+    bytes("after a put in the bubble", true).await?;
+    let dropped = store.drop_bubbles(&[x]).await;
+    ensure!(
+        dropped.is_ok(),
+        Promise::Trash,
+        "a drop answered {}",
+        result(&dropped, |()| "()".to_owned())
+    );
+    bytes("in the trash", true).await?;
+    let removed = store.remove_bubbles(&[x]).await;
+    ensure!(
+        removed.is_ok(),
+        Promise::Trash,
+        "a removal answered {}",
+        result(&removed, |()| "()".to_owned())
+    );
+    bytes("after a removal", false).await
 }
 
 /// The regions the store says it holds, expected to be `expected`.
@@ -2000,6 +2489,11 @@ enum Refusal<'a> {
     ValueTooLong(&'a [u8], usize),
     RecordConflict(&'a [u8], &'a [u8]),
     TooManyKeys(usize, usize),
+    NotInRegion(ObjectType, Hash, &'a RegionId),
+    NoRegions(&'a RegionId),
+    NoBubbles(BubbleId),
+    InTrash(BubbleId),
+    BeingRemoved(BubbleId),
 }
 
 impl<'a> Refusal<'a> {
@@ -2011,6 +2505,11 @@ impl<'a> Refusal<'a> {
             StoreError::ValueTooLong { key, len } => Self::ValueTooLong(key, *len),
             StoreError::RecordConflict { key, existing } => Self::RecordConflict(key, existing),
             StoreError::TooManyKeys { count, max } => Self::TooManyKeys(*count, *max),
+            StoreError::NotInRegion { ty, id, region } => Self::NotInRegion(*ty, *id, region),
+            StoreError::NoRegions { region } => Self::NoRegions(region),
+            StoreError::NoBubbles { bubble } => Self::NoBubbles(*bubble),
+            StoreError::InTrash { bubble } => Self::InTrash(*bubble),
+            StoreError::BeingRemoved { bubble } => Self::BeingRemoved(*bubble),
             _ => return None,
         })
     }

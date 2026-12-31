@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use urd_types::Hash;
 use urd_types::object::ObjectType;
 
-use crate::{Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored};
+use crate::{BubbleId, Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored};
 
 /// A store that fails on purpose: it wraps the store `B`, and fails the calls a test
 /// chooses.
@@ -363,5 +363,30 @@ impl<B: ObjectBackend> ObjectBackend for Faulty<B> {
     /// Never faulted: what the store holds is the inner store's.
     async fn drop_region(&self, region: &RegionId) -> Result<(), StoreError> {
         self.inner.drop_region(region).await
+    }
+
+    /// Never faulted: what the store holds is the inner store's.
+    async fn drop_bubbles(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
+        self.inner.drop_bubbles(bubbles).await
+    }
+
+    /// Never faulted: what the store holds is the inner store's.
+    async fn restore_bubble(&self, bubble: &BubbleId) -> Result<bool, StoreError> {
+        self.inner.restore_bubble(bubble).await
+    }
+
+    /// Never faulted: what the store holds is the inner store's.
+    async fn remove_bubbles(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
+        self.inner.remove_bubbles(bubbles).await
+    }
+
+    /// Never faulted: what the store holds is the inner store's.
+    async fn bubbles_in_trash(&self) -> Result<Vec<BubbleId>, StoreError> {
+        self.inner.bubbles_in_trash().await
+    }
+
+    /// Never faulted: what the store holds is the inner store's.
+    async fn bubble_bytes(&self, bubble: &BubbleId) -> Result<u64, StoreError> {
+        self.inner.bubble_bytes(bubble).await
     }
 }
