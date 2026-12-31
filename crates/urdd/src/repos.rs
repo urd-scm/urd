@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use connectrpc::{ConnectError, Interceptor, RequestHead};
 use urd_engine::{OpenError as EngineOpenError, RepoApi, WorkspaceName};
 use urd_env::{Env, Fs, LockKind, LockOf};
-use urd_local::{Local, OpenError as LocalOpenError, Options};
+use urd_local::{Local, OPEN_BUBBLES, OpenError as LocalOpenError, Options};
 use urd_rpc::{ObjectStore, RefFeed, Resolve, WorkspaceFeed};
 
 use crate::durable::{Coalescer, Durability};
@@ -93,6 +93,8 @@ pub(crate) struct Repos<E: Env, A> {
     acting: fn(&A, &str, bool) -> A,
     /// The engine given, acting in a workspace a call names.
     in_workspace: fn(&A, &WorkspaceName) -> A,
+    /// The most stores of bubbles each repository keeps open.
+    open_bubbles: usize,
 }
 
 /// A repository held open.
@@ -151,7 +153,16 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             engine,
             acting,
             in_workspace,
+            open_bubbles: OPEN_BUBBLES,
         }
+    }
+
+    /// The same, each repository keeping at most `stores` stores of bubbles open (see
+    /// [`Options::with_open_bubbles`]).
+    #[must_use]
+    pub(crate) fn with_open_bubbles(mut self, stores: usize) -> Self {
+        self.open_bubbles = stores;
+        self
     }
 
     /// The repository `name`, if it is open, acting for `user`, who writes it if `writes`.
@@ -240,7 +251,10 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             .await
             .map_err(|error| OpenFailure::Failed(format!("can't lock: {error}")))?
             .ok_or(OpenFailure::Busy)?;
-        let options = Options::default().with_defer(true).with_group(self.node);
+        let options = Options::default()
+            .with_defer(true)
+            .with_group(self.node)
+            .with_open_bubbles(self.open_bubbles);
         let local = match Local::open(self.env.clone(), &dir.join(STORE_DIR), options).await {
             Ok(local) => local,
             Err(LocalOpenError::Busy { .. }) => return Err(OpenFailure::Busy),

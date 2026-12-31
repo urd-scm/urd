@@ -23,6 +23,7 @@
 //! | `login.addresses` | array of strings | none | the addresses a client names the server by, as `host` or `host:port`: a sign-in at another is refused. None: the DNS names of the certificate of TLS, alone and with the port served on; with no certificate either, signing in with an SSH key is off |
 //! | `login.per_second` | integer | 256 | the calls of signing in answered a second, in all |
 //! | `bubbles.trash_days` | integer | 7 | how many days a workspace deleted, or past the expiry someone set, keeps its objects in the trash, where an undeletion brings it back, before the server removes them; from 1 to 3,650 |
+//! | `bubbles.open_stores` | integer | 1,024 | the most stores of workspaces' bubbles a repository keeps open, each with its files: past it, the least used are closed, once durable, and opened again when needed; from 1 to 1,048,576 |
 //!
 //! `tls` gives both keys or neither. Without it the server speaks plain HTTP, which it does
 //! only on a loopback address unless told otherwise at its start (see
@@ -84,22 +85,29 @@ pub struct Config {
     pub bubbles: Bubbles,
 }
 
-/// The trash of workspaces' bubbles: what a workspace dropped keeps, and how long (see
-/// [`urd_engine::Engine::sweep_trash`]).
+/// The bubbles of workspaces: how many stores of them a repository keeps open, what a
+/// workspace dropped keeps, and how long (see [`urd_engine::Engine::sweep_trash`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bubbles {
     /// How many days a workspace dropped keeps its objects in the trash, where an
     /// undeletion brings it back: from 1 to [`MAX_TRASH_DAYS`].
     pub trash_days: u32,
+    /// The most stores of bubbles a repository keeps open, each with its files (see
+    /// [`urd_local::Options::with_open_bubbles`]): from 1 to [`MAX_OPEN_STORES`].
+    pub open_stores: usize,
 }
 
 /// The most days the trash keeps a bubble: ten years.
 pub const MAX_TRASH_DAYS: u32 = 3650;
 
+/// The most stores of bubbles a repository may keep open.
+pub const MAX_OPEN_STORES: usize = 1 << 20;
+
 impl Default for Bubbles {
     fn default() -> Self {
         Self {
             trash_days: urd_engine::TRASH_DAYS,
+            open_stores: urd_local::OPEN_BUBBLES,
         }
     }
 }
@@ -422,10 +430,7 @@ impl Config {
              # The calls of signing in answered a second, in all.\n\
              per_second = {per_second}\n\
              \n\
-             [bubbles]\n\
-             # How many days a workspace deleted, or past the expiry someone set, keeps its\n\
-             # objects in the trash, where `urd ws undelete` brings it back.\n\
-             trash_days = {trash_days}\n",
+             {bubbles}",
             listen = self.listen,
             admin = self.admin,
             connections = limits.connections,
@@ -453,12 +458,29 @@ impl Config {
                 .collect::<Vec<_>>()
                 .join(", "),
             per_second = self.login.per_second,
-            trash_days = self.bubbles.trash_days,
+            bubbles = self.bubbles.to_toml(),
         )
     }
 }
 
-/// The trash of bubbles that the table `bubbles` gives.
+impl Bubbles {
+    /// The table `bubbles` as TOML, with a comment for each key: see [`Config::to_toml`].
+    fn to_toml(self) -> String {
+        format!(
+            "[bubbles]\n\
+             # How many days a workspace deleted, or past the expiry someone set, keeps its\n\
+             # objects in the trash, where `urd ws undelete` brings it back.\n\
+             trash_days = {trash_days}\n\
+             # The most stores of workspaces' bubbles a repository keeps open: past it, the\n\
+             # least used are closed, once durable, and opened again when needed.\n\
+             open_stores = {open_stores}\n",
+            trash_days = self.trash_days,
+            open_stores = self.open_stores,
+        )
+    }
+}
+
+/// The bubbles' settings that the table `bubbles` gives.
 fn bubbles(table: &DeTable<'_>) -> Result<Bubbles, ConfigError> {
     let mut bubbles = Bubbles::default();
     for (name, value) in table {
@@ -470,6 +492,12 @@ fn bubbles(table: &DeTable<'_>) -> Result<Bubbles, ConfigError> {
                     .ok()
                     .filter(|&days| days <= MAX_TRASH_DAYS)
                     .ok_or_else(|| bad(&full, format!("at most {MAX_TRASH_DAYS} days")))?;
+            }
+            "open_stores" => {
+                bubbles.open_stores = usize::try_from(n)
+                    .ok()
+                    .filter(|&stores| stores <= MAX_OPEN_STORES)
+                    .ok_or_else(|| bad(&full, format!("at most {MAX_OPEN_STORES} stores")))?;
             }
             _ => return Err(bad(&full, "unknown key")),
         }

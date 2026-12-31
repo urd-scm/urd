@@ -516,6 +516,66 @@ fn the_committer_and_the_bounds_of_lands_are_read_whole_or_refused() {
 }
 
 #[test]
+fn the_trash_of_bubbles_and_the_bound_on_their_open_stores_are_read_or_refused() {
+    let default = Config::default();
+    assert_eq!(default.bubbles.trash_days, 7);
+    assert_eq!(default.bubbles.open_stores, urd_local::OPEN_BUBBLES);
+    let config = Config {
+        bubbles: urdd::Bubbles {
+            trash_days: 30,
+            open_stores: 64,
+        },
+        ..Config::default()
+    };
+    assert_eq!(Config::parse(&config.to_toml()).unwrap(), config);
+    assert_eq!(
+        Config::parse(
+            "[bubbles]
+"
+        )
+        .unwrap()
+        .bubbles,
+        default.bubbles
+    );
+    let read = Config::parse(
+        "[bubbles]
+open_stores = 1",
+    )
+    .unwrap();
+    assert_eq!(read.bubbles.open_stores, 1);
+    for (text, key) in [
+        (
+            "[bubbles]
+trash_days = 0",
+            "bubbles.trash_days",
+        ),
+        (
+            "[bubbles]
+trash_days = 3651",
+            "bubbles.trash_days",
+        ),
+        (
+            "[bubbles]
+open_stores = 0",
+            "bubbles.open_stores",
+        ),
+        (
+            "[bubbles]
+open_stores = 1048577",
+            "bubbles.open_stores",
+        ),
+        (
+            "[bubbles]
+open = 1",
+            "bubbles.open",
+        ),
+    ] {
+        let error = Config::parse(text).unwrap_err();
+        assert_eq!(error.key.as_deref(), Some(key), "{text}: {error}");
+    }
+}
+
+#[test]
 fn lands_at_once_through_the_server_each_land_once_committed_as_its_committer() {
     run(async {
         let config = Config {

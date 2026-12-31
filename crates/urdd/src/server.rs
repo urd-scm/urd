@@ -290,23 +290,26 @@ impl<E: Env> Server<E> {
         let trash_days = self.config.bubbles.trash_days;
         // One merger for every repository: a worker serves one land, of one of them.
         let merger: Arc<dyn LandMerger> = self.syntax.clone();
-        let repos = Arc::new(Repos::new(
-            (self.env.clone(), &self.dir, self.node),
-            (Arc::clone(self.roster.registry()), Arc::clone(&self.roster)),
-            Box::new(move |env, coalescer, workspaces| {
-                open_engine(
-                    env,
-                    &coalescer,
-                    workspaces,
-                    committer.clone(),
-                    &land,
-                    Arc::clone(&merger),
-                    trash_days,
-                )
-            }),
-            acting,
-            in_workspace,
-        ));
+        let repos = Arc::new(
+            Repos::new(
+                (self.env.clone(), &self.dir, self.node),
+                (Arc::clone(self.roster.registry()), Arc::clone(&self.roster)),
+                Box::new(move |env, coalescer, workspaces| {
+                    open_engine(
+                        env,
+                        &coalescer,
+                        workspaces,
+                        committer.clone(),
+                        &land,
+                        Arc::clone(&merger),
+                        trash_days,
+                    )
+                }),
+                acting,
+                in_workspace,
+            )
+            .with_open_bubbles(self.config.bubbles.open_stores),
+        );
         self.serve(repos, listener, admin, stop).await
     }
 
