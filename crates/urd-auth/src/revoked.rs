@@ -70,7 +70,7 @@ impl Revoked {
 }
 
 /// The bytes that the id `hex` writes.
-fn bytes(hex: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn bytes(hex: &str) -> Result<Vec<u8>, String> {
     let digits = hex.as_bytes();
     if !digits.len().is_multiple_of(2) {
         return Err(format!("{hex:?} has an odd number of hexadecimal digits"));

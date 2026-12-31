@@ -32,6 +32,8 @@ fn rights(grants: &[(Repos, Op)], users: &[Repos]) -> Rights {
         user: "ada".to_owned(),
         grants: grants.to_vec(),
         users: users.to_vec(),
+        mint: vec![],
+        by: None,
         expires: now() + Duration::from_hours(8),
     }
 }

@@ -470,6 +470,8 @@ fn a_server_that_knows_no_address_of_its_own_takes_no_sign_in() {
                     user: "ada".to_owned(),
                     grants: vec![],
                     users: vec![],
+                    mint: vec![],
+                    by: None,
                     expires: env.now() + Duration::from_hours(1),
                 },
             )

@@ -408,6 +408,8 @@ impl<E: Env> Login<E> {
             user: proven.user.name.as_str().to_owned(),
             grants,
             users,
+            mint: Vec::new(),
+            by: None,
             expires,
         };
         let token = self.key.mint_rights(&self.env, &rights).map_err(|error| {
