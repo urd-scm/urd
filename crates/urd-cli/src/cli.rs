@@ -159,7 +159,7 @@ pub enum Command {
         #[arg(value_name = "REMOTE|URL")]
         server: String,
     },
-    /// Add or list the SSH keys a user signs in with, on a server
+    /// Add, list or remove the SSH keys a user signs in with, on a server
     Key(KeyArgs),
     /// Send the repository to a server, check it there, then work through the server
     Publish(PublishArgs),
@@ -665,6 +665,23 @@ pub enum KeyCommand {
         /// The user, with a token that may see it
         #[arg(long, value_name = "NAME")]
         user: Option<String>,
+    },
+    /// Remove a key of the user of the last sign-in, a lost one say, with the proof of
+    /// another; or of another user, with a token that manages it
+    Remove {
+        /// The server: a remote's name, or a URL of a repository on it
+        #[arg(value_name = "REMOTE|URL")]
+        server: String,
+        /// The key's fingerprint, as `urd key list` and `ssh-keygen -l` print it
+        #[arg(value_name = "FINGERPRINT")]
+        fingerprint: String,
+        /// The user to remove it from, with a token that manages the user: no proof is made
+        #[arg(long, value_name = "NAME")]
+        user: Option<String>,
+        /// Another key of the user that proves it is the user's, and reaches at least as far:
+        /// the key of the last sign-in if none is given
+        #[arg(long, value_name = "FILE", conflicts_with = "user")]
+        key: Option<PathBuf>,
     },
 }
 

@@ -1,8 +1,8 @@
 //! The service of users: an admin does everything; a holder of the users right of some
 //! repositories manages, within them, the users who hold no more than it may grant, and
 //! sees no more of them, and the keys it adds sign in at most to write; a user shows
-//! itself and adds its own keys with a proof; a token narrowed for a program reaches none
-//! of it.
+//! itself, and adds and removes its own keys with the proof of another; a token narrowed
+//! for a program reaches none of it.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,7 +17,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use common::keys::{TestKey, login_message};
-use common::signin::{add, add_key, challenge, failure, grant, list, remove_key, show, sign_in};
+use common::signin::{
+    add, add_key, challenge, failure, grant, list, remove_key, remove_key_with, show, sign_in,
+};
 use common::{Running, folder_with, run};
 use urd_auth::{Call, Narrowing, Op, Repos, Rights, Target, Token, Verifier};
 use urd_engine::TransportKind;
@@ -445,5 +447,97 @@ fn a_key_the_users_right_adds_never_signs_in_above_writing() {
         );
         let token = sign_in(&client, "carol", &desk).await.unwrap().token;
         assert!(allowed(&dir, &token, Target::Server, Op::Admin).await.0);
+    });
+}
+
+#[test]
+fn a_user_removes_a_key_of_its_own_with_the_proof_of_another_that_reaches_as_far() {
+    run(async {
+        let (_scratch, dir, running) = served().await;
+        let admin = running.client("mono");
+        add(&admin, "ada").await.unwrap();
+        grant(&admin, "ada", "mono", "write").await.unwrap();
+        add(&admin, "bob").await.unwrap();
+        let (laptop, phone) = (TestKey::new(1, "ada@laptop"), TestKey::new(2, "ada@phone"));
+        let bob_key = TestKey::new(3, "bob");
+        add_key(&admin, "ada", &laptop.line(), None).await.unwrap();
+        add_key(&admin, "ada", &phone.line(), None).await.unwrap();
+        add_key(&admin, "bob", &bob_key.line(), None).await.unwrap();
+        // The laptop is lost: ada signs in with her phone.
+        let client = running.bare_client("mono");
+        let signed = sign_in(&client, "ada", &phone).await.unwrap();
+        let ada = with(&running, &signed.token.parse().unwrap());
+        // Without a proof, she removes nothing.
+        assert_eq!(
+            kind(remove_key_with(&ada, "", &laptop.fingerprint(), None).await),
+            TransportKind::Denied
+        );
+        // Nor with the proof of the key removed.
+        let shown = proof(&running, "ada", &phone).await;
+        assert_eq!(
+            kind(remove_key_with(&ada, "", &phone.fingerprint(), Some(shown)).await),
+            TransportKind::Denied
+        );
+        // Nor a key of another user.
+        let shown = proof(&running, "ada", &phone).await;
+        assert_eq!(
+            kind(remove_key_with(&ada, "bob", &bob_key.fingerprint(), Some(shown)).await),
+            TransportKind::Denied
+        );
+        // Nor with the proof of a key of another user.
+        let shown = proof(&running, "bob", &bob_key).await;
+        assert_eq!(
+            kind(remove_key_with(&ada, "", &laptop.fingerprint(), Some(shown)).await),
+            TransportKind::Unauthenticated
+        );
+        // With the proof of her phone, she removes the laptop, which signs in no more.
+        let shown = proof(&running, "ada", &phone).await;
+        remove_key_with(&ada, "", &laptop.fingerprint(), Some(shown.clone()))
+            .await
+            .unwrap();
+        let keys = show(&ada, "").await.unwrap().keys;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].fingerprint, phone.fingerprint());
+        assert_eq!(
+            kind(sign_in(&client, "ada", &laptop).await),
+            TransportKind::Unauthenticated
+        );
+        // A proof serves once.
+        let tablet = TestKey::new(4, "ada@tablet");
+        add_key(&admin, "ada", &tablet.line(), None).await.unwrap();
+        assert_eq!(
+            kind(remove_key_with(&ada, "", &tablet.fingerprint(), Some(shown)).await),
+            TransportKind::Unauthenticated
+        );
+        // A key she does not hold is not found.
+        let shown = proof(&running, "ada", &phone).await;
+        assert_eq!(
+            kind(remove_key_with(&ada, "", &laptop.fingerprint(), Some(shown)).await),
+            TransportKind::NoRepository
+        );
+
+        // A key of a narrower reach removes no key that reaches further: neither a key of
+        // the users right one of the admin, nor a key of one repository one of every one.
+        let lead = with(&running, &token(&dir, "lead", &[], &[one("mono")]).await);
+        let narrow = TestKey::new(5, "added by lead");
+        add_key(&lead, "ada", &narrow.line(), None).await.unwrap();
+        let shown = proof(&running, "ada", &narrow).await;
+        assert_eq!(
+            kind(remove_key_with(&ada, "", &tablet.fingerprint(), Some(shown)).await),
+            TransportKind::Denied
+        );
+        // The wider removes the narrower.
+        let shown = proof(&running, "ada", &phone).await;
+        remove_key_with(&ada, "", &narrow.fingerprint(), Some(shown))
+            .await
+            .unwrap();
+        // And of two keys of the same reach, each removes the other.
+        let shown = proof(&running, "ada", &tablet).await;
+        remove_key_with(&ada, "", &phone.fingerprint(), Some(shown))
+            .await
+            .unwrap();
+        let keys = show(&ada, "").await.unwrap().keys;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].fingerprint, tablet.fingerprint());
     });
 }

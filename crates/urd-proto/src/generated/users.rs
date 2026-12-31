@@ -1889,7 +1889,7 @@ pub const __ADD_KEY_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct RemoveKeyRequest {
-    /// The user.
+    /// The user; empty for the caller's own.
     ///
     /// Field 1: `name`
     #[serde(
@@ -1907,6 +1907,16 @@ pub struct RemoveKeyRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub fingerprint: ::buffa::alloc::string::String,
+    /// The proof, needed to remove a key of the caller's own user without `admin`: by
+    /// another of its keys, never the one removed, which reaches at least as far, in its
+    /// scope and its cap. With it, a user removes a lost key with no admin.
+    ///
+    /// Field 3: `proof`
+    #[serde(
+        rename = "proof",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub proof: ::buffa::MessageField<Proof, ::buffa::Inline<Proof>>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -1916,6 +1926,7 @@ impl ::core::fmt::Debug for RemoveKeyRequest {
         f.debug_struct("RemoveKeyRequest")
             .field("name", &self.name)
             .field("fingerprint", &self.fingerprint)
+            .field("proof", &self.proof)
             .finish()
     }
 }
@@ -1942,7 +1953,7 @@ impl ::buffa::Message for RemoveKeyRequest {
     /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
     /// points reject, never a silently wrapped size.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
@@ -1952,12 +1963,20 @@ impl ::buffa::Message for RemoveKeyRequest {
         if !self.fingerprint.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.fingerprint) as u64;
         }
+        if self.proof.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.proof.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -1967,6 +1986,14 @@ impl ::buffa::Message for RemoveKeyRequest {
         }
         if !self.fingerprint.is_empty() {
             ::buffa::types::put_string_field(2u32, &self.fingerprint, buf);
+        }
+        if self.proof.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                3u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.proof.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1995,6 +2022,17 @@ impl ::buffa::Message for RemoveKeyRequest {
                 )?;
                 ::buffa::types::merge_string(&mut self.fingerprint, buf)?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.proof.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2005,6 +2043,7 @@ impl ::buffa::Message for RemoveKeyRequest {
     fn clear(&mut self) {
         self.name.clear();
         self.fingerprint.clear();
+        self.proof = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -6222,7 +6261,7 @@ pub mod __buffa {
         }
         #[derive(Clone, Debug, Default)]
         pub struct RemoveKeyRequestView<'a> {
-            /// The user.
+            /// The user; empty for the caller's own.
             ///
             /// Field 1: `name`
             pub name: &'a str,
@@ -6230,6 +6269,14 @@ pub mod __buffa {
             ///
             /// Field 2: `fingerprint`
             pub fingerprint: &'a str,
+            /// The proof, needed to remove a key of the caller's own user without `admin`: by
+            /// another of its keys, never the one removed, which reaches at least as far, in its
+            /// scope and its cap. With it, a user removes a lost key with no admin.
+            ///
+            /// Field 3: `proof`
+            pub proof: ::buffa::MessageFieldView<
+                super::super::__buffa::view::ProofView<'a>,
+            >,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for RemoveKeyRequestView<'a> {
@@ -6282,6 +6329,31 @@ pub mod __buffa {
                         )?;
                         view.fingerprint = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.proof.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.proof = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::ProofView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -6313,6 +6385,15 @@ pub mod __buffa {
                 ::core::result::Result::Ok(super::super::RemoveKeyRequest {
                     name: self.name.to_string(),
                     fingerprint: self.fingerprint.to_string(),
+                    proof: match self.proof.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Proof,
+                                ::buffa::Inline<super::super::Proof>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -6323,7 +6404,7 @@ pub mod __buffa {
         }
         impl<'a> ::buffa::ViewEncode<'a> for RemoveKeyRequestView<'a> {
             #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
                 #[allow(unused_imports)]
                 use ::buffa::Enumeration as _;
                 let mut size = 0u64;
@@ -6336,13 +6417,21 @@ pub mod __buffa {
                             + ::buffa::types::string_encoded_len(&self.fingerprint)
                                 as u64;
                 }
+                if self.proof.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.proof.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
             #[allow(clippy::needless_borrow)]
             fn write_to(
                 &self,
-                _cache: &mut ::buffa::SizeCache,
+                __cache: &mut ::buffa::SizeCache,
                 buf: &mut impl ::buffa::EncodeSink,
             ) {
                 #[allow(unused_imports)]
@@ -6352,6 +6441,14 @@ pub mod __buffa {
                 }
                 if !self.fingerprint.is_empty() {
                     ::buffa::types::put_string_field(2u32, &self.fingerprint, buf);
+                }
+                if self.proof.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.proof.write_to(__cache, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -6379,6 +6476,11 @@ pub mod __buffa {
                 }
                 if !::buffa::json_helpers::skip_if::is_empty_str(self.fingerprint) {
                     __map.serialize_entry("fingerprint", self.fingerprint)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.proof.as_option() {
+                        __map.serialize_entry("proof", __v)?;
+                    }
                 }
                 __map.end()
             }
@@ -6475,7 +6577,7 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
-            /// The user.
+            /// The user; empty for the caller's own.
             ///
             /// Field 1: `name`
             #[must_use]
@@ -6488,6 +6590,17 @@ pub mod __buffa {
             #[must_use]
             pub fn fingerprint(&self) -> &'_ str {
                 self.0.reborrow().fingerprint
+            }
+            /// The proof, needed to remove a key of the caller's own user without `admin`: by
+            /// another of its keys, never the one removed, which reaches at least as far, in its
+            /// scope and its cap. With it, a user removes a lost key with no admin.
+            ///
+            /// Field 3: `proof`
+            #[must_use]
+            pub fn proof(
+                &self,
+            ) -> &::buffa::MessageFieldView<super::super::__buffa::view::ProofView<'_>> {
+                &self.0.reborrow().proof
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<RemoveKeyRequestView<'static>>>
@@ -7872,7 +7985,8 @@ pub trait Users: ::std::marker::Send + ::std::marker::Sync + 'static {
             > + ::std::marker::Send + use<'a, Self>,
         >,
     > + ::std::marker::Send;
-    /// Removes a key from a user. Needs `admin`, or `users` for a key within its scope.
+    /// Removes a key from a user. Needs `admin`, or `users` for a key within its scope, or
+    /// the user's own token with the proof of another of its keys.
     ///
     /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
     ///

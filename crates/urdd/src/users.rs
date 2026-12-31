@@ -185,6 +185,14 @@ impl UserKey {
     pub fn cap(&self) -> Op {
         self.max_op.unwrap_or(Op::Admin)
     }
+
+    /// Whether a sign-in with it reaches at least as far as one with `other`: every
+    /// repository of the other's scope, and no lower a cap.
+    pub fn reaches_as_far_as(&self, other: &Self) -> bool {
+        let scope = self.scope.contains(ALL)
+            || (!other.scope.contains(ALL) && other.scope.is_subset(&self.scope));
+        scope && self.cap().allows(other.cap())
+    }
 }
 
 /// A user: see the [module documentation](self).
