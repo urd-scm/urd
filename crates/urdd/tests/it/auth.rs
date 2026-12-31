@@ -94,7 +94,10 @@ fn a_token_minted_on_the_folder_is_checked_on_every_call() {
             TransportKind::Denied
         );
         let web = server.bare_client("web").with_token(&reader);
-        assert_eq!(kind(web.has_contents(&[]).await), TransportKind::Denied);
+        assert_eq!(
+            kind(web.has_contents(&[]).await),
+            TransportKind::NoRepository
+        );
         let none = server.bare_client("mono");
         assert_eq!(
             kind(none.has_contents(&[]).await),

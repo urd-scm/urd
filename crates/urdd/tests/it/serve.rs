@@ -384,6 +384,7 @@ fn a_configuration_is_read_whole_or_refused() {
             connections: 9,
             calls: 7,
             calls_per_connection: 3,
+            calls_without_token_per_address: 5,
             request_bytes: 1 << 30,
             call_time: Duration::from_millis(2500),
             stop_time: Duration::from_secs(4),

@@ -813,6 +813,8 @@ mod calls {
         _request: pb::CallerRequest,
     ) -> Answer<pb::CallerResponse> {
         let user = match &who.user {
+            // No one: a read of a public repository by a caller its token does not name.
+            Some(user) if user.is_empty() => None,
             Some(user) => Some(user.clone()),
             None => repo.caller().await.map_err(failed)?,
         };

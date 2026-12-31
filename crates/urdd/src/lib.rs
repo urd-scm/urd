@@ -18,7 +18,10 @@
 //! - **tokens** ([`tokens`]): a private key made with the data folder signs them, `urdd
 //!   token mint` makes them with no server, and the server checks one on every call, before
 //!   the call's body is read, refusing a revoked one from its next call once the list is
-//!   read again;
+//!   read again; a repository the caller may not read answers as one that is not there;
+//! - **public repositories**, read by anyone, a call with no token included, as no one,
+//!   who never writes and reads no region's folders, the calls with no token counted by
+//!   address;
 //! - **users** ([`users`]), each a file of the folder's `users/` with its SSH keys and
 //!   what it may do, which `urdd user` changes with no server and the service of users
 //!   changes for a token allowed to; the server holds them in memory ([`roster`]), and a
@@ -30,13 +33,16 @@
 //!   people, such as a forge, which holds the mint right of some repositories: the user's
 //!   grants there at each call, reading or writing, for 15 minutes at most, so that what
 //!   the service does for a person is stamped and checked as that person;
+//! - **the service of repositories** ([`catalog`]): made with their first grants in one
+//!   step ([`making`]), by an admin or the holder of the create right, such as a forge;
+//!   listed as the caller reads them; set public or private;
 //! - **an admin service** ([`admin`]) that makes and lists repositories, on a loopback
 //!   address of its own, for admin tokens alone;
 //! - **TLS**, or plain HTTP on a loopback address only, unless told otherwise at the start;
-//! - **limits**: calls in flight, in all and per connection, bytes of requests being read,
-//!   and the time of a call; past them a call fails at once, never hangs; and, on Unix, the
-//!   process's limit of open files raised at the start for the connections served at once
-//!   ([`open_files`]);
+//! - **limits**: calls in flight, in all, per connection, and with no token per address,
+//!   bytes of requests being read, and the time of a call; past them a call fails at once,
+//!   never hangs; and, on Unix, the process's limit of open files raised at the start for
+//!   the connections served at once ([`open_files`]);
 //! - **a log**: one line per call, through `tracing`; and `GET /healthz`;
 //! - **a clean stop**, which lets the calls in flight finish up to a time limit, then
 //!   closes every repository ([`Server::run`]);

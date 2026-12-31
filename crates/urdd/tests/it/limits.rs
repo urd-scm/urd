@@ -5,7 +5,8 @@
 //!
 //! Calls are held in flight by requests that declare a body and never send it: the server
 //! takes their permits when it reads their headers, and waits for the rest. A request that
-//! declares no length counts for the bytes of it read so far.
+//! declares no length counts for the bytes of it read so far. Calls with no token count by
+//! their address too.
 
 #![allow(
     clippy::unwrap_used,
@@ -59,6 +60,20 @@ async fn stalled(server: &Running, declared: u64) -> tokio::net::TcpStream {
          content-type: application/proto\r\ncontent-length: {declared}\r\n\r\n",
         server.token.as_str()
     );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// A request to `server` of a read of the public repository `open`, with no token, that
+/// declares a body and sends none: held in flight as [`stalled`] holds its call.
+async fn stalled_without_token(server: &Running) -> tokio::net::TcpStream {
+    let mut stream = RealEnv::new()
+        .net()
+        .connect("127.0.0.1", server.port)
+        .await
+        .unwrap();
+    let head = "POST /open/urd.repo.v1.Repo/HasContents HTTP/1.1\r\nhost: x\r\n\
+                content-type: application/proto\r\ncontent-length: 100\r\n\r\n";
     stream.write_all(head.as_bytes()).await.unwrap();
     stream
 }
@@ -563,6 +578,48 @@ fn a_client_that_sends_its_whole_body_before_it_reads_gets_the_refusal_on_a_conn
         tokio::time::sleep(Duration::from_millis(100)).await;
         let reset = stream.take_error().unwrap();
         assert!(reset.is_none(), "{reset:?}");
+        server.stop().await;
+    });
+}
+
+#[test]
+fn calls_with_no_token_past_the_limit_of_their_address_are_refused() {
+    run(async {
+        let (_scratch, _dir, server) = served(Limits {
+            calls_without_token_per_address: 1,
+            ..Limits::default()
+        })
+        .await;
+        common::signin::create_repo(&server.client("mono"), "open", true, &[])
+            .await
+            .unwrap();
+        let visitor = server.bare_client("open");
+        visitor.has_contents(&[]).await.unwrap();
+        let mut held = stalled_without_token(&server).await;
+        // Once it is in flight, another call with no token from the address is refused;
+        // one with a token is not.
+        let deadline = tokio::time::Instant::now() + HANG;
+        loop {
+            if matches!(visitor.has_contents(&[]).await, Err(error) if exhausted(&error)) {
+                break;
+            }
+            if answered(&mut held).await {
+                held = stalled_without_token(&server).await;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a call with no token refused: not within {HANG:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        server.client("open").has_contents(&[]).await.unwrap();
+        drop(held);
+        let _taken = until(
+            "a call with no token taken again",
+            || visitor.has_contents(&[]),
+            Result::is_ok,
+        )
+        .await;
         server.stop().await;
     });
 }

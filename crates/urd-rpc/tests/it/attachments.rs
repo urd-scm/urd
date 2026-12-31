@@ -435,7 +435,7 @@ fn a_call_without_a_token_that_reads_the_repository_reads_and_writes_no_attachme
                     .set_attachment(&change(1), &kind("plan"), &name("p"), id, None)
                     .await
             ),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         assert_eq!(
             transport(
@@ -443,15 +443,15 @@ fn a_call_without_a_token_that_reads_the_repository_reads_and_writes_no_attachme
                     .attachment(&change(1), &kind("plan"), &name("p"))
                     .await
             ),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         assert_eq!(
             transport(elsewhere.attachments(&change(1), None).await),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         assert_eq!(
             transport(elsewhere.attachment_log(None, 1).await),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         assert_eq!(
             transport(
@@ -459,7 +459,7 @@ fn a_call_without_a_token_that_reads_the_repository_reads_and_writes_no_attachme
                     .redact_attachment(&change(1), &kind("plan"), &name("p"), "r")
                     .await
             ),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         checked.server.stop().await;
     });
@@ -840,7 +840,8 @@ fn the_history_and_the_old_versions_are_read_with_a_token_that_reads() {
                 .unwrap(),
             set
         );
-        // Without a token, or with one of another repository: neither.
+        // Without a token, or with one of another repository, which is not told the
+        // repository is there: neither.
         let anonymous = checked.server.client(&checked.env, "mono");
         let token = checked.token("ada", "other", Op::Admin);
         let elsewhere = checked
@@ -849,7 +850,7 @@ fn the_history_and_the_old_versions_are_read_with_a_token_that_reads() {
             .with_token(&token);
         for (client, refused) in [
             (&anonymous, TransportKind::Unauthenticated),
-            (&elsewhere, TransportKind::Denied),
+            (&elsewhere, TransportKind::NoRepository),
         ] {
             assert_eq!(
                 transport(

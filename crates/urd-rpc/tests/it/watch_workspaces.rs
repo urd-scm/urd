@@ -830,7 +830,7 @@ fn a_watch_needs_a_token_that_reads_the_repository_as_reading_a_workspace_does()
                 other => panic!("not refused on the way: {other:?}"),
             }
         };
-        // No token; a token of another repository.
+        // No token; a token of another repository, told none is there.
         assert_eq!(
             kind_of(watched.client.watch_workspaces(&asked).await).await,
             TransportKind::Unauthenticated
@@ -841,7 +841,7 @@ fn a_watch_needs_a_token_that_reads_the_repository_as_reading_a_workspace_does()
             .with_token(&mint(Repos::One("web".to_owned()), Op::Admin));
         assert_eq!(
             kind_of(web.watch_workspaces(&asked).await).await,
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         // A token that reads it, and one narrowed to reading it alone: as for reading the
         // workspace, which any reader does.
