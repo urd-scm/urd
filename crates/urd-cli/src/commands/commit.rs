@@ -431,8 +431,25 @@ pub(crate) fn refusal(
             Some("run the command again".to_owned()),
             Details::ChangedDuringCall {},
         ),
+        buffa::EnumValue::Known(pn::Refusal::REFUSAL_CONFLICTED) => {
+            conflicted(refused, location, "a commit")
+        }
         _ => bad_answer(location, &refused.message),
     }
+}
+
+/// The failure of a commit, or an amend as `what` says, that the daemon refused as
+/// `refused`, of changes that touch conflicted paths: `conflicted`, as in a materialized
+/// working copy.
+pub(crate) fn conflicted(refused: &pn::Refused, location: &Location, what: &str) -> Failure {
+    let paths: Option<Vec<RepoPath>> = refused
+        .paths
+        .iter()
+        .map(|path| RepoPath::new(path).ok())
+        .collect();
+    paths
+        .and_then(|paths| conflicts::conflicted(&paths, what))
+        .unwrap_or_else(|| bad_answer(location, &refused.message))
 }
 
 /// The failure of a commit whose close, its barrier, failed: `io`. Its changeset may or may

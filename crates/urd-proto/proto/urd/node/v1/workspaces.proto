@@ -43,6 +43,11 @@ service Workspaces {
   // Stops serving a path of a working copy from a folder of the daemon's: the link goes,
   // and the folder with what it holds if asked.
   rpc Unredirect(UnredirectRequest) returns (UnredirectResponse);
+  // Settles conflicts the head of a working copy holds, as a materialized working copy's
+  // `urd resolve` does: what each path takes (the working copy's file there, or a side)
+  // amended into the changeset of its workspace that holds the conflict, the newest
+  // first, the changesets above rebased; then the working copy moves onto the new head.
+  rpc Resolve(ResolveRequest) returns (ResolveResponse);
 }
 
 // A working copy of the daemon.
@@ -196,6 +201,44 @@ message StatusResponse {
   bool complete = 3;
   // The working copy.
   Workspace workspace = 4;
+  // The paths its head holds conflicts at, in the order of the paths, as it shows them:
+  // listed apart, though `changes` holds what changed at them and at their side files.
+  repeated HeldConflict conflicts = 5;
+}
+
+// A conflict the head of a working copy holds, as the working copy shows it.
+message HeldConflict {
+  // Its path.
+  string path = 1;
+  // The conflict object: 32 bytes.
+  bytes conflict = 2;
+  // How its sides clash: `both-changed`, `added-twice`, `changed-and-removed`,
+  // `kind-changed`, `binary`, `too-large`, `time-limit` or `needs-command`.
+  string kind = 3;
+  // What the working copy shows: `markers`, one file at the path, both sides between
+  // conflict markers; or `sides`, nothing at the path, `PATH.~ours` and `PATH.~theirs`
+  // beside it.
+  string form = 4;
+  // `unresolved` while the markers, or a side file, are there; `resolved` once they are
+  // gone.
+  string state = 5;
+  // Why the other side changed the path, as the sync that held the conflict in this
+  // working copy answered.
+  repeated Why why = 6;
+}
+
+// A changeset of the other side that touched the path of a conflict.
+message Why {
+  // The changeset, its id written.
+  string changeset = 1;
+  // Its change id, written; absent if it has none.
+  optional string change = 2;
+  // Its message, cut at 4 KiB.
+  string message = 3;
+  // Its author, `Name <email>`.
+  string author = 4;
+  // The names of its change's attachments that are plans.
+  repeated string plans = 5;
 }
 
 message ListRequest {}
@@ -281,6 +324,12 @@ enum Refusal {
   // An amend of a working copy that follows a ref, not a workspace: there is no stack on
   // the server to amend.
   REFUSAL_NO_STACK = 11;
+  // A change at a path the head holds a conflict at, or at a side file shown for one:
+  // `paths` names the conflicted paths. Resolved first, the path can be committed.
+  REFUSAL_CONFLICTED = 12;
+  // A path named to resolve that holds no conflict and is no side file shown for one:
+  // `path` names it.
+  REFUSAL_NOT_CONFLICTED = 13;
 }
 
 message Refused {
@@ -291,6 +340,8 @@ message Refused {
   string path = 3;
   // The region it is about, if any.
   string region = 4;
+  // The paths it is about, where there may be several, in the order of the paths.
+  repeated string paths = 5;
 }
 
 message CommitResponse {
@@ -355,6 +406,20 @@ message MoveRequest {
   // formatter the repository's attributes declare runs only if it is here whole, its
   // program and every argument.
   repeated AllowedCommand commands = 7;
+  // Every conflict the changeset holds, as the server says, each with why the other side
+  // changed its path where a sync on the server said: the record of the working copy keeps
+  // them, as it shows them. None: the changeset holds none.
+  repeated HeldWhy held = 8;
+}
+
+// A conflict a changeset holds, and why the other side changed its path.
+message HeldWhy {
+  // The path.
+  string path = 1;
+  // The conflict object: 32 bytes.
+  bytes conflict = 2;
+  // Why the other side changed the path, a changeset each; none if unknown.
+  repeated Why why = 3;
 }
 
 // A command the user allows the merges to run: its program, by name, as the repository's
@@ -495,4 +560,55 @@ message UnredirectResponse {
   Refused refused = 3;
   // The working copy, with its redirections.
   Workspace workspace = 4;
+}
+
+message ResolveRequest {
+  // The working copy's id.
+  string workspace = 1;
+  // The conflicted paths to settle, or side files shown for them, from the top: every
+  // conflicted path if none.
+  repeated string paths = 2;
+  // The side each path takes, `ours`, `theirs` or `base`, rather than the working copy's
+  // file; empty for the file.
+  string take = 3;
+  // Whether a file that still holds markers, or a conflict whose side files are still
+  // there, is taken as it stands: else it is left.
+  bool force = 4;
+  // Who settles them: the committer of the amends.
+  string committer_name = 5;
+  string committer_email = 6;
+  // The ref the stack lands onto, if the repository has one, as for an amend.
+  optional string onto = 7;
+}
+
+message ResolveResponse {
+  // The working copy, on the new head once anything was amended.
+  Workspace workspace = 1;
+  // Each path settled, in the order of the paths.
+  repeated ResolvedConflict resolved = 2;
+  // Each changeset amended, the newest first.
+  repeated AmendedHolder amended = 3;
+  // The conflicted paths left, in the order of the paths.
+  repeated string left = 4;
+  // Why the daemon refused, if it did: nothing changed.
+  Refused refused = 5;
+}
+
+// A path a resolution settled.
+message ResolvedConflict {
+  string path = 1;
+  // The changeset that held its conflict: 32 bytes.
+  bytes changeset = 2;
+  // What it took: `file`, `none` (no file), `ours`, `theirs` or `base`.
+  string taken = 3;
+}
+
+// A changeset a resolution amended.
+message AmendedHolder {
+  // The changeset as it was: 32 bytes.
+  bytes original = 1;
+  // Its new version: 32 bytes.
+  bytes amended = 2;
+  // Each changeset above it, oldest first, and what it became.
+  repeated Rebased rebased = 3;
 }

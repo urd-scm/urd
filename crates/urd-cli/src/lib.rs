@@ -155,7 +155,7 @@
 //! | `no-such-region` | 1 | `urd region show` or `urd region remove` of a region the repository does not have |
 //! | `changed-during-call` | 4 | the repository changed under a call each time it was tried, as when a region is set while changesets are made known: nothing was written, and the command run again goes through |
 //! | `regions-changed` | 2 | a commit made for the regions the working copy knew, which changed on the server since: nothing was committed, and the working copy follows them for the commit run again |
-//! | `virtual-working-copy` | 1 | a command that does not run yet in a virtual working copy, one the machine's daemon mounts: there, `urd status` and `urd unmount` do |
+//! | `virtual-working-copy` | 1 | a command that does not run yet in a virtual working copy, one the machine's daemon mounts: there, `urd status`, `urd diff`, `urd commit`, `urd resolve`, `urd sync`, `urd switch`, `urd land` and `urd unmount` do |
 //! | `no-daemon` | 1 | `urd clone` of a virtual working copy, or `urd unmount`, with no daemon of the machine running to mount it, or the daemon turned off |
 //! | `not-mounted` | 1 | a command in a virtual working copy that is not mounted: its daemon does not run, has not mounted it again, could not, or keeps it no more; `urd unmount` of one its daemon could not mount, without `--discard`, as its changes can't be read |
 //! | `redirect-refused` | 1 | `urd redirect add` of a path the working copy holds anything at, tracked or not, of `.urd`, or of a path inside or above a redirected one; `urd redirect remove` of a path that is not redirected |
@@ -165,7 +165,7 @@
 //! | `merge-needs-parent` | 1 | `urd graft` or `urd revert` of a merge without `--parent`, which names the parent its changes are taken against |
 //! | `not-in-stack` | 1 | `urd commit --amend --into` of a changeset that is not in the workspace's stack: not below its head, or in the ref the stack lands onto |
 //! | `rebase-conflict` | 2 | `urd commit --amend` lower in the stack, where a changeset above changed a file the amend changes and the merge does not settle it, or `--into` with changes to files that changesets above it changed: nothing changed, and each path is named with the changesets above that changed it |
-//! | `conflicted` | 2 | `urd commit` or `urd commit --amend` of a change at a path the head holds a conflict at, or at a side file written for one: `urd resolve` settles it, in the changeset that holds it; nothing was sent |
+//! | `conflicted` | 2 | `urd commit` or `urd commit --amend` of a change at a path the head holds a conflict at, or at a side file written for one, in a materialized or a virtual working copy: `urd resolve` settles it, in the changeset that holds it; nothing was sent |
 //! | `conflicts-left` | 2 | `urd resolve` that left conflicts in the head: a file that still holds markers, side files still there, or paths not named; those it resolved are in the changesets amended |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
@@ -275,7 +275,8 @@
 //! are read, into the one cache, and whose changes it keeps in its folder; it mounts them
 //! again when it starts. In one, `urd status` and `urd diff` ask the daemon, `urd commit`
 //! (`--amend` too) has it record the changes on the server, `urd sync` and `urd switch` have it move the
-//! working copy with its changes, `urd unmount` ends it, `urd redirect` serves paths of it,
+//! working copy with its changes, the conflicts the head holds shown as a materialized
+//! working copy writes them, `urd resolve` has it settle them, `urd unmount` ends it, `urd redirect` serves paths of it,
 //! as the output of a build, from folders of the daemon's on the local disk, and the other
 //! commands that need a repository refuse with `virtual-working-copy` (see [`mounted`]).
 //! Elsewhere, a clone is

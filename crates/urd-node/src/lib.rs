@@ -77,6 +77,7 @@
 #[cfg(target_os = "linux")]
 mod backend;
 pub mod commands;
+pub mod conflicts;
 mod control;
 mod flight;
 mod gate;

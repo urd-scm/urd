@@ -39,7 +39,11 @@
 //! this working copy, or, where its record has none, the one the repository kept with the
 //! head, whichever working copy ran it.
 //!
-//! A virtual working copy resolves no conflict yet: `virtual-working-copy`.
+//! In a virtual working copy, the command asks its daemon, which resolves as above: it
+//! reads the files from the working copy's changes, amends the holders on the server, writes
+//! the sides taken and removes the side files, then moves the working copy onto the new
+//! head, its record of conflicts with it. `--list` reads the conflicts from the daemon's
+//! status, and the rest from the server: the same answers, with the same codes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -51,6 +55,7 @@ use urd_engine::{
     Workspace, WorkspaceName,
 };
 use urd_env::Env;
+use urd_proto::node::v1 as pn;
 use urd_types::changeset::{FileKind, Person};
 use urd_types::id::{ChangesetId, ConflictId};
 use urd_types::path::RepoPath;
@@ -58,17 +63,18 @@ use urd_types::tree::File;
 use urd_wc::Change;
 
 use crate::commands::amend::{self, RebasedEntry};
-use crate::commands::commit::{named_paths, put_contents};
-use crate::commands::status::kind_word;
+use crate::commands::commit::{self, named_paths, put_contents};
+use crate::commands::status::{bad_answer, id_of, kind_word};
 use crate::conflicts::{self, Form, Held, State, WhyEntry};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::git::IgnoreRules;
 use crate::materialize::{self, Step, on_disk};
-use crate::mounted;
+use crate::mounted::{self, Mounted};
 use crate::output::{Answer, Document};
 use crate::repo::{self, engine_failure};
 use crate::repository::Location;
+use crate::url::RepoUrl;
 
 /// What `urd resolve` was asked.
 #[derive(Clone, Copy, Debug)]
@@ -271,10 +277,16 @@ fn short(id: &str) -> &str {
 /// # Errors
 ///
 /// `conflicts-left` if conflicts are left; `no-such-path` for a path named that holds no
-/// conflict; `virtual-working-copy`; those of an amend.
+/// conflict; those of an amend; `no-daemon` in a virtual working copy whose daemon does not
+/// run.
 pub async fn run<E: Env>(asked: Asked<'_>, context: &mut Context<E>) -> Result<Resolved, Failure> {
     if let Some(mounted) = context.mounted().await? {
-        return Err(mounted::refused(&mounted.top));
+        let done = Box::pin(of_mounted(context, &mounted, asked)).await?;
+        return if done.left.is_empty() {
+            Ok(done)
+        } else {
+            Err(left(&done))
+        };
     }
     let committer = context.identity().await?;
     let location = context.repository().await?;
@@ -316,10 +328,11 @@ pub async fn run<E: Env>(asked: Asked<'_>, context: &mut Context<E>) -> Result<R
 ///
 /// # Errors
 ///
-/// `virtual-working-copy`; the failures of the server and of the disk.
+/// The failures of the server and of the disk; `no-daemon` in a virtual working copy whose
+/// daemon does not run.
 pub async fn list<E: Env>(context: &mut Context<E>) -> Result<Listed, Failure> {
     if let Some(mounted) = context.mounted().await? {
-        return Err(mounted::refused(&mounted.top));
+        return Box::pin(list_mounted(context, &mounted)).await;
     }
     let location = context.repository().await?;
     let rules = context.ignore_rules().await?;
@@ -467,19 +480,24 @@ fn wanted(
     let mut wanted = BTreeSet::new();
     for path in only {
         let Some(conflicted) = record.holds(path) else {
-            let at = head.map_or_else(|| "the head".to_owned(), |head| head.to_string());
-            return Err(Failure::new(
-                format!("{path} holds no conflict in {at}"),
-                Some("`urd resolve --list` lists the conflicts".to_owned()),
-                Details::NoSuchPath {
-                    changeset: at,
-                    path: path.as_str().to_owned(),
-                },
-            ));
+            return Err(no_conflict(path.as_str(), head));
         };
         wanted.insert(conflicted.clone());
     }
     Ok(wanted)
+}
+
+/// The failure of a path named that holds no conflict in `head`: `no-such-path`.
+fn no_conflict(path: &str, head: Option<ChangesetId>) -> Failure {
+    let at = head.map_or_else(|| "the head".to_owned(), |head| head.to_string());
+    Failure::new(
+        format!("{path} holds no conflict in {at}"),
+        Some("`urd resolve --list` lists the conflicts".to_owned()),
+        Details::NoSuchPath {
+            changeset: at,
+            path: path.to_owned(),
+        },
+    )
 }
 
 /// What the conflict `entry` takes, as the second step of the [module documentation](self)
@@ -564,41 +582,11 @@ async fn holders<A: RepoApi>(
     api: &A,
     location: &Location,
     head: ChangesetId,
-    mut open: BTreeMap<RepoPath, ConflictId>,
+    open: BTreeMap<RepoPath, ConflictId>,
 ) -> Result<BTreeMap<RepoPath, (usize, ChangesetId)>, Failure> {
-    let failed = |error: &urd_engine::Error| engine_failure(error, location);
-    let mut found = BTreeMap::new();
-    let (mut at, mut depth) = (head, 0);
-    while !open.is_empty() {
-        let read = api.changesets(&[at]).await.map_err(|e| failed(&e))?;
-        let parent = read
-            .into_iter()
-            .next()
-            .flatten()
-            .and_then(|changeset| changeset.parents.first().copied());
-        let below: BTreeSet<(RepoPath, ConflictId)> = match parent {
-            Some(parent) => api
-                .conflicts(parent)
-                .await
-                .map_err(|e| failed(&e))?
-                .into_iter()
-                .map(|held| (held.path, held.conflict))
-                .collect(),
-            None => BTreeSet::new(),
-        };
-        open.retain(|path, conflict| {
-            let carried = below.contains(&(path.clone(), *conflict));
-            if !carried {
-                found.insert(path.clone(), (depth, at));
-            }
-            carried
-        });
-        match parent {
-            Some(parent) => (at, depth) = (parent, depth + 1),
-            None => break,
-        }
-    }
-    Ok(found)
+    urd_node::conflicts::holders(api, head, open)
+        .await
+        .map_err(|error| engine_failure(&error, location))
 }
 
 /// The entry of a changeset amended.
@@ -687,9 +675,7 @@ async fn listing<E: Env, A: RepoApi>(
     let mut scanned = repo::scan(env, api, location, rules, warnings).await?;
     let head = scanned.workspace.head;
     let failed = |error: &urd_engine::Error| engine_failure(error, location);
-    scanned
-        .conflicts
-        .ask_why(api, head)
+    conflicts::ask_why(&mut scanned.conflicts, api, head)
         .await
         .map_err(|e| failed(&e))?;
     let record = &scanned.conflicts;
@@ -709,35 +695,60 @@ async fn listing<E: Env, A: RepoApi>(
     let holders = holders(api, location, head, open).await?;
     for entry in &states {
         let (path, shown) = (&entry.path, &entry.shown);
-        let conflict =
-            conflicts::object(api, &scanned.access, location, path, shown.conflict).await?;
-        let files = [conflict.base, conflict.ours(), conflict.theirs()];
-        let (hunks, more_hunks) = hunks(api, &scanned.access, location, path, files).await?;
-        let file = |file: Option<File>| {
-            file.map(|file| FileEntry {
-                content: file.content.to_string(),
-                size: file.size,
-                kind: kind_word(file.kind),
-            })
-        };
-        listed.conflicts.push(ListedEntry {
-            path: path.as_str().to_owned(),
-            changeset: holders
-                .get(path)
-                .map_or_else(String::new, |(_, holder)| holder.to_string()),
-            conflict: shown.conflict.to_string(),
-            kind: shown.kind.word(),
-            form: shown.form.word(),
-            state: entry.state.word(),
-            base: file(files[0]),
-            ours: file(files[1]),
-            theirs: file(files[2]),
-            hunks,
-            more_hunks,
-            why: shown.why.clone(),
-        });
+        let words = (shown.kind.word(), shown.form.word(), entry.state.word());
+        let why = shown.why.iter().map(WhyEntry::from_why).collect();
+        let at = (path, shown.conflict, &holders);
+        let listed_entry = listed_entry(api, &scanned.access, location, at, words, why).await?;
+        listed.conflicts.push(listed_entry);
     }
     Ok(listed)
+}
+
+/// The entry of `urd resolve --list` of the conflict `conflict` at `path`, which a
+/// changeset of `holders` holds, of the kind, form and state `words`, the other side having
+/// changed it for `why`: its files and hunks read through `api`.
+///
+/// # Errors
+///
+/// The failures of the reads through `api`.
+async fn listed_entry<A: RepoApi>(
+    api: &A,
+    access: &RegionAccess,
+    location: &Location,
+    (path, id, holders): (
+        &RepoPath,
+        ConflictId,
+        &BTreeMap<RepoPath, (usize, ChangesetId)>,
+    ),
+    (kind, form, state): (&'static str, &'static str, &'static str),
+    why: Vec<WhyEntry>,
+) -> Result<ListedEntry, Failure> {
+    let conflict = conflicts::object(api, access, location, path, id).await?;
+    let files = [conflict.base, conflict.ours(), conflict.theirs()];
+    let (hunks, more_hunks) = hunks(api, access, location, path, files).await?;
+    let file = |file: Option<File>| {
+        file.map(|file| FileEntry {
+            content: file.content.to_string(),
+            size: file.size,
+            kind: kind_word(file.kind),
+        })
+    };
+    Ok(ListedEntry {
+        path: path.as_str().to_owned(),
+        changeset: holders
+            .get(path)
+            .map_or_else(String::new, |(_, holder)| holder.to_string()),
+        conflict: id.to_string(),
+        kind,
+        form,
+        state,
+        base: file(files[0]),
+        ours: file(files[1]),
+        theirs: file(files[2]),
+        hunks,
+        more_hunks,
+        why,
+    })
 }
 
 /// The hunks the merge by lines of the files `[base, ours, theirs]` of the conflict at
@@ -799,6 +810,178 @@ async fn hunks<A: RepoApi>(
         });
     }
     Ok((hunks, false))
+}
+
+/// Resolves the conflicts of the virtual working copy `mounted` as `asked` says: its daemon
+/// does, as the [module documentation](self) says.
+///
+/// # Errors
+///
+/// As [`run`]; `no-daemon` if its daemon does not run.
+async fn of_mounted<E: Env>(
+    context: &mut Context<E>,
+    mounted: &Mounted,
+    asked: Asked<'_>,
+) -> Result<Resolved, Failure> {
+    let location = Location::of_top(mounted.top.clone());
+    let committer = context.identity().await?;
+    let only = named_paths(&location, context.cwd(), asked.paths)?;
+    let env = context.env().clone();
+    let control = mounted::control(&env, &mounted.node).await?;
+    let kept = mounted::held(&control, mounted).await?;
+    let name = crate::commands::ws::named(None, &kept.follows)?;
+    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let (onto, _) = amend::onto(&client, &location, None).await?;
+    let request = pn::ResolveRequest {
+        workspace: mounted.workspace.clone(),
+        paths: only.iter().map(|path| path.as_str().to_owned()).collect(),
+        take: asked.take.unwrap_or_default().to_owned(),
+        force: asked.force,
+        committer_name: committer.name,
+        committer_email: committer.email,
+        onto: onto.as_ref().map(ToString::to_string),
+        ..Default::default()
+    };
+    let answer = control.resolve(request).await.map_err(|error| {
+        let at = (kept.changeset, onto.as_ref());
+        amend::failure(&error, (&name, kept.version), at, &location)
+    })?;
+    let workspace = answer
+        .workspace
+        .as_option()
+        .map(|workspace| mounted::held_of(workspace, &location))
+        .transpose()?
+        .unwrap_or(kept);
+    if let Some(refused) = answer.refused.as_option() {
+        let head = Some(workspace.changeset);
+        return Err(match refused.refusal {
+            buffa::EnumValue::Known(pn::Refusal::REFUSAL_NOT_CONFLICTED) => {
+                no_conflict(&refused.path, head)
+            }
+            _ => commit::refusal(refused, head, &location, context.cwd()),
+        });
+    }
+    let id = |bytes: &[u8]| -> Result<String, Failure> {
+        id_of(bytes)
+            .map(|hash| ChangesetId::from_hash(hash).to_string())
+            .map_err(|error| bad_answer(&location, &error))
+    };
+    let mut resolved = Vec::with_capacity(answer.resolved.len());
+    for entry in &answer.resolved {
+        let taken = ["file", "none", "ours", "theirs", "base"]
+            .into_iter()
+            .find(|word| *word == entry.taken)
+            .ok_or_else(|| bad_answer(&location, &format!("taken {:?}", entry.taken)))?;
+        resolved.push(ResolvedEntry {
+            path: entry.path.clone(),
+            changeset: id(&entry.changeset)?,
+            taken,
+        });
+    }
+    let mut amended = Vec::with_capacity(answer.amended.len());
+    for entry in &answer.amended {
+        let rebased = entry
+            .rebased
+            .iter()
+            .map(|pair| {
+                Ok(RebasedEntry {
+                    old: id(&pair.original)?,
+                    new: id(&pair.rebased)?,
+                })
+            })
+            .collect::<Result<_, Failure>>()?;
+        amended.push(AmendedEntry {
+            old: id(&entry.original)?,
+            new: id(&entry.amended)?,
+            rebased,
+        });
+    }
+    Ok(Resolved {
+        workspace: name.to_string(),
+        version: workspace.version,
+        resolved,
+        amended,
+        head: Some(workspace.changeset.to_string()),
+        left: answer.left,
+    })
+}
+
+/// Lists the conflicts of the virtual working copy `mounted`: how each stands, and why,
+/// from its daemon's status; the rest from the server, why too where the daemon's record
+/// has none, as the [module documentation](self) says.
+///
+/// # Errors
+///
+/// The failures of the daemon and of the server; `no-daemon` if its daemon does not run.
+async fn list_mounted<E: Env>(
+    context: &mut Context<E>,
+    mounted: &Mounted,
+) -> Result<Listed, Failure> {
+    let location = Location::of_top(mounted.top.clone());
+    let control = mounted::control(context.env(), &mounted.node).await?;
+    let answer = control
+        .status(&mounted.workspace, None)
+        .await
+        .map_err(|error| engine_failure(&error, &location))?;
+    let head = answer
+        .workspace
+        .as_option()
+        .map(|workspace| id_of(&workspace.changeset))
+        .transpose()
+        .map_err(|error| bad_answer(&location, &error))?
+        .map(ChangesetId::from_hash);
+    let mut listed = Listed {
+        head: head.map(|head| head.to_string()),
+        conflicts: Vec::new(),
+    };
+    let Some(head) = head.filter(|_| !answer.conflicts.is_empty()) else {
+        return Ok(listed);
+    };
+    let bad = |error: &dyn std::fmt::Display| bad_answer(&location, error);
+    let mut open = BTreeMap::new();
+    for held in &answer.conflicts {
+        let path = RepoPath::new(&held.path).map_err(|error| bad(&error))?;
+        let id = ConflictId::from_hash(id_of(&held.conflict).map_err(|error| bad(&error))?);
+        open.insert(path, id);
+    }
+    let failed = |error: &urd_engine::Error| engine_failure(error, &location);
+    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let access = client.region_access().await.map_err(|e| failed(&e))?;
+    let holders = holders(&client, &location, head, open.clone()).await?;
+    // Why, where the daemon's record has none, as the repository keeps it with the head.
+    let kept = if answer.conflicts.iter().any(|held| held.why.is_empty()) {
+        client.conflicts(head).await.map_err(|e| failed(&e))?
+    } else {
+        Vec::new()
+    };
+    for held in &answer.conflicts {
+        let path = RepoPath::new(&held.path).map_err(|error| bad(&error))?;
+        let id = open[&path];
+        let kind = urd_wc::conflict::kind_named(&held.kind)
+            .ok_or_else(|| bad(&format!("{}: a kind it knows not", held.path)))?;
+        let form = if held.form == "sides" {
+            "sides"
+        } else {
+            "markers"
+        };
+        let state = if held.state == "resolved" {
+            "resolved"
+        } else {
+            "unresolved"
+        };
+        let why = if held.why.is_empty() {
+            kept.iter()
+                .find(|kept| kept.path == path && kept.conflict == id)
+                .map_or_else(Vec::new, |kept| kept.why.iter().map(WhyEntry::of).collect())
+        } else {
+            held.why.iter().map(mounted::why_entry).collect()
+        };
+        let at = (&path, id, &holders);
+        let words = (kind.word(), form, state);
+        let entry = listed_entry(&client, &access, &location, at, words, why).await?;
+        listed.conflicts.push(entry);
+    }
+    Ok(listed)
 }
 
 /// The lines of `bytes` that the bytes `range` cover, counted from 0, end excluded.

@@ -12,8 +12,11 @@
 //! changeset; `urd sync` and `urd switch` read on the server where it goes, and have the
 //! daemon move it there, merging its changes ([`move_to`]), with the commands the user
 //! allows, each whole ([`allowed`]); `urd diff` reads its status from the daemon and its files through
-//! the mount, and the trees it compares with on the server. The other commands that need a
-//! repository refuse with `virtual-working-copy`, as they don't run there yet.
+//! the mount, and the trees it compares with on the server. The conflicts the head holds
+//! show as a materialized working copy writes them, the daemon keeping their record:
+//! `urd status` lists them apart, `urd commit` refuses a change at them, and `urd resolve`
+//! has the daemon settle them. The other commands that need a repository refuse with
+//! `virtual-working-copy`, as they don't run there yet.
 //!
 //! # Not mounted
 //!
@@ -33,16 +36,19 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use urd_engine::RepoApi as _;
 use urd_env::{EntryKind, Env, File as _, Fs, OpenOptions};
 use urd_node::Control;
 use urd_node::commands::{Allowed, REGENERATE_LIMIT};
 use urd_proto::node::v1 as pn;
+use urd_rpc::RemoteClient;
 use urd_types::Hash;
 use urd_types::agent::Agent;
 use urd_types::id::{ChangesetId, TreeId};
 
 use crate::checkout::Follows;
 use crate::commands::status::{StateEntry, bad_answer, id_of, mounted_state};
+use crate::conflicts::{HeldEntry, WhyEntry};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::repo::engine_failure;
@@ -737,7 +743,9 @@ pub fn allowed<E: Env>(env: &E, lines: &[String], search: Option<&OsStr>) -> All
 /// `allowed` allows; then the command of each file the repository's attributes file says
 /// is made again, if `allowed` allows it, runs in the working copy, on `env`, without a
 /// shell, within [`REGENERATE_LIMIT`]: a file it made is a conflict no more. A command
-/// `allowed` does not allow is not run, and named in the answer.
+/// `allowed` does not allow is not run, and named in the answer. The daemon keeps the
+/// conflicts `held` that `to` holds ([`held_at`]), each with why the other side changed its
+/// path.
 ///
 /// # Errors
 ///
@@ -750,7 +758,7 @@ pub async fn move_to<E: Env>(
     mounted: &Mounted,
     from: ChangesetId,
     (to, tree, version): (ChangesetId, TreeId, u64),
-    (follows, allowed): (Option<&Follows>, &Allowed),
+    (follows, allowed, held): (Option<&Follows>, &Allowed, Vec<pn::HeldWhy>),
 ) -> Result<MovedTo, Failure> {
     let location = Location::of_top(mounted.top.clone());
     let bytes = |hash: Hash| hash.as_bytes().to_vec();
@@ -770,6 +778,7 @@ pub async fn move_to<E: Env>(
                 ..Default::default()
             })
             .collect(),
+        held,
         ..Default::default()
     };
     let answer = control
@@ -892,8 +901,9 @@ pub fn refused(top: &Path) -> Failure {
             top.display()
         ),
         Some(
-            "in a virtual working copy, `urd status`, `urd diff`, `urd commit`, `urd sync`, \
-             `urd switch` and `urd unmount` work; for the others, clone with --materialized"
+            "in a virtual working copy, `urd status`, `urd diff`, `urd commit`, `urd resolve`, \
+             `urd sync`, `urd switch`, `urd land` and `urd unmount` work; for the others, clone \
+             with --materialized"
                 .to_owned(),
         ),
         Details::VirtualWorkingCopy {
@@ -977,6 +987,69 @@ pub fn no_daemon(dir: Option<&Path>, what: &str) -> Failure {
             dir: dir.map(Path::to_path_buf),
         },
     )
+}
+
+/// The message of `why`, for the daemon.
+pub(crate) fn why_message(why: &WhyEntry) -> pn::Why {
+    pn::Why {
+        changeset: why.changeset.clone(),
+        change: why.change.clone(),
+        message: why.message.clone(),
+        author: why.author.clone(),
+        plans: why.plans.clone(),
+        ..Default::default()
+    }
+}
+
+/// The entry of the daemon's `why`.
+pub(crate) fn why_entry(why: &pn::Why) -> WhyEntry {
+    WhyEntry {
+        changeset: why.changeset.clone(),
+        change: why.change.clone(),
+        message: why.message.clone(),
+        author: why.author.clone(),
+        plans: why.plans.clone(),
+    }
+}
+
+/// The conflicts the changeset `at` holds, as the server of `client` says, each with why
+/// the other side changed its path: as the entry of `held`, which a sync on the server
+/// held, says, where one names the same conflict there, or as the server keeps it. What a
+/// move of a virtual working copy to `at` tells its daemon.
+///
+/// # Errors
+///
+/// The failures of the server.
+pub async fn held_at(
+    client: &RemoteClient,
+    at: ChangesetId,
+    held: &[HeldEntry],
+) -> Result<Vec<pn::HeldWhy>, urd_engine::Error> {
+    let there = client.conflicts(at).await?;
+    Ok(there
+        .into_iter()
+        .map(|kept| {
+            let id = kept.conflict.to_string();
+            let synced = held
+                .iter()
+                .find(|entry| entry.path == kept.path.as_str() && entry.conflict == id)
+                .filter(|entry| !entry.why.is_empty());
+            let why = match synced {
+                Some(entry) => entry.why.iter().map(why_message).collect(),
+                None => kept
+                    .why
+                    .iter()
+                    .map(|why| why_message(&WhyEntry::of(why)))
+                    .collect(),
+            };
+            pn::HeldWhy {
+                path: kept.path.as_str().to_owned(),
+                conflict: kept.conflict.hash().as_bytes().to_vec(),
+                why,
+                ..Default::default()
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]

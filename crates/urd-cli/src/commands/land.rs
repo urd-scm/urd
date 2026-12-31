@@ -402,13 +402,16 @@ async fn of_mounted<E: Env>(
             .root_tree(head)
             .await
             .map_err(|error| engine_failure(&error, &location))?;
+        let held = mounted::held_at(&client, head, &[])
+            .await
+            .map_err(|error| engine_failure(&error, &location))?;
         let moved = mounted::move_to(
             context.env(),
             &control,
             mounted,
             kept.changeset,
             (head, tree, landed.workspace.version),
-            (None, allowed),
+            (None, allowed, held),
         )
         .await?;
         answer.merged = moved.merged;
