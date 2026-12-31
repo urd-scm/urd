@@ -1112,8 +1112,10 @@ pub(crate) fn transport_failure(transport: &Transport) -> Failure {
             Details::Denied { detail },
         ),
         TransportKind::NoRepository => (
-            format!("the server has no such repository: {detail}"),
-            "check the remote's URL with `urd remote list`",
+            format!("the server has no such repository, or none the token reads: {detail}"),
+            "check the remote's URL with `urd remote list`; a repository the token does not \
+             read is answered as one that is not there: sign in as a user who reads it with \
+             `urd login REMOTE`",
             Details::ServerFailed {
                 kind: "no-repository",
                 detail,
