@@ -10,13 +10,13 @@ use urd_env::File;
 
 /// The storage `redb` reads and writes: a file of the environment, behind a gate.
 ///
-/// `redb` calls it only inside blocking work. Once the gate is shut every call fails, without
+/// `redb` calls it only inside blocking work: [`Env::blocking`](urd_env::Env::blocking). Once the gate is shut every call fails, without
 /// touching the file: dropping the database then does nothing to the disk.
 ///
 /// A sync with nothing written since the last one that returned is skipped: it would make
 /// nothing more durable. `redb` asks one at its clean close, which flushes its file before
 /// it writes the header that marks it clean, right after the commit that synced it.
-pub(crate) struct FileStorage<F> {
+pub struct FileStorage<F> {
     file: F,
     gate: Gate,
     /// Whether the file may hold a change not synced: a write or a change of length since
@@ -26,7 +26,8 @@ pub(crate) struct FileStorage<F> {
 }
 
 impl<F: File> FileStorage<F> {
-    pub(crate) fn new(file: F, gate: Gate) -> Self {
+    /// The storage of `file`, behind `gate`.
+    pub fn new(file: F, gate: Gate) -> Self {
         Self {
             file,
             gate,
@@ -95,16 +96,18 @@ impl<F: File> StorageBackend for FileStorage<F> {
     }
 }
 
-/// The gate of a [`FileStorage`], shared with what shuts it.
+/// The gate of a [`FileStorage`], shared with what shuts it: open at first.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Gate(Arc<AtomicBool>);
+pub struct Gate(Arc<AtomicBool>);
 
 impl Gate {
-    pub(crate) fn shut(&self) {
+    /// Shuts the gate, for good: every later call of the storage fails, touching nothing.
+    pub fn shut(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
 
-    fn is_shut(&self) -> bool {
+    /// Whether the gate is shut.
+    pub fn is_shut(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
 }

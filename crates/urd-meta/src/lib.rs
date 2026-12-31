@@ -144,6 +144,7 @@ mod mem;
 mod read;
 mod txn;
 
+pub use backend::{FileStorage, Gate};
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
 pub use error::MetaError;
