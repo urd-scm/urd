@@ -85,9 +85,12 @@
 //! sides at one place) are separated by the text that precedes the second one on its
 //! side, or by another separator of the same list, or by the [`Table`]'s separator for
 //! the list's kind; when the second one starts a line on its side, it starts one here
-//! too, at the same indent. The spaces that end an element's node go to the text after the
-//! element, where every side has them; but when the node holds a line break, the blanks
-//! before it stay with the element, whose last token they end.
+//! too, at the same indent. What follows an element that a line break ends on its side (a
+//! line comment, a line of the C preprocessor), be it the next element or the text that
+//! closes the list, starts a new line here too, so as not to join it. The spaces that end
+//! an element's node go to the text after the element, where every side has them; but when
+//! the node holds a line break, the blanks before it stay with the element, whose last
+//! token they end.
 //!
 //! # Safety
 //!

@@ -1586,34 +1586,26 @@ impl<'n> Merger<'_, '_> {
             }
             (Id::Start, _) | (_, Id::End) => {
                 // The text that opens or closes the list belongs to the list, whatever
-                // element is first or last: merged three ways.
+                // element is first or last: merged three ways. What closes it must not join
+                // the last element if a line break ends that one on its side.
                 let opening = previous == Id::Start;
                 let found = [0, 1, 2].map(|side| {
                     let list = &lists[side];
                     (list.len() > 0).then(|| list.slot(if opening { 0 } else { list.len() }))
                 });
-                return Ok(self.three_way(lists, found));
+                let piece = self.three_way(lists, found);
+                return Ok(match located(lists, matched, previous) {
+                    Some(last) if self.line_ends(last) => self.after_line_end(piece),
+                    _ => piece,
+                });
             }
             _ => {}
         }
-        // The position of an id in a side's list, if it is there.
-        let position = |side: usize, id: Id| -> Option<usize> {
-            match (side, id) {
-                (0, Id::Base(i)) => Some(i),
-                (1 | 2, Id::Base(i)) => match matched[side - 1].forward[i] {
-                    Fate::Kept(at, _) => Some(at),
-                    Fate::Deleted => None,
-                },
-                (1, Id::Ours(j)) => Some(j),
-                (2, Id::Theirs(k)) => Some(k),
-                _ => None,
-            }
-        };
         // The text between `previous` and `next` in a side, if they stand next to each
         // other there.
         let between = |side: usize| -> Option<(usize, usize)> {
-            let after = position(side, previous)? + 1;
-            (position(side, next) == Some(after)).then(|| lists[side].slot(after))
+            let after = position(matched, side, previous)? + 1;
+            (position(matched, side, next) == Some(after)).then(|| lists[side].slot(after))
         };
         let found = [between(0), between(1), between(2)];
         if found.iter().any(Option::is_some) {
@@ -1622,14 +1614,6 @@ impl<'n> Merger<'_, '_> {
         // No input has these two next to each other: a separator of the same list. Before
         // `next` on its side, after `previous` on its side, after `next`, before
         // `previous`: the first that lies between two elements.
-        let homes = |id: Id| -> &'static [usize] {
-            match id {
-                Id::Base(_) => &[1, 2, 0],
-                Id::Ours(_) => &[1],
-                Id::Theirs(_) => &[2],
-                Id::Start | Id::End => &[],
-            }
-        };
         let mut separator = None;
         'search: for (id, before) in [
             (next, true),
@@ -1638,7 +1622,7 @@ impl<'n> Merger<'_, '_> {
             (previous, true),
         ] {
             for &side in homes(id) {
-                let Some(at) = position(side, id) else {
+                let Some(at) = position(matched, side, id) else {
                     continue;
                 };
                 let list = &lists[side];
@@ -1664,52 +1648,83 @@ impl<'n> Merger<'_, '_> {
                     .map(str::as_bytes)
             })
             .ok_or(NotHandled::NoSeparator)?;
-        // An element that starts a line on its side starts one here too, at its indent.
-        let locate = |id: Id| -> Option<(Side, Element<'_>)> {
-            let side = homes(id)
-                .iter()
-                .copied()
-                .find(|&side| position(side, id).is_some())?;
-            Some((SIDES[side], lists[side].elements[position(side, id)?]))
-        };
-        let text = match (locate(previous), locate(next)) {
+        let text = match (
+            located(lists, matched, previous),
+            located(lists, matched, next),
+        ) {
             (Some(previous), Some(next)) => self.on_own_line(separator, previous, next),
             _ => separator.to_vec(),
         };
         Ok(Piece::Owned(text))
     }
 
-    /// A separator found in another place put between `previous` and `next`: when `next`
-    /// starts a line on its side and the separator holds no line break, the separator's
-    /// trailing blanks give way to a line break and `next`'s indent.
+    /// A separator found in another place put between `previous` and `next`, each as it
+    /// stands on its side. What follows an element that a line break ends must not join it
+    /// (see [`after_line_end`]), and an element that starts a line on its side starts one
+    /// here too: a separator without a line break then gives its trailing blanks way to
+    /// one, and to `next`'s indent (or `previous`'s, when `next` doesn't start a line on its
+    /// side).
     fn on_own_line(
         &self,
         separator: &[u8],
         previous: (Side, Element<'_>),
         next: (Side, Element<'_>),
     ) -> Vec<u8> {
-        let mut text = separator.to_vec();
-        let previous_text = self.text(previous.0, previous.1.start, previous.1.end);
-        let next_text = self.texts[index(next.0)];
-        let line_start = next_text[..next.1.start]
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map_or(0, |at| at + 1);
-        let indent = &next_text[line_start..next.1.start];
-        if !separator.contains(&b'\n')
-            && !previous_text.ends_with(b"\n")
-            && indent.iter().all(|&byte| byte == b' ' || byte == b'\t')
-        {
-            while text
-                .last()
-                .is_some_and(|&byte| byte == b' ' || byte == b'\t')
-            {
+        let line_ends = self.line_ends(previous);
+        let mut text = line_ends
+            .then(|| after_line_end(separator))
+            .flatten()
+            .unwrap_or_else(|| separator.to_vec());
+        let indent = self.indent(next);
+        if !text.iter().any(|&byte| is_break(byte)) && (line_ends || indent.is_some()) {
+            while text.last().is_some_and(|&byte| is_blank(byte)) {
                 text.pop();
             }
             text.push(b'\n');
-            text.extend_from_slice(indent);
+            text.extend_from_slice(indent.or_else(|| self.indent(previous)).unwrap_or_default());
         }
         text
+    }
+
+    /// Whether a line break ends an element on its side: its node holds one (a line of the
+    /// C preprocessor does), or it is a comment followed there by one, or by the end of the
+    /// file. What follows it must start a new line, or it would join the element.
+    fn line_ends(&self, (side, element): (Side, Element<'_>)) -> bool {
+        let after = &self.texts[index(side)][element.end..];
+        let held = element.node.end_byte().saturating_sub(element.end);
+        after[..held.min(after.len())]
+            .iter()
+            .any(|&byte| is_break(byte))
+            || (element.node.is_extra()
+                && after
+                    .iter()
+                    .find(|&&byte| !is_blank(byte))
+                    .is_none_or(|&byte| is_break(byte)))
+    }
+
+    /// A piece of text put after an element that a line break ends, changed as
+    /// [`after_line_end`] says.
+    fn after_line_end(&self, piece: Piece) -> Piece {
+        let changed = match &piece {
+            Piece::Span(side, start, end) => after_line_end(self.text(*side, *start, *end)),
+            Piece::Owned(text) => after_line_end(text),
+            Piece::Conflict(_) => None,
+        };
+        changed.map_or(piece, Piece::Owned)
+    }
+
+    /// The blanks before an element on its side, if it starts a line there.
+    fn indent(&self, (side, element): (Side, Element<'_>)) -> Option<&[u8]> {
+        let text = self.texts[index(side)];
+        let line_start = text[..element.start]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let indent = &text[line_start..element.start];
+        indent
+            .iter()
+            .all(|&byte| byte == b' ' || byte == b'\t')
+            .then_some(indent)
     }
 
     /// Merges three versions of a text between elements, some missing: a missing side
@@ -1848,6 +1863,69 @@ fn with_order(order: &[usize], alive: &[bool]) -> Vec<usize> {
         }
     }
     result
+}
+
+/// The position of an id in a side's list (0, 1, 2: base, ours, theirs), if it is there.
+fn position(matched: &[Matching; 2], side: usize, id: Id) -> Option<usize> {
+    match (side, id) {
+        (0, Id::Base(i)) => Some(i),
+        (1 | 2, Id::Base(i)) => match matched[side - 1].forward[i] {
+            Fate::Kept(at, _) => Some(at),
+            Fate::Deleted => None,
+        },
+        (1, Id::Ours(j)) => Some(j),
+        (2, Id::Theirs(k)) => Some(k),
+        _ => None,
+    }
+}
+
+/// The sides where an id may stand, in the order they are looked at.
+fn homes(id: Id) -> &'static [usize] {
+    match id {
+        Id::Base(_) => &[1, 2, 0],
+        Id::Ours(_) => &[1],
+        Id::Theirs(_) => &[2],
+        Id::Start | Id::End => &[],
+    }
+}
+
+/// The element an id stands for, on the first of its sides where it is.
+fn located<'t>(
+    lists: &[List<'t>; 3],
+    matched: &[Matching; 2],
+    id: Id,
+) -> Option<(Side, Element<'t>)> {
+    homes(id).iter().find_map(|&side| {
+        position(matched, side, id).map(|at| (SIDES[side], lists[side].elements[at]))
+    })
+}
+
+/// Whether a byte breaks a line.
+fn is_break(byte: u8) -> bool {
+    byte == b'\n' || byte == b'\r'
+}
+
+/// Whether a byte is a blank: a space or a tab.
+fn is_blank(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t'
+}
+
+/// Text that follows an element that a line break ends, changed so as not to join it, if
+/// it must change: without its blanks before its first line break (which would stand
+/// between a line of the C preprocessor and its line break), or after a line break of its
+/// own when other text comes first (which a line comment would swallow).
+fn after_line_end(text: &[u8]) -> Option<Vec<u8>> {
+    let cut = text
+        .iter()
+        .position(|&byte| is_break(byte))
+        .unwrap_or(text.len());
+    if text[..cut].iter().all(|&byte| is_blank(byte)) {
+        (cut > 0).then(|| text[cut..].to_vec())
+    } else {
+        let mut changed = vec![b'\n'];
+        changed.extend_from_slice(text);
+        Some(changed)
+    }
 }
 
 /// The merged file as chunks: text and conflicts, two texts never in a row.
