@@ -24,6 +24,7 @@ pub struct Options {
     lock_wait: Duration,
     segment_size: u64,
     defer: bool,
+    group: Option<u64>,
     #[cfg(feature = "bugs")]
     pub(crate) bug: Option<Bug>,
 }
@@ -36,6 +37,7 @@ impl Default for Options {
             lock_wait: Duration::ZERO,
             segment_size: urd_segstore::Options::DEFAULT_SEGMENT_SIZE,
             defer: false,
+            group: None,
             #[cfg(feature = "bugs")]
             bug: None,
         }
@@ -93,6 +95,22 @@ impl Options {
     /// Whether a repository opened for writing defers durability to a barrier.
     pub fn defers(&self) -> bool {
         self.defer
+    }
+
+    /// Whether a repository opened for writing keeps its metadata as the state of a group of
+    /// one voter, whose transactions are agreed on in a log before they apply (see the
+    /// [crate documentation](crate#the-metadata-as-a-group)): a repository whose metadata
+    /// is not a group yet is converted in place, as the node `node`. A repository that is a
+    /// group already opens as one without it, keeping its own node. Off by default.
+    #[must_use]
+    pub fn with_group(mut self, node: u64) -> Self {
+        self.group = Some(node);
+        self
+    }
+
+    /// The node of a repository converted to a group, if it is asked.
+    pub fn group(&self) -> Option<u64> {
+        self.group
     }
 
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.

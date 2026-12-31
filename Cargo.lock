@@ -3440,6 +3440,7 @@ dependencies = [
  "urd-env",
  "urd-local",
  "urd-meta",
+ "urd-raft",
  "urd-segstore",
  "urd-store",
  "urd-types",

@@ -22,6 +22,7 @@
 //! | `intent` | the turnstile of the lock, a lock file of its own: empty, never removed, never renamed; made by the first opening that passes it, as `lock` is |
 //! | `objects/` | the store of objects, a [`SegStore`] |
 //! | `meta/` | the metadata store, a [`LocalMeta`], whose file is `meta.redb`; it holds the records, the index of the store of objects, and the state of the layers above |
+//! | `meta/raft/` | in a repository whose metadata is a group, the group's log and snapshot (see [The metadata as a group](#the-metadata-as-a-group)) |
 //! | `regions/<id>/` | the store of objects of the region `<id>`, a [`SegStore`]: made by the first put in the region (see [Regions](#regions)) |
 //!
 //! Other programs of Urd may keep files of their own in the directory. This crate ignores
@@ -275,6 +276,33 @@
 //! process sees a state a power cut could still undo; [`Local`] always takes it. A
 //! repository opened for reading writes nothing, and the option changes nothing for it.
 
+//! # The metadata as a group
+//!
+//! A repository opened with [`Options::with_group`] keeps its metadata as the state of a
+//! group of one voter, a [`RaftMeta`]: every transaction of the metadata store, those of
+//! the records and of the indexes of the stores of objects included, is an entry of the
+//! group's log, durable before it is applied, then applied to the same `meta.redb` in the
+//! log's order. A repository whose metadata is not a group yet is converted in place by
+//! that opening: its log is made beside the store, in `meta/raft/`, and no data moves. Once
+//! a group, a repository always opens as one, whatever the options ask: a write that
+//! bypassed the log would part the store from it.
+//!
+//! The order of durable writes changes, and so does a barrier:
+//!
+//! - **No entry of the log becomes durable before the objects written before it**: before
+//!   each durable write of the log, the stores of objects sync what they wrote
+//!   ([`SegStore::sync_segments`], which does not wait for their indexes, whose own
+//!   transactions go through the same log).
+//! - A transaction is answered once its entry is durable, committed and applied: in a
+//!   repository that defers durability, a barrier is left only the objects answered since
+//!   the last write of the log to sync, and a power cut keeps every transaction answered.
+//! - The store applies the entries held back, without a sync, with the group's record of
+//!   what it applied in the same commit; after a crash, the group applies again what the
+//!   log holds after that record (see the crate `urd-raft`).
+//!
+//! A repository opened for reading reads `meta.redb` as a plain store does: it sees what
+//! the group applied before its last clean close.
+
 /// Whether the deliberate bug `$bug` is on: always `false` without the feature `bugs`.
 #[cfg(feature = "bugs")]
 macro_rules! planted {
@@ -296,6 +324,7 @@ mod activity;
 mod error;
 mod layout;
 mod lock;
+mod meta;
 mod options;
 mod regions;
 
@@ -307,6 +336,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use urd_env::{Env, LockKind, LockOf};
 use urd_meta::{Cond, KeyRange, LocalMeta, MetaBackend, Outcome, Txn, Write};
+use urd_raft::{GroupOptions, RaftMeta};
+
+use meta::Meta;
 use urd_segstore::SegStore;
 use urd_store::{
     Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored, check_key, check_keys,
@@ -378,7 +410,7 @@ type Closed = oneshot::Sender<Result<(), StoreError>>;
 #[derive(Clone)]
 struct Stores<E: Env> {
     objects: SegStore<E>,
-    meta: LocalMeta<E>,
+    meta: Meta<E>,
     /// The stores of the regions, opened as calls come.
     regions: Arc<Regions<E>>,
     /// Whether they defer durability to a barrier.
@@ -399,15 +431,24 @@ impl<E: Env> Stores<E> {
     fn of(
         env: &E,
         dir: &Path,
-        (objects, meta): (SegStore<E>, LocalMeta<E>),
+        (objects, meta): (SegStore<E>, Meta<E>),
         options: &Options,
         writing: bool,
     ) -> Self {
-        let regions = Regions::new(env.clone(), dir, options, meta.clone(), writing);
+        let regions = Arc::new(Regions::new(
+            env.clone(),
+            dir,
+            options,
+            meta.clone(),
+            writing,
+        ));
+        if let Meta::Group(group) = &meta {
+            group.set_before_flush(before_flush(objects.clone(), regions.clone()));
+        }
         Self {
             objects,
             meta,
-            regions: Arc::new(regions),
+            regions,
             defer: writing && options.defers(),
             gate: Arc::new(RwLock::new(())),
             options: options.clone(),
@@ -467,9 +508,13 @@ impl<E: Env> Stores<E> {
         };
         let objects_dir = dir.join(OBJECTS_DIR);
         match SegStore::open_reading(env.clone(), &objects_dir, options.objects(&meta)).await {
-            Ok((objects, _recovery)) => {
-                Ok(Some(Self::of(env, dir, (objects, meta), options, false)))
-            }
+            Ok((objects, _recovery)) => Ok(Some(Self::of(
+                env,
+                dir,
+                (objects, Meta::Plain(meta)),
+                options,
+                false,
+            ))),
             Err(error) => {
                 // The error to report is the first one.
                 let _ = meta.close().await;
@@ -526,6 +571,11 @@ impl<E: Env> Stores<E> {
     async fn make_durable(&self) -> Result<(), StoreError> {
         let _shut = self.gate.write().await;
         self.counts.barrier(BarrierDoing::Objects);
+        if self.meta.is_group() {
+            // Each transaction answered is durable in the group's log already, after the
+            // objects written before it: only the objects answered since are left.
+            return self.sync_segments().await;
+        }
         if planted!(self.options, MetaBeforeObjects) {
             self.meta.barrier().await.map_err(meta_failed)?;
             return self.objects.sync().await.map_err(objects_failed);
@@ -533,6 +583,19 @@ impl<E: Env> Stores<E> {
         self.sync_objects().await?;
         self.counts.barrier(BarrierDoing::Meta);
         self.meta.barrier().await.map_err(meta_failed)
+    }
+
+    /// Syncs what the stores of objects wrote, without waiting for their indexes. If that
+    /// fails, the metadata store is abandoned.
+    async fn sync_segments(&self) -> Result<(), StoreError> {
+        let synced = match self.objects.sync_segments().await {
+            Ok(()) => self.regions.sync_segments().await,
+            Err(error) => Err(objects_failed(error)),
+        };
+        if synced.is_err() {
+            self.meta.abandon();
+        }
+        synced
     }
 
     /// Syncs what the store of objects wrote, and has its index take their entries. If that
@@ -551,16 +614,37 @@ impl<E: Env> Stores<E> {
 }
 
 /// Opens the metadata store in `dir` for writing, deferring durability if the options say
-/// so, with the deliberate bug of the options if any.
+/// so, with the deliberate bug of the options if any: as a group if the options ask for
+/// one, converting the store, or if the store is a group already.
 async fn open_meta<E: Env>(
     env: E,
     dir: &Path,
     options: &Options,
-) -> Result<LocalMeta<E>, urd_meta::MetaError> {
+) -> Result<Meta<E>, urd_meta::MetaError> {
     let meta_options = urd_meta::LocalOptions {
         defer: options.defers(),
         ..Options::meta()
     };
+    let group = if let Some(node) = options.group() {
+        Some(node)
+    } else {
+        let (probe, at) = (env.clone(), dir.to_path_buf());
+        let found = env
+            .blocking(move || RaftMeta::is_group(&probe, &at))
+            .await
+            .map_err(|error| urd_meta::MetaError::Io(Arc::new(error)))?;
+        // The node matters only to a conversion: a group keeps its own.
+        found.then_some(0)
+    };
+    if let Some(node) = group {
+        let group_options = GroupOptions {
+            meta: meta_options,
+            ..GroupOptions::new(node)
+        };
+        return RaftMeta::open(env, dir, group_options)
+            .await
+            .map(Meta::Group);
+    }
     #[cfg(feature = "bugs")]
     {
         let bug = if planted!(options, RecordBeforeDurable) {
@@ -571,10 +655,33 @@ async fn open_meta<E: Env>(
             None
         };
         if let Some(bug) = bug {
-            return LocalMeta::open_with_bug(env, dir, meta_options, bug).await;
+            return LocalMeta::open_with_bug(env, dir, meta_options, bug)
+                .await
+                .map(Meta::Plain);
         }
     }
-    LocalMeta::open(env, dir, meta_options).await
+    LocalMeta::open(env, dir, meta_options)
+        .await
+        .map(Meta::Plain)
+}
+
+/// What a group runs before entries of its log become durable: the sync of what the stores
+/// of objects wrote, so that no durable entry names an object a power cut could lose. A
+/// store closed has nothing more to sync: its close synced what it wrote.
+fn before_flush<E: Env>(objects: SegStore<E>, regions: Arc<Regions<E>>) -> urd_raft::BeforeFlush {
+    Arc::new(move || {
+        let (objects, regions) = (objects.clone(), regions.clone());
+        Box::pin(async move {
+            match objects.sync_segments().await {
+                Ok(()) | Err(urd_segstore::StoreError::Closed) => {}
+                Err(error) => return Err(std::io::Error::other(error.to_string())),
+            }
+            regions
+                .sync_segments()
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))
+        })
+    })
 }
 
 /// Holds the lock of a repository until its stores are closed: when a close asks it, or
@@ -794,6 +901,17 @@ impl<E: Env> Local<E> {
         }
     }
 
+    /// Whether the metadata store is a group (see the
+    /// [crate documentation](crate#the-metadata-as-a-group)).
+    pub fn is_group(&self) -> bool {
+        self.inner.stores.meta.is_group()
+    }
+
+    /// Whether this opening converted the metadata store to a group.
+    pub fn converted(&self) -> bool {
+        self.inner.stores.meta.converted()
+    }
+
     /// The metadata store, for the state that is not a set-once record: references,
     /// workspaces, logs. Nothing may write under [`RECORD_PREFIX`], where the records live,
     /// nor under [`OBJECT_INDEX_PREFIX`] and [`REGION_INDEX_PREFIX`], where the indexes of
@@ -928,7 +1046,7 @@ const DELETES: usize = 1000;
 
 /// Deletes every key of `meta` that starts with `prefix`, a transaction of at most
 /// [`DELETES`] keys at a time.
-async fn delete_prefix<E: Env>(meta: &LocalMeta<E>, prefix: &[u8]) -> Result<(), StoreError> {
+async fn delete_prefix(meta: &impl MetaBackend, prefix: &[u8]) -> Result<(), StoreError> {
     loop {
         let found = meta
             .scan(KeyRange::prefix(prefix), DELETES)
@@ -950,8 +1068,8 @@ async fn delete_prefix<E: Env>(meta: &LocalMeta<E>, prefix: &[u8]) -> Result<(),
 
 /// The regions named by the keys of `meta` that start with `prefix`, followed by a region's
 /// id and `/`: one read of a key per region, whatever the number of keys of each.
-async fn regions_under<E: Env>(
-    meta: &LocalMeta<E>,
+async fn regions_under(
+    meta: &impl MetaBackend,
     prefix: &[u8],
     held: &mut std::collections::BTreeSet<RegionId>,
 ) -> Result<(), StoreError> {
