@@ -121,7 +121,7 @@
 //! | `not-a-git-repository` | 1 | the path given as a repository of git is none, or not its top |
 //! | `git-failed` | 1 | git could not be run, is too old, refuses the repository or can't read it whole, or failed while reading it |
 //! | `other-configuration` | 3 | the source of an import was imported with another configuration: nothing was written |
-//! | `no-such-reference` | 1 | a branch or a tag named with `--ref` or `--tag` is not there |
+//! | `no-such-reference` | 1 | a branch or a tag named with `--ref` or `--tag`, or the ref `urd sync --onto` names, is not there |
 //! | `unknown-source` | 1 | nothing was imported from the source named |
 //! | `import-failed` | 1 | a commit or a tag of the history can't be imported as it is; what was imported before it stays |
 //! | `not-verified` | 1 | a commit checked again does not give its tree: the mismatches are listed |
@@ -534,7 +534,7 @@ async fn dispatch_remote<E: Env>(
         },
         Command::Publish(args) => reply(commands::publish::run(&args, context, err).await),
         Command::Clone(args) => reply(commands::clone::run(&args, context, err).await),
-        Command::Sync => reply(commands::sync::run(context, err).await),
+        Command::Sync(args) => reply(Box::pin(commands::sync::run(&args, context, err)).await),
         Command::Unmount(args) => reply(commands::unmount::run(&args, context).await),
         Command::Redirect(args) => match args.command {
             RedirectCommand::Add { path, kind } => {
@@ -855,7 +855,7 @@ async fn dispatch<E: Env>(
             | Command::Key(_)
             | Command::Publish(_)
             | Command::Clone(_)
-            | Command::Sync
+            | Command::Sync(_)
             | Command::Unmount(_)
             | Command::Redirect(_)
             | Command::Node(_)),

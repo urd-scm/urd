@@ -1,7 +1,8 @@
 //! Conflicts a workspace holds, in a materialized working copy: a file both sides changed
 //! written with its sides between markers, a binary one as its sides beside it; listed apart
 //! by `urd status`, with why the other side changed them as the server keeps it for every
-//! working copy of the workspace, and refused by `urd commit` until resolved.
+//! working copy of the workspace, and refused by `urd commit` until resolved; and the ref
+//! `urd sync` has the server rebase onto.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -10,6 +11,7 @@ use std::path::Path;
 use serde_json::Value;
 use urd_auth::Token;
 use urd_cli::Exit;
+use urd_engine::RepoApi as _;
 use urd_env::Env;
 
 use super::common::{files, ok, on_loopback, person, urd, urd_in};
@@ -376,6 +378,73 @@ fn another_working_copy_of_the_workspace_reads_why_from_the_server() {
             list["conflicts"][0]["why"][0]["message"], "theirs",
             "{list}"
         );
+        server.stop().await;
+    });
+}
+
+#[test]
+fn urd_sync_onto_a_ref_rebases_there_and_refuses_a_ref_that_is_not_there() {
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let url = server.url();
+        mkdir(&env, &root).await;
+        login(&env, &root, &vars, &url, &server.write).await;
+        let p = root.join("p");
+        mkdir(&env, &p).await;
+        ok(&env, &p, &vars, &["init"]).await;
+        write(&env, &p.join("notes.txt"), BASE).await;
+        ok(&env, &p, &vars, &["commit", "-m", "one"]).await;
+        ok(&env, &p, &vars, &["remote", "add", "origin", &url]).await;
+        ok(&env, &p, &vars, &["publish"]).await;
+        let client = server.client();
+        let main = urd_engine::RefName::new("main").unwrap();
+        let release = urd_engine::RefName::new("release").unwrap();
+        let one = client.reference(&main).await.unwrap().unwrap().head;
+        client
+            .make_ref(&release, one, urd_engine::RefRules::default())
+            .await
+            .unwrap();
+
+        // A fix lands on `release`, and work is committed in another workspace.
+        let (a, b) = (root.join("a"), root.join("b"));
+        ok(&env, &root, &vars, &["clone", "--materialized", &url, "a"]).await;
+        ok(&env, &root, &vars, &["clone", "--materialized", &url, "b"]).await;
+        write(&env, &a.join("fix.txt"), b"fix\n").await;
+        ok(&env, &a, &vars, &["commit", "-m", "fix"]).await;
+        ok(&env, &a, &vars, &["land", "--onto", "release"]).await;
+        let fixed = client.reference(&release).await.unwrap().unwrap().head;
+        write(&env, &b.join("work.txt"), b"work\n").await;
+        ok(&env, &b, &vars, &["commit", "-m", "work"]).await;
+
+        // A ref that is not there: refused, and nothing moves.
+        let ran = urd(&env, &b, &vars, &["sync", "--onto", "nowhere", "--json"]).await;
+        assert_eq!(ran.exit, Exit::Error, "{ran:?}");
+        let refused = doc(&ran.out);
+        assert_eq!(refused["code"], "no-such-reference", "{refused}");
+        assert!(!files(&env, &b).await.contains_key(Path::new("fix.txt")));
+
+        // Onto `release`: the server rebases the workspace there, and says so.
+        let synced = doc(&ok(&env, &b, &vars, &["sync", "--onto", "release", "--json"]).await);
+        assert_eq!(synced["onto"], "release", "{synced}");
+        assert_eq!(synced["action"], "forward", "{synced}");
+        let now = files(&env, &b).await;
+        assert_eq!(now[Path::new("fix.txt")], b"fix\n");
+        assert_eq!(now[Path::new("work.txt")], b"work\n");
+        let head: urd_types::id::ChangesetId = synced["to"].as_str().unwrap().parse().unwrap();
+        assert!(client.is_ancestor(fixed, head).await.unwrap());
+        let text = ok(&env, &b, &vars, &["sync", "--onto", "release"]).await;
+        assert!(text.contains("up to date"), "{text}");
+        // Without it, onto `main`, which holds nothing the stack lacks.
+        let synced = doc(&ok(&env, &b, &vars, &["sync", "--json"]).await);
+        assert_eq!(synced.get("onto"), None, "{synced}");
+        assert_eq!(synced["action"], "up-to-date", "{synced}");
+
+        // A working copy that follows a ref has no stack to rebase.
+        let line = ["clone", "--materialized", "--ref", "main", &url, "m"];
+        ok(&env, &root, &vars, &line).await;
+        let line = ["sync", "--onto", "release", "--json"];
+        let ran = urd(&env, &root.join("m"), &vars, &line).await;
+        assert_eq!(doc(&ran.out)["code"], "usage", "{ran:?}");
         server.stop().await;
     });
 }
