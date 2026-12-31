@@ -169,6 +169,77 @@ fn a_bubble_is_made_by_its_first_put_in_folders_and_keys_of_its_own() {
 }
 
 #[test]
+fn a_bubble_made_ready_holds_nothing_and_its_first_put_finds_its_store() {
+    let mut machine = Machine::new(4);
+    machine.run(|env| async move {
+        let local = init(&env).await.unwrap();
+        local.make_bubble(&bubble()).await.unwrap();
+        assert!(is_dir(&env, &folder().join("objects")));
+        let put = objects(1);
+        let (_, first) = &put[0];
+        assert!(!local.has_in(&part(), first.id).await.unwrap());
+        put_all(&local, &put).await;
+        assert!(holds_all(&local, &put).await);
+        // In the trash, it is not made again.
+        local.drop_bubbles(&[bubble()]).await.unwrap();
+        let refused = local.make_bubble(&bubble()).await;
+        assert!(
+            matches!(refused, Err(StoreError::InTrash { .. })),
+            "{refused:?}"
+        );
+        assert!(!is_dir(&env, &folder()));
+        local.close().await.unwrap();
+    });
+}
+
+/// The public part of the bubble numbered `n`.
+fn part_of(n: u8) -> Namespace {
+    Namespace::PUBLIC.in_bubble(BubbleId::from_bytes([n; 16]))
+}
+
+#[test]
+fn past_its_bound_a_repository_closes_the_stores_least_used_and_opens_them_again_whole() {
+    for defer in [false, true] {
+        let mut machine = Machine::new(5);
+        let put: Vec<(Namespace, Object)> = (0..6u8)
+            .map(|n| (part_of(n + 1), objects(1)[0].1.clone()))
+            .chain((0..6u8).map(|n| (part_of(n + 1), Object::numbered(u64::from(n), 900))))
+            .collect();
+        let kept = put.clone();
+        machine.run(move |env| async move {
+            let options = Options::default().with_defer(defer).with_open_bubbles(2);
+            let local = Local::init(env.clone(), &repo(), options).await.unwrap();
+            put_all(&local, &kept).await;
+            assert!(
+                local.open_bubble_stores() <= 2,
+                "{}",
+                local.open_bubble_stores()
+            );
+            // Each closed store opens again, whole, as a call needs it.
+            assert!(holds_all(&local, &kept).await);
+            assert!(local.open_bubble_stores() <= 2);
+            local.barrier().await.unwrap();
+            // Held open when the power goes: the stores closed were synced as they closed,
+            // and the barrier made the others durable.
+            std::mem::forget(local);
+        });
+        machine.crash();
+        let held = machine.run(move |env| async move {
+            let local = Local::open(env.clone(), &repo(), Options::default())
+                .await
+                .unwrap();
+            let held = holds_all(&local, &put).await;
+            local.close().await.unwrap();
+            held
+        });
+        assert!(
+            held,
+            "defer {defer}: a store closed past the bound lost objects"
+        );
+    }
+}
+
+#[test]
 fn a_bubble_survives_a_crash_and_is_read_by_a_reader_that_writes_nothing() {
     let mut machine = Machine::new(3);
     let put = objects(6);

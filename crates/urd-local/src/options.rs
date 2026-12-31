@@ -17,6 +17,11 @@ use crate::{OBJECT_INDEX_PREFIX, RECORD_PREFIX};
 /// level.
 pub const TREE_LEVEL: i32 = -1;
 
+/// How many stores of bubbles a repository keeps open at most, unless its options say
+/// otherwise ([`Options::with_open_bubbles`]). A store keeps a file open for each segment
+/// it reads, one for most bubbles: a thousand stores take about a thousand files.
+pub const OPEN_BUBBLES: usize = 1024;
+
 /// The options of [`Local::init`](crate::Local::init), [`Local::open`](crate::Local::open)
 /// and [`Local::open_reading`](crate::Local::open_reading).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,19 +30,21 @@ pub struct Options {
     segment_size: u64,
     defer: bool,
     group: Option<u64>,
+    open_bubbles: usize,
     #[cfg(feature = "bugs")]
     pub(crate) bug: Option<Bug>,
 }
 
 impl Default for Options {
-    /// No wait for the lock, the segment store's default segment size, and every call
-    /// answered once durable.
+    /// No wait for the lock, the segment store's default segment size, every call answered
+    /// once durable, and at most [`OPEN_BUBBLES`] stores of bubbles open.
     fn default() -> Self {
         Self {
             lock_wait: Duration::ZERO,
             segment_size: urd_segstore::Options::DEFAULT_SEGMENT_SIZE,
             defer: false,
             group: None,
+            open_bubbles: OPEN_BUBBLES,
             #[cfg(feature = "bugs")]
             bug: None,
         }
@@ -111,6 +118,20 @@ impl Options {
     /// The node of a repository converted to a group, if it is asked.
     pub fn group(&self) -> Option<u64> {
         self.group
+    }
+
+    /// How many stores of bubbles stay open at most, at least one: past that, opening one
+    /// closes those no call took for the longest time, each synced first (see the
+    /// [crate documentation](crate#bubbles)). [`OPEN_BUBBLES`] by default.
+    #[must_use]
+    pub fn with_open_bubbles(mut self, stores: usize) -> Self {
+        self.open_bubbles = stores.max(1);
+        self
+    }
+
+    /// How many stores of bubbles stay open at most.
+    pub fn open_bubbles(&self) -> usize {
+        self.open_bubbles
     }
 
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.
