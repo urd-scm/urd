@@ -60,7 +60,8 @@
 //!
 //! [`status`] answers the question; [`read_verified`] reads a file for a commit, and checks
 //! that it still holds what the status said; [`commit`] builds the changeset that records
-//! the changes.
+//! the changes; [`conflict`] says what a working copy shows for a conflict its head holds,
+//! materialized or virtual alike, and how a conflicted path stands once its files changed.
 //!
 //! # Reading a file
 //!
@@ -389,6 +390,7 @@ macro_rules! planted {
 mod base;
 mod cache;
 pub mod commit;
+pub mod conflict;
 mod filter;
 pub mod ignore;
 mod join;

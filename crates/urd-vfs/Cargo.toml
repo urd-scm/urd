@@ -28,6 +28,8 @@ urd-meta.workspace = true
 # The line merge of a file changed on both sides when the base moves.
 urd-text = { path = "../urd-text" }
 urd-types.workspace = true
+# What a conflict of the base shows as, the bytes every working copy writes for it.
+urd-wc = { path = "../urd-wc" }
 
 [dev-dependencies]
 proptest.workspace = true
