@@ -408,12 +408,15 @@ fn note<E: Env>(
 }
 
 /// Whether `error` is the server's refusal of a token, for its repository, or of its user,
-/// for a region it no longer reads.
+/// for a region it no longer reads. A token that does not read the repository is answered
+/// as for a repository that is not there, so that answer is a refusal too.
 pub(crate) fn refusal(error: &Error) -> bool {
     matches!(
         error,
         Error::Transport(Transport {
-            kind: TransportKind::Unauthenticated | TransportKind::Denied,
+            kind: TransportKind::Unauthenticated
+                | TransportKind::Denied
+                | TransportKind::NoRepository,
             ..
         }) | Error::Refused(Refusal::NotReader { .. })
     )
@@ -793,6 +796,23 @@ mod tests {
     use crate::origin::Origins;
     use crate::place::Secret;
     use crate::trust::Trust;
+
+    #[test]
+    fn a_repository_not_there_for_the_token_is_a_refusal_of_it() {
+        let refused = |kind| {
+            refusal(&Error::Transport(Transport {
+                kind,
+                detail: String::new(),
+            }))
+        };
+        // The server answers a token that does not read the repository as for one that is
+        // not there: the daemon trusts it no longer.
+        assert!(refused(TransportKind::NoRepository));
+        assert!(refused(TransportKind::Denied));
+        assert!(refused(TransportKind::Unauthenticated));
+        assert!(!refused(TransportKind::Unreachable));
+        assert!(!refused(TransportKind::Rejected));
+    }
 
     /// The frame of the contents `bytes`, not compressed.
     fn framed(bytes: &[u8]) -> Vec<u8> {

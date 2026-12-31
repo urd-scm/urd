@@ -51,7 +51,8 @@ fn what_the_daemon_holds_is_refused_to_a_token_of_another_repository() {
         let read = guarded.store.take().len();
         assert_eq!(read, made.objects.len());
         // The daemon holds every object now: a token of `other` gets none of them from
-        // `mono`, whether it fetches, gets, expands or looks.
+        // `mono`, whether it fetches, gets, expands or looks; it is answered as for a
+        // repository that is not there, as the server answers it.
         let through = daemon
             .client(&guarded.url("mono"))
             .with_token(&other)
@@ -59,18 +60,21 @@ fn what_the_daemon_holds_is_refused_to_a_token_of_another_repository() {
         let into = MemObjects::new();
         assert_eq!(
             kind(through.fetch(made.root, &into, Trees::Auto).await),
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         let content = *made.contents.keys().next().unwrap();
         assert_eq!(
             answer_kind(through.get(&[content]).await).await,
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         assert_eq!(
             answer_kind(through.expand(made.root, None, None).await).await,
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
-        assert_eq!(kind(through.has(&[content]).await), TransportKind::Denied);
+        assert_eq!(
+            kind(through.has(&[content]).await),
+            TransportKind::NoRepository
+        );
         // Nor does a call with no token, or one of `mono` named as `other`.
         let bare = daemon.client(&guarded.url("mono")).objects();
         assert_eq!(
@@ -83,14 +87,14 @@ fn what_the_daemon_holds_is_refused_to_a_token_of_another_repository() {
             .objects();
         assert_eq!(
             answer_kind(named.get(&[content]).await).await,
-            TransportKind::Denied
+            TransportKind::NoRepository
         );
         // And refs, through the repository's own calls, the same.
         let refs = daemon.client(&guarded.url("mono")).with_token(&other);
         assert!(matches!(
             urd_engine::RepoApi::reference(&refs, &urd_engine::RefName::new("main").unwrap()).await,
             Err(Error::Transport(Transport {
-                kind: TransportKind::Denied,
+                kind: TransportKind::NoRepository,
                 ..
             }))
         ));
@@ -255,7 +259,7 @@ fn what_the_daemon_keeps_of_the_calls_of_a_repository_is_refused_to_a_token_of_a
                 matches!(
                     &result,
                     Err(Error::Transport(Transport {
-                        kind: TransportKind::Denied,
+                        kind: TransportKind::NoRepository,
                         ..
                     }))
                 ),
