@@ -1,8 +1,9 @@
 //! What reading a person's rights at each call costs: under 5 µs added to a call. Measured
 //! two ways: the check of a token, in this process, for a token of written rights and for a
 //! person's token of a sign-in, both seen before, in a second and a version of the people
-//! already checked, and for the first check after the people change; and a small read on
-//! the loopback, at the client, with each token. Run by hand, built for release:
+//! already checked, the first in its second, and the first after the people change; and a
+//! small read on the loopback, at the client, one call with each token in turn. Run by hand,
+//! built for release:
 //!
 //! ```text
 //! cargo test --release -p urdd --test it -- --ignored --nocapture live_rights_speed::
@@ -195,20 +196,22 @@ fn a_small_read_on_the_loopback() {
             .parse()
             .unwrap();
         let written = written(&dir).await;
-        let mut results = Vec::new();
-        for (what, token) in [("written rights", &written), ("a person's token", &person)] {
-            let client = running.bare_client("mono").with_token(token);
-            let mut times = Vec::new();
-            for n in 0..2000 + 50 {
+        // One call with each token in turn, so that both meet the same machine.
+        let clients =
+            [&written, &person].map(|token| running.bare_client("mono").with_token(token));
+        let mut times = [Vec::new(), Vec::new()];
+        for n in 0..4000 + 100 {
+            for (client, times) in clients.iter().zip(&mut times) {
                 let begun = Instant::now();
                 client.caller().await.unwrap();
-                if n >= 50 {
+                if n >= 100 {
                     times.push(begun.elapsed());
                 }
             }
-            let time = median(times);
+        }
+        let results = times.map(median);
+        for (what, time) in ["written rights", "a person's token"].iter().zip(results) {
             println!("a small read, {what:<30} median {:>8.3} µs", us(time));
-            results.push(time);
         }
         let added = results[1].saturating_sub(results[0]);
         println!(
