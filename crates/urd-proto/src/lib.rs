@@ -30,10 +30,11 @@
 //!   the repository, a workspace or a change by its change id, set, read, listed, removed
 //!   and redacted, with the log of every one.
 //! - `urd.auth.v1.Auth`, signing in to a server with an SSH key: a challenge, signed with
-//!   the key as `ssh-keygen -Y sign` signs, for a token of the user's rights.
+//!   the key as `ssh-keygen -Y sign` signs, for a token of the user and the key, which
+//!   allows at each call what the user may do then.
 //! - `urd.auth.v1.Tokens`, tokens a server mints for a user at the call of a service that
 //!   acts for people, such as a forge, which holds the mint right of some repositories: the
-//!   user's own grants there, reading or writing, for 15 minutes at most.
+//!   user's own grants there at each call, reading or writing, for 15 minutes at most.
 //! - `urd.users.v1.Users`, the users of a server: their SSH keys and what each may do on
 //!   each repository, shown and changed by an admin, by a holder of the users right of some
 //!   repositories, or by a user for its own keys.

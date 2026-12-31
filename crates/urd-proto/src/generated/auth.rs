@@ -511,9 +511,10 @@ pub const __SIGN_IN_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::b
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct SignInResponse {
-    /// The token of the user's rights, as the list of users of the server holds them when it
-    /// is minted, narrowed to the scope of the key: a bearer token, for the header
-    /// `authorization`.
+    /// The token of the user and the key: a bearer token, for the header `authorization`. It
+    /// allows, at each call, what the user may do then, as the list of users of the server
+    /// holds it, within the scope of the key and under its cap; and nothing once the user is
+    /// gone or no longer holds the key, which the server refuses with `unauthenticated`.
     ///
     /// Field 1: `token`
     #[serde(
@@ -700,7 +701,8 @@ pub struct MintRequest {
     )]
     pub user: ::buffa::alloc::string::String,
     /// The repositories it is for, by their names: 1 to 64, never `*`. Those the caller's mint
-    /// right does not cover, and those the user has no grant on, are left out of the token.
+    /// right does not cover are left out of the token; on one the user has no grant on, it
+    /// allows nothing while the user has none.
     ///
     /// Field 2: `repositories`
     #[serde(
@@ -1297,7 +1299,8 @@ pub struct MintResponse {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_i64"
     )]
     pub expires: i64,
-    /// What it allows, on each repository it is for, in the order of their names.
+    /// What it allows when it is minted, on each repository it is for, in the order of their
+    /// names: at each call, what the user's grants give then.
     ///
     /// Field 3: `grants`
     #[serde(
@@ -2460,9 +2463,10 @@ pub mod __buffa {
         }
         #[derive(Clone, Debug, Default)]
         pub struct SignInResponseView<'a> {
-            /// The token of the user's rights, as the list of users of the server holds them when it
-            /// is minted, narrowed to the scope of the key: a bearer token, for the header
-            /// `authorization`.
+            /// The token of the user and the key: a bearer token, for the header `authorization`. It
+            /// allows, at each call, what the user may do then, as the list of users of the server
+            /// holds it, within the scope of the key and under its cap; and nothing once the user is
+            /// gone or no longer holds the key, which the server refuses with `unauthenticated`.
             ///
             /// Field 1: `token`
             pub token: &'a str,
@@ -2743,9 +2747,10 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
-            /// The token of the user's rights, as the list of users of the server holds them when it
-            /// is minted, narrowed to the scope of the key: a bearer token, for the header
-            /// `authorization`.
+            /// The token of the user and the key: a bearer token, for the header `authorization`. It
+            /// allows, at each call, what the user may do then, as the list of users of the server
+            /// holds it, within the scope of the key and under its cap; and nothing once the user is
+            /// gone or no longer holds the key, which the server refuses with `unauthenticated`.
             ///
             /// Field 1: `token`
             #[must_use]
@@ -2805,7 +2810,8 @@ pub mod __buffa {
             /// Field 1: `user`
             pub user: &'a str,
             /// The repositories it is for, by their names: 1 to 64, never `*`. Those the caller's mint
-            /// right does not cover, and those the user has no grant on, are left out of the token.
+            /// right does not cover are left out of the token; on one the user has no grant on, it
+            /// allows nothing while the user has none.
             ///
             /// Field 2: `repositories`
             pub repositories: ::buffa::RepeatedView<'a, &'a str>,
@@ -3177,7 +3183,8 @@ pub mod __buffa {
                 self.0.reborrow().user
             }
             /// The repositories it is for, by their names: 1 to 64, never `*`. Those the caller's mint
-            /// right does not cover, and those the user has no grant on, are left out of the token.
+            /// right does not cover are left out of the token; on one the user has no grant on, it
+            /// allows nothing while the user has none.
             ///
             /// Field 2: `repositories`
             #[must_use]
@@ -3855,7 +3862,8 @@ pub mod __buffa {
             ///
             /// Field 2: `expires`
             pub expires: i64,
-            /// What it allows, on each repository it is for, in the order of their names.
+            /// What it allows when it is minted, on each repository it is for, in the order of their
+            /// names: at each call, what the user's grants give then.
             ///
             /// Field 3: `grants`
             pub grants: ::buffa::RepeatedView<
@@ -4166,7 +4174,8 @@ pub mod __buffa {
             pub fn expires(&self) -> i64 {
                 self.0.reborrow().expires
             }
-            /// What it allows, on each repository it is for, in the order of their names.
+            /// What it allows when it is minted, on each repository it is for, in the order of their
+            /// names: at each call, what the user's grants give then.
             ///
             /// Field 3: `grants`
             #[must_use]
