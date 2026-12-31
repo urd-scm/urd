@@ -9,7 +9,6 @@ use std::path::Path;
 use serde_json::Value;
 use urd_auth::Token;
 use urd_cli::Exit;
-use urd_engine::{RefName, RepoApi, SyncOnto, SyncRequest, WorkspaceName};
 use urd_env::Env;
 
 use super::common::{files, ok, on_loopback, person, urd, urd_in};
@@ -35,9 +34,9 @@ async fn login<E: Env>(env: &E, cwd: &Path, vars: &Vars, url: &str, token: &Toke
 
 /// Two clones `a` and `b` of a repository whose `main` holds `notes.txt` ([`BASE`]) and a
 /// binary file: `a` changed both and landed, `b` changed both too and committed in its
-/// workspace, `ada-b`, which the server then synced onto `main`, holding both files as
-/// conflicts; `b` synced to it.
-async fn conflicted<E: Env>(env: &E, root: &Path, vars: &Vars, server: &Running) {
+/// workspace, `ada-b`; then `urd sync` in `b` had the server rebase it onto `main`, holding
+/// both files as conflicts, and moved `b` there: its answer.
+async fn conflicted<E: Env>(env: &E, root: &Path, vars: &Vars, server: &Running) -> Value {
     let url = server.url();
     mkdir(env, root).await;
     login(env, root, vars, &url, &server.write).await;
@@ -60,20 +59,50 @@ async fn conflicted<E: Env>(env: &E, root: &Path, vars: &Vars, server: &Running)
     write(env, &b.join("data.bin"), b"\0ours").await;
     ok(env, &b, vars, &["commit", "-m", "ours"]).await;
 
-    let client = server.client();
-    let workspace = WorkspaceName::new("ada-b").unwrap();
-    let version = client.workspace(&workspace).await.unwrap().unwrap().version;
-    let synced = client
-        .sync(SyncRequest {
-            workspace,
-            expected: version,
-            onto: SyncOnto::Ref(RefName::new("main").unwrap()),
-            committer: None,
+    let synced = doc(&ok(env, &b, vars, &["sync", "--json"]).await);
+    // The server rebased the workspace onto main, and held what didn't settle.
+    assert_eq!(synced["onto"], "main", "{synced}");
+    assert_eq!(synced["action"], "forward", "{synced}");
+    let held: Vec<(&str, &str)> = synced["held"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{synced}"))
+        .iter()
+        .map(|held| {
+            (
+                held["path"].as_str().unwrap(),
+                held["kind"].as_str().unwrap(),
+            )
         })
-        .await
-        .unwrap();
-    assert_eq!(synced.conflicts.len(), 2, "{synced:?}");
-    ok(env, &b, vars, &["sync"]).await;
+        .collect();
+    assert_eq!(
+        held,
+        [("data.bin", "binary"), ("notes.txt", "both-changed")]
+    );
+    synced
+}
+
+/// Checks that the head of the working copy `b` of [`conflicted`] marks its conflicted
+/// paths in `urd show` and `urd diff`, never skipping them.
+async fn marked<E: Env>(env: &E, b: &Path, vars: &Vars) {
+    // The head's changeset holds both: marked in a comparison, never skipped.
+    let shown = doc(&ok(env, b, vars, &["show", "--json"]).await);
+    let marked: Vec<&str> = shown["conflicted"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{shown}"))
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(marked, ["data.bin", "notes.txt"]);
+    assert!(
+        shown["conflicted"][1]["now"]["conflict"].is_string(),
+        "{shown}"
+    );
+    assert_eq!(shown["conflicted"][1]["was"]["kind"], "regular", "{shown}");
+    let line = ["diff", "--from", "ref#main", "--to", "@", "--json"];
+    let compared = doc(&ok(env, b, vars, &line).await);
+    assert_eq!(compared["conflicted"], shown["conflicted"], "{compared}");
+    let text = ok(env, b, vars, &["show"]).await;
+    assert!(text.contains("Conflicted path a/notes.txt ("), "{text}");
 }
 
 #[test]
@@ -122,6 +151,8 @@ fn a_working_copy_writes_its_conflicts_lists_them_apart_and_commits_none() {
         );
         assert!(text.contains("C  data.bin  (conflict, binary"), "{text}");
 
+        marked(&env, &b, &vars).await;
+
         // Settled in the files: resolved, and still not committed.
         write(&env, &b.join("notes.txt"), b"uno ONE\n2\n3\n4\n5\n").await;
         write(&env, &b.join("other.txt"), b"other\n").await;
@@ -152,6 +183,186 @@ fn a_working_copy_writes_its_conflicts_lists_them_apart_and_commits_none() {
         ok(&env, &b, &vars, &["commit", "-m", "other", "other.txt"]).await;
         let status = doc(&ok(&env, &b, &vars, &["status", "--json"]).await);
         assert_eq!(status["conflicts"].as_array().unwrap().len(), 2, "{status}");
+
+        // One side taken, the markers put back: one conflict left.
+        let markers = written[Path::new("notes.txt")].clone();
+        write(&env, &b.join("notes.txt"), &markers).await;
+        let line = ["resolve", "--take", "ours", "data.bin", "--json"];
+        let ran = urd(&env, &b, &vars, &line).await;
+        assert_eq!(ran.exit, Exit::Conflict, "{ran:?}");
+        let left = doc(&ran.out);
+        assert_eq!(left["code"], "conflicts-left", "{left}");
+        assert_eq!(left["details"]["resolved"], serde_json::json!(["data.bin"]));
+        assert_eq!(left["details"]["left"], serde_json::json!(["notes.txt"]));
+        let now = files(&env, &b).await;
+        assert_eq!(now[Path::new("data.bin")], b"\0ours");
+        assert!(!now.contains_key(Path::new("data.bin.~ours")), "{now:?}");
+        assert!(!now.contains_key(Path::new("data.bin.~theirs")), "{now:?}");
+        // Taken as it is, markers and all.
+        let resolved = doc(&ok(&env, &b, &vars, &["resolve", "--force", "--json"]).await);
+        assert_eq!(resolved["resolved"][0]["path"], "notes.txt", "{resolved}");
+        assert_eq!(resolved["left"], serde_json::json!([]), "{resolved}");
+        let status = doc(&ok(&env, &b, &vars, &["status", "--json"]).await);
+        assert_eq!(status.get("conflicts"), None, "{status}");
+        assert_eq!(status["changes"], serde_json::json!([]), "{status}");
+        assert_eq!(files(&env, &b).await[Path::new("notes.txt")], markers);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn urd_resolve_lists_the_conflicts_with_their_context_amends_their_changeset_and_lands() {
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let synced = conflicted(&env, &root, &vars, &server).await;
+        let b = root.join("b");
+        let head = synced["to"].as_str().unwrap().to_owned();
+
+        // What an agent reads to resolve them: the context the sync answered.
+        let list = doc(&ok(&env, &b, &vars, &["resolve", "--list", "--json"]).await);
+        assert_eq!(list["schema"], "urd.conflicts.v1", "{list}");
+        let conflicts = list["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 2, "{list}");
+        let (binary, text) = (&conflicts[0], &conflicts[1]);
+        assert_eq!(binary["path"], "data.bin");
+        assert_eq!(binary["form"], "sides");
+        assert_eq!(binary["hunks"], serde_json::json!([]));
+        assert_eq!(text["path"], "notes.txt");
+        assert_eq!(text["changeset"], head.as_str(), "{text}");
+        assert_eq!(text["state"], "unresolved");
+        assert!(text["base"]["content"].is_string(), "{text}");
+        assert_eq!(
+            text["hunks"],
+            serde_json::json!([{
+                "base": [0, 1],
+                "ours": [0, 1],
+                "theirs": [0, 1],
+                "ours_text": "uno\n",
+                "theirs_text": "ONE\n",
+                "cut": false,
+            }]),
+            "{text}"
+        );
+        assert_eq!(text["why"][0]["message"], "theirs", "{text}");
+        let listed = ok(&env, &b, &vars, &["resolve", "--list"]).await;
+        assert!(listed.contains("notes.txt"), "{listed}");
+        assert!(listed.contains("theirs"), "{listed}");
+
+        // Markers left: nothing taken.
+        let ran = urd(&env, &b, &vars, &["resolve", "--json"]).await;
+        assert_eq!(ran.exit, Exit::Conflict, "{ran:?}");
+        let left = doc(&ran.out);
+        assert_eq!(left["code"], "conflicts-left", "{left}");
+        assert_eq!(left["details"]["resolved"], serde_json::json!([]));
+        assert_eq!(
+            left["details"]["left"],
+            serde_json::json!(["data.bin", "notes.txt"])
+        );
+
+        write(&env, &b.join("notes.txt"), b"uno ONE\n2\n3\n4\n5\n").await;
+        // The other, though settled in its file, is still left until named.
+        let ran = urd(
+            &env,
+            &b,
+            &vars,
+            &["resolve", "--take", "theirs", "data.bin"],
+        )
+        .await;
+        assert_eq!(ran.exit, Exit::Conflict, "{ran:?}");
+        assert!(ran.err.contains("notes.txt"), "{ran:?}");
+        let ran = urd(&env, &b, &vars, &["resolve", "kept.txt", "--json"]).await;
+        assert_eq!(doc(&ran.out)["code"], "no-such-path", "{ran:?}");
+        let resolved = doc(&ok(&env, &b, &vars, &["resolve", "--json"]).await);
+        assert_eq!(resolved["schema"], "urd.resolve.v1", "{resolved}");
+        assert_eq!(resolved["resolved"][0]["path"], "notes.txt", "{resolved}");
+        // The changeset that held it, as the side taken before left it.
+        let holder = &resolved["resolved"][0]["changeset"];
+        assert_eq!(&resolved["amended"][0]["old"], holder, "{resolved}");
+        assert_ne!(holder, head.as_str(), "{resolved}");
+        let list = doc(&ok(&env, &b, &vars, &["resolve", "--list", "--json"]).await);
+        assert_eq!(list["conflicts"], serde_json::json!([]), "{list}");
+        let now = files(&env, &b).await;
+        assert_eq!(now[Path::new("data.bin")], b"\0theirs");
+        assert_eq!(now[Path::new("notes.txt")], b"uno ONE\n2\n3\n4\n5\n");
+
+        ok(&env, &b, &vars, &["land"]).await;
+        let a = root.join("a");
+        ok(&env, &a, &vars, &["switch", "--ref", "main"]).await;
+        let landed = files(&env, &a).await;
+        assert_eq!(landed[Path::new("notes.txt")], b"uno ONE\n2\n3\n4\n5\n");
+        assert_eq!(landed[Path::new("data.bin")], b"\0theirs");
+        server.stop().await;
+    });
+}
+
+/// The time of `urd resolve` of 3 conflicted files against that of `urd commit --amend` of
+/// the same 3 files, in a working copy of a server on the loopback: the medians of 9 rounds,
+/// each a land on `main` and a sync that holds the 3 files as conflicts. Printed, not
+/// asserted, as a shared machine gives times that vary. Run it in a release build:
+///
+/// ```sh
+/// cargo test --release -p urd-cli --test it remote::conflicts::resolve_speed -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "a measurement: run it in a release build, with --nocapture"]
+#[allow(clippy::disallowed_methods, reason = "a measurement on the real clock")]
+fn resolve_speed_of_three_files_against_an_amend() {
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let url = server.url();
+        login(&env, &root, &vars, &url, &server.write).await;
+        let p = root.join("p");
+        mkdir(&env, &p).await;
+        ok(&env, &p, &vars, &["init"]).await;
+        let names = ["f0", "f1", "f2"];
+        for name in names {
+            write(&env, &p.join(name), BASE).await;
+        }
+        ok(&env, &p, &vars, &["commit", "-m", "one"]).await;
+        ok(&env, &p, &vars, &["remote", "add", "origin", &url]).await;
+        ok(&env, &p, &vars, &["publish"]).await;
+        let (a, b) = (root.join("a"), root.join("b"));
+        ok(&env, &root, &vars, &["clone", "--materialized", &url, "a"]).await;
+        ok(&env, &root, &vars, &["clone", "--materialized", &url, "b"]).await;
+        let (mut resolves, mut amends) = (Vec::new(), Vec::new());
+        for round in 0..9 {
+            let text = |side: &str| format!("{side}{round}\n2\n3\n4\n5\n").into_bytes();
+            ok(&env, &a, &vars, &["sync"]).await;
+            for name in names {
+                write(&env, &a.join(name), &text("a")).await;
+            }
+            ok(&env, &a, &vars, &["commit", "-m", "theirs"]).await;
+            ok(&env, &a, &vars, &["land"]).await;
+            for name in names {
+                write(&env, &b.join(name), &text("b")).await;
+            }
+            ok(&env, &b, &vars, &["commit", "-m", "ours"]).await;
+            let synced = doc(&ok(&env, &b, &vars, &["sync", "--json"]).await);
+            assert_eq!(synced["held"].as_array().unwrap().len(), 3, "{synced}");
+
+            for name in names {
+                write(&env, &b.join(name), &text("ab")).await;
+            }
+            let start = std::time::Instant::now();
+            ok(&env, &b, &vars, &["resolve", "f0", "f1", "f2"]).await;
+            resolves.push(start.elapsed());
+            for name in names {
+                write(&env, &b.join(name), &text("abc")).await;
+            }
+            let start = std::time::Instant::now();
+            ok(&env, &b, &vars, &["commit", "--amend", "f0", "f1", "f2"]).await;
+            amends.push(start.elapsed());
+            ok(&env, &b, &vars, &["land"]).await;
+        }
+        for (what, times) in [("resolve", &mut resolves), ("amend", &mut amends)] {
+            times.sort();
+            println!(
+                "{what} of 3 files: median {:?}, fastest {:?}, slowest {:?}",
+                times[times.len() / 2],
+                times[0],
+                times[times.len() - 1]
+            );
+        }
         server.stop().await;
     });
 }

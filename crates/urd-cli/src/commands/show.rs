@@ -71,6 +71,10 @@ pub struct Show {
     /// The attachments of its change, if it has any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentEntry>,
+    /// The paths of the page where it, or its first parent, holds a conflict, which
+    /// `changes` leaves out, in the order of paths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicted: Vec<diff::ConflictedEntry>,
 }
 
 impl Document for Show {
@@ -284,13 +288,14 @@ pub async fn page<A: RepoApi>(
         attest::of_changeset(api, id, location),
         attach::of_change(api, changeset.change_id, location)
     );
-    let (changes, more) = page?;
+    let (changes, more, conflicted) = page?;
     Ok(Show {
         changeset: ChangesetEntry::of(id, &changeset, &names),
         changes,
         more,
         attestations: attestations?.filter(|listed| !listed.is_empty()),
         attachments: attachments?,
+        conflicted,
     })
 }
 

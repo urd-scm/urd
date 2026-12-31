@@ -51,15 +51,15 @@ use urd_env::Env;
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::path::RepoPath;
 use urd_types::shard::Change;
-use urd_types::tree::File;
+use urd_types::tree::{File, Leaf};
 use urd_view::diff::{ContentError, changed};
 use urd_wc::{Change as WcChange, FileState, read_verified};
 
 use crate::cli::DiffArgs;
 use crate::commands::commit::read_failure;
 use crate::commands::status::{
-    ChangeEntry, ProblemEntry, bad_answer, change_entry, mounted_wc_change, problem_entry,
-    problem_text, state_entry,
+    ChangeEntry, ProblemEntry, bad_answer, change_entry, kind_word, mounted_wc_change,
+    problem_entry, problem_text, state_entry,
 };
 use crate::commands::{document_limit, person_page};
 use crate::context::Context;
@@ -87,6 +87,64 @@ pub struct Diff {
     pub more: bool,
     /// Against the disk, what can't be tracked, as `urd status` lists it.
     pub problems: Vec<ProblemEntry>,
+    /// Between two changesets, the paths of the page where a side holds a conflict, which
+    /// `changes` leaves out, in the order of paths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicted: Vec<ConflictedEntry>,
+}
+
+/// A path of a comparison of trees where a side holds a conflict, marked as such.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ConflictedEntry {
+    /// The path.
+    pub path: String,
+    /// What the old side holds there: a conflict, a file, or nothing.
+    pub was: Option<LeafEntry>,
+    /// What the new side holds there.
+    pub now: Option<LeafEntry>,
+}
+
+/// What a side of a comparison holds at a path: `{"conflict": ID}`, or a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum LeafEntry {
+    /// A conflict, by the id of its object.
+    Conflict {
+        /// The id.
+        conflict: String,
+    },
+    /// A file.
+    File {
+        /// The id of its contents.
+        content: String,
+        /// Its size in bytes.
+        size: u64,
+        /// `regular`, `executable` or `symlink`.
+        kind: &'static str,
+    },
+}
+
+impl ConflictedEntry {
+    /// The entry of `change` at `path`.
+    pub fn of(path: &RepoPath, change: &Change<Leaf>) -> Self {
+        let leaf = |leaf: Option<&Leaf>| {
+            leaf.map(|leaf| match *leaf {
+                Leaf::Conflict(id) => LeafEntry::Conflict {
+                    conflict: id.to_string(),
+                },
+                Leaf::File(file) => LeafEntry::File {
+                    content: file.content.to_string(),
+                    size: file.size,
+                    kind: kind_word(file.kind),
+                },
+            })
+        };
+        Self {
+            path: path.as_str().to_owned(),
+            was: leaf(change.before()),
+            now: leaf(change.after()),
+        }
+    }
 }
 
 impl Document for Diff {
@@ -233,13 +291,14 @@ async fn mounted_document<E: Env>(
         match Box::pin(mounted_sides(&client, &location, args, head)).await? {
             Sides::Trees { from, to } => {
                 let page = tree_page(&client, &location, from, to, args.after.as_ref(), limit);
-                let (changes, more) = page.await?;
+                let (changes, more, conflicted) = page.await?;
                 return Ok(Diff {
                     from: from.map(|id| id.to_string()),
                     to: Some(to.to_string()),
                     changes,
                     more,
                     problems: Vec::new(),
+                    conflicted,
                 });
             }
             Sides::Disk { from } => (
@@ -255,6 +314,7 @@ async fn mounted_document<E: Env>(
         changes: changes.iter().map(change_entry).collect(),
         more,
         problems: Vec::new(),
+        conflicted: Vec::new(),
     })
 }
 
@@ -541,13 +601,15 @@ pub async fn page<E: Env, A: RepoApi>(
     let limit = asked.limit.unwrap_or_else(|| document_limit(None));
     match sides {
         Sides::Trees { from, to } => {
-            let (changes, more) = tree_page(api, location, from, to, asked.after, limit).await?;
+            let page = tree_page(api, location, from, to, asked.after, limit).await?;
+            let (changes, more, conflicted) = page;
             Ok(Diff {
                 from: from.map(|id| id.to_string()),
                 to: Some(to.to_string()),
                 changes,
                 more,
                 problems: Vec::new(),
+                conflicted,
             })
         }
         Sides::Disk { from } => {
@@ -560,6 +622,7 @@ pub async fn page<E: Env, A: RepoApi>(
                 changes: changes.iter().map(change_entry).collect(),
                 more,
                 problems: status.problems.iter().map(problem_entry).collect(),
+                conflicted: Vec::new(),
             })
         }
     }
@@ -724,7 +787,7 @@ pub(crate) async fn tree_page<A: RepoApi>(
     to: ChangesetId,
     after: Option<&RepoPath>,
     limit: usize,
-) -> Result<(Vec<ChangeEntry>, bool), Failure> {
+) -> Result<(Vec<ChangeEntry>, bool, Vec<ConflictedEntry>), Failure> {
     let page = changed(api, from, to, after, limit)
         .await
         .map_err(|error| engine_failure(&error, location))?;
@@ -738,7 +801,12 @@ pub(crate) async fn tree_page<A: RepoApi>(
             entry
         })
         .collect();
-    Ok((entries, page.more))
+    let conflicted = page
+        .conflicted
+        .iter()
+        .map(|(path, change)| ConflictedEntry::of(path, change))
+        .collect();
+    Ok((entries, page.more, conflicted))
 }
 
 /// Writes the patch of the files that differ between the trees of `from` and `to`, as
@@ -787,6 +855,10 @@ pub(crate) async fn write_trees<A: RepoApi>(
             let was = side(change.before(), was.as_deref());
             let now = side(change.after(), now.as_deref());
             parts.write(|out| patch::write_file(out, path, was, now, asked.context))?;
+        }
+        for (path, change) in &page.conflicted {
+            let entry = ConflictedEntry::of(path, change);
+            parts.write(|out| patch::write_conflicted(out, path, entry.was, entry.now))?;
         }
         left = left.map(|left| left.saturating_sub(page.files.len()));
         let Some((last, _)) = page.files.last() else {

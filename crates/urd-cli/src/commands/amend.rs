@@ -453,7 +453,7 @@ async fn change_id_of<A: RepoApi>(
 /// # Errors
 ///
 /// `no-such-reference` for a ref given that is not there; the failures of the engine.
-async fn onto<A: RepoApi>(
+pub(crate) async fn onto<A: RepoApi>(
     api: &A,
     location: &Location,
     given: Option<&RefName>,
