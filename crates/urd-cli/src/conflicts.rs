@@ -31,6 +31,12 @@
 //! the changeset that holds the conflict, and the path leaves the record. The file goes
 //! when the last conflict does.
 //!
+//! **Why.** A sync that held a conflict says why the other side changed its path: the
+//! changesets of the other side that touched it. The record keeps what the sync of this
+//! working copy answered; the repository keeps it too, with the changeset that holds the
+//! conflict, so that another working copy of the workspace, or one whose record has none,
+//! asks it there ([`Record::ask_why`]).
+//!
 //! The record is JSON, written whole, as a new file renamed over the old one.
 
 use std::collections::BTreeMap;
@@ -75,7 +81,8 @@ pub struct Shown {
     /// What was written.
     pub form: Form,
     /// Why the other side changed the path: its changesets that touched it, as the sync
-    /// that held the conflict here answered; none when another working copy synced.
+    /// that held the conflict here answered; none when another working copy synced, for
+    /// [`Record::ask_why`] to ask the repository.
     pub why: Vec<WhyEntry>,
 }
 
@@ -216,6 +223,34 @@ impl Record {
             .iter()
             .flat_map(|(path, shown)| shown.form.files(path))
             .collect()
+    }
+
+    /// Gives each conflict that has no why the one the repository keeps with `head`, whose
+    /// tree holds the conflicts: what the sync that held it answered, in whichever working
+    /// copy it ran. Nothing is asked if each has one, or none is held. The record on disk
+    /// is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the call of `api`.
+    pub async fn ask_why<A: RepoApi>(
+        &mut self,
+        api: &A,
+        head: Option<urd_types::id::ChangesetId>,
+    ) -> Result<(), Error> {
+        let Some(head) = head.filter(|_| self.held.values().any(|shown| shown.why.is_empty()))
+        else {
+            return Ok(());
+        };
+        for kept in api.conflicts(head).await? {
+            match self.held.get_mut(&kept.path) {
+                Some(shown) if shown.why.is_empty() && shown.conflict == kept.conflict => {
+                    shown.why = kept.why.iter().map(WhyEntry::of).collect();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 

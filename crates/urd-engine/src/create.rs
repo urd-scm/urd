@@ -22,7 +22,7 @@ use urd_types::path::RepoPath;
 use urd_types::shard::{FetchError, ReadError};
 use urd_types::tree::Entry;
 
-use crate::conflicted::{self, Marker};
+use crate::conflicted::{self, Marker, Why};
 use crate::engine::{Engine, Known};
 use crate::state::{
     Cause, DIR_VALUE, Move, WorkspaceRecord, encode_workspace, log_prefix, workspace_key,
@@ -162,9 +162,13 @@ pub(crate) struct Batch<'a, E, O, M> {
     /// The records of conflicts of the changesets waiting, written before they are known.
     marking: Vec<(ChangesetId, Marker)>,
     /// The paths of the conflicts of the tree of the changeset being checked, as its
-    /// changes are checked: its first parent's, less those its changes take out or
-    /// replace, and its own.
-    conflict_paths: BTreeSet<RepoPath>,
+    /// changes are checked, each with why the other side changed it: its first parent's,
+    /// with their why, less those its changes take out or replace, and its own, with the
+    /// why of [`given`](Self::given).
+    conflict_paths: BTreeMap<RepoPath, Why>,
+    /// Why the other side changed the paths of the conflicts that the changes of the
+    /// changesets added make, where the caller knows it (see [`give_why`](Self::give_why)).
+    given: BTreeMap<RepoPath, Why>,
 }
 
 /// The refusal of changeset `index` of the batch, whose id is `id`, for `why`.
@@ -210,7 +214,8 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             conflicts: false,
             markers: BTreeMap::new(),
             marking: Vec::new(),
-            conflict_paths: BTreeSet::new(),
+            conflict_paths: BTreeMap::new(),
+            given: BTreeMap::new(),
         })
     }
 
@@ -218,6 +223,14 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
     /// ref takes.
     pub(crate) fn allow_conflicts(&mut self) {
         self.conflicts = true;
+    }
+
+    /// Says why the other side changed the paths of `given`, for the conflicts that the
+    /// changes of the changesets added from now on make there: what their records keep (see
+    /// [`conflicted`]). A conflict a changeset carries from its first parent keeps the
+    /// parent's why instead.
+    pub(crate) fn give_why(&mut self, given: BTreeMap<RepoPath, Why>) {
+        self.given = given;
     }
 
     /// The records of conflicts of `parents`, each with its id, in their order: read once,
@@ -344,8 +357,8 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
 
         let parents = self.parent_markers(&changeset.parents).await?;
         self.conflict_paths = match parents.first() {
-            Some((_, Some(marker))) => marker.paths(),
-            _ => BTreeSet::new(),
+            Some((_, Some(marker))) => marker.held(),
+            _ => BTreeMap::new(),
         };
         self.check_files(index, id, &changeset).await?;
         let marker = Marker::of(std::mem::take(&mut self.conflict_paths), parents);
@@ -526,6 +539,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             let gone: Vec<RepoPath> = self
                 .conflict_paths
                 .range(path.clone()..)
+                .map(|(other, _)| other)
                 .take_while(|other| other.as_str().starts_with(path.as_str()))
                 .filter(|other| *other == path || path.is_ancestor_of(other))
                 .cloned()
@@ -677,7 +691,8 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             self.check_content(index, id, path, file.content, file.size, sizes)
                 .await?;
         }
-        self.conflict_paths.insert(path.clone());
+        let why = self.given.get(path).cloned().unwrap_or_default();
+        self.conflict_paths.insert(path.clone(), why);
         Ok(())
     }
 

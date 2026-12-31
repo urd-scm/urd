@@ -7,6 +7,14 @@
 //! of its own. Then each changeset is made again on the one below, as an amend's rebase
 //! makes those above it, and one transaction moves the workspace.
 //!
+//! Each conflict is answered with why the other side changed its path: the changesets of
+//! the new base that touched it, at most [`MAX_CONTEXT_FILES`] conflicts so. The records of
+//! the changesets made keep it too ([`conflicted`]), with the why the stack's head kept for
+//! the conflicts it held already, so that [`RepoApi::conflicts`] answers it later, to any
+//! client.
+//!
+//! [`RepoApi::conflicts`]: crate::RepoApi::conflicts
+//!
 //! [`RepoApi::sync`]: crate::RepoApi::sync
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +36,7 @@ use super::{
     Conflict, ConflictKind, Found, Judged, LadderStep, MAX_CONTEXT_FILES, Nodes, Stacked, Walked,
     built, context, judged, stack_of, touched, walk,
 };
+use crate::conflicted::{self, Why};
 use crate::create::Batch;
 use crate::merge::read_attributes;
 use crate::state::{
@@ -114,10 +123,11 @@ async fn attempt<E: Env, O: ObjectBackend, M: MetaBackend>(
         new: engine.tree_of(target).await?,
         top: engine.tree_of(top).await?,
     };
-    let settled = match settle(engine, &regions, &stack, &trees, onto_ref).await? {
+    let mut settled = match settle(engine, &regions, &stack, &trees, onto_ref).await? {
         Ok(settled) => settled,
         Err(clashes) => return Err(clashed(engine, target, base, clashes).await),
     };
+    why_of(engine, (top, target), base, &mut settled).await?;
     for kept in &settled.kept {
         engine
             .objects
@@ -148,7 +158,7 @@ async fn attempt<E: Env, O: ObjectBackend, M: MetaBackend>(
             })
         })
         .collect();
-    answer.conflicts = answered(engine, &regions, &answer, base, settled.kept).await?;
+    answer.conflicts = answered(engine, &regions, &answer, settled).await?;
     let versions = versions(&stack, &answer.rebased, engine.actor());
     let made = Made {
         regions_version,
@@ -203,7 +213,7 @@ async fn start<'a, E: Env, O: ObjectBackend, M: MetaBackend>(
             (*id, None)
         }
     };
-    if let Some((changeset, paths)) = crate::conflicted::conflicted(engine, target).await? {
+    if let Some((changeset, paths)) = conflicted::conflicted(engine, target).await? {
         return Err(Error::Refused(Refusal::Conflicted { changeset, paths }));
     }
     let record = match engine.read_record(&call.workspace).await? {
@@ -239,8 +249,9 @@ async fn rebase<E: Env, O: ObjectBackend, M: MetaBackend>(
         .unwrap_or_else(|| crate::ops::caller(engine));
     let mut batch = Batch::with_regions(engine, regions.clone(), regions_version).await?;
     batch.made_now();
-    // The changesets of a workspace may hold conflicts.
+    // The changesets of a workspace may hold conflicts, each with why, kept in its record.
     batch.allow_conflicts();
+    batch.give_why(settled.why.clone());
     let mut parent = target;
     let mut pairs = Vec::with_capacity(stack.len());
     for (index, stacked) in stack.iter().enumerate() {
@@ -333,13 +344,47 @@ struct Kept {
 /// What the paths both sides changed come to: what replaces the change of each at the
 /// place of the last changeset of the stack that changes it; the removals to leave out,
 /// by place, of files the new base removed too; the record of each file merged, by place;
-/// and the conflicts kept, in the order of the stack, then of paths.
+/// the conflicts kept, in the order of the stack, then of paths; and, once [`why_of`] has
+/// looked, the changesets of the new base that touched each of their paths, and why the
+/// other side changed each path whose conflict the stack made again holds.
 #[derive(Default)]
 struct Settled {
     files: BTreeMap<RepoPath, (usize, FileChange)>,
     drops: BTreeSet<(usize, RepoPath)>,
     merged: Vec<(usize, RepoPath, Option<urd_text::Step>)>,
     kept: Vec<Kept>,
+    named: BTreeMap<RepoPath, Vec<ChangesetId>>,
+    why: BTreeMap<RepoPath, Why>,
+}
+
+/// Looks, for `settled`, which changesets of the new base `target` since `base` touched the
+/// path of each conflict kept; and why the other side changed each path whose conflict the
+/// stack made again holds, for the records of its changesets: as the record of `top`, the
+/// stack's head, keeps it for those it held already, and the changesets named for the
+/// first [`MAX_CONTEXT_FILES`] conflicts kept, as the answer bounds its context. A conflict
+/// past them keeps no why.
+async fn why_of<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    (top, target): (ChangesetId, ChangesetId),
+    base: Option<ChangesetId>,
+    settled: &mut Settled,
+) -> Result<(), Error> {
+    settled.why = conflicted::whys(engine, top).await?;
+    if settled.kept.is_empty() {
+        return Ok(());
+    }
+    let looked: BTreeMap<RepoPath, Found> = settled
+        .kept
+        .iter()
+        .map(|kept| (kept.path.clone(), (kept.kind.clone(), Vec::new())))
+        .collect();
+    let mut nodes = Nodes::new(&engine.objects);
+    settled.named = touched(engine, &mut nodes, target, base, &looked).await?;
+    for kept in settled.kept.iter().take(MAX_CONTEXT_FILES) {
+        let named = settled.named.get(&kept.path).cloned().unwrap_or_default();
+        settled.why.insert(kept.path.clone(), named);
+    }
+    Ok(())
 }
 
 impl Settled {
@@ -533,7 +578,7 @@ async fn sides_of<E: Env, O: ObjectBackend, M: MetaBackend>(
             let top = stack.last().map(|stacked| stacked.id);
             return Err(
                 top.map_or(Error::Refused(Refusal::ChangedDuringCall), |top| {
-                    crate::conflicted::damaged(top)
+                    conflicted::damaged(top)
                 }),
             );
         };
@@ -606,24 +651,16 @@ fn held_of(
     held.validate().is_ok().then_some(held)
 }
 
-/// The conflicts of `answer`, kept, each answered with the changeset that holds it and its
-/// context: the changesets of the new base since `base` that touched its path.
+/// The conflicts `settled` kept, each answered with the changeset of `answer` that holds it
+/// and its context: the changesets of the new base that touched its path, as [`why_of`]
+/// named them.
 async fn answered<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
     answer: &Synced,
-    base: Option<ChangesetId>,
-    kept: Vec<Kept>,
+    settled: Settled,
 ) -> Result<Vec<SyncConflict>, Error> {
-    if kept.is_empty() {
-        return Ok(Vec::new());
-    }
-    let looked: BTreeMap<RepoPath, Found> = kept
-        .iter()
-        .map(|kept| (kept.path.clone(), (kept.kind.clone(), Vec::new())))
-        .collect();
-    let mut nodes = Nodes::new(&engine.objects);
-    let named = touched(engine, &mut nodes, answer.onto, base, &looked).await?;
+    let (kept, named) = (settled.kept, settled.named);
     let mut whys = context::Whys::default();
     let mut conflicts = Vec::with_capacity(kept.len());
     for kept in kept {

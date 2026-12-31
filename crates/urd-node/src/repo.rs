@@ -304,10 +304,7 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         Ok(read)
     }
 
-    async fn conflicts(
-        &self,
-        at: ChangesetId,
-    ) -> Result<Vec<(RepoPath, urd_types::id::ConflictId)>, Error> {
+    async fn conflicts(&self, at: ChangesetId) -> Result<Vec<urd_engine::ConflictAt>, Error> {
         self.upstream.conflicts(at).await
     }
 

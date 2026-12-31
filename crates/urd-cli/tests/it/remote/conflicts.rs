@@ -1,6 +1,7 @@
 //! Conflicts a workspace holds, in a materialized working copy: a file both sides changed
 //! written with its sides between markers, a binary one as its sides beside it; listed apart
-//! by `urd status`, and refused by `urd commit` until resolved.
+//! by `urd status`, with why the other side changed them as the server keeps it for every
+//! working copy of the workspace, and refused by `urd commit` until resolved.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -298,6 +299,83 @@ fn urd_resolve_lists_the_conflicts_with_their_context_amends_their_changeset_and
         let landed = files(&env, &a).await;
         assert_eq!(landed[Path::new("notes.txt")], b"uno ONE\n2\n3\n4\n5\n");
         assert_eq!(landed[Path::new("data.bin")], b"\0theirs");
+        server.stop().await;
+    });
+}
+
+#[test]
+fn another_working_copy_of_the_workspace_reads_why_from_the_server() {
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let synced = conflicted(&env, &root, &vars, &server).await;
+        let workspace = synced["workspace"].as_str().unwrap();
+        let url = server.url();
+
+        // Another working copy of the same workspace, which held nothing itself: why the
+        // other side changed each path is what the first one's sync kept on the server.
+        let line = [
+            "clone",
+            "--materialized",
+            "--workspace",
+            workspace,
+            &url,
+            "c",
+        ];
+        ok(&env, &root, &vars, &line).await;
+        let c = root.join("c");
+        let list = doc(&ok(&env, &c, &vars, &["resolve", "--list", "--json"]).await);
+        let conflicts = list["conflicts"].as_array().unwrap();
+        let whys: Vec<(&str, &str)> = conflicts
+            .iter()
+            .map(|entry| {
+                (
+                    entry["path"].as_str().unwrap(),
+                    entry["why"][0]["message"].as_str().unwrap_or("none"),
+                )
+            })
+            .collect();
+        assert_eq!(whys, [("data.bin", "theirs"), ("notes.txt", "theirs")]);
+        let first = &conflicts[1]["why"][0];
+        assert_eq!(first["author"], "Ada Lovelace <ada@example.com>", "{list}");
+        assert_eq!(conflicts[1]["why"].as_array().unwrap().len(), 1, "{list}");
+        let listed = ok(&env, &c, &vars, &["resolve", "--list"]).await;
+        assert!(listed.contains("theirs changed it in"), "{listed}");
+
+        // A status says it too, in both working copies.
+        for top in [&c, &root.join("b")] {
+            let status = doc(&ok(&env, top, &vars, &["status", "--json"]).await);
+            assert_eq!(
+                status["conflicts"][1]["why"][0]["message"], "theirs",
+                "{status}"
+            );
+        }
+        let text = ok(&env, &c, &vars, &["status"]).await;
+        assert!(text.contains("theirs changed it in"), "{text}");
+
+        // Once resolved there, the other one lists it no more, nor its why: the other keeps
+        // its own, which the amend carried to the new head.
+        let line = ["resolve", "--take", "theirs", "data.bin"];
+        let ran = urd(&env, &c, &vars, &line).await;
+        assert_eq!(ran.exit, Exit::Conflict, "{ran:?}");
+        ok(&env, &root.join("b"), &vars, &["sync"]).await;
+        let list = doc(&ok(
+            &env,
+            &root.join("b"),
+            &vars,
+            &["resolve", "--list", "--json"],
+        )
+        .await);
+        let paths: Vec<&str> = list["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["notes.txt"], "{list}");
+        assert_eq!(
+            list["conflicts"][0]["why"][0]["message"], "theirs",
+            "{list}"
+        );
         server.stop().await;
     });
 }

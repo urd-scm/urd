@@ -19,6 +19,11 @@
 //! that can't be applied, and directories that hold a repository of their own, which
 //! nothing leaves out. It exits with 0 whatever it finds.
 //!
+//! **Conflicts** the head holds are listed apart (see [`conflicts`]), each with why the
+//! other side changed its path where it is known: as the working copy's record keeps it,
+//! or, where it has none, as the repository keeps it with the head; a status that can't
+//! ask it says so in a warning, and lists the conflicts all the same.
+//!
 //! **A virtual working copy** (see [`mounted`]): the daemon that mounts it
 //! answers, from what it saw written, without reading the files again. The answer has no
 //! problems, as such an entry can't be made there, and gives a `token`: `--since TOKEN`
@@ -99,6 +104,10 @@ pub struct HeldEntry {
     /// `unresolved` while the markers, or the side files, are there; `resolved` once they
     /// are gone, for `urd resolve` to take what the path holds.
     pub state: &'static str,
+    /// Why the other side changed the path, as the sync that held the conflict answered
+    /// (see [`conflicts`]): left out where it is not known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub why: Vec<conflicts::WhyEntry>,
 }
 
 impl HeldEntry {
@@ -110,10 +119,12 @@ impl HeldEntry {
             kind: held.shown.kind.word(),
             form: held.shown.form.word(),
             state: held.state.word(),
+            why: held.shown.why.clone(),
         }
     }
 
-    /// Its line for a person, the path as `shown`.
+    /// Its lines for a person, the path as `shown`: the conflict, then why the other side
+    /// changed it.
     fn line(&self, shown: &Path) -> String {
         let what = match (self.state, self.form) {
             ("resolved", _) => "resolved: `urd resolve` takes it".to_owned(),
@@ -121,7 +132,17 @@ impl HeldEntry {
             _ => format!("{}: between markers in the file", self.kind),
         };
         let letter = if self.state == "resolved" { 'R' } else { 'C' };
-        format!("{letter}  {}  (conflict, {what})\n", shown.display())
+        let mut line = format!("{letter}  {}  (conflict, {what})\n", shown.display());
+        for why in &self.why {
+            let _ = writeln!(
+                line,
+                "     theirs changed it in {}, by {}: {}",
+                why.changeset.get(..12).unwrap_or(&why.changeset),
+                why.author,
+                why.message.lines().next().unwrap_or_default()
+            );
+        }
+        line
     }
 }
 
@@ -229,7 +250,15 @@ pub async fn run<E: Env>(args: &StatusArgs, context: &mut Context<E>) -> Result<
     let env = context.env().clone();
     let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let mut warnings = Vec::new();
-    let scanned = repo::scan(&env, &repo.engine, &location, &rules, &mut warnings).await;
+    let mut scanned = repo::scan(&env, &repo.engine, &location, &rules, &mut warnings).await;
+    if let Ok(scanned) = &mut scanned {
+        let head = scanned.workspace.head;
+        if let Err(error) = scanned.conflicts.ask_why(&repo.engine, head).await {
+            warnings.push(format!(
+                "why the other side changed the conflicted paths is not known: {error}"
+            ));
+        }
+    }
     repo.close(context).await;
     for warning in warnings {
         context.warn(warning);

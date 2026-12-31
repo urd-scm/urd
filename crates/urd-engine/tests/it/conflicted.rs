@@ -15,8 +15,8 @@ use crate::common;
 
 use common::{EPOCH_MILLIS, Repo, changes, changeset, encoded, path, refusal, write, ws};
 use urd_engine::{
-    Amend, ChangesetRefusal, CommitFiles, Contents, Edit, LandRefusal, LandRequest, NoGitTree,
-    RefName, RefRules, Refusal, Region, RepoApi,
+    Amend, ChangesetRefusal, CommitFiles, ConflictAt, Contents, Edit, LandRefusal, LandRequest,
+    NoGitTree, RefName, RefRules, Refusal, Region, RepoApi,
 };
 use urd_store::{Namespace, ObjectBackendExt, RegionId};
 use urd_types::changeset::{FileChange, FileKind};
@@ -535,7 +535,13 @@ fn the_conflicts_of_a_tree_are_listed_with_their_objects() {
         );
         let (ids, _) = create(&repo, version, vec![first, kept, resolved]).await;
 
-        let both = vec![(path("a"), one.id()), (path("d/e"), two.id())];
+        // No sync held them: none has why.
+        let held = |path, conflict| ConflictAt {
+            path,
+            conflict,
+            why: Vec::new(),
+        };
+        let both = vec![held(path("a"), one.id()), held(path("d/e"), two.id())];
         assert_eq!(repo.engine.conflicts(first_id).await.unwrap(), both);
         assert_eq!(repo.engine.conflicts(kept_id).await.unwrap(), both);
         assert_eq!(repo.engine.conflicts(ids[2]).await.unwrap(), []);

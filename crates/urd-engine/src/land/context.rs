@@ -107,15 +107,29 @@ pub(crate) async fn context<E: Env, O: ObjectBackend, M: MetaBackend>(
         ..ConflictContext::default()
     };
     hunks(engine, regions, path, &mut context).await?;
-    for &id in why {
-        if let btree_map::Entry::Vacant(slot) = whys.0.entry(id) {
-            slot.insert(other_change(engine, id).await?);
-        }
-        if let Some(Some(other)) = whys.0.get(&id) {
-            context.why.push(other.clone());
-        }
-    }
+    context.why = whys.read(engine, why).await?;
     Ok(context)
+}
+
+impl Whys {
+    /// The changesets `ids` of the other side, each read by `engine` once for all the calls
+    /// on `self`, in their order: those the repository does not hold left out.
+    pub(crate) async fn read<E: Env, O: ObjectBackend, M: MetaBackend>(
+        &mut self,
+        engine: &Engine<E, O, M>,
+        ids: &[ChangesetId],
+    ) -> Result<Vec<OtherChange>, Error> {
+        let mut read = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let btree_map::Entry::Vacant(slot) = self.0.entry(id) {
+                slot.insert(other_change(engine, id).await?);
+            }
+            if let Some(Some(other)) = self.0.get(&id) {
+                read.push(other.clone());
+            }
+        }
+        Ok(read)
+    }
 }
 
 /// Fills the hunks of `context` when both sides have a file and the three are text, not

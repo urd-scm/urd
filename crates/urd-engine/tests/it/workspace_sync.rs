@@ -24,7 +24,7 @@ use urd_engine::{
     RefName, RefRules, Refusal, RepoApi, SyncOnto, SyncRefusal, SyncRequest, Synced, VersionCause,
     WorkspaceName,
 };
-use urd_store::ObjectBackendExt;
+use urd_store::{ObjectBackend as _, ObjectBackendExt};
 use urd_types::changeset::{Changeset, FileChange, FileKind};
 use urd_types::conflict::{Conflict, Kind};
 use urd_types::id::{ChangeId, ChangesetId, ContentId};
@@ -758,6 +758,163 @@ fn a_conflict_object_is_read_with_the_rights_of_its_path() {
         assert_eq!(
             refusal(bob.read_conflict_in(&ns, conflict).await),
             Refusal::NotReader { region: id }
+        );
+    });
+}
+
+/// Why the other side changed each conflict the tree of `at` holds, by path, as the
+/// repository answers it: the ids of its changesets.
+async fn whys(engine: &MemEngine, at: ChangesetId) -> Vec<(String, Vec<ChangesetId>)> {
+    engine
+        .conflicts(at)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|held| {
+            let ids = held.why.iter().map(|other| other.id).collect();
+            (held.path.as_str().to_owned(), ids)
+        })
+        .collect()
+}
+
+/// The amend of `target`, in the workspace `w` at `version`, that writes `fixed` at `name`.
+fn fixing(version: u64, target: ChangesetId, name: &str) -> urd_engine::Amend {
+    urd_engine::Amend {
+        workspace: ws("w"),
+        expected: version,
+        onto: Some(main_ref()),
+        target,
+        edits: [(
+            path(name),
+            urd_engine::Edit::Put {
+                contents: urd_engine::Contents::Bytes(b"fixed\n".to_vec()),
+                kind: FileKind::Regular,
+            },
+        )]
+        .into(),
+        message: None,
+        committer: None,
+        agent: None,
+    }
+}
+
+#[test]
+fn a_sync_keeps_why_with_each_conflict_until_an_amend_resolves_it() {
+    run(async {
+        let (repo, root) = repository(&[("f", NINE), ("k", NINE)]).await;
+        let engine = repo.engine.clone();
+        let (ours, theirs) = (fifth("5 ours"), fifth("5 theirs"));
+        let (_, version) = stack(
+            &engine,
+            "w",
+            root,
+            vec![vec![("f", Some(&ours[..]))], vec![("k", Some(&ours[..]))]],
+            10,
+        )
+        .await;
+        let on_f = advance(&engine, vec![("f", Some(&theirs[..]))], 20).await;
+        let on_k = advance(&engine, vec![("k", Some(&theirs[..]))], 21).await;
+        let synced = engine.sync(onto_main("w", version)).await.unwrap();
+        let (first, top) = (synced.rebased[0].1, synced.rebased[1].1);
+        assert_eq!(synced.conflicts.len(), 2);
+
+        // Kept with the changesets that hold the conflicts, and answered as the sync
+        // answered it: by another engine over the same stores too.
+        let (f, k) = ("f".to_owned(), "k".to_owned());
+        assert_eq!(whys(&engine, first).await, [(f.clone(), vec![on_f])]);
+        assert_eq!(
+            whys(&engine, top).await,
+            [(f.clone(), vec![on_f]), (k.clone(), vec![on_k])]
+        );
+        let other =
+            urd_engine::Engine::open(repo.clock.clone(), repo.objects.clone(), repo.meta.clone())
+                .await
+                .unwrap();
+        let kept = other.conflicts(top).await.unwrap();
+        for (one, answered) in kept.iter().zip(&synced.conflicts) {
+            assert_eq!(one.conflict, answered.conflict);
+            assert_eq!(one.why, answered.about.context.as_deref().unwrap().why);
+        }
+        assert_eq!(kept[0].why[0].message, "work at 20");
+
+        // A changeset made on them carries it on.
+        engine.put_contents(vec![b"g\n".to_vec()]).await.unwrap();
+        let (bytes, above) = encoded(&work(top, vec![("g", common::write(b"g\n"))], 30));
+        let version = engine
+            .create_changesets(&ws("w"), vec![bytes], synced.workspace.version)
+            .await
+            .unwrap()
+            .version;
+        assert_eq!(whys(&engine, above).await, whys(&engine, top).await);
+
+        // An amend that resolves one drops its why with it; the other keeps its own, in the
+        // changesets rebased above too.
+        let amended = engine.amend(fixing(version, first, "f")).await.unwrap();
+        assert_eq!(whys(&engine, amended.new).await, []);
+        let (carrier, now) = (amended.rebased[0].1, amended.workspace.head.unwrap());
+        assert_eq!(whys(&engine, carrier).await, [(k.clone(), vec![on_k])]);
+        assert_eq!(whys(&engine, now).await, [(k, vec![on_k])]);
+
+        // The last one resolved: none is left.
+        let version = amended.workspace.version;
+        let amended = engine.amend(fixing(version, carrier, "k")).await.unwrap();
+        assert_eq!(whys(&engine, amended.workspace.head.unwrap()).await, []);
+    });
+}
+
+/// A repository whose workspace `w` changed `f` as `main` did otherwise, ready to sync: and
+/// the sync's request.
+async fn ready_to_hold() -> (Repo, SyncRequest) {
+    let (repo, root) = repository(&[("f", NINE)]).await;
+    let engine = repo.engine.clone();
+    let (ours, theirs) = (fifth("5 ours"), fifth("5 theirs"));
+    let (_, version) = stack(&engine, "w", root, vec![vec![("f", Some(&ours[..]))]], 10).await;
+    advance(&engine, vec![("f", Some(&theirs[..]))], 20).await;
+    (repo, onto_main("w", version))
+}
+
+#[test]
+fn a_record_of_conflicts_without_why_reads_as_no_why() {
+    run(async {
+        let (repo, request) = ready_to_hold().await;
+        let synced = repo.engine.sync(request).await.unwrap();
+        let top = synced.workspace.head.unwrap();
+        let key = [b"conflicted/1/".as_slice(), top.hash().as_bytes()].concat();
+        let with_why = repo.objects.record(&key).await.unwrap().unwrap();
+
+        // The record of a changeset made before syncs kept why: the paths alone. A record is
+        // set once: the same sync, in a repository where the changeset it makes has that
+        // record already, keeps it.
+        let old = urd_types::cbor::encode(&urd_types::cbor::Value::Map(vec![(
+            0,
+            urd_types::cbor::Value::Array(vec![urd_types::cbor::Value::Text("f".to_owned())]),
+        )]))
+        .unwrap();
+        assert_ne!(with_why, old);
+        let (before, request) = ready_to_hold().await;
+        before
+            .objects
+            .set_record(key.clone(), old.clone())
+            .await
+            .unwrap();
+        let again = before.engine.sync(request).await.unwrap();
+        assert_eq!(again.workspace.head, Some(top));
+        assert_eq!(before.objects.record(&key).await.unwrap(), Some(old));
+        let held = before.engine.conflicts(top).await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].path, path("f"));
+        assert_eq!(held[0].conflict, synced.conflicts[0].conflict);
+        assert_eq!(held[0].why, []);
+        // Its answer said why all the same.
+        assert_eq!(
+            again.conflicts[0]
+                .about
+                .context
+                .as_deref()
+                .unwrap()
+                .why
+                .len(),
+            1
         );
     });
 }

@@ -137,10 +137,7 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 
-    async fn conflicts(
-        &self,
-        at: ChangesetId,
-    ) -> Result<Vec<(RepoPath, urd_types::id::ConflictId)>, Error> {
+    async fn conflicts(&self, at: ChangesetId) -> Result<Vec<urd_engine::ConflictAt>, Error> {
         match self {
             Self::Local(api, _) => api.conflicts(at).await,
             Self::Remote(api) => Box::pin(api.conflicts(at)).await,

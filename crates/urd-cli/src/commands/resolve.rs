@@ -35,8 +35,9 @@
 //! files of the base and of each side; where the three are text, the hunks the merge by
 //! lines leaves, at most 32 (`more_hunks` past them), each with its lines on each, counted
 //! from 0, end excluded, and both sides' text, 4 KiB at most (`cut` if more); and why the
-//! other side changed the path, as the sync that held the conflict in this working copy
-//! answered.
+//! other side changed the path, as the sync that held the conflict answered: the one of
+//! this working copy, or, where its record has none, the one the repository kept with the
+//! head, whichever working copy ran it.
 //!
 //! A virtual working copy resolves no conflict yet: `virtual-working-copy`.
 
@@ -581,6 +582,7 @@ async fn holders<A: RepoApi>(
                 .await
                 .map_err(|e| failed(&e))?
                 .into_iter()
+                .map(|held| (held.path, held.conflict))
                 .collect(),
             None => BTreeSet::new(),
         };
@@ -682,8 +684,14 @@ async fn listing<E: Env, A: RepoApi>(
     (location, rules): (&Location, &IgnoreRules),
     warnings: &mut Vec<String>,
 ) -> Result<Listed, Failure> {
-    let scanned = repo::scan(env, api, location, rules, warnings).await?;
+    let mut scanned = repo::scan(env, api, location, rules, warnings).await?;
     let head = scanned.workspace.head;
+    let failed = |error: &urd_engine::Error| engine_failure(error, location);
+    scanned
+        .conflicts
+        .ask_why(api, head)
+        .await
+        .map_err(|e| failed(&e))?;
     let record = &scanned.conflicts;
     let links = rules.makes_links();
     let states = conflicts::states(env, location, record, &scanned.status.changes, links).await?;

@@ -31226,6 +31226,16 @@ pub struct ConflictAt {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
     )]
     pub conflict: ::buffa::alloc::vec::Vec<u8>,
+    /// Why the other side changed it: its changesets that touched it, newest first, as the
+    /// sync that held the conflict answered them; none where it is not known.
+    ///
+    /// Field 3: `why`
+    #[serde(
+        rename = "why",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub why: ::buffa::alloc::vec::Vec<OtherChange>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -31235,6 +31245,7 @@ impl ::core::fmt::Debug for ConflictAt {
         f.debug_struct("ConflictAt")
             .field("path", &self.path)
             .field("conflict", &self.conflict)
+            .field("why", &self.why)
             .finish()
     }
 }
@@ -31261,7 +31272,7 @@ impl ::buffa::Message for ConflictAt {
     /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
     /// points reject, never a silently wrapped size.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
@@ -31271,12 +31282,20 @@ impl ::buffa::Message for ConflictAt {
         if !self.conflict.is_empty() {
             size += 1u64 + ::buffa::types::bytes_encoded_len(&self.conflict) as u64;
         }
+        for v in &self.why {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -31286,6 +31305,14 @@ impl ::buffa::Message for ConflictAt {
         }
         if !self.conflict.is_empty() {
             ::buffa::types::put_shared_bytes_field(2u32, &self.conflict, buf);
+        }
+        for v in &self.why {
+            ::buffa::types::put_len_delimited_header(
+                3u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -31314,6 +31341,18 @@ impl ::buffa::Message for ConflictAt {
                 )?;
                 ::buffa::types::merge_bytes(&mut self.conflict, buf)?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.why.push(elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -31324,6 +31363,7 @@ impl ::buffa::Message for ConflictAt {
     fn clear(&mut self) {
         self.path.clear();
         self.conflict.clear();
+        self.why.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -85972,6 +86012,14 @@ pub mod __buffa {
             ///
             /// Field 2: `conflict`
             pub conflict: &'a [u8],
+            /// Why the other side changed it: its changesets that touched it, newest first, as the
+            /// sync that held the conflict answered them; none where it is not known.
+            ///
+            /// Field 3: `why`
+            pub why: ::buffa::RepeatedView<
+                'a,
+                super::super::__buffa::view::OtherChangeView<'a>,
+            >,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for ConflictAtView<'a> {
@@ -86024,6 +86072,26 @@ pub mod __buffa {
                         )?;
                         view.conflict = ::buffa::types::borrow_bytes(&mut cur)?;
                     }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::core::mem::size_of::<
+                                super::super::__buffa::view::OtherChangeView,
+                            >(),
+                        )?;
+                        view.why
+                            .push(
+                                <super::super::__buffa::view::OtherChangeView as ::buffa::MessageView>::decode_view_ctx(
+                                    sub,
+                                    __sub_ctx,
+                                )?,
+                            );
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -86049,6 +86117,11 @@ pub mod __buffa {
                 ::core::result::Result::Ok(super::super::ConflictAt {
                     path: self.path.to_string(),
                     conflict: (self.conflict).to_vec(),
+                    why: self
+                        .why
+                        .iter()
+                        .map(|v| v.to_owned_from_source(__buffa_src))
+                        .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -86059,7 +86132,7 @@ pub mod __buffa {
         }
         impl<'a> ::buffa::ViewEncode<'a> for ConflictAtView<'a> {
             #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
                 #[allow(unused_imports)]
                 use ::buffa::Enumeration as _;
                 let mut size = 0u64;
@@ -86071,13 +86144,21 @@ pub mod __buffa {
                         += 1u64
                             + ::buffa::types::bytes_encoded_len(&self.conflict) as u64;
                 }
+                for v in &self.why {
+                    let __slot = __cache.reserve();
+                    let inner_size = v.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
             #[allow(clippy::needless_borrow)]
             fn write_to(
                 &self,
-                _cache: &mut ::buffa::SizeCache,
+                __cache: &mut ::buffa::SizeCache,
                 buf: &mut impl ::buffa::EncodeSink,
             ) {
                 #[allow(unused_imports)]
@@ -86087,6 +86168,14 @@ pub mod __buffa {
                 }
                 if !self.conflict.is_empty() {
                     ::buffa::types::put_shared_bytes_field(2u32, &self.conflict, buf);
+                }
+                for v in &self.why {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    v.write_to(__cache, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -86118,6 +86207,9 @@ pub mod __buffa {
                             "conflict",
                             &::buffa::json_helpers::BytesJson(self.conflict),
                         )?;
+                }
+                if !self.why.is_empty() {
+                    __map.serialize_entry("why", &*self.why)?;
                 }
                 __map.end()
             }
@@ -86225,6 +86317,19 @@ pub mod __buffa {
             #[must_use]
             pub fn conflict(&self) -> &'_ [u8] {
                 self.0.reborrow().conflict
+            }
+            /// Why the other side changed it: its changesets that touched it, newest first, as the
+            /// sync that held the conflict answered them; none where it is not known.
+            ///
+            /// Field 3: `why`
+            #[must_use]
+            pub fn why(
+                &self,
+            ) -> &::buffa::RepeatedView<
+                '_,
+                super::super::__buffa::view::OtherChangeView<'_>,
+            > {
+                &self.0.reborrow().why
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<ConflictAtView<'static>>>

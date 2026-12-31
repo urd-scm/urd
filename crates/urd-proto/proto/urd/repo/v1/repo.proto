@@ -1448,6 +1448,9 @@ message ConflictAt {
   string path = 1;
   // The id of its conflict object.
   bytes conflict = 2;
+  // Why the other side changed it: its changesets that touched it, newest first, as the
+  // sync that held the conflict answered them; none where it is not known.
+  repeated OtherChange why = 3;
 }
 
 // What `Conflicts` answers.
