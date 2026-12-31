@@ -54,6 +54,8 @@ async fn token(
                 user: user.to_owned(),
                 grants: grants.to_vec(),
                 users: managed.to_vec(),
+                mint: vec![],
+                by: None,
                 expires: env.now() + Duration::from_hours(1),
             },
         )

@@ -140,8 +140,38 @@ pub struct Rights {
     /// and grants them those repositories. The right gives no access to a repository: it is
     /// apart from the operations, and an admin's token does not hold it.
     pub users: Vec<Repos>,
+    /// The repositories it has the server mint tokens for, for the people of the server: the
+    /// right of a service acting for them, such as a forge. As the users right, it gives no
+    /// access to a repository and an admin's token does not hold it.
+    pub mint: Vec<Repos>,
+    /// Who asked for it, if a token of the mint right did; `None` for a sign-in's.
+    pub by: Option<MintedBy>,
     /// When it expires, to the second.
     pub expires: SystemTime,
+}
+
+/// The token of the mint right that had a token minted, and the agent it said acts: what a
+/// minted token carries of how it was made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MintedBy {
+    /// The id of the first block of the token that asked, in hexadecimal: revoking that
+    /// token revokes the tokens it had minted too.
+    pub token: String,
+    /// The agent that acts for the user, as the asking service passed it on: declared, never
+    /// proven.
+    pub agent: Option<Agent>,
+}
+
+/// An agent working for a user, as it names itself: its model, its id and its program. A
+/// token carries the text it was given; the server checks its form before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Agent {
+    /// Its model, `provider,family,version`.
+    pub model: String,
+    /// Its id, if it gave one.
+    pub id: Option<String>,
+    /// Its program with its version, if it gave one.
+    pub program: Option<String>,
 }
 
 /// A narrowing a holder adds to a token: each is a check every call must pass.
@@ -293,6 +323,7 @@ impl RootKey {
             .iter()
             .map(|(repos, _)| repos)
             .chain(&rights.users)
+            .chain(&rights.mint)
         {
             check_repos(repos)?;
         }
@@ -313,6 +344,14 @@ impl RootKey {
             builder = builder
                 .fact(fact("users", &[string(repos.as_str())]))
                 .map_err(|error| invalid(&error))?;
+        }
+        for repos in &rights.mint {
+            builder = builder
+                .fact(fact("mint", &[string(repos.as_str())]))
+                .map_err(|error| invalid(&error))?;
+        }
+        if let Some(by) = &rights.by {
+            builder = minted_by(builder, by)?;
         }
         let builder = builder
             .fact(fact("expires", &[expires]))
@@ -337,6 +376,38 @@ impl RootKey {
             .map_err(|error| invalid(&error))?;
         Ok(Token(token.to_base64().map_err(|error| invalid(&error))?))
     }
+}
+
+/// `builder`, with the facts of `by`: `minted_by($id)`, and `agent($model, $id, $program)`
+/// if an agent acts, an empty text for a part it did not give.
+fn minted_by(
+    builder: biscuit_auth::builder::BiscuitBuilder,
+    by: &MintedBy,
+) -> Result<biscuit_auth::builder::BiscuitBuilder, TokenError> {
+    crate::revoked::bytes(&by.token)
+        .ok()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| TokenError::Invalid {
+            why: format!("{:?} is not the id of a token", by.token),
+        })?;
+    let mut builder = builder
+        .fact(fact("minted_by", &[string(&by.token)]))
+        .map_err(|error| invalid(&error))?;
+    if let Some(agent) = &by.agent {
+        if agent.model.is_empty() {
+            return Err(TokenError::Invalid {
+                why: "an agent with no model".to_owned(),
+            });
+        }
+        let part = |part: &Option<String>| string(part.as_deref().unwrap_or_default());
+        builder = builder
+            .fact(fact(
+                "agent",
+                &[string(&agent.model), part(&agent.id), part(&agent.program)],
+            ))
+            .map_err(|error| invalid(&error))?;
+    }
+    Ok(builder)
 }
 
 /// Why a token could not be made, narrowed or read.

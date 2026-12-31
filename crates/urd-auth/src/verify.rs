@@ -11,7 +11,7 @@ use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, Deserialization
 
 use crate::key::PublicKey;
 use crate::revoked::Revoked;
-use crate::token::{ALL_REPOS, Op, hex};
+use crate::token::{ALL_REPOS, Agent, MintedBy, Op, hex};
 
 /// The most verified tokens a [`Verifier`] keeps: past it, it forgets the oldest.
 pub const CACHED: usize = 4096;
@@ -30,13 +30,15 @@ const ANSWERS: usize = 16;
 /// The policy every call must meet, from the facts of a token's first block alone (see the
 /// crate's documentation): a grant by hand (`repo` and `op`), or a right of a user's
 /// (`right`), that allows the call's operation on its resource; the users right of the
-/// resource, for a call that manages users; or the account of the token's user.
+/// resource, for a call that manages users; the mint right of the resource, for a call that
+/// mints; or the account of the token's user.
 ///
-/// An operation allows itself and those below it; neither `users` nor `account` is below
-/// `admin`.
+/// An operation allows itself and those below it; neither `users`, `mint` nor `account` is
+/// below `admin`.
 const POLICY: &str = r#"allow if user($user), op($have), operation($need), repo($repo), resource($resource), ($repo == "*" || $repo == $resource), ($have == $need || ($have == "admin" && ($need == "write" || $need == "read")) || ($have == "write" && $need == "read"))
     or user($user), right($repo, $have), operation($need), resource($resource), ($repo == "*" || $repo == $resource), ($have == $need || ($have == "admin" && ($need == "write" || $need == "read")) || ($have == "write" && $need == "read"))
     or user($user), users($repo), operation("users"), resource($resource), ($repo == "*" || $repo == $resource)
+    or user($user), mint($repo), operation("mint"), resource($resource), ($repo == "*" || $repo == $resource)
     or user($user), operation("account"), resource("*")"#;
 
 /// What a call needs of a token: the value of its fact `operation`.
@@ -48,6 +50,8 @@ enum Need {
     Users,
     /// To reach the account of the token's own user: `account`.
     Account,
+    /// To have the server mint tokens for its people: `mint`.
+    Mint,
 }
 
 impl Need {
@@ -57,6 +61,7 @@ impl Need {
             Self::Op(op) => op.as_str(),
             Self::Users => "users",
             Self::Account => "account",
+            Self::Mint => "mint",
         }
     }
 }
@@ -87,6 +92,9 @@ pub struct Caller {
     pub user: String,
     /// The id of the token's first block, in hexadecimal: what revokes it.
     pub token: String,
+    /// The token of the mint right that asked for it, and the agent that token said acts,
+    /// if it was minted so.
+    pub by: Option<MintedBy>,
 }
 
 /// Why a token was refused.
@@ -119,6 +127,9 @@ struct Verified {
     /// The repositories its first block names in facts `users`: whose users it may manage,
     /// as its checks allow.
     users: Vec<String>,
+    /// The id of the token that had it minted, if one did: listed as revoked, it revokes
+    /// this one.
+    maker: Option<Vec<u8>>,
     /// The expiry of its first block, in seconds since 1970.
     expires: u64,
     /// The answers of its checks in the last second it was checked in.
@@ -320,6 +331,33 @@ impl Verifier {
         Ok((verified.caller.clone(), scope))
     }
 
+    /// Who the token `token` names, if it is good at the time `now`, whatever it allows:
+    /// for a call that checks its rights apart, and the log of a refusal.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Unauthenticated`] if the token is not good, as [`Verifier::check`] says.
+    pub fn caller(&self, token: &str, now: SystemTime) -> Result<Caller, Refusal> {
+        Ok(self.good(token, seconds(now))?.caller.clone())
+    }
+
+    /// Checks the token `token` for a call that has the server mint tokens for `target`: for
+    /// one repository, or for every one ([`Target::Server`]), at the time `now`. Only the
+    /// mint right allows it ([`Rights::mint`](crate::Rights::mint)), as the token's checks
+    /// allow: no operation holds it, `admin` neither.
+    ///
+    /// # Errors
+    ///
+    /// As [`Verifier::check`].
+    pub fn check_mint(
+        &self,
+        token: &str,
+        target: Target<'_>,
+        now: SystemTime,
+    ) -> Result<Caller, Refusal> {
+        self.decide(token, target, Need::Mint, now)
+    }
+
     /// Checks the token `token` for a call on the account of its own user, at the time
     /// `now`: their keys, as the service of users keeps them. Any good token reaches it,
     /// but one its holder narrowed to an operation or a repository, as a token given to a
@@ -339,6 +377,15 @@ impl Verifier {
         let revoked = self.revoked();
         if verified.ids.iter().any(|id| revoked.contains(id)) {
             return Err(Refusal::Unauthenticated("the token is revoked".to_owned()));
+        }
+        if verified
+            .maker
+            .as_ref()
+            .is_some_and(|id| revoked.contains(id))
+        {
+            return Err(Refusal::Unauthenticated(
+                "the token that had this token minted is revoked".to_owned(),
+            ));
         }
         if now > verified.expires {
             return Err(Refusal::Unauthenticated("the token has expired".to_owned()));
@@ -430,15 +477,21 @@ impl Verifier {
             .into_iter()
             .take(token.block_count())
             .collect();
+        let (by, maker) = self
+            .maker(&mut authorizer)
+            .map_err(unauthenticated)?
+            .unzip();
         let caller = Caller {
             user,
             token: ids.first().map_or_else(String::new, |id| hex(id)),
+            by,
         };
         let verified = Arc::new(Verified {
             ids,
             token,
             caller,
             users: managed.into_iter().map(|(repo,)| repo).collect(),
+            maker,
             expires: seconds(expiry),
             answers: Mutex::default(),
         });
@@ -453,6 +506,40 @@ impl Verifier {
             cache.tokens.insert(text.into(), Arc::clone(&verified));
         }
         Ok(verified)
+    }
+
+    /// What the first block of the token of `authorizer` says of who had it minted: the
+    /// asking token and the agent, and the id of that token as bytes; `None` for a token
+    /// nobody had minted.
+    fn maker(
+        &self,
+        authorizer: &mut biscuit_auth::Authorizer,
+    ) -> Result<Option<(MintedBy, Vec<u8>)>, String> {
+        let makers: Vec<(String,)> = authorizer
+            .query_with_limits(
+                "found($id) <- minted_by($id) trusting authority",
+                self.run.clone(),
+            )
+            .map_err(|error| error.to_string())?;
+        let token = match makers.as_slice() {
+            [] => return Ok(None),
+            [(token,)] => token.clone(),
+            _ => return Err("its first block names two tokens that had it minted".to_owned()),
+        };
+        let id = crate::revoked::bytes(&token)?;
+        let agents: Vec<(String, String, String)> = authorizer
+            .query_with_limits(
+                "found($model, $id, $program) <- agent($model, $id, $program) trusting authority",
+                self.run.clone(),
+            )
+            .map_err(|error| error.to_string())?;
+        let part = |part: String| (!part.is_empty()).then_some(part);
+        let agent = agents.into_iter().next().map(|(model, id, program)| Agent {
+            model,
+            id: part(id),
+            program: part(program),
+        });
+        Ok(Some((MintedBy { token, agent }, id)))
     }
 
     /// Whether `token` allows a call that needs `need` of `resource`, at `now`, in seconds
@@ -503,6 +590,12 @@ fn denied(target: Target<'_>, need: Need) -> Refusal {
         (Need::Account, _) => "the token is narrowed to calls of repositories: it does not reach \
                                the account of its user"
             .to_owned(),
+        (Need::Mint, Target::Repo(repo)) => {
+            format!("the token does not mint tokens for {repo:?}")
+        }
+        (Need::Mint, Target::Server) => {
+            "the token does not mint tokens for every repository".to_owned()
+        }
     })
 }
 

@@ -2,8 +2,9 @@
 //! each call.
 //!
 //! A server has a root key pair. Its private half signs tokens ([`RootKey::mint`] for one
-//! grant, [`RootKey::mint_rights`] for the rights of a user who signed in); its
-//! public half is all a checker needs ([`Verifier`]): no list of tokens, no call to anyone.
+//! grant, [`RootKey::mint_rights`] for the rights of a user who signed in, or of one a
+//! service acting for people had a token minted for); its public half is all a checker
+//! needs ([`Verifier`]): no list of tokens, no call to anyone.
 //! A token says who holds it, which repositories it is for, what it allows and until when.
 //! Its holder can narrow it, alone and with no key ([`Token::narrow`]): a token that only
 //! reads, or only one repository, or for a shorter time, to hand to a program it runs. The
@@ -25,15 +26,19 @@
 //! | `op($op)` | the most it allows, `"read"`, `"write"` or `"admin"`: each allows what those before it allow |
 //! | `right($repo, $op)` | in a token of a user's rights: `$op`, the most it allows on the repository `$repo`, or on every one for `"*"` |
 //! | `users($repo)` | in a token of a user's rights: it manages the users of the repository `$repo`, or of every one for `"*"`: it makes users, adds and removes their keys, and grants them read or write there |
+//! | `mint($repo)` | in a token of a user's rights: the mint right, of a service acting for people such as a forge, which has the server mint tokens for the users of the repository `$repo`, or of every one for `"*"` |
+//! | `minted_by($id)` | in a token the server minted at the call of a token of the mint right: the id of that token's first block, in hexadecimal; revoking that token revokes this one |
+//! | `agent($model, $id, $program)` | in such a token: the agent the asking service said acts for the user, an empty text for a part it did not give; declared, never proven |
 //! | `expires($date)` | when it expires; the block also checks it itself, with `check if time($time), $time <= $date` |
 //! | `path($prefix)` | kept for folder access: a token limited to the folders under these prefixes. None is written yet, and a token without one covers every path |
 //!
 //! A token of one grant has one `repo` and one `op`, and no `path`: the rights it gives are
 //! those of its `repo` facts with its `op` facts, so a token with two of either gives every
 //! pair. A token of a user's rights has none of either, and a `right` per repository, of
-//! which the largest that reaches a repository holds, and a `users` per repository whose
-//! users it manages. The users right is apart from the operations: `admin` does not hold it,
-//! and it reads nothing.
+//! which the largest that reaches a repository holds, a `users` per repository whose users
+//! it manages, and a `mint` per repository it has tokens minted for. The users right and the
+//! mint right are apart from the operations: `admin` holds neither, and neither reads
+//! anything.
 //!
 //! The `user` of a token is a name its server's admin chose when the token was minted, and
 //! the same name is what the admin writes in a region of a repository: a folder whose files
@@ -51,14 +56,15 @@
 //! |---|---|
 //! | `time($date)` | the server's time, from its environment |
 //! | `resource($name)` | the repository the call is for; `resource("*")` for a service of the server itself, such as the one that makes repositories |
-//! | `operation($op)` | what the call needs: `"read"`, `"write"` or `"admin"`; `"users"` to manage the users of the resource ([`Verifier::check_users`]); `"account"` to reach the keys of the token's own user, with `resource("*")` ([`Verifier::check_account`]) |
+//! | `operation($op)` | what the call needs: `"read"`, `"write"` or `"admin"`; `"users"` to manage the users of the resource ([`Verifier::check_users`]); `"mint"` to have the server mint tokens for the users of the resource ([`Verifier::check_mint`]); `"account"` to reach the keys of the token's own user, with `resource("*")` ([`Verifier::check_account`]) |
 //!
 //! And one policy, which the facts of the token's first block alone can meet: the call is
 //! allowed if the token names a user and either its `op` allows the call's `operation` and
 //! its `repo` is the call's `resource` or `"*"`; or one of its `right` facts does so; or the
 //! call manages users and one of its `users` facts names the `resource` or `"*"`; or the call
-//! is on the account of its user. An operation allows those below it, `"admin"` neither
-//! `"users"` nor `"account"`. Then every check of every block must pass.
+//! mints and one of its `mint` facts names the `resource` or `"*"`; or the call is on the
+//! account of its user. An operation allows those below it, `"admin"` neither `"users"`,
+//! `"mint"` nor `"account"`. Then every check of every block must pass.
 //! So a holder narrows a token with checks such as `check if operation("read")`, `check if
 //! resource("mono")` or `check if time($time), $time <= 2026-12-23T00:00:00Z`. A token
 //! narrowed to operations or to a repository no longer reaches its user's account: given to
@@ -84,6 +90,12 @@
 //! revokes the token and every token narrowed from it, the id of a later block only the
 //! tokens narrowed from that one. The list is short, as tokens are short-lived: an expired
 //! token needs no revocation.
+//!
+//! A token the server minted at the call of a token of the mint right carries the id of
+//! that token's first block (`minted_by`): that id listed, the minted token is refused too,
+//! from the same call on, as its own would make it. A later block of the asking token
+//! listed revokes that narrowed copy, and not the tokens it had minted, which expire within
+//! the few minutes they last.
 //!
 //! # The cost of a check
 //!
@@ -114,5 +126,5 @@ mod verify;
 
 pub use key::{KeyError, PublicKey, RootKey};
 pub use revoked::{Revoked, RevokedError};
-pub use token::{Grant, Narrowing, Op, Repos, Rights, Token, TokenError};
+pub use token::{Agent, Grant, MintedBy, Narrowing, Op, Repos, Rights, Token, TokenError};
 pub use verify::{CACHED, Call, Caller, Refusal, Target, Verifier};
