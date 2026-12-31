@@ -29,13 +29,14 @@ use urd_types::changeset::FileKind;
 use urd_types::id::TreeId;
 use urd_types::path::RepoPath;
 use urd_types::shard::{Change, DiffError};
-use urd_types::tree::{self, File};
+use urd_types::tree::{self, File, Leaf};
 
 use urd_store::{ObjectBackend, StoreFetch};
 use urd_types::Hash;
 use urd_types::shard::Fetch;
 
 use crate::config::{self, CHECKOUT_LINKS, Recorded};
+use crate::conflicts;
 use crate::failure::Failure;
 use crate::repo::engine_failure;
 use crate::repository::Location;
@@ -97,7 +98,9 @@ impl<B: ObjectBackend> Fetch for StoreTrees<'_, B> {
 /// Moves the files of the working copy at `location` from the tree `before` to the tree
 /// `after` (`None` for the tree of no file), reading both through `trees`, and the
 /// contents through `api`, each in the namespace `regions` gives its path; the folders of
-/// the regions the user doesn't read are left as they are.
+/// the regions the user doesn't read are left as they are. A conflict the new tree holds is
+/// written as [`conflicts`] says, and recorded; one it no longer holds
+/// is taken out, its files with it.
 ///
 /// # Errors
 ///
@@ -110,8 +113,10 @@ pub async fn materialize<E: Env, A: RepoApi, F: Fetch<Error = Error> + Send>(
     before: Option<TreeId>,
     after: Option<TreeId>,
 ) -> Result<Moved, Failure> {
+    // The record of the conflicts written, read once the diff meets one, and as it was.
+    let mut record: Option<(conflicts::Record, conflicts::Record)> = None;
     let mut moved = Moved::default();
-    let mut diff = tree::diff_files_async(before, after, trees);
+    let mut diff = tree::diff_leaves_async(before, after, trees);
     let mut steps = Vec::new();
     loop {
         let next = diff.next().await;
@@ -121,27 +126,92 @@ pub async fn materialize<E: Env, A: RepoApi, F: Fetch<Error = Error> + Send>(
             if !regions.is_empty() && regions.unread(&path).is_some() {
                 continue;
             }
-            let at = on_disk(&location.top, &path);
-            match change {
-                Change::Added(file) | Change::Changed { after: file, .. } => {
-                    let bytes = content(api, regions, &file, &path, location).await?;
-                    steps.push(Step::Write {
-                        path: at,
-                        kind: file.kind,
-                        bytes,
-                    });
-                }
-                Change::Removed(_) => steps.push(Step::Remove { path: at }),
+            let conflicted = [change.before(), change.after()]
+                .into_iter()
+                .any(|leaf| leaf.and_then(Leaf::conflict).is_some());
+            if conflicted && record.is_none() {
+                let read = conflicts::read(env, location).await?;
+                record = Some((read.clone(), read));
             }
+            let held = record.as_mut().map(|(now, _)| now);
+            let at = (location, regions, &path);
+            steps.extend(Box::pin(leaf_steps(api, at, change, held)).await?);
         }
         if steps.len() >= BATCH || (done && !steps.is_empty()) {
             let did = make(env, location, std::mem::take(&mut steps)).await?;
             moved.add(did);
         }
         if done {
+            if let Some((now, was)) = &record
+                && now != was
+            {
+                conflicts::write(env, location, now).await?;
+            }
             return Ok(moved);
         }
     }
+}
+
+/// The steps that move the working copy at the path of `at` by `change`, reading through
+/// `api` in the namespace the regions of `at` give it; `record`, given where a side of the
+/// change is a conflict, follows the conflicts.
+async fn leaf_steps<A: RepoApi>(
+    api: &A,
+    (location, regions, path): (&Location, &RegionAccess, &RepoPath),
+    change: Change<Leaf>,
+    mut record: Option<&mut conflicts::Record>,
+) -> Result<Vec<Step>, Failure> {
+    let mut steps = Vec::new();
+    // What a conflict wrote, which the new leaf takes the place of.
+    let was_conflict = change.before().and_then(Leaf::conflict).is_some();
+    let replaced = match record.as_deref_mut() {
+        Some(record) if was_conflict => record.held.remove(path),
+        _ => None,
+    };
+    if let Some(shown) = replaced {
+        for (written, _) in shown.form.files(path) {
+            if written != *path {
+                steps.push(Step::Remove {
+                    path: on_disk(&location.top, &written),
+                });
+            }
+        }
+    }
+    let at = on_disk(&location.top, path);
+    match change.after().copied() {
+        Some(Leaf::File(file)) => {
+            let bytes = content(api, regions, &file, path, location).await?;
+            steps.push(Step::Write {
+                path: at,
+                kind: file.kind,
+                bytes,
+            });
+        }
+        Some(Leaf::Conflict(id)) => {
+            let conflict = conflicts::object(api, regions, location, path, id).await?;
+            let (form, writes) = conflicts::render(api, regions, location, path, &conflict).await?;
+            if matches!(form, conflicts::Form::Sides { .. }) {
+                steps.push(Step::Remove { path: at });
+            }
+            for (written, kind, bytes) in writes {
+                steps.push(Step::Write {
+                    path: on_disk(&location.top, &written),
+                    kind,
+                    bytes,
+                });
+            }
+            let shown = conflicts::Shown {
+                conflict: id,
+                kind: conflict.kind,
+                form,
+            };
+            if let Some(record) = record {
+                record.held.insert(path.clone(), shown);
+            }
+        }
+        None => steps.push(Step::Remove { path: at }),
+    }
+    Ok(steps)
 }
 
 impl Moved {

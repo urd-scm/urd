@@ -75,6 +75,7 @@ use crate::commands::land::conflict_entries;
 use crate::commands::status::{bad_answer, id_of};
 use crate::commands::switch::no_such_reference;
 use crate::commands::ws::{named, not_a_workspace};
+use crate::conflicts;
 use crate::context::Context;
 use crate::failure::{Code, Details, Failure, LandConflictEntry};
 use crate::git::IgnoreRules;
@@ -320,6 +321,9 @@ async fn amend<E: Env, A: RepoApi>(
     };
     if status.changes.is_empty() && what.message.is_none() {
         return Err(nothing_to_amend(Some(head)));
+    }
+    if let Some(refused) = conflicts::refusal(&scanned.conflicts, &status.changes, "an amend") {
+        return Err(refused);
     }
     let (onto, base) = onto(api, location, asked.onto).await?;
     let target = match asked.into {

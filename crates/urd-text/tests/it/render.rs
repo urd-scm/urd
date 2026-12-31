@@ -223,3 +223,40 @@ fn the_label_error_displays() {
         "a label for conflict markers holds a line break"
     );
 }
+
+// A conflict a changeset holds, as a working copy writes it.
+
+#[test]
+fn a_held_conflict_writes_both_sides_and_the_base_between_markers_named_for_them() {
+    let written = urd_text::held_markers(b"1\n2\n3\n", b"1\nours\n3\n", b"1\ntheirs\n3\n").unwrap();
+    assert_eq!(
+        written,
+        b"1\n<<<<<<< ours\nours\n||||||| base\n2\n=======\ntheirs\n>>>>>>> theirs\n3\n"
+    );
+    assert!(urd_text::has_markers(&written));
+    // A side removed is a side of no line; a file that is not text has no markers.
+    let removed = urd_text::held_markers(b"a\n", b"b\n", b"").unwrap();
+    assert_eq!(
+        removed,
+        b"<<<<<<< ours\nb\n||||||| base\na\n=======\n>>>>>>> theirs\n"
+    );
+    assert_eq!(urd_text::held_markers(b"", b"a\0", b"b\n"), None);
+}
+
+#[test]
+fn markers_are_found_only_where_both_ends_of_one_start_lines() {
+    let longer = urd_text::held_markers(b"x\n", b"<<<<<<<< y\n", b"z\n").unwrap();
+    assert!(longer.starts_with(b"<<<<<<<<< ours\n"), "{longer:?}");
+    assert!(urd_text::has_markers(&longer));
+    for settled in [
+        &b"1\nours\n3\n"[..],
+        b"",
+        b"<<<<<<< ours\nonly the start\n",
+        b"text >>>>>>> theirs\nand <<<<<<< ours\n",
+        b"<<<<<<<< long but\n>>>>>>\n",
+        b"<<<<<<<x\n>>>>>>>y\n",
+    ] {
+        assert!(!urd_text::has_markers(settled), "{settled:?}");
+    }
+    assert!(urd_text::has_markers(b"<<<<<<<\r\na\r\n>>>>>>> theirs\r\n"));
+}

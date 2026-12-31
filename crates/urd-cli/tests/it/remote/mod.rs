@@ -13,6 +13,7 @@ mod attachments;
 mod attestations;
 mod cache;
 mod common;
+mod conflicts;
 mod exit;
 mod guards;
 mod interrupted;

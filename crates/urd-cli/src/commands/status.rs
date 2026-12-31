@@ -48,6 +48,7 @@ use urd_types::path::{PathError, RepoPath};
 use urd_wc::{Change, FileState, Problem, ProblemKind};
 
 use crate::cli::StatusArgs;
+use crate::conflicts;
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::mounted::{self, Mounted};
@@ -66,6 +67,10 @@ pub struct Status {
     pub changes: Vec<ChangeEntry>,
     /// What can't be tracked, in the order of paths.
     pub problems: Vec<ProblemEntry>,
+    /// The paths the head holds conflicts at, in the order of paths, listed apart from the
+    /// changes: what the working copy holds there, and its side files, are in none of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<HeldEntry>,
     /// Of a virtual working copy: the token of this answer, for a later `--since`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
@@ -76,6 +81,48 @@ pub struct Status {
     /// The answer for a person: one line per change, then one per problem.
     #[serde(skip)]
     pub text: String,
+}
+
+/// A conflicted path of the working copy, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HeldEntry {
+    /// Its path in the repository.
+    pub path: String,
+    /// The id of its conflict object.
+    pub conflict: String,
+    /// How the sides clash: `both-changed`, `added-twice`, `changed-and-removed`,
+    /// `kind-changed`, `binary`, `too-large`, `time-limit` or `needs-command`.
+    pub kind: &'static str,
+    /// What the working copy wrote: `markers` (one file, both sides between conflict
+    /// markers) or `sides` (`PATH.~ours` and `PATH.~theirs` beside the path, nothing at it).
+    pub form: &'static str,
+    /// `unresolved` while the markers, or the side files, are there; `resolved` once they
+    /// are gone, for `urd resolve` to take what the path holds.
+    pub state: &'static str,
+}
+
+impl HeldEntry {
+    /// The entry of `held`.
+    pub fn of(held: &conflicts::Held) -> Self {
+        Self {
+            path: held.path.as_str().to_owned(),
+            conflict: held.shown.conflict.to_string(),
+            kind: held.shown.kind.word(),
+            form: held.shown.form.word(),
+            state: held.state.word(),
+        }
+    }
+
+    /// Its line for a person, the path as `shown`.
+    fn line(&self, shown: &Path) -> String {
+        let what = match (self.state, self.form) {
+            ("resolved", _) => "resolved: `urd resolve` takes it".to_owned(),
+            (_, "sides") => format!("{}: its sides beside it, .~ours and .~theirs", self.kind),
+            _ => format!("{}: between markers in the file", self.kind),
+        };
+        let letter = if self.state == "resolved" { 'R' } else { 'C' };
+        format!("{letter}  {}  (conflict, {what})\n", shown.display())
+    }
 }
 
 /// A file that differs from the base, as a document writes it.
@@ -188,20 +235,36 @@ pub async fn run<E: Env>(args: &StatusArgs, context: &mut Context<E>) -> Result<
         context.warn(warning);
     }
     let scanned = scanned?;
-    Ok(answer(&scanned, &location, context.cwd()))
+    let held = conflicts::states(
+        &env,
+        &location,
+        &scanned.conflicts,
+        &scanned.status.changes,
+        rules.makes_links(),
+    )
+    .await?;
+    Ok(answer(&scanned, &held, &location, context.cwd()))
 }
 
-/// The answer of the status `scanned`, in the working copy at `location`, for a call in
-/// `cwd`.
-pub(crate) fn answer(scanned: &repo::Scanned, location: &Location, cwd: &Path) -> Status {
+/// The answer of the status `scanned`, whose conflicts stand as `held`, in the working copy
+/// at `location`, for a call in `cwd`.
+pub(crate) fn answer(
+    scanned: &repo::Scanned,
+    held: &[conflicts::Held],
+    location: &Location,
+    cwd: &Path,
+) -> Status {
     let status = &scanned.status;
-    let entries: Vec<ChangeEntry> = status
+    let changes: Vec<&Change> = status
         .changes
+        .iter()
+        .filter(|change| scanned.conflicts.holds(change.path()).is_none())
+        .collect();
+    let entries: Vec<ChangeEntry> = changes
         .iter()
         .map(|change| in_regions(change_entry(change), change.path(), &scanned.access))
         .collect();
-    let mut lines: Vec<String> = status
-        .changes
+    let mut lines: Vec<String> = changes
         .iter()
         .zip(&entries)
         .map(|(change, entry)| {
@@ -225,6 +288,10 @@ pub(crate) fn answer(scanned: &repo::Scanned, location: &Location, cwd: &Path) -
             .iter()
             .map(|problem| problem_line(problem, location, cwd)),
     );
+    let held: Vec<HeldEntry> = held.iter().map(HeldEntry::of).collect();
+    for (entry, path) in held.iter().zip(scanned.conflicts.held.keys()) {
+        lines.push(entry.line(&for_person(cwd, &system_path(&location.top, path))));
+    }
     let text = if lines.is_empty() {
         "no changes\n".to_owned()
     } else {
@@ -234,6 +301,7 @@ pub(crate) fn answer(scanned: &repo::Scanned, location: &Location, cwd: &Path) -
         head: scanned.workspace.head,
         changes: entries,
         problems: status.problems.iter().map(problem_entry).collect(),
+        conflicts: held,
         token: None,
         complete: None,
         text,
@@ -285,6 +353,7 @@ async fn of_mounted<E: Env>(
         head,
         changes: entries,
         problems: Vec::new(),
+        conflicts: Vec::new(),
         token: Some(answer.token.clone()),
         complete: since.map(|_| answer.complete),
         text,

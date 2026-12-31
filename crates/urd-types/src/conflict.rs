@@ -143,6 +143,27 @@ impl Kind {
     }
 }
 
+impl Kind {
+    /// Whether a working copy shows the sides of a conflict of this kind whole, each in a
+    /// file beside the path ([`OURS_SUFFIX`], [`THEIRS_SUFFIX`]), rather than between
+    /// markers in one file at the path: for files that are not text, too large to merge, of
+    /// kinds that differ, or whose merge ran out of time.
+    pub const fn shown_whole(self) -> bool {
+        matches!(
+            self,
+            Self::KindChanged | Self::Binary | Self::TooLarge | Self::TimeLimit
+        )
+    }
+}
+
+/// What a working copy adds to the name of a conflicted file for the file of our side,
+/// when it shows the sides whole.
+pub const OURS_SUFFIX: &str = ".~ours";
+
+/// What a working copy adds to the name of a conflicted file for the file of their side,
+/// when it shows the sides whole.
+pub const THEIRS_SUFFIX: &str = ".~theirs";
+
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.word())

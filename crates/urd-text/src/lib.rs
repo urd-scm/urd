@@ -302,7 +302,7 @@ pub use diff::{Hunk, diff};
 pub use error::TextError;
 pub use lines::{Lines, MAX_LINES, TEXT_PROBE_LEN, is_text};
 pub use merge::{Chunk, Kind, Merge, merge};
-pub use render::Labels;
+pub use render::{HELD_LABELS, Labels, has_markers, held_markers};
 pub use resolve::{
     Commands, Known, Ladder, Learned, Resolution, Settled, Sides, Step, SyntaxMerge,
 };

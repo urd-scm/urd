@@ -83,6 +83,7 @@ use urd_wc::{Change, FileState, VerifyError, read_verified};
 use crate::checkout::Follows;
 use crate::cli::ProvenanceArgs;
 use crate::commands::status::{bad_answer, id_of, problem_entry, problem_line, system_path};
+use crate::conflicts;
 use crate::context::Context;
 use crate::failure::{Code, Details, Failure, WorkspaceEntry};
 use crate::follow;
@@ -513,6 +514,9 @@ pub async fn commit<E: Env, A: RepoApi>(
     }
     if status.changes.is_empty() {
         return Err(nothing_to_commit(head));
+    }
+    if let Some(refused) = conflicts::refusal(&scanned.conflicts, &status.changes, "a commit") {
+        return Err(refused);
     }
     if let Some(refused) = not_written(&status.changes, &access) {
         return Err(refused);
