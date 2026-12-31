@@ -166,7 +166,7 @@ pub enum Command {
     /// Make a working copy of a repository on a server, in a workspace of its own
     Clone(CloneArgs),
     /// Move the working copy to the head of the workspace or the ref it follows on the server
-    Sync,
+    Sync(SyncArgs),
     /// Settle the conflicts of the head where they are held, or list them
     Resolve(ResolveArgs),
     /// End a virtual working copy: unmount it, and forget it with what it holds
@@ -764,6 +764,15 @@ pub struct CommitFilesArgs {
     /// The agent that commits for the user
     #[command(flatten)]
     pub provenance: ProvenanceArgs,
+}
+
+/// The arguments of `urd sync`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct SyncArgs {
+    /// In a working copy that follows a workspace, the ref the server rebases its stack onto
+    /// when the ref moved past its base: `main` if not given
+    #[arg(long, value_name = "REF", value_parser = ref_name)]
+    pub onto: Option<RefName>,
 }
 
 /// The arguments of `urd status`.

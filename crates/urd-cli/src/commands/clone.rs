@@ -177,7 +177,8 @@ pub async fn run<E: Env>(
     let mut warnings = Vec::new();
     let terminal = context.stderr_is_terminal();
     let mut line = Line::new(err, terminal);
-    let synced = sync::sync(&env, &remote, &location, None, &mut line, &mut warnings).await;
+    let at = (&location, None);
+    let synced = sync::sync(&env, &remote, at, None, &mut line, &mut warnings).await;
     line.end();
     if let Err(error) = remote.take_fetched().write(&local).await {
         warnings.push(format!(
