@@ -89,8 +89,10 @@
 //! request names the conflicts of where it goes, as the server says; the move keeps them in
 //! the record before it starts, so that one finished at the daemon's start keeps them too,
 //! and the record names them with the new head in one write. A working copy mounted asks
-//! the server; a commit's move keeps those of its parent. A status says how each stands, a
-//! commit of a change at one is refused before the server is asked, and a resolution
+//! the server; a commit's move keeps those of its parent. The daemon reads them once, at
+//! the mount or at its start, and again each time it writes them, once written: a status
+//! says how each stands from memory, without the record. A commit of a change at one is
+//! refused before the server is asked, and a resolution
 //! ([`Control::resolve`](crate::Control::resolve)) amends the changesets that hold them, as
 //! a materialized working copy's `urd resolve` does, then moves the working copy onto the
 //! new head.
@@ -118,7 +120,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use connectrpc::ConnectError;
+use buffa::Message as _;
+use connectrpc::{ConnectError, PreEncoded};
 use serde::{Deserialize, Serialize};
 use urd_engine::{Error, RepoApi as _};
 use urd_env::{EntryKind, Env, File as _, Fs, OpenOptions};
@@ -264,7 +267,11 @@ type WorkspaceVfs<E> = Vfs<E, CacheSource<E>, Overlay<E>>;
 
 /// A working copy the daemon keeps: mounted, or why not.
 struct Kept<E: Env> {
+    /// Its record, as last written: replaced through [`Kept::keep`] alone, which keeps
+    /// `known` with it.
     record: Record,
+    /// The conflicts its record keeps, read once: what a status answers.
+    known: Arc<conflicts::Known>,
     served: Option<Served<E, CacheSource<E>, Overlay<E>>>,
     error: Option<String>,
     /// When the daemon tries again to mount it, if it is not mounted and a try may.
@@ -276,6 +283,17 @@ struct Kept<E: Env> {
     legacy: Arc<Legacy>,
     /// The paths of its record its mount shows as links, with their folders.
     redirections: Arc<Redirections>,
+}
+
+impl<E: Env> Kept<E> {
+    /// Keeps `record`, just written, in place of the one it held, and its conflicts, read
+    /// again if they changed.
+    fn keep(&mut self, record: Record) {
+        if record.conflicts != self.record.conflicts {
+            self.known = Arc::new(conflicts::Known::of(&record.conflicts));
+        }
+        self.record = record;
+    }
 }
 
 /// Why a working copy did not mount.
@@ -579,9 +597,13 @@ impl<E: Env> Workspaces<E> {
         let busy = Arc::default();
         let legacy = Arc::new(Legacy::new(record.token.as_deref()));
         let redirections = self.redirections_of(&record);
-        match self.serve(&mut record, &legacy, &redirections).await {
+        let served = self.serve(&mut record, &legacy, &redirections).await;
+        // Read once, as the record is now: at the mount, or at the daemon's start.
+        let known = Arc::new(conflicts::Known::of(&record.conflicts));
+        match served {
             Ok((served, stats)) => Kept {
                 record,
+                known,
                 served: Some(served),
                 error: None,
                 retry: None,
@@ -592,6 +614,7 @@ impl<E: Env> Workspaces<E> {
             },
             Err(failed) => Kept {
                 record,
+                known,
                 served: None,
                 error: Some(failed.error),
                 retry: (!failed.lasting).then(|| Retry::first(self.shared.env.now())),
@@ -1000,19 +1023,18 @@ impl<E: Env> Workspaces<E> {
                 return;
             }
         };
-        kept.record.conflicts = lines;
+        let mut record = kept.record.clone();
+        record.conflicts = lines;
         let env = &self.shared.env;
-        let (fs, folder, written) = (
-            env.fs().clone(),
-            self.folder(&kept.record.id),
-            kept.record.clone(),
-        );
+        let (fs, folder, written) = (env.fs().clone(), self.folder(&record.id), record.clone());
         if let Err(error) = env
             .blocking(move || write_record(&fs, &folder, &written))
             .await
         {
-            tracing::warn!(id = %kept.record.id, %error, "the conflicts of a working copy mounted are not kept");
+            tracing::warn!(id = %record.id, %error, "the conflicts of a working copy mounted are not kept");
         }
+        // Shown all the same, as the mount shows them.
+        kept.keep(record);
     }
 
     /// Unmounts the working copy `request` names, and forgets it: whether a program still
@@ -1390,12 +1412,12 @@ impl<E: Env> Workspaces<E> {
 
     /// The status of the working copy `request` names, its changes made durable first; and
     /// how each conflict its head holds stands, as a materialized working copy's status
-    /// says it.
+    /// says it, from the conflicts the daemon holds in memory, each encoded once.
     pub(crate) async fn status(
         &self,
         request: &pn::StatusRequest,
-    ) -> Result<pn::StatusResponse, ConnectError> {
-        let (vfs, message, lines) = {
+    ) -> Result<PreEncoded<pn::StatusResponse>, ConnectError> {
+        let (vfs, message, known) = {
             let kept = self.kept.lock().await;
             let id = Self::named(&kept, &request.workspace, "")?;
             let kept = &kept[&id];
@@ -1406,13 +1428,15 @@ impl<E: Env> Workspaces<E> {
                     kept.error.as_deref().unwrap_or("unknown")
                 )));
             };
-            let lines = kept.record.conflicts.clone();
-            (Arc::clone(served.vfs()), workspace(kept), lines)
+            (
+                Arc::clone(served.vfs()),
+                workspace(kept),
+                Arc::clone(&kept.known),
+            )
         };
         let failed = |error: VfsError| ConnectError::unavailable(format!("its status: {error}"));
         // What a status says changed outlives a crash of the daemon: made durable first.
         vfs.sync().await.map_err(failed)?;
-        let record = conflicts::record_of(&lines);
         let mut full: Option<Arc<Status>> = None;
         let (changes, token, complete) = if request.since.is_empty() {
             let status: Arc<Status> = vfs.status().await.map_err(failed)?;
@@ -1429,24 +1453,25 @@ impl<E: Env> Workspaces<E> {
             let status = vfs.status_since(since).await.map_err(failed)?;
             (status.changes, status.token, status.complete)
         };
-        // A conflict stands by the whole status, whatever changed since a token.
-        let held = match full {
-            _ if record.held.is_empty() => Ok(Vec::new()),
-            Some(status) => conflicts::states(&vfs, &record, &status.changes).await,
-            None => {
-                let status = vfs.status().await.map_err(failed)?;
-                conflicts::states(&vfs, &record, &status.changes).await
-            }
-        }
-        .map_err(ConnectError::unavailable)?;
-        Ok(pn::StatusResponse {
+        let mut answer = pn::StatusResponse {
             changes: changes.iter().map(service::change).collect(),
             token: token.to_string(),
             complete,
             workspace: buffa::MessageField::some(message),
-            conflicts: held.iter().map(conflicts::message).collect(),
             ..Default::default()
-        })
+        }
+        .encode_to_vec();
+        // A conflict stands by the whole status, whatever changed since a token.
+        match full {
+            _ if known.is_empty() => Ok(()),
+            Some(status) => known.said(&vfs, &status.changes, &mut answer).await,
+            None => {
+                let status = vfs.status().await.map_err(failed)?;
+                known.said(&vfs, &status.changes, &mut answer).await
+            }
+        }
+        .map_err(ConnectError::unavailable)?;
+        Ok(PreEncoded::from_bytes_unchecked(answer))
     }
 
     /// Records the changes of the working copy `request` names, or those of its paths, as
@@ -2124,7 +2149,7 @@ impl<E: Env> Workspaces<E> {
             .await
             .map_err(|error| format!("writing the working copy's record: {error}"))?;
         if let Some(kept) = self.kept.lock().await.get_mut(&record.id) {
-            kept.record = written;
+            kept.keep(written);
         }
         Ok(())
     }
@@ -2319,7 +2344,7 @@ impl<E: Env> Workspaces<E> {
         let Some(kept) = kept.get_mut(id) else {
             return;
         };
-        kept.record = record;
+        kept.keep(record);
         match served {
             Ok((served, stats)) => {
                 tracing::info!(%id, top = %kept.record.top.display(), "a working copy is mounted at last");

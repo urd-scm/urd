@@ -117,6 +117,35 @@ impl Control {
         Ok(answer.into_owned())
     }
 
+    /// [`status`](Self::status), read where it came by `read`, which is given the answer
+    /// as a view of its message: nothing of it copied but what `read` takes, for an answer
+    /// that lists many conflicts.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal, or the failure of the call.
+    pub async fn read_status<T>(
+        &self,
+        workspace: &str,
+        since: Option<&str>,
+        read: impl FnOnce(&pn::__buffa::view::StatusResponseView<'_>) -> T,
+    ) -> Result<T, Error> {
+        let request = pn::StatusRequest {
+            workspace: workspace.to_owned(),
+            since: since.unwrap_or_default().to_owned(),
+            ..Default::default()
+        };
+        let answer = self
+            .client
+            .call_with(|connection, config, options| async move {
+                pn::WorkspacesClient::new(connection, config)
+                    .status_with_options(request, options)
+                    .await
+            })
+            .await?;
+        Ok(read(answer.view()))
+    }
+
     /// Records the changes of a working copy as `request` says, as a changeset on its
     /// server, and moves it onto it.
     ///
