@@ -31,7 +31,9 @@
 //! knew each change since (`complete`), giving every file that differs when it did not.
 //! `--since` is refused elsewhere. Its conflicts are listed as in a materialized working
 //! copy, from the daemon's record of them, and why from the repository where the record
-//! has none.
+//! has none and the daemon was not told the repository keeps none. The answer is read where
+//! it came, and the paths are shown from the folders between the working copy's and the
+//! caller's, looked at once: a status of many conflicts stays quick.
 //!
 //! **Regions**: the folder of a region the user doesn't read is left out of the working copy
 //! (see [`access`](crate::access)), and of the head's tree the status compares it with:
@@ -42,8 +44,9 @@
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use buffa::MessageView as _;
 use serde::{Serialize, Serializer};
 use urd_engine::{RegionAccess, RepoApi as _};
 use urd_env::Env;
@@ -51,7 +54,7 @@ use urd_proto::node::v1 as pn;
 use urd_types::changeset::FileKind;
 use urd_types::conflict::{OURS_SUFFIX, THEIRS_SUFFIX};
 use urd_types::hash::Hash;
-use urd_types::id::{ChangesetId, ContentId};
+use urd_types::id::{ChangesetId, ConflictId, ContentId};
 use urd_types::path::{PathError, RepoPath};
 use urd_wc::{Change, FileState, Problem, ProblemKind};
 
@@ -97,8 +100,9 @@ pub struct Status {
 pub struct HeldEntry {
     /// Its path in the repository.
     pub path: String,
-    /// The id of its conflict object.
-    pub conflict: String,
+    /// The id of its conflict object, written as its text.
+    #[serde(serialize_with = "id_text")]
+    pub conflict: ConflictId,
     /// How the sides clash: `both-changed`, `added-twice`, `changed-and-removed`,
     /// `kind-changed`, `binary`, `too-large`, `time-limit` or `needs-command`.
     pub kind: &'static str,
@@ -119,7 +123,7 @@ impl HeldEntry {
     pub fn of(held: &conflicts::Held) -> Self {
         Self {
             path: held.path.as_str().to_owned(),
-            conflict: held.shown.conflict.to_string(),
+            conflict: held.shown.conflict,
             kind: held.shown.kind.word(),
             form: held.shown.form.word(),
             state: held.state.word(),
@@ -135,23 +139,39 @@ impl HeldEntry {
     /// Its lines for a person, the path as `shown`: the conflict, then why the other side
     /// changed it.
     fn line(&self, shown: &Path) -> String {
-        let what = match (self.state, self.form) {
-            ("resolved", _) => "resolved: `urd resolve` takes it".to_owned(),
-            (_, "sides") => format!("{}: its sides beside it, .~ours and .~theirs", self.kind),
-            _ => format!("{}: between markers in the file", self.kind),
-        };
-        let letter = if self.state == "resolved" { 'R' } else { 'C' };
-        let mut line = format!("{letter}  {}  (conflict, {what})\n", shown.display());
-        for why in &self.why {
-            let _ = writeln!(
-                line,
-                "     theirs changed it in {}, by {}: {}",
-                why.changeset.get(..12).unwrap_or(&why.changeset),
-                why.author,
-                why.message.lines().next().unwrap_or_default()
-            );
-        }
+        let mut line = String::new();
+        self.write_lines(&mut line, &shown.to_string_lossy());
         line
+    }
+
+    /// Writes its lines for a person into `out`, the path as `shown`: as
+    /// [`line`](Self::line) gives them.
+    fn write_lines(&self, out: &mut String, shown: &str) {
+        out.push(if self.state == "resolved" { 'R' } else { 'C' });
+        out.push_str("  ");
+        out.push_str(shown);
+        out.push_str("  (conflict, ");
+        match (self.state, self.form) {
+            ("resolved", _) => out.push_str("resolved: `urd resolve` takes it"),
+            (_, "sides") => {
+                out.push_str(self.kind);
+                out.push_str(": its sides beside it, .~ours and .~theirs");
+            }
+            _ => {
+                out.push_str(self.kind);
+                out.push_str(": between markers in the file");
+            }
+        }
+        out.push_str(")\n");
+        for why in &self.why {
+            out.push_str("     theirs changed it in ");
+            out.push_str(why.changeset.get(..12).unwrap_or(&why.changeset));
+            out.push_str(", by ");
+            out.push_str(&why.author);
+            out.push_str(": ");
+            out.push_str(why.message.lines().next().unwrap_or_default());
+            out.push('\n');
+        }
     }
 }
 
@@ -218,6 +238,11 @@ fn optional_id<S: Serializer>(id: &Option<ChangesetId>, serializer: S) -> Result
         Some(id) => serializer.collect_str(id),
         None => serializer.serialize_none(),
     }
+}
+
+/// Writes the id `id` as its text.
+fn id_text<S: Serializer>(id: &ConflictId, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(id)
 }
 
 impl Document for Status {
@@ -347,7 +372,8 @@ pub(crate) fn answer(
 }
 
 /// The status of the virtual working copy `mounted`, as its daemon gives it: of the files
-/// that changed since `since` if given.
+/// that changed since `since` if given. The repository is asked why the other side changed
+/// a conflicted path only where the daemon knows none and was not told it keeps none.
 ///
 /// # Errors
 ///
@@ -359,92 +385,250 @@ async fn of_mounted<E: Env>(
 ) -> Result<Status, Failure> {
     let location = Location::of_top(mounted.top.clone());
     let control = mounted::control(context.env(), &mounted.node).await?;
-    let answer = control
-        .status(&mounted.workspace, since)
+    let mut answered = control
+        .read_status(&mounted.workspace, since, |answer| {
+            Answered::of(answer, &location)
+        })
         .await
-        .map_err(|error| repo::engine_failure(&error, &location))?;
-    let head = answer
-        .workspace
-        .as_option()
-        .map(|workspace| id_of(&workspace.changeset))
-        .transpose()
-        .map_err(|error| bad_answer(&location, &error))?
-        .map(ChangesetId::from_hash);
-    let mut conflicted = answer
-        .conflicts
-        .iter()
-        .map(|held| held_entry(held, &location))
-        .collect::<Result<Vec<_>, _>>()?;
-    if let Some(head) = head
-        && let Err(error) = ask_mounted_why(context, mounted, head, &mut conflicted).await
+        .map_err(|error| repo::engine_failure(&error, &location))??;
+    if answered.unknown_why
+        && let Some(head) = answered.head
+        && let Err(error) = ask_mounted_why(context, mounted, head, &mut answered.conflicts).await
     {
         context.warn(format!(
             "why the other side changed the conflicted paths is not known: {error}"
         ));
     }
-    let mut entries = Vec::with_capacity(answer.changes.len());
+    let complete = since.map(|_| answered.complete);
+    mounted_answer(answered, &location, context.cwd(), complete)
+}
+
+/// What a status of a virtual working copy takes of its daemon's answer.
+struct Answered {
+    /// The head.
+    head: Option<ChangesetId>,
+    /// Each file that differs, as the daemon said.
+    changes: Vec<pn::Change>,
+    /// Each conflicted path, with why where the daemon knows it.
+    conflicts: Vec<HeldEntry>,
+    /// Whether a conflicted path has no why, and the daemon was not told the repository
+    /// keeps none.
+    unknown_why: bool,
+    /// The token of the answer.
+    token: String,
+    /// Whether the daemon knew every change since the token asked.
+    complete: bool,
+}
+
+impl Answered {
+    /// What the daemon's answer `answer` says of the working copy at `location`.
+    fn of(
+        answer: &pn::__buffa::view::StatusResponseView<'_>,
+        location: &Location,
+    ) -> Result<Self, Failure> {
+        let head = answer
+            .workspace
+            .as_option()
+            .map(|workspace| id_of(workspace.changeset))
+            .transpose()
+            .map_err(|error| bad_answer(location, &error))?
+            .map(ChangesetId::from_hash);
+        let conflicts = answer
+            .conflicts
+            .iter()
+            .map(|held| held_entry(held, location))
+            .collect::<Result<Vec<_>, _>>()?;
+        let unknown_why = answer
+            .conflicts
+            .iter()
+            .any(|held| held.why.is_empty() && !held.why_complete);
+        let changes = answer
+            .changes
+            .iter()
+            .map(|change| {
+                change
+                    .to_owned_message()
+                    .map_err(|error| bad_answer(location, &error))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            head,
+            changes,
+            conflicts,
+            unknown_why,
+            token: answer.token.to_owned(),
+            complete: answer.complete,
+        })
+    }
+}
+
+/// The answer of the status of the virtual working copy at `location` that its daemon
+/// answered as `answered`, for a call in `cwd`; with whether the daemon knew every change
+/// since the token asked, if one was.
+fn mounted_answer(
+    answered: Answered,
+    location: &Location,
+    cwd: &Path,
+    complete: Option<bool>,
+) -> Result<Status, Failure> {
+    let shown = Shown::new(cwd, &location.top);
+    let apart = Apart::of(&answered.conflicts, !answered.changes.is_empty());
+    let mut entries = Vec::with_capacity(answered.changes.len());
     let mut text = String::new();
-    for change in &answer.changes {
-        if holds(&conflicted, &change.path) {
+    let mut path_text = String::new();
+    for change in &answered.changes {
+        if apart.holds(&change.path) {
             continue;
         }
-        let entry = mounted_change(change, &location)?;
+        let entry = mounted_change(change, location)?;
         let letter = match entry.change {
             "added" => 'A',
             "removed" => 'D',
             _ => 'M',
         };
-        let path = RepoPath::new(&entry.path).map_err(|error| bad_answer(&location, &error))?;
-        let path = for_person(context.cwd(), &system_path(&location.top, &path));
-        let _ = writeln!(text, "{letter}  {}", path.display());
+        let path = RepoPath::new(&entry.path).map_err(|error| bad_answer(location, &error))?;
+        shown.write(&mut path_text, path.as_str());
+        let _ = writeln!(text, "{letter}  {path_text}");
         entries.push(entry);
     }
-    for entry in &conflicted {
-        let path = RepoPath::new(&entry.path).map_err(|error| bad_answer(&location, &error))?;
-        text.push_str(&entry.line(&for_person(
-            context.cwd(),
-            &system_path(&location.top, &path),
-        )));
+    for entry in &answered.conflicts {
+        // A path [`held_entry`] checked.
+        shown.write(&mut path_text, &entry.path);
+        entry.write_lines(&mut text, &path_text);
     }
     if text.is_empty() {
         text.push_str("no changes\n");
     }
     Ok(Status {
-        head,
+        head: answered.head,
         changes: entries,
         problems: Vec::new(),
-        conflicts: conflicted,
-        token: Some(answer.token.clone()),
-        complete: since.map(|_| answer.complete),
+        conflicts: answered.conflicts,
+        token: Some(answered.token),
+        complete,
         text,
     })
 }
 
+/// How the paths of a working copy are shown to a person: each from the folder they are in,
+/// as [`for_person`] writes it, the folders between the working copy's and theirs looked at
+/// once for all.
+struct Shown<'a> {
+    cwd: &'a Path,
+    top: &'a Path,
+    /// The names of the folders from the working copy's top down to `cwd`, when `cwd` is
+    /// in it: then a path is shown from them alone.
+    below: Option<Vec<&'a OsStr>>,
+}
+
+impl<'a> Shown<'a> {
+    /// The paths of the working copy at `top`, for a person in `cwd`.
+    fn new(cwd: &'a Path, top: &'a Path) -> Self {
+        let mut from = cwd.components();
+        let inside = top.components().next().is_some()
+            && top.components().all(|name| from.next() == Some(name));
+        let below = (cfg!(unix) && inside).then(|| from.map(Component::as_os_str).collect());
+        Self { cwd, top, below }
+    }
+
+    /// Writes into `out`, emptied first, the path `path` of the repository, checked as
+    /// [`RepoPath::new`] checks it, as the person reads it.
+    fn write(&self, out: &mut String, path: &str) {
+        out.clear();
+        let Some(below) = &self.below else {
+            let at = path
+                .split('/')
+                .fold(self.top.to_path_buf(), |dir, name| dir.join(name));
+            out.push_str(&for_person(self.cwd, &at).to_string_lossy());
+            return;
+        };
+        let common = below
+            .iter()
+            .zip(path.split('/'))
+            .take_while(|(folder, name)| **folder == OsStr::new(name))
+            .count();
+        let up = std::iter::repeat_n("..", below.len() - common);
+        for name in up.chain(path.split('/').skip(common)) {
+            if !out.is_empty() {
+                out.push('/');
+            }
+            out.push_str(name);
+        }
+        if out.is_empty() {
+            out.push('.');
+        }
+    }
+}
+
+/// The conflicted paths of a status, and the side files shown for them: what it lists apart
+/// from its changes.
+struct Apart<'a> {
+    /// The conflicted paths.
+    paths: std::collections::BTreeSet<&'a str>,
+    /// Those of them shown as their sides.
+    sides: std::collections::BTreeSet<&'a str>,
+}
+
+impl<'a> Apart<'a> {
+    /// The paths of `held`; none looked at unless `needed`.
+    fn of(held: &'a [HeldEntry], needed: bool) -> Self {
+        let held = if needed { held } else { &[] };
+        Self {
+            paths: held.iter().map(|entry| entry.path.as_str()).collect(),
+            sides: held
+                .iter()
+                .filter(|entry| entry.form == "sides")
+                .map(|entry| entry.path.as_str())
+                .collect(),
+        }
+    }
+
+    /// Whether `path` is a conflicted path, or a side file shown for one.
+    fn holds(&self, path: &str) -> bool {
+        self.paths.contains(path)
+            || [OURS_SUFFIX, THEIRS_SUFFIX].iter().any(|suffix| {
+                path.strip_suffix(suffix)
+                    .is_some_and(|at| self.sides.contains(at))
+            })
+    }
+}
+
 /// The entry of the conflicted path `held` of a daemon's answer, for the working copy at
 /// `location`.
-fn held_entry(held: &pn::HeldConflict, location: &Location) -> Result<HeldEntry, Failure> {
+fn held_entry(
+    held: &pn::__buffa::view::HeldConflictView<'_>,
+    location: &Location,
+) -> Result<HeldEntry, Failure> {
+    let path = RepoPath::new(held.path).map_err(|error| bad_answer(location, &error))?;
     let bad = |what: &str| bad_answer(location, &format!("{}: {what}", held.path));
-    let kind =
-        urd_wc::conflict::kind_named(&held.kind).ok_or_else(|| bad("a kind it knows not"))?;
-    let form = match held.form.as_str() {
+    let kind = urd_wc::conflict::kind_named(held.kind).ok_or_else(|| bad("a kind it knows not"))?;
+    let form = match held.form {
         "markers" => "markers",
         "sides" => "sides",
         _ => return Err(bad("a form it knows not")),
     };
-    let state = match held.state.as_str() {
+    let state = match held.state {
         "unresolved" => "unresolved",
         "resolved" => "resolved",
         _ => return Err(bad("a state it knows not")),
     };
     Ok(HeldEntry {
-        path: held.path.clone(),
-        conflict: id_of(&held.conflict)
-            .map_err(|error| bad(&error))?
-            .to_string(),
+        path: path.into_string(),
+        conflict: ConflictId::from_hash(id_of(held.conflict).map_err(|error| bad(&error))?),
         kind: kind.word(),
         form,
         state,
-        why: held.why.iter().map(mounted::why_entry).collect(),
+        why: held
+            .why
+            .iter()
+            .map(|why| conflicts::WhyEntry {
+                changeset: why.changeset.to_owned(),
+                change: why.change.map(str::to_owned),
+                message: why.message.to_owned(),
+                author: why.author.to_owned(),
+                plans: why.plans.iter().map(|text| (*text).to_owned()).collect(),
+            })
+            .collect(),
     })
 }
 
@@ -473,27 +657,16 @@ async fn ask_mounted_why<E: Env>(
         .await
         .map_err(|error| error.to_string())?;
     for kept in kept {
-        let conflict = kept.conflict.to_string();
         let entry = entries.iter_mut().find(|entry| {
-            entry.why.is_empty() && entry.path == kept.path.as_str() && entry.conflict == conflict
+            entry.why.is_empty()
+                && entry.path == kept.path.as_str()
+                && entry.conflict == kept.conflict
         });
         if let Some(entry) = entry {
             entry.why = kept.why.iter().map(conflicts::WhyEntry::of).collect();
         }
     }
     Ok(())
-}
-
-/// Whether `path` is a conflicted path of `held`, or a side file shown for one: a status
-/// lists it apart from the changes.
-fn holds(held: &[HeldEntry], path: &str) -> bool {
-    held.iter().any(|entry| {
-        entry.path == path
-            || (entry.form == "sides"
-                && [OURS_SUFFIX, THEIRS_SUFFIX]
-                    .iter()
-                    .any(|suffix| path.strip_suffix(suffix) == Some(entry.path.as_str())))
-    })
 }
 
 /// The entry of the change `change` of a daemon's answer, for the working copy at
@@ -683,5 +856,43 @@ fn reason(error: PathError) -> &'static str {
         PathError::Nul { .. } => "nul",
         PathError::Slash { .. } => "slash",
         PathError::NameTooLong { .. } => "name-too-long",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use urd_types::path::RepoPath;
+
+    use super::{Shown, system_path};
+    use crate::repo::for_person;
+
+    #[test]
+    fn a_path_is_shown_from_the_folder_of_the_call_as_for_person_shows_it() {
+        let top = Path::new("/w/top");
+        let cwds = [
+            "/w/top",
+            "/w/top/",
+            "/w/top/a",
+            "/w/top/a/b",
+            "/w/top/./a",
+            "/w/top/d/e",
+            "/w/top/a/../d",
+            "/w",
+            "/w/topper",
+            "/x/y",
+            "/",
+        ];
+        let mut out = String::new();
+        for cwd in cwds {
+            let shown = Shown::new(Path::new(cwd), top);
+            for path in ["a", "a/b", "a/b/c.txt", "a/bc", "d", "d/e/f"] {
+                let path = RepoPath::new(path).unwrap();
+                shown.write(&mut out, path.as_str());
+                let expected = for_person(Path::new(cwd), &system_path(top, &path));
+                assert_eq!(out, expected.to_string_lossy(), "{path} from {cwd}");
+            }
+        }
     }
 }
