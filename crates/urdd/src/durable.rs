@@ -578,6 +578,13 @@ impl<E: Env> ObjectBackend for Objects<E> {
         self.write(async move { self.local.drop_region(region).await })
     }
 
+    fn make_bubble(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.write(async move { self.local.make_bubble(bubble).await })
+    }
+
     fn drop_bubbles(
         &self,
         bubbles: &[BubbleId],

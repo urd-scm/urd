@@ -83,7 +83,7 @@ pub mod tokens;
 pub mod users;
 
 pub use admin::{AdminClient, AdminError, CommandError, Done};
-pub use config::{Config, ConfigError, Land, Limits, Login, Tls};
+pub use config::{Bubbles, Config, ConfigError, Land, Limits, Login, Tls};
 pub use folder::{CreateError, FolderError};
 pub use names::{InvalidRepoName, RepoName};
 pub use server::{Options, ServeError, Server};
