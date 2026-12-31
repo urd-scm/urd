@@ -322,8 +322,11 @@
 //!   landing into the permanent store, before its transaction: for each changeset of the
 //!   stack, what its tree holds and its parent's does not, the contents each to the
 //!   namespace of its path; then a changeset that lands as it is, its lists of changes and
-//!   its records. Its transaction writes the index entries of those anew, empty. A ref or a
-//!   tag made or moved by an engine in a workspace promotes its work the same way first.
+//!   its records. A round walks the promotions of all its members first, then writes them
+//!   with what it made, in three steps for the whole round: objects, then records, then the
+//!   promoted changesets. Its transaction writes the index entries of those anew, empty. A
+//!   ref or a tag made or moved by an engine in a workspace promotes its work the same way
+//!   first.
 //!   A snapshot, and a changeset whose tree holds a conflict, are refused: neither leaves
 //!   its bubble. So every object a ref reaches is in the permanent store, and stays when
 //!   the bubble goes.

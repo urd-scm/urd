@@ -1,10 +1,11 @@
-//! The costs of bubbles on a server, over `urd-local` with every write durable, as a server
-//! opens its repositories, in a history of 10,000 files in 100 directories:
+//! The costs of bubbles on a server, over `urd-local` deferring durability to a barrier at
+//! the end of each call, as `urdd` opens its repositories and answers its calls, in a
+//! history of 10,000 files in 100 directories:
 //!
 //! - a commit of one changeset writing 10 of those files, its contents, its lists of
-//!   changes and the changeset, in a workspace with a bubble and in one without, as made
-//!   before bubbles: the first in the workspace, which makes the bubble's store, and the
-//!   next;
+//!   changes and the changeset, three calls, in a workspace with a bubble and in one
+//!   without, as made before bubbles: the first in the workspace, whose bubble's store its
+//!   making made, and the next;
 //! - the land of such a changeset onto the ref it starts at, and onto the ref one land
 //!   ahead, from each of the two: what the bubble's adds is the promotion;
 //! - the drop of 1,000 workspaces, each with a bubble holding a commit, past the expiry set
@@ -48,13 +49,24 @@ use urd_engine::{Engine, LandRequest, RefName, RefRules, RepoApi, WorkspaceName}
 use urd_env::RealEnv;
 use urd_local::{Local, Options};
 use urd_meta::{MetaBackend, Txn, Write};
-use urd_store::ObjectBackend;
 use urd_types::changeset::{FileChange, FileKind};
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::path::RepoPath;
 
-/// The engine measured, over a store of objects `O` and of metadata `M`.
-type Server<O, M> = Engine<RealEnv, O, M>;
+/// A repository as a server holds it: the engine measured, over `urd-local` deferring
+/// durability, whose metadata store is `M`.
+struct Server<M> {
+    engine: Engine<RealEnv, Local<RealEnv>, M>,
+    meta: M,
+    local: Local<RealEnv>,
+}
+
+impl<M: MetaBackend> Server<M> {
+    /// Ends a call as `urdd` does: once all it wrote is durable, which one barrier makes.
+    async fn settle(&self) {
+        self.local.barrier().await.unwrap();
+    }
+}
 
 /// The files of the first changeset.
 const FILES: usize = 10_000;
@@ -105,7 +117,8 @@ fn main_ref() -> RefName {
 }
 
 /// The first changeset, of `FILES` files, put through `engine`, and `main` at it.
-async fn history<O: ObjectBackend, M: MetaBackend>(engine: &Server<O, M>) -> ChangesetId {
+async fn history<M: MetaBackend>(server: &Server<M>) -> ChangesetId {
+    let engine = &server.engine;
     let mut changes = BTreeMap::new();
     let mut contents = Vec::new();
     for n in 0..FILES {
@@ -129,22 +142,25 @@ async fn history<O: ObjectBackend, M: MetaBackend>(engine: &Server<O, M>) -> Cha
         .make_ref(&main_ref(), id, RefRules::default())
         .await
         .unwrap();
+    server.settle().await;
     id
 }
 
 /// Makes the workspace `name` at the head of `main`, as made before bubbles if `old`, its
 /// record written again in `meta`, the engine's: the workspace and its version.
-async fn workspace<O: ObjectBackend, M: MetaBackend>(
-    (engine, meta): (&Server<O, M>, &M),
+async fn workspace<M: MetaBackend>(
+    server: &Server<M>,
     name: &str,
     old: bool,
 ) -> (WorkspaceName, u64) {
+    let (engine, meta) = (&server.engine, &server.meta);
     let workspace = WorkspaceName::new(name).unwrap();
     let head = engine.reference(&main_ref()).await.unwrap().unwrap().head;
     let info = engine
         .make_workspace(&workspace, Some(head), Some(&main_ref()))
         .await
         .unwrap();
+    server.settle().await;
     if !old {
         return (workspace, info.version);
     }
@@ -156,6 +172,7 @@ async fn workspace<O: ObjectBackend, M: MetaBackend>(
     };
     let txn = Txn::new(vec![], vec![Write::Put(key, encode_workspace(&record))]);
     meta.txn(txn).await.unwrap();
+    server.settle().await;
     let info = engine.workspace_info(&workspace).await.unwrap().unwrap();
     assert_eq!(info.bubble, None);
     (workspace, info.version)
@@ -163,12 +180,12 @@ async fn workspace<O: ObjectBackend, M: MetaBackend>(
 
 /// Commits, in the workspace `name` at `version`, one changeset that writes `WRITTEN` files
 /// of the history, the `run`th time: the time it took and the land request of it.
-async fn commit<O: ObjectBackend, M: MetaBackend>(
-    engine: &Server<O, M>,
+async fn commit<M: MetaBackend>(
+    server: &Server<M>,
     (name, version): (&WorkspaceName, u64),
     run: usize,
 ) -> (Duration, LandRequest) {
-    let inside = engine.in_workspace(name);
+    let inside = server.engine.in_workspace(name);
     let base = inside.workspace(name).await.unwrap().unwrap().head.unwrap();
     let mut changes = BTreeMap::new();
     let mut contents = Vec::new();
@@ -185,11 +202,14 @@ async fn commit<O: ObjectBackend, M: MetaBackend>(
     let nodes = nodes.into_iter().map(|node| node.bytes).collect();
     let start = Instant::now();
     inside.put_contents(contents).await.unwrap();
+    server.settle().await;
     inside.put_change_lists(nodes).await.unwrap();
+    server.settle().await;
     let created = inside
         .create_changesets(name, vec![bytes], version)
         .await
         .unwrap();
+    server.settle().await;
     let took = start.elapsed();
     let request = LandRequest {
         workspace: name.clone(),
@@ -205,10 +225,8 @@ async fn commit<O: ObjectBackend, M: MetaBackend>(
 /// The commits and lands of `runs` workspaces, with bubbles or made before them (`old`):
 /// the median times of a first commit in a workspace, of the next one, of a land at the
 /// ref, and of a land one land behind it.
-async fn commits_and_lands<O: ObjectBackend, M: MetaBackend>(
-    (engine, meta): (&Server<O, M>, &M),
-    old: bool,
-) -> [Duration; 4] {
+async fn commits_and_lands<M: MetaBackend>(server: &Server<M>, old: bool) -> [Duration; 4] {
+    let engine = &server.engine;
     let (mut firsts, mut nexts) = (Vec::new(), Vec::new());
     let (mut at_ref, mut behind) = (Vec::new(), Vec::new());
     let tag = format!(
@@ -217,21 +235,22 @@ async fn commits_and_lands<O: ObjectBackend, M: MetaBackend>(
         PASS.fetch_add(1, Ordering::Relaxed)
     );
     for run in 0..runs() {
-        let (name, version) = workspace((engine, meta), &format!("{tag}-c{run}"), old).await;
-        let (took, made) = commit(engine, (&name, version), run).await;
+        let (name, version) = workspace(server, &format!("{tag}-c{run}"), old).await;
+        let (took, made) = commit(server, (&name, version), run).await;
         firsts.push(took);
-        let (took, _) = commit(engine, (&name, made.expected), run + 1).await;
+        let (took, _) = commit(server, (&name, made.expected), run + 1).await;
         nexts.push(took);
-        let first = workspace((engine, meta), &format!("{tag}-a{run}"), old).await;
-        let second = workspace((engine, meta), &format!("{tag}-b{run}"), old).await;
-        let (_, land_first) = commit(engine, (&first.0, first.1), run).await;
-        let (_, land_second) = commit(engine, (&second.0, second.1), run + 1).await;
+        let first = workspace(server, &format!("{tag}-a{run}"), old).await;
+        let second = workspace(server, &format!("{tag}-b{run}"), old).await;
+        let (_, land_first) = commit(server, (&first.0, first.1), run).await;
+        let (_, land_second) = commit(server, (&second.0, second.1), run + 1).await;
         let start = Instant::now();
         engine
             .in_workspace(&first.0)
             .land(land_first)
             .await
             .unwrap();
+        server.settle().await;
         at_ref.push(start.elapsed());
         let start = Instant::now();
         engine
@@ -239,6 +258,7 @@ async fn commits_and_lands<O: ObjectBackend, M: MetaBackend>(
             .land(land_second)
             .await
             .unwrap();
+        server.settle().await;
         behind.push(start.elapsed());
     }
     [
@@ -250,8 +270,8 @@ async fn commits_and_lands<O: ObjectBackend, M: MetaBackend>(
 }
 
 /// Reads the ref and a content through `engine` until `stop`: the longest read.
-async fn reads<O: ObjectBackend, M: MetaBackend>(
-    engine: Server<O, M>,
+async fn reads<M: MetaBackend>(
+    engine: Engine<RealEnv, Local<RealEnv>, M>,
     content: ContentId,
     stop: Arc<AtomicBool>,
 ) -> (Duration, usize) {
@@ -268,18 +288,17 @@ async fn reads<O: ObjectBackend, M: MetaBackend>(
 }
 
 /// Runs `work` while another task reads: its time, and the longest read meanwhile.
-async fn beside_reads<O, M, F>(
-    engine: &Server<O, M>,
+async fn beside_reads<M, F>(
+    server: &Server<M>,
     content: ContentId,
     work: F,
 ) -> (Duration, usize, Duration, usize)
 where
-    O: ObjectBackend + 'static,
     M: MetaBackend + 'static,
     F: Future<Output = usize>,
 {
     let stop = Arc::new(AtomicBool::new(false));
-    let reader = tokio::spawn(reads(engine.clone(), content, stop.clone()));
+    let reader = tokio::spawn(reads(server.engine.clone(), content, stop.clone()));
     tokio::time::sleep(Duration::from_millis(50)).await;
     let start = Instant::now();
     let done = work.await;
@@ -291,11 +310,8 @@ where
 
 /// Makes `DROPPED` workspaces, each with a commit in its bubble, then drops them all, then
 /// sweeps their bubbles, each beside reads.
-async fn drops_and_sweeps<O, M>((engine, meta): (&Server<O, M>, &M), content: ContentId)
-where
-    O: ObjectBackend + 'static,
-    M: MetaBackend + 'static,
-{
+async fn drops_and_sweeps<M: MetaBackend + 'static>(server: &Server<M>, content: ContentId) {
+    let engine = &server.engine;
     let expires = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -304,17 +320,19 @@ where
     )
     .unwrap();
     for n in 0..DROPPED {
-        let (name, version) = workspace((engine, meta), &format!("drop{n:04}"), false).await;
-        let (_, request) = commit(engine, (&name, version), n).await;
+        let (name, version) = workspace(server, &format!("drop{n:04}"), false).await;
+        let (_, request) = commit(server, (&name, version), n).await;
         engine
             .set_workspace_expiry(&name, Some(expires), request.expected)
             .await
             .unwrap();
+        server.settle().await;
     }
-    let (took, dropped, longest, count) = beside_reads(engine, content, async {
+    let (took, dropped, longest, count) = beside_reads(server, content, async {
         let mut dropped = 0;
         loop {
             let batch = engine.drop_expired().await.unwrap().len();
+            server.settle().await;
             dropped += batch;
             if batch == 0 {
                 break dropped;
@@ -328,10 +346,11 @@ where
          reads meanwhile: {longest:?}"
     );
     let sweeper = engine.clone().with_trash_days(0);
-    let (took, swept, longest, count) = beside_reads(engine, content, async {
+    let (took, swept, longest, count) = beside_reads(server, content, async {
         let mut swept = 0;
         loop {
             let batch = sweeper.sweep_trash().await.unwrap();
+            server.settle().await;
             swept += batch;
             if batch == 0 {
                 break swept;
@@ -346,13 +365,14 @@ where
     );
     let mut made = Vec::new();
     for n in 0..DELETED {
-        let (name, version) = workspace((engine, meta), &format!("delete{n:03}"), false).await;
-        let (_, request) = commit(engine, (&name, version), n).await;
+        let (name, version) = workspace(server, &format!("delete{n:03}"), false).await;
+        let (_, request) = commit(server, (&name, version), n).await;
         made.push((name, request.expected));
     }
-    let (took, deleted, longest, count) = beside_reads(engine, content, async {
+    let (took, deleted, longest, count) = beside_reads(server, content, async {
         for (name, version) in &made {
             engine.delete_workspace(name, *version).await.unwrap();
+            server.settle().await;
         }
         made.len()
     })
@@ -378,22 +398,26 @@ fn bubbles_cost_little_to_commit_land_drop_and_sweep_on_a_server() {
     std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
     runtime.block_on(async {
         let env = RealEnv::new();
-        let local = Local::init(env.clone(), &dir, Options::default())
-            .await
-            .unwrap();
+        let options = Options::default().with_defer(true);
+        let local = Local::init(env.clone(), &dir, options).await.unwrap();
         let meta = local.meta().clone();
         let (engine, _) = Engine::init(env, local.clone(), meta.clone())
             .await
             .unwrap();
-        history(&engine).await;
+        let server = Server {
+            engine: engine.serving(),
+            meta,
+            local: local.clone(),
+        };
+        history(&server).await;
         let content = ContentId::of(&b"file 0\n".repeat(4));
         // Warm, then each kind after the other, twice, so neither has the disk's best.
-        commits_and_lands((&engine, &meta), true).await;
+        commits_and_lands(&server, true).await;
         let mut old = Vec::new();
         let mut new = Vec::new();
         for _ in 0..2 {
-            old.push(commits_and_lands((&engine, &meta), true).await);
-            new.push(commits_and_lands((&engine, &meta), false).await);
+            old.push(commits_and_lands(&server, true).await);
+            new.push(commits_and_lands(&server, false).await);
         }
         let measures = [
             ("first commit", 0),
@@ -412,7 +436,7 @@ fn bubbles_cost_little_to_commit_land_drop_and_sweep_on_a_server() {
                 with.as_secs_f64() - without.as_secs_f64()
             );
         }
-        drops_and_sweeps((&engine, &meta), content).await;
+        drops_and_sweeps(&server, content).await;
         local.close().await.unwrap();
     });
     std::fs::remove_dir_all(&dir).unwrap();

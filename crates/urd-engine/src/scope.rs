@@ -514,6 +514,13 @@ impl<O: ObjectBackend> ObjectBackend for Scoped<O> {
         self.inner.drop_region(region)
     }
 
+    fn make_bubble(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.inner.make_bubble(bubble)
+    }
+
     fn drop_bubbles(
         &self,
         bubbles: &[BubbleId],

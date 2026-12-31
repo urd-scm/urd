@@ -148,6 +148,11 @@ pub(crate) async fn make<E: Env, O: ObjectBackend, M: MetaBackend>(
         match engine.meta.txn(txn).await.map_err(Error::meta)? {
             Outcome::Committed { revision } => {
                 engine.tell_move(name, revision, &entry);
+                // Its bubble's store made now, off the path of its first commit. A failure
+                // leaves it to the first put, which makes it as it would have.
+                if let Some(bubble) = &record.bubble {
+                    let _ = Box::pin(engine.objects.inner().make_bubble(bubble)).await;
+                }
                 return Ok(info(record, revision));
             }
             Outcome::Conflict { .. } => {
