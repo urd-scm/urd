@@ -229,6 +229,15 @@ fn changeset_message(decoded: &Decoded) -> pv::Changeset {
             removed: decoded.files.removed,
             ..Default::default()
         }),
+        change: changeset
+            .change_id
+            .map_or_else(buffa::MessageField::none, |change| {
+                buffa::MessageField::some(pv::ChangeId {
+                    value: change.as_bytes().to_vec(),
+                    text: change.to_string(),
+                    ..Default::default()
+                })
+            }),
         ..Default::default()
     }
 }
