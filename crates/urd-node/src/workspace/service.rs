@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult};
+use connectrpc::{PreEncoded, RequestContext, Response, ServiceRequest, ServiceResult};
 use urd_env::Env;
 use urd_proto::node::v1 as pn;
 use urd_types::changeset::FileKind;
@@ -50,7 +50,7 @@ impl<E: Env> pn::Workspaces for WorkspaceService<E> {
         &self,
         _ctx: RequestContext,
         request: ServiceRequest<'_, pn::StatusRequest>,
-    ) -> ServiceResult<pn::StatusResponse> {
+    ) -> ServiceResult<PreEncoded<pn::StatusResponse>> {
         self.workspaces.ready().await;
         Response::ok(self.workspaces.status(&request.to_owned_message()).await?)
     }

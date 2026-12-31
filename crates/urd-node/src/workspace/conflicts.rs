@@ -8,9 +8,22 @@
 //! record, before it starts, the conflicts of where it goes, as the server says, with why;
 //! once moved, the record keeps those, each as the mount shows it, in the same write that
 //! names the new head. A commit holds the conflicts of its parent, as it may touch none.
+//! Each line also says whether its why is all the server keeps ([`ConflictLine`]): where
+//! it is empty, a status need not ask the server for one.
+//!
+//! The daemon reads the record's conflicts once, when the working copy mounts or the
+//! daemon starts, and again only when it writes them, after the write ([`Known`]): a
+//! status answers from memory, without reading or parsing the record, and reads a file of
+//! the working copy only where the rule of [`urd_wc::conflict::stands`] asks, each content
+//! once. What a status says of each conflict is encoded once too, as unresolved and as
+//! resolved: an answer is the encoding of the rest followed by that of each conflict as it
+//! stands, as protobuf reads the encodings of a message one after the other as one message
+//! whose repeated fields hold the entries of each.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError};
 
+use buffa::Message as _;
 use serde::{Deserialize, Serialize};
 use urd_engine::{Contents, Edit, Error, RepoApi as _};
 use urd_env::{Env, FileOf};
@@ -22,6 +35,7 @@ use urd_types::id::{ChangesetId, ConflictId, ContentId};
 use urd_types::path::RepoPath;
 use urd_types::tree::File;
 use urd_vfs::{Errno, Kind, OpenFlags, Overlay, ROOT, RequestFs as _, SetAttr, Source, Vfs};
+use urd_wc::FileState;
 use urd_wc::conflict::{
     Form, Held, Record, Shown, State, Why, file_kind_named, file_kind_word, kind_named,
 };
@@ -43,6 +57,12 @@ pub(super) struct ConflictLine {
     theirs: Option<FileLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     why: Vec<WhyLine>,
+    /// Whether `why` is all the server keeps for the conflict at the head: where it is
+    /// empty, the server knows none. A line the server's answer gave says so; one of an
+    /// older daemon's, or written by hand, does not, and a status asks the server for its
+    /// why.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    why_complete: bool,
 }
 
 /// A file shown for a conflict, as the record keeps it.
@@ -74,6 +94,9 @@ pub(super) struct HeldLine {
     conflict: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     why: Vec<WhyLine>,
+    /// Whether `why` is all the server keeps, as for a [`ConflictLine`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    why_complete: bool,
 }
 
 impl WhyLine {
@@ -133,18 +156,182 @@ impl WhyLine {
 /// The record of the conflicts `lines` keep. A line that does not read is left out, and
 /// said in the log.
 pub(super) fn record_of(lines: &[ConflictLine]) -> Record {
-    let mut record = Record::default();
+    Record {
+        held: read_lines(lines)
+            .into_iter()
+            .map(|(path, (shown, _))| (path, shown))
+            .collect(),
+    }
+}
+
+/// What `lines` keep, by path, each with whether its why is complete. A line that does not
+/// read is left out, and said in the log; of two at one path, the last is kept.
+fn read_lines(lines: &[ConflictLine]) -> BTreeMap<RepoPath, (Shown, bool)> {
+    let mut read = BTreeMap::new();
     for line in lines {
         match shown_of(line) {
             Ok((path, shown)) => {
-                record.held.insert(path, shown);
+                read.insert(path, (shown, line.why_complete));
             }
             Err(error) => {
                 tracing::warn!(path = %line.path, %error, "a conflict of a record does not read");
             }
         }
     }
-    record
+    read
+}
+
+/// The most contents [`Known`] remembers whether they hold markers: it forgets them all
+/// once it holds as many, and reads again.
+const MARKED_MOST: usize = 4096;
+
+/// The conflicts the head of a working copy holds, as its record keeps them, read once: what
+/// the daemon holds of them in memory, made when the working copy is mounted or the daemon
+/// starts, and made again each time the daemon writes them in the record, once written. A
+/// status answers from it alone.
+#[derive(Debug, Default)]
+pub(super) struct Known {
+    /// The record they make.
+    record: Record,
+    /// What a status says of each, in the order of `record`: encoded as the answer of a
+    /// status that lists it alone, as unresolved and as resolved ([`slot`]).
+    encoded: Vec<[Vec<u8>; 2]>,
+    /// Whether a content of a file of the working copy holds markers, by its id, as the rule
+    /// read it: a status reads a file between markers that changed only when its content is
+    /// new to it.
+    marked: Mutex<BTreeMap<ContentId, bool>>,
+}
+
+impl Known {
+    /// What the record's lines `lines` say. A line that does not read is left out, and said
+    /// in the log.
+    pub(super) fn of(lines: &[ConflictLine]) -> Self {
+        let read = read_lines(lines);
+        let encoded = read
+            .iter()
+            .map(|(path, (shown, why_complete))| {
+                let mut held = message_of(path, shown, *why_complete);
+                [State::Unresolved, State::Resolved].map(|state| {
+                    state.word().clone_into(&mut held.state);
+                    pn::StatusResponse {
+                        conflicts: vec![held.clone()],
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                })
+            })
+            .collect();
+        Self {
+            record: Record {
+                held: read
+                    .into_iter()
+                    .map(|(path, (shown, _))| (path, shown))
+                    .collect(),
+            },
+            encoded,
+            marked: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Whether the head holds no conflict.
+    pub(super) fn is_empty(&self) -> bool {
+        self.encoded.is_empty()
+    }
+
+    /// Appends to `answer`, the encoding of a status answer of `vfs` that lists no conflict,
+    /// what it says of each conflict, in the order of paths, by how it stands: the status
+    /// found `changes` against the head, sorted by path as it gives them.
+    ///
+    /// # Errors
+    ///
+    /// A file of the working copy that does not read.
+    pub(super) async fn said<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
+        &self,
+        vfs: &Vfs<E, S, O>,
+        changes: &[urd_vfs::Change],
+        answer: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let now_at = |path: &RepoPath| {
+            let at = changes
+                .binary_search_by(|change| change.path.cmp(path))
+                .ok()?;
+            let change = changes.get(at)?;
+            // A change that is none, as a materialized working copy's status gives none.
+            (change.before.is_some() || change.after.is_some()).then(|| {
+                change.after.as_ref().map(|after| FileState {
+                    content: after.content,
+                    size: after.size,
+                    kind: after.kind,
+                })
+            })
+        };
+        let marked = |path: &RepoPath, now: FileState| {
+            let (known, path) = (self.marked_of(now.content), path.clone());
+            async move {
+                match known {
+                    Some(marked) => Ok(marked),
+                    None => self.read_marked(vfs, &path).await,
+                }
+            }
+        };
+        let stands = urd_wc::conflict::stands(&self.record, now_at, marked).await?;
+        self.append(&stands, answer);
+        Ok(())
+    }
+
+    /// Appends to `answer`, the encoding of a status answer, what it says of each conflict,
+    /// which stands as `stands` says, in their order.
+    fn append(&self, stands: &[(State, Option<FileState>)], answer: &mut Vec<u8>) {
+        let entries = || {
+            self.encoded
+                .iter()
+                .zip(stands)
+                .map(|(encoded, (state, _))| &encoded[slot(*state)])
+        };
+        answer.reserve(entries().map(Vec::len).sum());
+        for entry in entries() {
+            answer.extend_from_slice(entry);
+        }
+    }
+
+    /// Whether the content `content` holds markers, if it was read.
+    fn marked_of(&self, content: ContentId) -> Option<bool> {
+        self.marked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&content)
+            .copied()
+    }
+
+    /// Whether the file at `path` in `vfs` holds markers, read now, and remembered by the id
+    /// of the content read.
+    async fn read_marked<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
+        &self,
+        vfs: &Vfs<E, S, O>,
+        path: &RepoPath,
+    ) -> Result<bool, String> {
+        let bytes = read_file(vfs, path)
+            .await
+            .map_err(|errno| format!("reading {path}: {errno}"))?;
+        let marked = urd_text::has_markers(&bytes);
+        let mut memory = self.marked.lock().unwrap_or_else(PoisonError::into_inner);
+        if memory.len() >= MARKED_MOST {
+            memory.clear();
+        }
+        memory.insert(ContentId::of(&bytes), marked);
+        Ok(marked)
+    }
+}
+
+/// Where [`Known`] keeps what a status says of a conflict that stands as `state`.
+fn slot(state: State) -> usize {
+    match state {
+        State::Unresolved => 0,
+        State::Resolved => 1,
+    }
 }
 
 /// What `line` keeps; or what is wrong with it.
@@ -175,7 +362,7 @@ fn shown_of(line: &ConflictLine) -> Result<(RepoPath, Shown), String> {
 }
 
 /// The line of the conflict `shown` at `path`.
-fn line_of(path: &RepoPath, shown: &Shown) -> ConflictLine {
+fn line_of(path: &RepoPath, shown: &Shown, why_complete: bool) -> ConflictLine {
     let line = |file: Option<File>| {
         file.map(|file| FileLine {
             content: file.content.to_string(),
@@ -196,6 +383,7 @@ fn line_of(path: &RepoPath, shown: &Shown) -> ConflictLine {
         ours: line(ours),
         theirs: line(theirs),
         why: shown.why.iter().map(WhyLine::of).collect(),
+        why_complete,
     }
 }
 
@@ -233,11 +421,13 @@ pub(super) async fn held_at(
             path: kept.path.as_str().to_owned(),
             conflict: kept.conflict.to_string(),
             why: kept.why.iter().map(WhyLine::of_other).collect(),
+            why_complete: true,
         })
         .collect())
 }
 
-/// The conflicts `held` that a move request says its changeset holds, each with why.
+/// The conflicts `held` that a move request says its changeset holds, each with why: as the
+/// server says, each why all it keeps.
 ///
 /// # Errors
 ///
@@ -254,6 +444,7 @@ pub(super) fn held_of(held: &[pn::HeldWhy]) -> Result<Vec<HeldLine>, String> {
                 path: path.as_str().to_owned(),
                 conflict: conflict.to_string(),
                 why: entry.why.iter().map(WhyLine::of_message).collect(),
+                why_complete: true,
             })
         })
         .collect()
@@ -261,8 +452,8 @@ pub(super) fn held_of(held: &[pn::HeldWhy]) -> Result<Vec<HeldLine>, String> {
 
 /// What the record of a working copy keeps of the conflicts `held` of its new head: each as
 /// `vfs` shows it, the line of `before` kept where it named the same conflict at the same
-/// path, with why from `held` where it says. A conflict the source can't give is left out,
-/// and said in the log.
+/// path, with why from `held` where it says, and whether why is complete as `held` says. A
+/// conflict the source can't give is left out, and said in the log.
 pub(super) async fn moved<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
     vfs: &Vfs<E, S, O>,
     before: &[ConflictLine],
@@ -278,6 +469,7 @@ pub(super) async fn moved<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
             if !entry.why.is_empty() {
                 line.why.clone_from(&entry.why);
             }
+            line.why_complete = entry.why_complete;
             lines.push(line);
             continue;
         }
@@ -309,7 +501,7 @@ async fn shown_at<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
         form: rendered.form,
         why: entry.why.iter().map(WhyLine::why).collect(),
     };
-    Ok(line_of(&path, &shown))
+    Ok(line_of(&path, &shown, entry.why_complete))
 }
 
 /// How each conflict of `record` stands in `vfs`, whose status found `changes`.
@@ -337,20 +529,20 @@ pub(super) async fn states<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
     .await
 }
 
-/// The message of the conflicted path `held`, as a status lists it.
-pub(super) fn message(held: &Held) -> pn::HeldConflict {
+/// The message of the conflict `shown` at `path`, as a status lists it, but how it stands;
+/// with whether its why is complete.
+fn message_of(path: &RepoPath, shown: &Shown, why_complete: bool) -> pn::HeldConflict {
     pn::HeldConflict {
-        path: held.path.as_str().to_owned(),
-        conflict: held.shown.conflict.hash().as_bytes().to_vec(),
-        kind: held.shown.kind.word().to_owned(),
-        form: held.shown.form.word().to_owned(),
-        state: held.state.word().to_owned(),
-        why: held
-            .shown
+        path: path.as_str().to_owned(),
+        conflict: shown.conflict.hash().as_bytes().to_vec(),
+        kind: shown.kind.word().to_owned(),
+        form: shown.form.word().to_owned(),
+        why: shown
             .why
             .iter()
             .map(|why| WhyLine::of(why).message())
             .collect(),
+        why_complete,
         ..Default::default()
     }
 }
@@ -690,15 +882,112 @@ mod tests {
                 plans: vec!["p".to_owned()],
             }],
         };
-        let line = line_of(&path, &shown);
+        let line = line_of(&path, &shown, true);
         let text = serde_json::to_string(&line).unwrap();
         let read: ConflictLine = serde_json::from_str(&text).unwrap();
+        assert_eq!(read, line);
         assert_eq!(shown_of(&read).unwrap(), (path, shown));
         let bad = ConflictLine {
             form: "folded".to_owned(),
             ..read
         };
         assert_eq!(record_of(&[bad]), Record::default());
+
+        // A line of an older daemon's says nothing of why being complete: it is not.
+        let mut older: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(older["why_complete"], true, "{older}");
+        older.as_object_mut().unwrap().remove("why_complete");
+        let read: ConflictLine = serde_json::from_value(older).unwrap();
+        assert!(!read.why_complete);
+        let written = serde_json::to_value(&read).unwrap();
+        assert_eq!(written.get("why_complete"), None, "{written}");
+    }
+
+    /// A conflict at `path` shown between markers, its file and conflict of `byte`, the other
+    /// side's message `why` if given.
+    fn markers(path: &str, byte: u8, why: Option<&str>) -> (RepoPath, Shown) {
+        let why = why.map(|message| Why {
+            changeset: "c".repeat(64),
+            change: None,
+            message: message.to_owned(),
+            author: "Ada <ada@example.com>".to_owned(),
+            plans: Vec::new(),
+        });
+        let shown = Shown {
+            conflict: ConflictId::from_hash(Hash::from_bytes([byte; Hash::LEN])),
+            kind: ConflictKind::BothChanged,
+            form: Form::Markers(file(byte, FileKind::Regular)),
+            why: why.into_iter().collect(),
+        };
+        (RepoPath::new(path).unwrap(), shown)
+    }
+
+    #[test]
+    fn the_conflicts_read_once_say_what_a_status_says_of_each_and_whether_why_is_complete() {
+        let held = [
+            (markers("b", 2, Some("theirs")), false),
+            (markers("a", 1, None), true),
+            (markers("c", 3, None), false),
+        ];
+        let mut lines: Vec<ConflictLine> = held
+            .iter()
+            .map(|((path, shown), complete)| line_of(path, shown, *complete))
+            .collect();
+        lines.push(ConflictLine {
+            kind: "folded".to_owned(),
+            ..lines[0].clone()
+        });
+        lines.insert(
+            0,
+            ConflictLine {
+                path: "../d".to_owned(),
+                ..lines[0].clone()
+            },
+        );
+        let known = Known::of(&lines);
+        // The line at `b` that does not read, after the one that does, is left out.
+        lines.pop();
+        assert_eq!(known.record, record_of(&lines[1..]));
+        assert!(!known.is_empty() && Known::of(&[]).is_empty());
+        let stands = [
+            (State::Unresolved, None),
+            (State::Resolved, None),
+            (State::Unresolved, None),
+        ];
+        let mut answer = pn::StatusResponse {
+            token: "7".to_owned(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        known.append(&stands, &mut answer);
+        // The rest of the answer, then each conflict: read back as one message.
+        let answer = pn::StatusResponse::decode_from_slice(&answer).unwrap();
+        assert_eq!(answer.token, "7");
+        let said = answer.conflicts;
+        let paths: Vec<&str> = said.iter().map(|said| said.path.as_str()).collect();
+        assert_eq!(paths, ["a", "b", "c"]);
+        let states: Vec<&str> = said.iter().map(|said| said.state.as_str()).collect();
+        assert_eq!(states, ["unresolved", "resolved", "unresolved"]);
+        let complete: Vec<bool> = said.iter().map(|said| said.why_complete).collect();
+        assert_eq!(complete, [true, false, false]);
+        let (path, shown) = markers("b", 2, Some("theirs"));
+        let held = Held {
+            path,
+            shown,
+            state: State::Resolved,
+            now: None,
+        };
+        assert_eq!(said[1], {
+            let mut message = message_of(&held.path, &held.shown, false);
+            message.state = "resolved".to_owned();
+            message
+        });
+        assert_eq!(said[1].why[0].message, "theirs");
+        assert_eq!(said[1].conflict, [2; Hash::LEN]);
+        assert_eq!(
+            (said[1].kind.as_str(), said[1].form.as_str()),
+            ("both-changed", "markers")
+        );
     }
 
     #[test]
@@ -730,6 +1019,7 @@ mod tests {
         let lines = held_of(&[held("src/a.txt", vec![3; Hash::LEN])]).unwrap();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].path, "src/a.txt");
+        assert!(lines[0].why_complete, "as the server says");
         assert_eq!(
             lines[0].conflict,
             Hash::from_bytes([3; Hash::LEN]).to_string()
