@@ -3065,6 +3065,18 @@ pub struct HeldConflict {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub why: ::buffa::alloc::vec::Vec<Why>,
+    /// Whether `why` is all the server keeps for the conflict at the head, as the daemon was
+    /// told: where it is empty, the server knows none, and need not be asked. When not, a
+    /// client asks the server for why where it is empty.
+    ///
+    /// Field 7: `why_complete`
+    #[serde(
+        rename = "whyComplete",
+        alias = "why_complete",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub why_complete: bool,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -3078,6 +3090,7 @@ impl ::core::fmt::Debug for HeldConflict {
             .field("form", &self.form)
             .field("state", &self.state)
             .field("why", &self.why)
+            .field("why_complete", &self.why_complete)
             .finish()
     }
 }
@@ -3131,6 +3144,9 @@ impl ::buffa::Message for HeldConflict {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.why_complete {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -3163,6 +3179,9 @@ impl ::buffa::Message for HeldConflict {
                 buf,
             );
             v.write_to(__cache, buf);
+        }
+        if self.why_complete {
+            ::buffa::types::put_bool_field(7u32, self.why_complete, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -3224,6 +3243,13 @@ impl ::buffa::Message for HeldConflict {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.why.push(elem);
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.why_complete = ::buffa::types::decode_bool(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -3238,6 +3264,7 @@ impl ::buffa::Message for HeldConflict {
         self.form.clear();
         self.state.clear();
         self.why.clear();
+        self.why_complete = false;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -5472,8 +5499,8 @@ pub struct MoveRequest {
     )]
     pub commands: ::buffa::alloc::vec::Vec<AllowedCommand>,
     /// Every conflict the changeset holds, as the server says, each with why the other side
-    /// changed its path where a sync on the server said: the record of the working copy keeps
-    /// them, as it shows them. None: the changeset holds none.
+    /// changed its path where a sync on the server said, all the server keeps: the record of
+    /// the working copy keeps them, as it shows them. None: the changeset holds none.
     ///
     /// Field 8: `held`
     #[serde(
@@ -13378,6 +13405,12 @@ pub mod __buffa {
             ///
             /// Field 6: `why`
             pub why: ::buffa::RepeatedView<'a, super::super::__buffa::view::WhyView<'a>>,
+            /// Whether `why` is all the server keeps for the conflict at the head, as the daemon was
+            /// told: where it is empty, the server knows none, and need not be asked. When not, a
+            /// client asks the server for why where it is empty.
+            ///
+            /// Field 7: `why_complete`
+            pub why_complete: bool,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for HeldConflictView<'a> {
@@ -13451,6 +13484,13 @@ pub mod __buffa {
                         )?;
                         view.state = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    7u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.why_complete = ::buffa::types::decode_bool(&mut cur)?;
+                    }
                     6u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -13510,6 +13550,7 @@ pub mod __buffa {
                         .iter()
                         .map(|v| v.to_owned_from_source(__buffa_src))
                         .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+                    why_complete: self.why_complete,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -13550,6 +13591,9 @@ pub mod __buffa {
                         += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                             + inner_size as u64;
                 }
+                if self.why_complete {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -13583,6 +13627,9 @@ pub mod __buffa {
                         buf,
                     );
                     v.write_to(__cache, buf);
+                }
+                if self.why_complete {
+                    ::buffa::types::put_bool_field(7u32, self.why_complete, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -13626,6 +13673,9 @@ pub mod __buffa {
                 }
                 if !self.why.is_empty() {
                     __map.serialize_entry("why", &*self.why)?;
+                }
+                if self.why_complete {
+                    __map.serialize_entry("whyComplete", &self.why_complete)?;
                 }
                 __map.end()
             }
@@ -13768,6 +13818,15 @@ pub mod __buffa {
                 &self,
             ) -> &::buffa::RepeatedView<'_, super::super::__buffa::view::WhyView<'_>> {
                 &self.0.reborrow().why
+            }
+            /// Whether `why` is all the server keeps for the conflict at the head, as the daemon was
+            /// told: where it is empty, the server knows none, and need not be asked. When not, a
+            /// client asks the server for why where it is empty.
+            ///
+            /// Field 7: `why_complete`
+            #[must_use]
+            pub fn why_complete(&self) -> bool {
+                self.0.reborrow().why_complete
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<HeldConflictView<'static>>>
@@ -17529,8 +17588,8 @@ pub mod __buffa {
                 super::super::__buffa::view::AllowedCommandView<'a>,
             >,
             /// Every conflict the changeset holds, as the server says, each with why the other side
-            /// changed its path where a sync on the server said: the record of the working copy keeps
-            /// them, as it shows them. None: the changeset holds none.
+            /// changed its path where a sync on the server said, all the server keeps: the record of
+            /// the working copy keeps them, as it shows them. None: the changeset holds none.
             ///
             /// Field 8: `held`
             pub held: ::buffa::RepeatedView<
@@ -18016,8 +18075,8 @@ pub mod __buffa {
                 &self.0.reborrow().commands
             }
             /// Every conflict the changeset holds, as the server says, each with why the other side
-            /// changed its path where a sync on the server said: the record of the working copy keeps
-            /// them, as it shows them. None: the changeset holds none.
+            /// changed its path where a sync on the server said, all the server keeps: the record of
+            /// the working copy keeps them, as it shows them. None: the changeset holds none.
             ///
             /// Field 8: `held`
             #[must_use]
