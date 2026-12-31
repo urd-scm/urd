@@ -498,6 +498,26 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
         std::future::ready(Ok(()))
     }
 
+    /// Makes ready the store of the public part of `bubble`, which holds nothing yet, so
+    /// that the first put in it does not pay for its making: for a workspace just made. It
+    /// changes nothing a call sees: the bubble holds nothing, before as after. A bubble in
+    /// the trash is refused with [`StoreError::InTrash`].
+    ///
+    /// The default does nothing: a store that keeps no bubbles, or makes nothing for one,
+    /// has nothing to make ready.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the store fails: the first put in the bubble then makes
+    /// what it needs, as it would have.
+    fn make_bubble(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = bubble;
+        std::future::ready(Ok(()))
+    }
+
     /// Puts each of `bubbles` in the trash, with what it holds (promise 13): from then on,
     /// every call in its namespaces is refused with [`StoreError::InTrash`], and its
     /// objects and its records stay as they are, until [`restore_bubble`](Self::restore_bubble)
