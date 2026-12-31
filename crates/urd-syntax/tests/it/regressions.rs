@@ -9,6 +9,8 @@
 
 use urd_syntax::{Language, Merged, NotHandled, merge};
 
+use crate::lines::parses;
+
 /// Answers a merge both ways round, which must not panic; a merge with conflicts has one.
 fn merges(language: Language, base: &[u8], ours: &[u8], theirs: &[u8]) {
     for (ours, theirs) in [(ours, theirs), (theirs, ours)] {
@@ -44,4 +46,27 @@ fn nodes_with_no_space_between_them_make_one_token() {
         Merged::NotHandled(NotHandled::ChangeLost)
     );
     merges(Language::CommonLisp, base, ours, theirs);
+}
+
+/// The value of a C macro may end in blanks, which may stand nowhere else on its line: they
+/// were cut from ours' macro with its line break, and went with the text that closes the
+/// file, which the merge took from ours (where it was changed by those blanks), after
+/// theirs' macro, between its name and its line break. The result didn't parse, and the
+/// check of the result missed it: the parser supposed the line break, a token that no node
+/// shows.
+#[test]
+fn blanks_that_end_a_macro_stay_with_it() {
+    let base: &[u8] = b"#define LMIMHT 10\n";
+    let ours: &[u8] = b"#define LIMIT : \n";
+    let theirs: &[u8] = b"#define Lpressi0\n";
+    for (ours, theirs, merged) in [
+        (ours, theirs, &b"#define LIMIT : \n\n#define Lpressi0\n"[..]),
+        (theirs, ours, &b"#define Lpressi0\n\n#define LIMIT : \n"[..]),
+    ] {
+        assert_eq!(
+            merge(Language::C, base, ours, theirs),
+            Merged::Clean(merged.to_vec())
+        );
+        assert!(parses(Language::C, merged));
+    }
 }

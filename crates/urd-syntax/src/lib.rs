@@ -85,7 +85,9 @@
 //! sides at one place) are separated by the text that precedes the second one on its
 //! side, or by another separator of the same list, or by the [`Table`]'s separator for
 //! the list's kind; when the second one starts a line on its side, it starts one here
-//! too, at the same indent.
+//! too, at the same indent. The line break that ends an element's node, and the spaces
+//! after it, go to the text after the element, where every side has them; the blanks
+//! before that line break stay with the element, whose last token they may end.
 //!
 //! # Safety
 //!
