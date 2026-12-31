@@ -134,6 +134,35 @@ impl Machine {
         out.take().unwrap()
     }
 
+    /// Starts `script` in the machine's process, steps the simulation until `started` is
+    /// set, then at most `steps` more times: whether the script ended. What it left
+    /// undone is still running, until the machine restarts or crashes.
+    pub(crate) fn run_steps<F, Fut>(
+        &mut self,
+        started: &Rc<Cell<bool>>,
+        steps: usize,
+        script: F,
+    ) -> bool
+    where
+        F: FnOnce(SimEnv) -> Fut + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        *self.next.borrow_mut() = Some(Box::new(move |env| Box::pin(script(env))));
+        self.done.set(false);
+        let deadline = self.sim.elapsed() + Duration::from_secs(3600);
+        while !started.get() && !self.done.get() {
+            assert!(self.sim.elapsed() < deadline, "the script never starts");
+            self.sim.step().unwrap();
+        }
+        for _ in 0..steps {
+            if self.done.get() {
+                break;
+            }
+            self.sim.step().unwrap();
+        }
+        self.done.get()
+    }
+
     /// Steps the simulation for `duration`: what scripts left running runs on.
     pub(crate) fn idle(&mut self, duration: Duration) {
         self.sim.run_for(duration).unwrap();

@@ -203,6 +203,15 @@ pub enum CallError {
     },
     /// The folder of the stores of the regions could not be read.
     RegionsDir(Arc<io::Error>),
+    /// A store of objects of a bubble failed, or did not open, or its folder could not be
+    /// moved or removed: its disk, damage it found, or it stopped after an earlier error of
+    /// its disk.
+    Bubble {
+        /// The bubble.
+        bubble: urd_store::BubbleId,
+        /// Why.
+        error: urd_segstore::StoreError,
+    },
 }
 
 impl fmt::Display for CallError {
@@ -231,6 +240,9 @@ impl fmt::Display for CallError {
                     "the folder of the stores of the regions can't be read: {error}"
                 )
             }
+            Self::Bubble { bubble, error } => {
+                write!(f, "the store of objects of bubble {bubble} failed: {error}")
+            }
         }
     }
 }
@@ -238,7 +250,9 @@ impl fmt::Display for CallError {
 impl Error for CallError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Objects(error) | Self::Region { error, .. } => Some(error),
+            Self::Objects(error) | Self::Region { error, .. } | Self::Bubble { error, .. } => {
+                Some(error)
+            }
             Self::Meta(error) => Some(error),
             Self::RegionsDir(error) => Some(&**error),
             _ => None,

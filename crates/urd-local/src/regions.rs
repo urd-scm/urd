@@ -267,7 +267,7 @@ impl<E: Env> Regions<E> {
 const ASIDE: &str = ".";
 
 /// Removes `path` and everything in it, if it is there.
-fn remove_tree<F: Fs>(fs: &F, path: &Path) -> io::Result<()> {
+pub(crate) fn remove_tree<F: Fs>(fs: &F, path: &Path) -> io::Result<()> {
     let entries = match fs.read_dir(path) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -303,7 +303,7 @@ fn make_regions_dir<F: Fs>(fs: &F, dir: &Path) -> io::Result<()> {
 }
 
 /// Whether `path` is a directory, or a link to one: `false` if it is missing.
-fn is_dir<F: Fs>(fs: &F, path: &Path) -> io::Result<bool> {
+pub(crate) fn is_dir<F: Fs>(fs: &F, path: &Path) -> io::Result<bool> {
     match fs.metadata(path) {
         Ok(found) => Ok(matches!(found.kind, EntryKind::Dir | EntryKind::Symlink)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
