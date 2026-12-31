@@ -184,11 +184,13 @@ pub enum Code {
     RebaseConflict,
     /// A commit or an amend of a path that holds a conflict of the head.
     Conflicted,
+    /// A resolution that left conflicts in the head.
+    ConflictsLeft,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 69] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -257,6 +259,7 @@ impl Code {
         Self::NotInStack,
         Self::RebaseConflict,
         Self::Conflicted,
+        Self::ConflictsLeft,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -330,6 +333,7 @@ impl Code {
             Self::NotInStack => "not-in-stack",
             Self::RebaseConflict => "rebase-conflict",
             Self::Conflicted => "conflicted",
+            Self::ConflictsLeft => "conflicts-left",
         }
     }
 
@@ -395,7 +399,8 @@ impl Code {
             | Self::Conflict
             | Self::MergeConflicts
             | Self::RebaseConflict
-            | Self::Conflicted => Exit::Conflict,
+            | Self::Conflicted
+            | Self::ConflictsLeft => Exit::Conflict,
             Self::Rejected | Self::OtherConfiguration | Self::Denied | Self::NotForward => {
                 Exit::Rejected
             }
@@ -982,6 +987,13 @@ pub enum Details {
         /// The paths that hold a conflict of the head, the first 10, in the order of paths.
         paths: Vec<String>,
     },
+    /// Of `conflicts-left`.
+    ConflictsLeft {
+        /// The paths resolved, whose changesets were amended, in the order of paths.
+        resolved: Vec<String>,
+        /// The paths that still hold a conflict of the head, in the order of paths.
+        left: Vec<String>,
+    },
 }
 
 /// A path of a land's stack that clashes with the ref, as a document writes it.
@@ -1133,6 +1145,7 @@ impl Details {
             Self::NotInStack { .. } => Code::NotInStack,
             Self::RebaseConflict { .. } => Code::RebaseConflict,
             Self::Conflicted { .. } => Code::Conflicted,
+            Self::ConflictsLeft { .. } => Code::ConflictsLeft,
         }
     }
 }

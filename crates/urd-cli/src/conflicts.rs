@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use urd_engine::{Error, RegionAccess, RepoApi};
+use urd_engine::{Error, OtherChange, RegionAccess, RepoApi, SyncConflict};
 use urd_env::{Env, Fs};
 use urd_types::Hash;
 use urd_types::changeset::FileKind;
@@ -74,6 +74,83 @@ pub struct Shown {
     pub kind: Kind,
     /// What was written.
     pub form: Form,
+    /// Why the other side changed the path: its changesets that touched it, as the sync
+    /// that held the conflict here answered; none when another working copy synced.
+    pub why: Vec<WhyEntry>,
+}
+
+/// A changeset of the other side that touched a conflict's path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhyEntry {
+    /// The changeset.
+    pub changeset: String,
+    /// Its change id, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    /// Its message, cut at 4 KiB.
+    pub message: String,
+    /// Its author, `Name <email>`.
+    pub author: String,
+    /// The names of its change's attachments of the kind `plan`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<String>,
+}
+
+impl WhyEntry {
+    /// The entry of `other`.
+    pub fn of(other: &OtherChange) -> Self {
+        Self {
+            changeset: other.id.to_string(),
+            change: other.change.map(|change| change.to_string()),
+            message: other.message.clone(),
+            author: format!("{} <{}>", other.author.name, other.author.email),
+            plans: other.plans.iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+/// A conflict a sync on the server held in a changeset of the workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HeldEntry {
+    /// Its path.
+    pub path: String,
+    /// The changeset that holds it.
+    pub changeset: String,
+    /// The conflict object.
+    pub conflict: String,
+    /// How its sides clash, as a land's refusal names it: `both-changed`,
+    /// `delete-change`, `binary`, `kind`, `too-large`, `time-limit` or `needs-command`.
+    pub kind: &'static str,
+    /// Why the other side changed it.
+    pub why: Vec<WhyEntry>,
+}
+
+impl HeldEntry {
+    /// The entry of `held`.
+    pub fn of(held: &SyncConflict) -> Self {
+        let why = held
+            .about
+            .context
+            .as_ref()
+            .map_or_else(Vec::new, |context| {
+                context.why.iter().map(WhyEntry::of).collect()
+            });
+        Self {
+            path: held.about.path.as_str().to_owned(),
+            changeset: held.changeset.to_string(),
+            conflict: held.conflict.to_string(),
+            kind: crate::commands::land::conflict_entries(std::slice::from_ref(&held.about))
+                .first()
+                .map_or("other", |entry| entry.kind),
+            why,
+        }
+    }
+
+    /// Its line for a person.
+    pub fn text(&self) -> String {
+        let short = self.changeset.get(..12).unwrap_or(&self.changeset);
+        format!("conflict at {} ({}), held by {short}", self.path, self.kind)
+    }
 }
 
 /// What a working copy writes for a conflict.
@@ -449,6 +526,8 @@ struct ShownLine {
     ours: Option<FileLine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     theirs: Option<FileLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    why: Vec<WhyEntry>,
 }
 
 /// A file as the file of the record holds it.
@@ -484,6 +563,7 @@ impl RecordLines {
                     file: line(file),
                     ours: line(ours),
                     theirs: line(theirs),
+                    why: shown.why.clone(),
                 }
             })
             .collect();
@@ -511,6 +591,7 @@ impl RecordLines {
                     conflict,
                     kind,
                     form,
+                    why: line.why,
                 },
             );
         }
@@ -573,6 +654,13 @@ mod tests {
                         conflict: conflict(1),
                         kind: Kind::BothChanged,
                         form: Form::Markers(file(2, FileKind::Executable)),
+                        why: vec![WhyEntry {
+                            changeset: "c".repeat(64),
+                            change: None,
+                            message: "theirs".to_owned(),
+                            author: "Ada <ada@example.com>".to_owned(),
+                            plans: vec!["p".to_owned()],
+                        }],
                     },
                 ),
                 (
@@ -584,6 +672,7 @@ mod tests {
                             ours: Some(file(4, FileKind::Regular)),
                             theirs: None,
                         },
+                        why: Vec::new(),
                     },
                 ),
             ]

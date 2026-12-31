@@ -165,6 +165,7 @@
 //! | `not-in-stack` | 1 | `urd commit --amend --into` of a changeset that is not in the workspace's stack: not below its head, or in the ref the stack lands onto |
 //! | `rebase-conflict` | 2 | `urd commit --amend` lower in the stack, where a changeset above changed a file the amend changes and the merge does not settle it, or `--into` with changes to files that changesets above it changed: nothing changed, and each path is named with the changesets above that changed it |
 //! | `conflicted` | 2 | `urd commit` or `urd commit --amend` of a change at a path the head holds a conflict at, or at a side file written for one: `urd resolve` settles it, in the changeset that holds it; nothing was sent |
+//! | `conflicts-left` | 2 | `urd resolve` that left conflicts in the head: a file that still holds markers, side files still there, or paths not named; those it resolved are in the changesets amended |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -830,6 +831,17 @@ async fn dispatch<E: Env>(
             | Command::Graft { .. }
             | Command::CommitFiles(_)),
         ) => Box::pin(dispatch_workspaces(command, json, context, out, err)).await,
+        Some(Command::Resolve(args)) if args.list => {
+            reply(Box::pin(commands::resolve::list(context)).await)
+        }
+        Some(Command::Resolve(args)) => {
+            let asked = commands::resolve::Asked {
+                paths: &args.paths,
+                take: args.take.as_deref(),
+                force: args.force,
+            };
+            reply(Box::pin(commands::resolve::run(asked, context)).await)
+        }
         Some(Command::Region(args)) => {
             Box::pin(dispatch_region(args.command, json, context, out, err)).await
         }
@@ -918,6 +930,11 @@ mod tests {
 
     use super::*;
 
+    /// The size of the future a function of two arguments gives: the function is not called.
+    fn size2<A, B, F: Future>(_: impl FnOnce(A, B) -> F) -> usize {
+        size_of::<F>()
+    }
+
     /// The size of the future a function of four arguments gives: the function is not
     /// called.
     fn size4<A, B, C, D, F: Future>(_: impl FnOnce(A, B, C, D) -> F) -> usize {
@@ -936,6 +953,7 @@ mod tests {
             ("run", size4(run::<SimEnv>), 8_704),
             ("dispatch", size4(dispatch::<SimEnv>), 7_680),
             ("commit", size4(commands::commit::run::<SimEnv>), 6_144),
+            ("resolve", size2(commands::resolve::run::<SimEnv>), 6_144),
         ] {
             assert!(
                 size <= bound,

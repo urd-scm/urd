@@ -490,10 +490,12 @@ fn stacks_land_from_two_clones_the_second_rebased_and_another_user_can_t_land_a_
             refs.contains(&landed["after"].as_str().unwrap()[..12]),
             "{refs}"
         );
-        // A sync of the first brings it to where its workspace is: unmoved, as its stack
-        // landed as it was.
+        // A sync of the first, whose stack landed as it was, has the server rebase its
+        // workspace onto main, which moved since: it is at the second's work now.
         let synced = doc(&ok(&env, &a, &ada, &["sync", "--json"]).await);
-        assert_eq!(synced["to"], at_a.as_str(), "{synced}");
+        assert_eq!(synced["from"], at_a.as_str(), "{synced}");
+        assert_eq!(synced["onto"], "main", "{synced}");
+        assert_eq!(synced["to"], landed["after"], "{synced}");
 
         // Bob follows Ada's workspace, and can't land it.
         let bobs = token_of(&env, &server.dir, "bob", Op::Write).await;

@@ -204,6 +204,7 @@ async fn leaf_steps<A: RepoApi>(
                 conflict: id,
                 kind: conflict.kind,
                 form,
+                why: Vec::new(),
             };
             if let Some(record) = record {
                 record.held.insert(path.clone(), shown);

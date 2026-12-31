@@ -56,6 +56,8 @@ use urd_types::path::RepoPath;
 pub use urd_view::diff::Side;
 use urd_view::diff::{Text, text};
 
+use crate::commands::diff::LeafEntry;
+
 /// The mode `git` gives a file of `kind`.
 pub const fn mode(kind: FileKind) -> &'static str {
     match kind {
@@ -196,6 +198,38 @@ pub fn write_restricted(
     let _ = writeln!(
         head,
         "Restricted files {} and {} differ",
+        side("a/", was),
+        side("b/", now)
+    );
+    out.write_all(head.as_bytes())
+}
+
+/// Writes the lines of a path where a side of a comparison of trees holds a conflict,
+/// `was` the old side and `now` the new: the header, and what each side holds, as no patch
+/// can apply a conflict.
+///
+/// # Errors
+///
+/// If writing to `out` fails.
+pub fn write_conflicted(
+    out: &mut dyn io::Write,
+    path: &RepoPath,
+    was: Option<LeafEntry>,
+    now: Option<LeafEntry>,
+) -> io::Result<()> {
+    let side = |prefix: &str, leaf: Option<LeafEntry>| match leaf {
+        None => "/dev/null".to_owned(),
+        Some(LeafEntry::Conflict { conflict }) => {
+            format!("{} (conflict {conflict})", name(prefix, path))
+        }
+        Some(LeafEntry::File { content, size, .. }) => {
+            format!("{} ({size} bytes, {content})", name(prefix, path))
+        }
+    };
+    let head = format!(
+        "diff --git {} {}\nConflicted path {} and {}\n",
+        name("a/", path),
+        name("b/", path),
         side("a/", was),
         side("b/", now)
     );

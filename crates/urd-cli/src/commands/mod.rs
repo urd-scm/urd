@@ -32,6 +32,7 @@ pub mod ref_rules;
 pub mod refs;
 pub mod region;
 pub mod remote;
+pub mod resolve;
 pub mod show;
 pub mod status;
 pub mod switch;

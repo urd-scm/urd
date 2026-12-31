@@ -155,6 +155,8 @@ pub enum Command {
     Clone(CloneArgs),
     /// Move the working copy to the head of the workspace or the ref it follows on the server
     Sync,
+    /// Settle the conflicts of the head where they are held, or list them
+    Resolve(ResolveArgs),
     /// End a virtual working copy: unmount it, and forget it with what it holds
     Unmount(UnmountArgs),
     /// Serve paths of a virtual working copy, as a build's output, from folders on the local disk
@@ -898,6 +900,25 @@ pub struct SwitchArgs {
     /// Follow this ref instead of a workspace
     #[arg(long = "ref", value_name = "NAME", value_parser = ref_name)]
     pub reference: Option<RefName>,
+}
+
+/// The arguments of `urd resolve`.
+#[derive(Clone, Debug, PartialEq, Eq, Args)]
+pub struct ResolveArgs {
+    /// The conflicted paths to settle, or a side file of one, each from the working
+    /// directory: every conflicted path if none is given
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+    /// Settle each with that side's file instead of the working copy's
+    #[arg(long, value_name = "SIDE", value_parser = ["ours", "theirs", "base"], conflicts_with = "list")]
+    pub take: Option<String>,
+    /// Take a file that still holds markers, or a conflict whose side files are still there,
+    /// as it stands
+    #[arg(long, conflicts_with = "list")]
+    pub force: bool,
+    /// List the conflicts left instead, with why the other side changed them
+    #[arg(long, conflicts_with = "paths")]
+    pub list: bool,
 }
 
 /// The arguments of `urd land`.
