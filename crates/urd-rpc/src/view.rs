@@ -13,7 +13,8 @@ use std::future::Future;
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
 use urd_engine::{HistoryRange, MAX_PAGE, RepoApi};
 use urd_proto::view::v1 as pv;
-use urd_types::changeset::{FileKind, Person, Timestamp};
+use urd_types::agent::Agent;
+use urd_types::changeset::{FileKind, Person, Provenance, Timestamp};
 use urd_types::id::{ChangesetId, Id, Kind as IdKind};
 use urd_types::tree::File;
 use urd_view::changeset::Decoded;
@@ -238,8 +239,28 @@ fn changeset_message(decoded: &Decoded) -> pv::Changeset {
                     ..Default::default()
                 })
             }),
+        agent: changeset
+            .provenance
+            .as_ref()
+            .and_then(agent_message)
+            .map_or_else(buffa::MessageField::none, buffa::MessageField::some),
         ..Default::default()
     }
+}
+
+/// The agent a changeset's provenance names, for the wire: none if it names no model, or
+/// what it records is not what an agent may give.
+fn agent_message(provenance: &Provenance) -> Option<pv::Agent> {
+    let agent = Agent::from_provenance(provenance).ok()??;
+    Some(pv::Agent {
+        model: agent.model.as_str().to_owned(),
+        id: agent.id.as_ref().map(|id| id.as_str().to_owned()),
+        program: agent
+            .program
+            .as_ref()
+            .map(|program| program.as_str().to_owned()),
+        ..Default::default()
+    })
 }
 
 /// A range of history, for the wire.
