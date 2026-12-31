@@ -34,8 +34,10 @@
 //! file is as shown or still holds a line that opens a conflict and, after it, one that
 //! closes it ([`urd_text::has_markers`]); resolved once the file is edited without them,
 //! removed, or turned into a link. A path shown as its sides is unresolved while a side file
-//! is there, as shown or rewritten; resolved once both are gone. A commit refuses any change
-//! at a conflicted path or at one of its side files ([`Record::touched`]).
+//! is there, as shown or rewritten; resolved once both are gone. [`stands`] says it without
+//! copying the conflicts, and reads only a file between markers that changed, for a status
+//! that answers often. A commit refuses any change at a conflicted path or at one of its side
+//! files ([`Record::touched`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -281,47 +283,81 @@ where
     F: FnMut(&RepoPath, FileState) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, Er>>,
 {
-    let change_at = |path: &RepoPath| {
-        changes
+    let now_at = |path: &RepoPath| {
+        let at = changes
             .binary_search_by(|change| change.path().cmp(path))
-            .ok()
-            .and_then(|at| changes.get(at))
+            .ok()?;
+        changes.get(at).map(|change| change.now().copied())
     };
+    let marked = |path: &RepoPath, now: FileState| {
+        let bytes = read(path, now);
+        async move { Ok(urd_text::has_markers(&bytes.await?)) }
+    };
+    let stands = stands(record, now_at, marked).await?;
+    Ok(record
+        .held
+        .iter()
+        .zip(stands)
+        .map(|((path, shown), (state, now))| Held {
+            path: path.clone(),
+            shown: shown.clone(),
+            state,
+            now,
+        })
+        .collect())
+}
+
+/// How each conflict of `record` stands, by the rule of [`states`], in the order of paths:
+/// its state, and what the working copy holds at its path (`None` for nothing), as a status
+/// needs it, the conflict not copied. `now_at` says what the working copy holds at a path
+/// that changed against the head (`Some(None)` for nothing), `None` at one that did not;
+/// `marked` whether the file at a path shown between markers, which changed into a file
+/// that is no link, still holds markers ([`urd_text::has_markers`]), given what the status
+/// found there: asked of no other path.
+///
+/// # Errors
+///
+/// The errors of `marked`.
+pub async fn stands<N, F, Fut, Er>(
+    record: &Record,
+    now_at: N,
+    mut marked: F,
+) -> Result<Vec<(State, Option<FileState>)>, Er>
+where
+    N: Fn(&RepoPath) -> Option<Option<FileState>>,
+    F: FnMut(&RepoPath, FileState) -> Fut,
+    Fut: Future<Output = Result<bool, Er>>,
+{
     let mut found = Vec::with_capacity(record.held.len());
     for (path, shown) in &record.held {
-        let (state, now) = match shown.form {
-            Form::Markers(file) => match change_at(path).map(Change::now) {
+        found.push(match shown.form {
+            Form::Markers(file) => match now_at(path) {
                 None => (State::Unresolved, Some(state_of(file))),
                 Some(None) => (State::Resolved, None),
-                Some(Some(now)) if now.kind == FileKind::Symlink => (State::Resolved, Some(*now)),
+                Some(Some(now)) if now.kind == FileKind::Symlink => (State::Resolved, Some(now)),
                 Some(Some(now)) => {
-                    let bytes = read(path, *now).await?;
-                    let state = if urd_text::has_markers(&bytes) {
+                    let state = if marked(path, now).await? {
                         State::Unresolved
                     } else {
                         State::Resolved
                     };
-                    (state, Some(*now))
+                    (state, Some(now))
                 }
             },
-            Form::Sides { .. } => {
-                let left =
-                    shown.form.files(path).iter().any(|(side, _)| {
-                        change_at(side).is_none_or(|change| change.now().is_some())
-                    });
+            Form::Sides { ours, theirs } => {
+                // A side file is left while it is there, as shown or rewritten.
+                let left = [(ours, OURS_SUFFIX), (theirs, THEIRS_SUFFIX)]
+                    .into_iter()
+                    .filter(|(file, _)| file.is_some())
+                    .filter_map(|(_, suffix)| side_path(path, suffix))
+                    .any(|side| now_at(&side).is_none_or(|now| now.is_some()));
                 let state = if left {
                     State::Unresolved
                 } else {
                     State::Resolved
                 };
-                (state, change_at(path).and_then(Change::now).copied())
+                (state, now_at(path).flatten())
             }
-        };
-        found.push(Held {
-            path: path.clone(),
-            shown: shown.clone(),
-            state,
-            now,
         });
     }
     Ok(found)
