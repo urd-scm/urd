@@ -23,6 +23,10 @@
 //!   changes for a token allowed to;
 //! - **sign-ins** ([`login`]): a user signs a challenge of the server with one of its SSH
 //!   keys, and gets a token of its grants;
+//! - **tokens minted for a user** ([`minting`]) at the call of a service that acts for
+//!   people, such as a forge, which holds the mint right of some repositories: the user's
+//!   grants there, reading or writing, for 15 minutes at most, so that what the service
+//!   does for a person is stamped and checked as that person;
 //! - **an admin service** ([`admin`]) that makes and lists repositories, on a loopback
 //!   address of its own, for admin tokens alone;
 //! - **TLS**, or plain HTTP on a loopback address only, unless told otherwise at the start;
@@ -53,6 +57,7 @@ mod limits;
 mod linger;
 mod log;
 pub mod login;
+pub mod minting;
 mod names;
 pub mod open_files;
 mod repos;

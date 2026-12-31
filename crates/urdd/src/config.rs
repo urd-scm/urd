@@ -32,6 +32,11 @@
 //! with no `login.addresses` takes none, and says so in its log at its start (see
 //! [`crate::login`]).
 //!
+//! The tokens a server mints for its users at the call of a service acting for them, such
+//! as a forge, take no key here: `login.ttl` is not theirs, and they last 15 minutes at
+//! most, a bound of the program. The service's token of the mint right is made on the
+//! folder, with `urdd token mint --op mint` (see [`crate::minting`]).
+//!
 //! A key this version does not know is an error, not a warning: a mistyped limit must not
 //! leave a server running without it.
 

@@ -8,16 +8,24 @@
 //! when. Its holder may narrow it before giving it on, with no server; what the facts are
 //! and how a call is checked against them is `urd-auth`'s.
 //!
+//! **A token of the mint right** (`--op mint`, [`mint_right`]) is for a service that acts
+//! for people, such as a forge: on the repositories it names, one or more (`--repo` for
+//! each, `*` for every one), it has the server mint a token for a user, of that user's own
+//! grants there, reading or writing, for 15 minutes at most ([`crate::minting`]). It allows
+//! nothing else: no operation holds the right, and it holds no operation. Revoking it
+//! revokes the tokens it had minted.
+//!
 //! **The admin service needs an admin token of every repository**, on the loopback too: the
 //! commands `urdd repo create` and `urdd repo list` mint one for themselves, of a few
 //! minutes, from the folder's key, when a server holds the folder.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use urd_auth::{Grant, Op, PublicKey, Repos, Token, TokenError, Verifier};
+use urd_auth::{Grant, Op, PublicKey, Repos, Rights, Token, TokenError, Verifier};
 use urd_env::Env;
 
 use crate::folder::{self, FolderError};
@@ -71,6 +79,31 @@ pub async fn public_key<E: Env>(env: &E, dir: &Path) -> Result<PublicKey, Folder
     Ok(folder::read_key(env, dir).await?.public())
 }
 
+/// What `urdd token mint` makes a token allow: an operation, or the mint right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Allows {
+    /// An operation, on one repository or on every one.
+    Op(Op),
+    /// The mint right, on one repository or more: a service acting for people, such as a
+    /// forge, has the server mint their tokens there (see [`crate::minting`]). It allows
+    /// nothing else.
+    Mint,
+}
+
+impl FromStr for Allows {
+    type Err = TokenError;
+
+    /// `read`, `write`, `admin` or `mint`.
+    fn from_str(text: &str) -> Result<Self, TokenError> {
+        match text {
+            "mint" => Ok(Self::Mint),
+            op => op.parse().map(Self::Op).map_err(|_| TokenError::Invalid {
+                why: format!("{text:?} is not what a token allows: read, write, admin or mint"),
+            }),
+        }
+    }
+}
+
 /// A token of the data folder `dir`, for `user`, of `repos`, allowing `op`, for `ttl` from
 /// the time of `env`.
 ///
@@ -86,16 +119,8 @@ pub async fn mint<E: Env>(
     op: Op,
     ttl: Duration,
 ) -> Result<Token, MintError> {
-    if let Repos::One(name) = repos {
-        RepoName::new(name.as_str()).map_err(MintError::Name)?;
-    }
-    if ttl.is_zero() {
-        return Err(MintError::Lifetime("a token needs a lifetime".to_owned()));
-    }
-    let expires = env
-        .now()
-        .checked_add(ttl)
-        .ok_or_else(|| MintError::Lifetime(format!("a lifetime of {ttl:?} ends past dates")))?;
+    check_repos(repos)?;
+    let expires = expiry(env, ttl)?;
     let key = folder::read_key(env, dir)
         .await
         .map_err(MintError::Folder)?;
@@ -109,6 +134,59 @@ pub async fn mint<E: Env>(
         },
     )
     .map_err(MintError::Token)
+}
+
+/// A token of the data folder `dir`, for `user`, of the mint right of `repos`, for `ttl`
+/// from the time of `env`: what a service acting for people holds, to have the server mint
+/// their tokens on those repositories, and nothing else.
+///
+/// # Errors
+///
+/// As [`mint`]; and [`MintError::Token`] for no repository.
+pub async fn mint_right<E: Env>(
+    env: &E,
+    dir: &Path,
+    user: &str,
+    repos: &[Repos],
+    ttl: Duration,
+) -> Result<Token, MintError> {
+    if repos.is_empty() {
+        return Err(MintError::Token(TokenError::Invalid {
+            why: "the mint right is given on one repository or more".to_owned(),
+        }));
+    }
+    repos.iter().try_for_each(check_repos)?;
+    let expires = expiry(env, ttl)?;
+    let key = folder::read_key(env, dir)
+        .await
+        .map_err(MintError::Folder)?;
+    let rights = Rights {
+        user: user.to_owned(),
+        grants: Vec::new(),
+        users: Vec::new(),
+        mint: repos.to_vec(),
+        by: None,
+        expires,
+    };
+    key.mint_rights(env, &rights).map_err(MintError::Token)
+}
+
+/// Checks that `repos` is `*` or the name of a repository.
+fn check_repos(repos: &Repos) -> Result<(), MintError> {
+    if let Repos::One(name) = repos {
+        RepoName::new(name.as_str()).map_err(MintError::Name)?;
+    }
+    Ok(())
+}
+
+/// When a token made now for `ttl` expires, by the time of `env`.
+fn expiry<E: Env>(env: &E, ttl: Duration) -> Result<std::time::SystemTime, MintError> {
+    if ttl.is_zero() {
+        return Err(MintError::Lifetime("a token needs a lifetime".to_owned()));
+    }
+    env.now()
+        .checked_add(ttl)
+        .ok_or_else(|| MintError::Lifetime(format!("a lifetime of {ttl:?} ends past dates")))
 }
 
 /// Why a lifetime does not read.

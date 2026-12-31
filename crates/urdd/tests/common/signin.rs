@@ -1,5 +1,6 @@
-//! The calls of the services of signing in and of users, through a client of the server, as
-//! a test makes them: each gives the answer, or the failure as a client reads it.
+//! The calls of the services of signing in, of users and of minted tokens, through a client
+//! of the server, as a test makes them: each gives the answer, or the failure as a client
+//! reads it.
 
 #![allow(
     clippy::unwrap_used,
@@ -220,4 +221,19 @@ pub async fn grant(
         })
         .await?;
     Ok(answer.user.as_option().cloned().unwrap_or_default())
+}
+
+/// `Tokens/Mint` of `request`, asked by the token of `client`.
+pub async fn mint(
+    client: &RemoteClient,
+    request: pa::MintRequest,
+) -> Result<pa::MintResponse, Error> {
+    client
+        .call_server_with(|connection, config, options| async move {
+            pa::TokensClient::new(connection, config)
+                .mint_with_options(request, options)
+                .await
+                .map(connectrpc::client::UnaryResponse::into_owned)
+        })
+        .await
 }

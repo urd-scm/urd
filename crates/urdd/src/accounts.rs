@@ -219,7 +219,7 @@ fn key_message(key: &UserKey) -> pb::Key {
 }
 
 /// The token of the header `Authorization: Bearer <token>` of `context`, if it has one.
-fn bearer(context: &RequestContext) -> Option<&str> {
+pub(crate) fn bearer(context: &RequestContext) -> Option<&str> {
     let value = context.headers().get(AUTHORIZATION)?.to_str().ok()?.trim();
     let (scheme, token) = value.split_once(' ')?;
     let token = token.trim();

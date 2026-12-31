@@ -8,6 +8,7 @@
 //! urdd repo list [--dir DIR]
 //! urdd key public [--dir DIR]
 //! urdd token mint --user USER --repo <NAME|*> --op <read|write|admin> --ttl TTL [--dir DIR]
+//! urdd token mint --user USER --repo <NAME|*>... --op mint --ttl TTL [--dir DIR]
 //! urdd user add <NAME> [--dir DIR]
 //! urdd user show <NAME> [--dir DIR]
 //! urdd user list [--dir DIR]
@@ -21,6 +22,10 @@
 //! addresses it knows as its own: `[login] addresses` in `urdd.toml`, or else the DNS names
 //! of its certificate of TLS. One that knows none, plain HTTP with no `[login] addresses`,
 //! takes no sign-in, and says so in its log at its start.
+//!
+//! `urdd token mint --op mint` makes the token of a service that acts for people, such as a
+//! forge: it has the server mint tokens for its users on the repositories it names, and
+//! allows nothing else.
 //!
 //! `urdd serve` reads the folder's list of revoked tokens again on SIGHUP.
 //!
@@ -194,13 +199,17 @@ enum TokenCommand {
         /// Who holds it.
         #[arg(long)]
         user: String,
-        /// The repository it reaches, or `*` for every one.
+        /// The repository it reaches, or `*` for every one; for `--op mint`, one or more,
+        /// each with its `--repo`.
+        #[arg(long = "repo", required = true)]
+        repos: Vec<Repos>,
+        /// What it allows: `read`; `write`, which reads too; `admin`, which allows every
+        /// call, the admin service's when it reaches every repository; or `mint`, which
+        /// allows a service acting for people, such as a forge, to have the server mint
+        /// their tokens on the repositories, reading or writing as each may, for 15 minutes
+        /// at most, and nothing else.
         #[arg(long)]
-        repo: Repos,
-        /// What it allows: `read`; `write`, which reads too; or `admin`, which allows every
-        /// call, the admin service's when it reaches every repository.
-        #[arg(long)]
-        op: Op,
+        op: tokens::Allows,
         /// How long it lasts: such as 90s, 30m, 8h, 7d or 1d12h.
         #[arg(long, value_parser = tokens::parse_ttl)]
         ttl: std::time::Duration,
@@ -323,15 +332,27 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
             command:
                 TokenCommand::Mint {
                     user,
-                    repo,
+                    repos,
                     op,
                     ttl,
                     dir,
                 },
         } => {
-            let token = tokens::mint(&env, &cwd.join(dir), &user, &repo, op, ttl)
-                .await
-                .map_err(|error| error.to_string())?;
+            let dir = cwd.join(dir);
+            let token = match (op, repos.as_slice()) {
+                (tokens::Allows::Op(op), [repo]) => {
+                    Box::pin(tokens::mint(&env, &dir, &user, repo, op, ttl)).await
+                }
+                (tokens::Allows::Op(op), _) => {
+                    return Err(format!(
+                        "a token that allows {op} reaches one repository, or `*`: give one --repo"
+                    ));
+                }
+                (tokens::Allows::Mint, repos) => {
+                    Box::pin(tokens::mint_right(&env, &dir, &user, repos, ttl)).await
+                }
+            }
+            .map_err(|error| error.to_string())?;
             let ids = token.ids().map_err(|error| error.to_string())?;
             println!("{}", token.as_str());
             if let Some(id) = ids.first() {

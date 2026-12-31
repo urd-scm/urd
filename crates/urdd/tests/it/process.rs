@@ -1,6 +1,7 @@
 //! The program itself: `urdd init`, `urdd repo create` on the folder, `urdd serve`, `urdd
 //! repo list` through the server, and a stop on SIGTERM that lets the server end cleanly;
-//! `urdd key public`, `urdd token mint`, and the list of revoked tokens read again on SIGHUP.
+//! `urdd key public`, `urdd token mint`, of an operation or of the mint right, and the list
+//! of revoked tokens read again on SIGHUP.
 
 #![cfg(unix)]
 #![allow(
@@ -21,7 +22,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 use common::{Scratch, raw, read_file, run, write_file};
-use urd_auth::{PublicKey, Token};
+use urd_auth::{Call, Op, PublicKey, Target, Token, Verifier};
 use urd_engine::{Error, RepoApi, Transport, TransportKind};
 use urd_env::{Env, Fs, RealEnv};
 use urd_rpc::RemoteClient;
@@ -256,4 +257,64 @@ fn the_program_mints_tokens_and_reads_the_revoked_ones_again_on_sighup() {
     let log = String::from_utf8_lossy(&stopped.stderr);
     assert!(stopped.status.success(), "{stopped:?}\n{log}");
     assert!(log.contains("read the revoked tokens again"), "{log}");
+}
+
+#[test]
+fn the_program_mints_a_token_of_the_mint_right_of_named_repositories() {
+    let scratch = Scratch::new();
+    let dir = made(&scratch);
+    let dir_arg = dir.to_str().unwrap();
+    let mint = |op: &str, repos: &[&str]| {
+        let mut args = vec!["token", "mint", "--user", "forge", "--op", op];
+        for repo in repos {
+            args.extend(["--repo", repo]);
+        }
+        args.extend(["--ttl", "1h", "--dir", dir_arg]);
+        urdd(&args)
+    };
+    let env = RealEnv::new();
+    let verifier = Verifier::new(run(urdd::tokens::public_key(&env, &dir)).unwrap());
+    let minted = mint("mint", &["mono", "docs"]);
+    assert!(minted.status.success(), "{minted:?}");
+    let token: Token = String::from_utf8(minted.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let said = String::from_utf8(minted.stderr).unwrap();
+    assert!(said.contains(&token.ids().unwrap()[0]), "{said}");
+    let token = token.as_str();
+    for repo in ["mono", "docs"] {
+        verifier
+            .check_mint(token, Target::Repo(repo), env.now())
+            .unwrap();
+        let read = Call {
+            target: Target::Repo(repo),
+            op: Op::Read,
+        };
+        assert!(verifier.check(token, &read, env.now()).is_err());
+    }
+    assert!(
+        verifier
+            .check_mint(token, Target::Repo("web"), env.now())
+            .is_err()
+    );
+    // Of every repository, if the admin mints it so.
+    let every = mint("mint", &["*"]);
+    assert!(every.status.success(), "{every:?}");
+    // An operation reaches one repository; a mint right one or more; nothing else is minted.
+    for (op, repos) in [
+        ("read", &["mono", "docs"][..]),
+        ("write", &[]),
+        ("mint", &[]),
+        ("mints", &["mono"]),
+        ("users", &["mono"]),
+    ] {
+        let refused = mint(op, repos);
+        assert!(!refused.status.success(), "{op} {repos:?}: {refused:?}");
+        assert!(refused.stdout.is_empty(), "{op} {repos:?}: {refused:?}");
+    }
+    let refused = mint("read", &["mono", "docs"]);
+    let said = String::from_utf8(refused.stderr).unwrap();
+    assert!(said.contains("give one --repo"), "{said}");
 }

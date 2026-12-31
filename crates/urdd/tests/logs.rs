@@ -14,9 +14,13 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use common::{Running, folder_with, run};
+use urd_auth::{Op, Repos, Token};
 use urd_engine::RepoApi;
+use urd_env::RealEnv;
+use urd_proto::auth::v1 as pa;
 use urd_types::id::ContentId;
-use urdd::{Config, Options};
+use urdd::users::{self, Access};
+use urdd::{Config, Options, tokens};
 
 /// What the log wrote.
 #[derive(Clone, Default)]
@@ -76,6 +80,7 @@ fn each_call_is_one_line() {
         .with_writer(move || sink.clone())
         .with_max_level(tracing::Level::INFO)
         .init();
+    let mut minted = Vec::new();
     run(async {
         let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
         let server = Running::start(&dir).await;
@@ -103,6 +108,7 @@ fn each_call_is_one_line() {
         )
         .await;
         open.stop().await;
+        minted.extend(mints().await);
     });
     let warnings = written.lines_with("--insecure-plain");
     assert_eq!(warnings.len(), 1, "{warnings:#?}");
@@ -111,7 +117,12 @@ fn each_call_is_one_line() {
         "{}",
         warnings[0]
     );
-    let lines = written.calls();
+    check_mints(&written, &minted);
+    let lines: Vec<String> = written
+        .calls()
+        .into_iter()
+        .filter(|line| !line.contains("method=\"Mint\""))
+        .collect();
     assert_eq!(lines.len(), 4, "{lines:#?}");
     let has = |line: &str, parts: &[&str]| {
         for part in parts {
@@ -150,4 +161,88 @@ fn each_call_is_one_line() {
     assert_eq!(number(&lines[0], "bytes_in"), 68, "{}", lines[0]);
     // And of its answer: a byte for each id, with a tag and a length.
     assert_eq!(number(&lines[0], "bytes_out"), 4, "{}", lines[0]);
+}
+
+/// Has a token minted for bob by a token of the mint right of `mono`, and one refused: the
+/// tokens, the minting one first.
+async fn mints() -> Vec<Token> {
+    let env = RealEnv::new();
+    let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+    users::add(&env, &dir, "bob", users::PROGRAM).await.unwrap();
+    users::grant(
+        &env,
+        &dir,
+        "bob",
+        "mono",
+        Access::Op(Op::Write),
+        users::PROGRAM,
+    )
+    .await
+    .unwrap();
+    let server = Running::start(&dir).await;
+    let mono = Repos::One("mono".to_owned());
+    let hour = std::time::Duration::from_hours(1);
+    let forge = tokens::mint_right(&env, &dir, "forge", &[mono], hour)
+        .await
+        .unwrap();
+    let client = server.bare_client("mono").with_token(&forge);
+    let asked = |user: &str| pa::MintRequest {
+        user: user.to_owned(),
+        repositories: vec!["mono".to_owned()],
+        op: "write".to_owned(),
+        ..Default::default()
+    };
+    let answer = common::signin::mint(&client, asked("bob")).await.unwrap();
+    let refused = common::signin::mint(&client, asked("nobody")).await;
+    drop(common::signin::failure(refused));
+    server.stop().await;
+    vec![forge, answer.token.parse().unwrap()]
+}
+
+/// That the log of the mints of [`mints`] says who asked, for whom, what and until when, a
+/// refusal why, and never a token.
+fn check_mints(written: &Written, tokens: &[Token]) {
+    let forge = tokens[0].ids().unwrap().remove(0);
+    let bob = tokens[1].ids().unwrap().remove(0);
+    let lines = written.lines_with("urdd::mint");
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    for (line, parts) in [
+        (
+            &lines[0],
+            &[
+                "INFO",
+                "minted a token",
+                &format!("by={forge}"),
+                "by_user=forge",
+                "user=bob",
+                "grants=mono:write",
+                "op=write",
+                "expires=",
+                &format!("id={bob}"),
+            ][..],
+        ),
+        (
+            &lines[1],
+            &[
+                "WARN",
+                "refused a mint",
+                &format!("by={forge}"),
+                "by_user=forge",
+                "user=\"nobody\"",
+                "repositories=[\"mono\"]",
+                "op=\"write\"",
+                "why=there is no user nobody",
+            ],
+        ),
+    ] {
+        for part in parts {
+            assert!(line.contains(part), "{part:?} missing from {line}");
+        }
+    }
+    for token in tokens {
+        assert!(
+            written.lines_with(token.as_str()).is_empty(),
+            "a token in the log"
+        );
+    }
 }
