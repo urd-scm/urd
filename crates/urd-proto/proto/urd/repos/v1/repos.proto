@@ -1,0 +1,126 @@
+// The repositories of a server: made, listed, and set public or private, on the address
+// of the repositories: `POST https://host/urd.repos.v1.Repos/Create`.
+//
+// A repository has a permanent id, 32 lowercase hexadecimal digits, which never changes,
+// and a name, which its calls give: `/<name>/urd.repo.v1.Repo/...`. It is private, read by
+// the users its grants name, or public, read by anyone, with a token or without one: a
+// call with no token reads a public repository, and never writes one.
+//
+// Who calls what:
+//
+// - `Create`: a token that administers every repository, or one of the create right, which
+//   the server's admin makes on the server's folder (`urdd token mint --user forge --op
+//   create`) and which gives nothing else: no operation holds it, `admin` neither. The
+//   repository, its name, its first grants and the record of who made it are one step: a
+//   crash leaves all of them, or none. Its first grants give at most `write`, unless the
+//   caller administers every repository.
+// - `List`: any good token. It lists the repositories the caller reads, public ones
+//   included; with `made`, those the token's user made, which a token with `read` on the
+//   repositories its user made reads (`urdd token mint --user forge --op read --repo
+//   +created`).
+// - `SetPublic`: a token that administers the repository, or holds its users right.
+//
+// A repository the caller may not read is answered as one that is not there: the same
+// `not_found`, word for word, on every call of it.
+//
+// A call is refused:
+//
+// - with `unauthenticated`, for no token, or one that is not good;
+// - with `invalid_argument`, for a request that does not read: a name that is not a
+//   repository's, a grant of an operation that is none, more than 64 grants;
+// - with `permission_denied`, saying why: a `Create` by a token without the right, or whose
+//   first grant gives `admin` and that does not administer every repository; a `SetPublic`
+//   on a repository the caller reads but neither administers nor manages the users of;
+// - with `already_exists`, for a `Create` of a name that is taken: its detail, `Taken`,
+//   says whether the token's user made that repository, and if so its id, so that a caller
+//   whose answer was lost learns it by asking again; to any other caller it says only that
+//   the name is taken;
+// - with `not_found`, for a `Create` whose first grant names a user that is not there, and
+//   a `SetPublic` of a repository that is not there or that the caller may not read.
+
+syntax = "proto3";
+
+package urd.repos.v1;
+
+// The repositories of a server.
+service Repos {
+  // Makes a repository, with its first grants, in one step. Needs the create right, or a
+  // token that administers every repository.
+  rpc Create(CreateRequest) returns (CreateResponse);
+  // The repositories the caller reads, in the order of their names, a page at a time.
+  rpc List(ListRequest) returns (ListResponse);
+  // Makes a repository public or private: from the next call, a call with no token reads
+  // it, or no longer does.
+  rpc SetPublic(SetPublicRequest) returns (SetPublicResponse);
+}
+
+message CreateRequest {
+  // Its name: components of `a-z`, `0-9`, `.`, `_` and `-`, each starting with a letter or
+  // a digit, separated by `/`, as `ada/web`.
+  string name = 1;
+  // Whether a call with no token reads it.
+  bool public = 2;
+  // Its first grants, at most 64, each to a user of the server.
+  repeated Grant grants = 3;
+}
+
+// What a user may do on the repository made.
+message Grant {
+  // The user, as the server's list of users names them.
+  string user = 1;
+  // `read`, `write`, or `admin` for a caller that administers every repository.
+  string op = 2;
+}
+
+message CreateResponse {
+  // Its id.
+  string id = 1;
+}
+
+// The detail of the error `already_exists` of `Create`.
+message Taken {
+  // Whether the token's user made the repository of that name.
+  bool yours = 1;
+  // Its id, if `yours`; empty otherwise.
+  string id = 2;
+}
+
+message ListRequest {
+  // The name after which the page starts; from the first if absent.
+  optional string after = 1;
+  // At most this many: 1000 for 0, 1000 at most.
+  uint32 limit = 2;
+  // Only the repositories the token's user made.
+  bool made = 3;
+}
+
+// A repository, as a list gives it.
+message Repository {
+  // Its name.
+  string name = 1;
+  // Its id.
+  string id = 2;
+  // Whether a call with no token reads it.
+  bool public = 3;
+  // When it was made, in milliseconds since the Unix epoch, by the server's clock; 0 for
+  // one made before the server kept it.
+  int64 created = 4;
+  // Whether the token's user made it.
+  bool made = 5;
+}
+
+message ListResponse {
+  // The page.
+  repeated Repository repositories = 1;
+  // Whether more come after it.
+  bool more = 2;
+}
+
+message SetPublicRequest {
+  // The repository's name.
+  string name = 1;
+  // Whether a call with no token reads it from now on.
+  bool public = 2;
+}
+
+message SetPublicResponse {}

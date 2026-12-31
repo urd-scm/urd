@@ -46,7 +46,7 @@ use crate::folder::{self, SERVED_FILE, STORE_DIR};
 use crate::log::CallName;
 use crate::making::{self, MakeError, Making};
 use crate::names::RepoName;
-use crate::registry::{Registry, RepoId};
+use crate::registry::{Entry, Record, Registry, RepoId};
 use crate::roster::Roster;
 
 /// The engine over a repository's store, opening: what makes a repository of the server.
@@ -290,6 +290,36 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             making,
         )
         .await
+    }
+
+    /// Makes the repository `name`, which is made, public or private: its record written,
+    /// then the table changed, so that the next call reads it so. One at a time, as the
+    /// makings.
+    ///
+    /// # Errors
+    ///
+    /// [`MakeError::Failed`] if the disk fails, or the repository is gone.
+    pub(crate) async fn set_public(&self, name: &str, public: bool) -> Result<(), MakeError> {
+        let _making = self.making.lock().await;
+        let entry = self
+            .registry
+            .found(name)
+            .ok_or_else(|| MakeError::Failed(format!("no repository named {name:?}")))?;
+        if entry.record.public == public {
+            return Ok(());
+        }
+        let record = Record {
+            public,
+            ..entry.record.clone()
+        };
+        folder::write_record(&self.env, &self.dir, &record)
+            .await
+            .map_err(|error| MakeError::Failed(error.to_string()))?;
+        self.registry.insert(Entry {
+            record,
+            pending: false,
+        });
+        Ok(())
     }
 
     /// The table of the repositories' names.

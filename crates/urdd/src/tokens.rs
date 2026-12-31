@@ -15,6 +15,15 @@
 //! nothing else: no operation holds the right, and it holds no operation. Revoking it
 //! revokes the tokens it had minted.
 //!
+//! **A token of the create right** (`--op create`) makes repositories with their first
+//! grants (`urd.repos.v1.Repos/Create`), each recorded as made by the token's user, and
+//! allows nothing else: no operation holds the right, `admin` neither. It reaches no
+//! repository. The repositories its user made are `+created`: `--repo +created` gives
+//! `read`, the users right (`--op users`) or the mint right on those its user made then and
+//! later, read at each call. `--op` repeats, so that one token holds the rights of a
+//! service that makes repositories and acts for people on them, such as a forge:
+//! `--op create --op read --op users --op mint --repo +created`.
+//!
 //! **The admin service needs an admin token of every repository**, on the loopback too: the
 //! commands `urdd repo create` and `urdd repo list` mint one for themselves, of a few
 //! minutes, from the folder's key, when a server holds the folder.
@@ -79,26 +88,38 @@ pub async fn public_key<E: Env>(env: &E, dir: &Path) -> Result<PublicKey, Folder
     Ok(folder::read_key(env, dir).await?.public())
 }
 
-/// What `urdd token mint` makes a token allow: an operation, or the mint right.
+/// What `urdd token mint` makes a token allow: an operation, the users right, the mint
+/// right, or the create right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Allows {
-    /// An operation, on one repository or on every one.
+    /// An operation, on one repository, on every one, or for `read` on those the token's
+    /// user made.
     Op(Op),
+    /// The users right, on one repository or more: it manages their users, granting `read`
+    /// and `write` at most (the service `urd.users.v1.Users`).
+    Users,
     /// The mint right, on one repository or more: a service acting for people, such as a
     /// forge, has the server mint their tokens there (see [`crate::minting`]). It allows
     /// nothing else.
     Mint,
+    /// The create right: it makes repositories, and allows nothing else.
+    Create,
 }
 
 impl FromStr for Allows {
     type Err = TokenError;
 
-    /// `read`, `write`, `admin` or `mint`.
+    /// `read`, `write`, `admin`, `users`, `mint` or `create`.
     fn from_str(text: &str) -> Result<Self, TokenError> {
         match text {
+            "users" => Ok(Self::Users),
             "mint" => Ok(Self::Mint),
+            "create" => Ok(Self::Create),
             op => op.parse().map(Self::Op).map_err(|_| TokenError::Invalid {
-                why: format!("{text:?} is not what a token allows: read, write, admin or mint"),
+                why: format!(
+                    "{text:?} is not what a token allows: read, write, admin, users, mint or \
+                     create"
+                ),
             }),
         }
     }
@@ -150,22 +171,80 @@ pub async fn mint_right<E: Env>(
     repos: &[Repos],
     ttl: Duration,
 ) -> Result<Token, MintError> {
-    if repos.is_empty() {
-        return Err(MintError::Token(TokenError::Invalid {
-            why: "the mint right is given on one repository or more".to_owned(),
-        }));
+    mint_allowing(env, dir, user, &[Allows::Mint], repos, ttl).await
+}
+
+/// A token of the data folder `dir`, for `user`, allowing each of `allows`, for `ttl` from
+/// the time of `env`: an operation, on the one repository of `repos`; the users right and
+/// the mint right, on each of `repos`; the create right, which reaches no repository. One
+/// token of several rights, as a service that makes repositories and acts for people on
+/// them holds.
+///
+/// # Errors
+///
+/// As [`mint`]; and [`MintError::Token`] for two operations, an operation that does not
+/// reach one repository, a right that reaches none, or nothing allowed.
+pub async fn mint_allowing<E: Env>(
+    env: &E,
+    dir: &Path,
+    user: &str,
+    allows: &[Allows],
+    repos: &[Repos],
+    ttl: Duration,
+) -> Result<Token, MintError> {
+    let invalid = |why: &str| {
+        Err(MintError::Token(TokenError::Invalid {
+            why: why.to_owned(),
+        }))
+    };
+    let ops: Vec<Op> = allows
+        .iter()
+        .filter_map(|allowed| match allowed {
+            Allows::Op(op) => Some(*op),
+            _ => None,
+        })
+        .collect();
+    let reaching = allows.iter().any(|allowed| *allowed != Allows::Create);
+    match (ops.as_slice(), repos.len()) {
+        _ if allows.is_empty() => return invalid("a token allows something: give an --op"),
+        ([_, _, ..], _) => return invalid("a token allows one operation of read, write and admin"),
+        ([op], count) if count != 1 => {
+            return invalid(&format!(
+                "a token that allows {op} reaches one repository, `*` or `+created`: give one \
+                 --repo"
+            ));
+        }
+        _ if reaching && repos.is_empty() => {
+            return invalid(
+                "the users right and the mint right are given on one repository or more",
+            );
+        }
+        _ if !reaching && !repos.is_empty() => {
+            return invalid("the create right reaches no repository: give no --repo");
+        }
+        _ => {}
     }
     repos.iter().try_for_each(check_repos)?;
     let expires = expiry(env, ttl)?;
     let key = folder::read_key(env, dir)
         .await
         .map_err(MintError::Folder)?;
+    let given = |right| {
+        if allows.contains(&right) {
+            repos.to_vec()
+        } else {
+            Vec::new()
+        }
+    };
     let rights = Rights {
         user: user.to_owned(),
-        grants: Vec::new(),
-        users: Vec::new(),
-        mint: repos.to_vec(),
-        create: false,
+        grants: ops
+            .iter()
+            .flat_map(|op| repos.iter().map(|repo| (repo.clone(), *op)))
+            .collect(),
+        users: given(Allows::Users),
+        mint: given(Allows::Mint),
+        create: allows.contains(&Allows::Create),
         by: None,
         expires,
     };

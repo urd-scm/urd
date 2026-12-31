@@ -302,13 +302,16 @@ fn the_program_mints_a_token_of_the_mint_right_of_named_repositories() {
     // Of every repository, if the admin mints it so.
     let every = mint("mint", &["*"]);
     assert!(every.status.success(), "{every:?}");
-    // An operation reaches one repository; a mint right one or more; nothing else is minted.
+    // An operation reaches one repository; a mint right one or more; the create right
+    // none; nothing else is minted.
     for (op, repos) in [
         ("read", &["mono", "docs"][..]),
         ("write", &[]),
         ("mint", &[]),
         ("mints", &["mono"]),
-        ("users", &["mono"]),
+        ("users", &[]),
+        ("create", &["mono"]),
+        ("write", &["+created"]),
     ] {
         let refused = mint(op, repos);
         assert!(!refused.status.success(), "{op} {repos:?}: {refused:?}");
@@ -317,4 +320,67 @@ fn the_program_mints_a_token_of_the_mint_right_of_named_repositories() {
     let refused = mint("read", &["mono", "docs"]);
     let said = String::from_utf8(refused.stderr).unwrap();
     assert!(said.contains("give one --repo"), "{said}");
+}
+
+#[test]
+fn the_program_mints_one_token_of_the_rights_of_a_service_that_makes_repositories() {
+    let scratch = Scratch::new();
+    let dir = made(&scratch);
+    let minted = urdd(&[
+        "token",
+        "mint",
+        "--user",
+        "forge",
+        "--op",
+        "create",
+        "--op",
+        "read",
+        "--op",
+        "users",
+        "--op",
+        "mint",
+        "--repo",
+        "+created",
+        "--ttl",
+        "1h",
+        "--dir",
+        dir.to_str().unwrap(),
+    ]);
+    assert!(minted.status.success(), "{minted:?}");
+    let token: Token = String::from_utf8(minted.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let env = RealEnv::new();
+    let verifier = Verifier::new(run(urdd::tokens::public_key(&env, &dir)).unwrap());
+    let token = token.as_str();
+    verifier.check_create(token, env.now()).unwrap();
+    let (_, managed) = verifier.users_of(token, env.now()).unwrap();
+    assert_eq!(managed, [urd_auth::Repos::Created]);
+    // What it made reaches no repository of another's, nor the server.
+    let read = Call {
+        target: Target::Repo("mono"),
+        op: Op::Read,
+    };
+    assert!(verifier.check(token, &read, env.now()).is_err());
+    let admin = Call {
+        target: Target::Server,
+        op: Op::Admin,
+    };
+    assert!(verifier.check(token, &admin, env.now()).is_err());
+    // The create right alone, which reaches no repository.
+    let alone = urdd(&[
+        "token",
+        "mint",
+        "--user",
+        "maker",
+        "--op",
+        "create",
+        "--ttl",
+        "1h",
+        "--dir",
+        dir.to_str().unwrap(),
+    ]);
+    assert!(alone.status.success(), "{alone:?}");
 }

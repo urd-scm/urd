@@ -59,6 +59,10 @@ const AUTH: &[&str] = &["urd/auth/v1/auth.proto", "urd/auth/v1/tokens.proto"];
 /// with the others.
 const USERS: &[&str] = &["urd/users/v1/users.proto"];
 
+/// The definitions of the service of repositories: a package of its own, which shares no
+/// message with the others.
+const REPOS: &[&str] = &["urd/repos/v1/repos.proto"];
+
 /// The definitions of the errors. They are never a call's message, so they are generated
 /// without the borrowed views and the JSON encoding the service needs: a Connect error
 /// carries its detail as protobuf bytes, whatever the encoding of the call. Their code goes
@@ -95,6 +99,9 @@ const AUTH_FILE: &str = "urd.auth.v1.rs";
 /// The file the generation of the users' package writes.
 const USERS_FILE: &str = "urd.users.v1.rs";
 
+/// The file the generation of the repositories' package writes.
+const REPOS_FILE: &str = "urd.repos.v1.rs";
+
 /// The generated files kept in the source tree, and the definitions each is generated from.
 const KEPT: &[(&str, &[&str])] = &[
     ("repo.rs", SERVICE),
@@ -108,6 +115,7 @@ const KEPT: &[(&str, &[&str])] = &[
     ("attach.rs", ATTACH),
     ("auth.rs", AUTH),
     ("users.rs", USERS),
+    ("repos.rs", REPOS),
 ];
 
 /// The descriptors of every definition, written into `out`.
@@ -125,6 +133,7 @@ fn descriptors(out: &Path) -> PathBuf {
         .chain(ATTACH)
         .chain(AUTH)
         .chain(USERS)
+        .chain(REPOS)
         .copied()
         .collect();
     let descriptors = protox::Compiler::new([root.join("proto")])
@@ -208,6 +217,7 @@ fn the_generated_code_is_that_of_the_definitions() {
         generate_service(&set, ATTACH, &out.join("attach"), ATTACH_FILE),
         generate_service(&set, AUTH, &out.join("auth"), AUTH_FILE),
         generate_service(&set, USERS, &out.join("users"), USERS_FILE),
+        generate_service(&set, REPOS, &out.join("repos"), REPOS_FILE),
     ];
     let generated = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")

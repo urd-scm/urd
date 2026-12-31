@@ -9,11 +9,12 @@
 //! urdd key public [--dir DIR]
 //! urdd token mint --user USER --repo <NAME|*> --op <read|write|admin> --ttl TTL [--dir DIR]
 //! urdd token mint --user USER --repo <NAME|*>... --op mint --ttl TTL [--dir DIR]
+//! urdd token mint --user USER --op create [--op <read|users|mint> --repo +created]... --ttl TTL [--dir DIR]
 //! urdd user add <NAME> [--dir DIR]
 //! urdd user show <NAME> [--dir DIR]
 //! urdd user list [--dir DIR]
 //! urdd user grant <NAME> --repo <NAME|*> --op <read|write|admin|users|none> [--dir DIR]
-//! urdd user key add <NAME> <FILE> [--scope <NAME|*>]... [--max-op <read|write|admin>] [--dir DIR]
+//! urdd user key add <NAME> <FILE> [--scope <NAME|*|+created:USER>]... [--max-op <read|write|admin>] [--dir DIR]
 //! urdd user key remove <NAME> <FINGERPRINT> [--dir DIR]
 //! ```
 //!
@@ -25,7 +26,9 @@
 //!
 //! `urdd token mint --op mint` makes the token of a service that acts for people, such as a
 //! forge: it has the server mint tokens for its users on the repositories it names, and
-//! allows nothing else.
+//! allows nothing else. `--op create` makes repositories, and allows nothing else either;
+//! `--repo +created` reaches the repositories the token's user made, then and later. `--op`
+//! repeats, for a token of several rights.
 //!
 //! `urdd serve` reads the folder's list of revoked tokens again on SIGHUP.
 //!
@@ -159,7 +162,8 @@ enum UserKeyCommand {
         name: String,
         /// The file of the public key, such as `id_ed25519.pub`.
         file: PathBuf,
-        /// A repository a sign-in with the key reaches, or `*` for every one, the default.
+        /// A repository a sign-in with the key reaches, `*` for every one, the default, or
+        /// `+created:USER` for those the user USER made, then and later.
         #[arg(long = "scope")]
         scope: Vec<String>,
         /// The most a sign-in with the key does, `read` or `write`, whatever the user is
@@ -199,17 +203,19 @@ enum TokenCommand {
         /// Who holds it.
         #[arg(long)]
         user: String,
-        /// The repository it reaches, or `*` for every one; for `--op mint`, one or more,
-        /// each with its `--repo`.
-        #[arg(long = "repo", required = true)]
+        /// The repository it reaches, `*` for every one, or `+created` for those the token's
+        /// user made, then and later; for `--op users` and `--op mint`, one or more, each
+        /// with its `--repo`; none for `--op create` alone.
+        #[arg(long = "repo")]
         repos: Vec<Repos>,
-        /// What it allows: `read`; `write`, which reads too; `admin`, which allows every
-        /// call, the admin service's when it reaches every repository; or `mint`, which
-        /// allows a service acting for people, such as a forge, to have the server mint
-        /// their tokens on the repositories, reading or writing as each may, for 15 minutes
-        /// at most, and nothing else.
-        #[arg(long)]
-        op: tokens::Allows,
+        /// What it allows, once or more: `read`; `write`, which reads too; `admin`, which
+        /// allows every call, the admin service's when it reaches every repository; `users`,
+        /// which manages the users of the repositories, granting `read` and `write` at most;
+        /// `mint`, which allows a service acting for people, such as a forge, to have the
+        /// server mint their tokens on the repositories, reading or writing as each may, for
+        /// 15 minutes at most; or `create`, which makes repositories, and nothing else.
+        #[arg(long = "op", required = true)]
+        ops: Vec<tokens::Allows>,
         /// How long it lasts: such as 90s, 30m, 8h, 7d or 1d12h.
         #[arg(long, value_parser = tokens::parse_ttl)]
         ttl: std::time::Duration,
@@ -333,23 +339,18 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
                 TokenCommand::Mint {
                     user,
                     repos,
-                    op,
+                    ops,
                     ttl,
                     dir,
                 },
         } => {
             let dir = cwd.join(dir);
-            let token = match (op, repos.as_slice()) {
-                (tokens::Allows::Op(op), [repo]) => {
-                    Box::pin(tokens::mint(&env, &dir, &user, repo, op, ttl)).await
+            let token = match (ops.as_slice(), repos.as_slice()) {
+                ([tokens::Allows::Op(op)], [repo]) if *repo != Repos::Created => {
+                    Box::pin(tokens::mint(&env, &dir, &user, repo, *op, ttl)).await
                 }
-                (tokens::Allows::Op(op), _) => {
-                    return Err(format!(
-                        "a token that allows {op} reaches one repository, or `*`: give one --repo"
-                    ));
-                }
-                (tokens::Allows::Mint, repos) => {
-                    Box::pin(tokens::mint_right(&env, &dir, &user, repos, ttl)).await
+                (ops, repos) => {
+                    Box::pin(tokens::mint_allowing(&env, &dir, &user, ops, repos, ttl)).await
                 }
             }
             .map_err(|error| error.to_string())?;

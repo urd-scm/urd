@@ -444,9 +444,9 @@ const AT_ONCE: &[(&str, &str)] = &[
 /// The package of the daemon of a machine, which no server of repositories serves.
 const NODE_PACKAGE: &str = "urd.node.";
 
-/// The packages of the services of the server itself, signing in and its users, whose calls
-/// read and write no repository.
-const SERVER_PACKAGES: [&str; 2] = ["urd.auth.", "urd.users."];
+/// The packages of the services of the server itself, signing in, its users and the list
+/// of its repositories, whose calls read and write no repository.
+const SERVER_PACKAGES: [&str; 3] = ["urd.auth.", "urd.users.", "urd.repos."];
 
 /// Every method of every service of a repository that the definitions in `urd-proto`
 /// declare, as `(package.Service, Method)`, and whether it answers with a stream.

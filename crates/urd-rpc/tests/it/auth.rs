@@ -292,8 +292,9 @@ async fn post_head(checked: &Checked, method: &str, token: Option<&str>, length:
 const NODE_PACKAGE: &str = "urd.node.";
 
 /// The packages of the services of the server itself, whose calls name no repository: a
-/// sign-in needs no token, and the service of users checks the token of each call itself.
-const SERVER_PACKAGES: [&str; 2] = ["urd.auth.", "urd.users."];
+/// sign-in needs no token, and the services of users and of repositories check the token of
+/// each call themselves.
+const SERVER_PACKAGES: [&str; 3] = ["urd.auth.", "urd.users.", "urd.repos."];
 
 /// Every method of every service of a repository the definitions in `urd-proto` declare,
 /// as `(package.Service, Method)`: those of [`NODE_PACKAGE`] and [`SERVER_PACKAGES`] left
