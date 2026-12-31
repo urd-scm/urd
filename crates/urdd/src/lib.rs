@@ -27,7 +27,9 @@
 //!   address of its own, for admin tokens alone;
 //! - **TLS**, or plain HTTP on a loopback address only, unless told otherwise at the start;
 //! - **limits**: calls in flight, in all and per connection, bytes of requests being read,
-//!   and the time of a call; past them a call fails at once, never hangs;
+//!   and the time of a call; past them a call fails at once, never hangs; and, on Unix, the
+//!   process's limit of open files raised at the start for the connections served at once
+//!   ([`open_files`]);
 //! - **a log**: one line per call, through `tracing`; and `GET /healthz`;
 //! - **a clean stop**, which lets the calls in flight finish up to a time limit, then
 //!   closes every repository ([`Server::run`]);
@@ -52,6 +54,7 @@ mod linger;
 mod log;
 pub mod login;
 mod names;
+pub mod open_files;
 mod repos;
 mod server;
 #[cfg(target_os = "linux")]

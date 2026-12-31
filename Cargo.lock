@@ -3562,6 +3562,7 @@ dependencies = [
  "http-body",
  "hyper-util",
  "protox",
+ "rustix",
  "rustls",
  "rustls-webpki",
  "serde",

@@ -425,6 +425,8 @@ async fn serve(dir: &Path, insecure_plain: bool) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?
         .with_syntax(None);
+    // A descriptor for each connection served at once, before the first is taken.
+    urdd::open_files::raise(server.config().limits.connections);
     // The workers kept ahead for lands, started before the server serves: a few
     // milliseconds; where none can start, the log says why, once.
     server.prepare_syntax();
