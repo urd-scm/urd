@@ -1031,6 +1031,35 @@ fn an_amend_again_of_a_file_the_merge_before_wrote_above_settles() {
     run(model(drawn, amends));
 }
 
+/// The smallest case the model test once failed on: an amend deletes a file its changeset
+/// added on a parent that has none, so that the changeset no longer changes the file; an
+/// amend lower in the stack then settles the file into the last changeset that still
+/// changes it, below that one, which the model put in that one.
+#[test]
+fn a_merge_lands_below_a_changeset_an_amend_took_the_file_out_of() {
+    let drawn: Drawn = [
+        &[(2, Some(687))][..],
+        &[(2, Some(559))],
+        &[(0, Some(401)), (3, Some(966))],
+        &[(5, None)],
+        &[(2, Some(987))],
+        &[(0, None), (2, Some(754))],
+        &[(0, Some(259)), (4, Some(790))],
+        &[(4, Some(830))],
+        &[(4, Some(866))],
+        &[(5, None)],
+    ]
+    .iter()
+    .map(|files| files.iter().copied().collect())
+    .collect();
+    let amends = vec![
+        (6, BTreeMap::from([(0, None)])),
+        (9, BTreeMap::from([(3, Some(181))])),
+        (1, BTreeMap::from([(0, Some(606))])),
+    ];
+    run(model(drawn, amends));
+}
+
 /// The files of the model after the changesets that did `does`, in order.
 fn folded(does: &[BTreeMap<usize, Option<Vec<u8>>>]) -> Model {
     let mut tree = Model::new();
@@ -1122,12 +1151,7 @@ async fn model(drawn: Drawn, amends: Vec<DrawnAmend>) {
             assert!(!amended.changed());
             continue;
         }
-        for (file, what) in edited {
-            does[depth].insert(file, what);
-        }
-        for (last, file, bytes) in settled {
-            does[last].insert(file, Some(bytes));
-        }
+        recorded(&mut does, depth, edited, settled);
         let log = moves(engine, "w").await;
         assert_eq!(log.last().unwrap().1.previous, Some(version));
         assert_eq!(log.last().unwrap().1.cause, Cause::Amended);
@@ -1146,6 +1170,30 @@ async fn model(drawn: Drawn, amends: Vec<DrawnAmend>) {
         }
     }
     check_rules(&repo.objects, &repo.meta).await.unwrap();
+}
+
+/// Records in `does` an amend of the changeset at `depth`: each edit of `edited`, but one that
+/// leaves its file as the changeset's parent has it (a file the changeset added, deleted
+/// again) takes the file out of what the changeset changes, as the new version an amend
+/// makes holds no change there; and each file `settled` into the last changeset above that
+/// changes it.
+fn recorded(
+    does: &mut [BTreeMap<usize, Option<Vec<u8>>>],
+    depth: usize,
+    edited: BTreeMap<usize, Option<Vec<u8>>>,
+    settled: Vec<(usize, usize, Vec<u8>)>,
+) {
+    let parent = folded(&does[..depth]);
+    for (file, what) in edited {
+        if parent.get(&file) == what.as_ref() {
+            does[depth].remove(&file);
+        } else {
+            does[depth].insert(file, what);
+        }
+    }
+    for (last, file, bytes) in settled {
+        does[last].insert(file, Some(bytes));
+    }
 }
 
 /// Makes the stack `drawn` draws on `root`, in a new workspace `w`: what each changeset does
