@@ -4,6 +4,7 @@
 
 mod kept;
 mod mint;
+mod people;
 mod rights;
 mod ssh;
 mod tokens;

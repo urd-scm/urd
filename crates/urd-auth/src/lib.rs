@@ -2,10 +2,13 @@
 //! each call.
 //!
 //! A server has a root key pair. Its private half signs tokens ([`RootKey::mint`] for one
-//! grant, [`RootKey::mint_rights`] for the rights of a user who signed in, or of one a
-//! service acting for people had a token minted for); its public half is all a checker
-//! needs ([`Verifier`]): no list of tokens, no call to anyone.
-//! A token says who holds it, which repositories it is for, what it allows and until when.
+//! grant, [`RootKey::mint_rights`] for rights written in the token, [`RootKey::mint_person`]
+//! for a person who signed in, or whom a service acting for people had a token minted
+//! for); its public half, with what the server knows of its people ([`People`]), is all a
+//! checker needs ([`Verifier`]): no list of tokens, no call to anyone.
+//! A token says who holds it, which repositories it is for, what it allows and until when;
+//! a person's token, who it is for and how they came to hold it, and the server reads
+//! their rights at each call.
 //! Its holder can narrow it, alone and with no key ([`Token::narrow`]): a token that only
 //! reads, or only one repository, or for a shorter time, to hand to a program it runs. The
 //! server honours a narrowed token with no change, since the narrowing travels inside it.
@@ -27,6 +30,8 @@
 //! | `right($repo, $op)` | in a token of a user's rights: `$op`, the most it allows on the repository `$repo`, or on every one for `"*"` |
 //! | `users($repo)` | in a token of a user's rights: it manages the users of the repository `$repo`, or of every one for `"*"`: it makes users, adds and removes their keys, and grants them read or write there |
 //! | `mint($repo)` | in a token of a user's rights: the mint right, of a service acting for people such as a forge, which has the server mint tokens for the users of the repository `$repo`, or of every one for `"*"` |
+//! | `key($fingerprint)` | in a person's token of a sign-in: the SSH key that signed, by its fingerprint as `ssh-keygen -l` prints it |
+//! | `asked($repo, $op)` | in a person's token the server minted at the call of a token of the mint right: a repository it was asked for, which the asking token's mint right covered, and the operation asked, `"read"` or `"write"` |
 //! | `minted_by($id)` | in a token the server minted at the call of a token of the mint right: the id of that token's first block, in hexadecimal; revoking that token revokes this one |
 //! | `agent($model, $id, $program)` | in such a token: the agent the asking service said acts for the user, an empty text for a part it did not give; declared, never proven |
 //! | `expires($date)` | when it expires; the block also checks it itself, with `check if time($time), $time <= $date` |
@@ -34,11 +39,29 @@
 //!
 //! A token of one grant has one `repo` and one `op`, and no `path`: the rights it gives are
 //! those of its `repo` facts with its `op` facts, so a token with two of either gives every
-//! pair. A token of a user's rights has none of either, and a `right` per repository, of
+//! pair. A token of written rights has none of either, and a `right` per repository, of
 //! which the largest that reaches a repository holds, a `users` per repository whose users
 //! it manages, and a `mint` per repository it has tokens minted for. The users right and the
 //! mint right are apart from the operations: `admin` holds neither, and neither reads
 //! anything.
+//!
+//! # A person's token
+//!
+//! A person's token ([`Person`]) holds none of those: only its `user`, the `key` of its
+//! sign-in or what its mint `asked`, `minted_by` and `agent` for a mint, and `expires`. At
+//! each call, the checker asks the server's [`People`] what its user may do then: for a
+//! sign-in, the user's grants within the key's scope, lowered to its cap; for a mint, the
+//! user's grants on the repositories asked, lowered to the operation asked. It gives the
+//! answer to the call as facts of its own (`right_now`, `users_now`, below), and the
+//! checks of the token's blocks still narrow it. So a grant taken away refuses the next
+//! call of a token made before, and a grant given lets it through. A user the server no
+//! longer has, one whose record does not read, and a key the user no longer holds: the
+//! token is refused as unauthenticated ([`Gone`]). No fact a person's token holds gives a
+//! right, and it never has tokens minted.
+//!
+//! Tokens of one grant, and of written rights, keep the rights they were made with until
+//! they expire: those an admin mints on the server's folder, those of the mint right, and
+//! those of sign-ins and mints made before rights were read at each call.
 //!
 //! The `user` of a token is a name its server's admin chose when the token was minted, and
 //! the same name is what the admin writes in a region of a repository: a folder whose files
@@ -57,14 +80,19 @@
 //! | `time($date)` | the server's time, from its environment |
 //! | `resource($name)` | the repository the call is for; `resource("*")` for a service of the server itself, such as the one that makes repositories |
 //! | `operation($op)` | what the call needs: `"read"`, `"write"` or `"admin"`; `"users"` to manage the users of the resource ([`Verifier::check_users`]); `"mint"` to have the server mint tokens for the users of the resource ([`Verifier::check_mint`]); `"account"` to reach the keys of the token's own user, with `resource("*")` ([`Verifier::check_account`]) |
+//! | `right_now($repo, $op)` | for a person's token: the most its user may do now on `$repo`, or on every repository for `"*"`, as the server's people say; given for the repositories that reach the resource alone |
+//! | `users_now($repo)` | for a person's token: its user manages the users of `$repo`, or of every one for `"*"`, now; given for the repositories that reach the resource alone |
 //!
-//! And one policy, which the facts of the token's first block alone can meet: the call is
+//! And a policy, which the facts of the token's first block alone can meet, with the
+//! server's for a person's token. For a token of a grant or of written rights: the call is
 //! allowed if the token names a user and either its `op` allows the call's `operation` and
 //! its `repo` is the call's `resource` or `"*"`; or one of its `right` facts does so; or the
 //! call manages users and one of its `users` facts names the `resource` or `"*"`; or the call
 //! mints and one of its `mint` facts names the `resource` or `"*"`; or the call is on the
-//! account of its user. An operation allows those below it, `"admin"` neither `"users"`,
-//! `"mint"` nor `"account"`. Then every check of every block must pass.
+//! account of its user. For a person's token, the same with `right_now` and `users_now` in
+//! place of `right` and `users`, and nothing else: no `repo`, `op` or `mint` of the token
+//! counts. An operation allows those below it, `"admin"` neither `"users"`, `"mint"` nor
+//! `"account"`. Then every check of every block must pass.
 //! So a holder narrows a token with checks such as `check if operation("read")`, `check if
 //! resource("mono")` or `check if time($time), $time <= 2026-12-23T00:00:00Z`. A token
 //! narrowed to operations or to a repository no longer reaches its user's account: given to
@@ -101,7 +129,9 @@
 //!
 //! Verifying a token's signatures is the dearest step. A [`Verifier`] keeps the tokens it
 //! verified, by their bytes, up to a bound, so that a client's calls after its first cost
-//! only the Datalog of each call.
+//! only the Datalog of each call; and the answers of a token's checks for the second they
+//! were given in, and for a person's token only while the people stay the same too
+//! ([`People::version`]), so that most calls cost no Datalog at all.
 //!
 //! # The tokens a user keeps
 //!
@@ -126,5 +156,7 @@ mod verify;
 
 pub use key::{KeyError, PublicKey, RootKey};
 pub use revoked::{Revoked, RevokedError};
-pub use token::{Agent, Grant, MintedBy, Narrowing, Op, Repos, Rights, Token, TokenError};
-pub use verify::{CACHED, Call, Caller, Refusal, Target, Verifier};
+pub use token::{
+    Agent, Grant, MintedBy, Narrowing, Op, Person, Repos, Rights, Token, TokenError, Via,
+};
+pub use verify::{CACHED, Call, Caller, Gone, Held, People, Refusal, Target, Verifier};
