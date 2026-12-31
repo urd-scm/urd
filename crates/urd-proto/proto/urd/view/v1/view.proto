@@ -112,6 +112,19 @@ message Changeset {
   // follows one change from version to version. Absent if the changeset records none, as
   // one imported from git.
   ChangeId change = 7;
+  // The agent that made it, as the changeset records it: absent when a person made it alone,
+  // or when what it records names no model.
+  Agent agent = 8;
+}
+
+// An agent, as it declared itself when it made a changeset: declared, not proven.
+message Agent {
+  // Its model, exactly `provider,family,version`, as `acme,large,2.1`.
+  string model = 1;
+  // Its id, which tells two agents of one user apart; absent if it gave none.
+  optional string id = 2;
+  // Its program with its version, as `acme-cli/3.1`; absent if it gave none.
+  optional string program = 3;
 }
 
 // The id of a change: its bytes, and its display form.
