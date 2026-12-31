@@ -136,6 +136,11 @@ impl RepoPath {
         &self.0
     }
 
+    /// The path as an owned string.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
     /// The components, from the root down.
     pub fn components(&self) -> impl DoubleEndedIterator<Item = &str> + '_ {
         self.0.split('/')

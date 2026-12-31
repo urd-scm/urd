@@ -27,6 +27,7 @@ fn accepts_relative_slash_separated_utf8_paths() {
     ] {
         assert_eq!(RepoPath::new(s).unwrap().as_str(), s);
         assert_eq!(s.parse::<RepoPath>().unwrap().as_str(), s);
+        assert_eq!(RepoPath::new(s).unwrap().into_string(), s);
     }
 }
 
