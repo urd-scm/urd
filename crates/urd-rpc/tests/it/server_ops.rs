@@ -1342,7 +1342,7 @@ async fn graft_clean_and_merged<A: RepoApi>(side: &Side<A>) -> Vec<String> {
 
     // Grafted where nothing changed since its parent: taken whole.
     let at = repo
-        .make_workspace(&ws("clean"), Some(base))
+        .make_workspace(&ws("clean"), Some(base), None)
         .await
         .unwrap()
         .version;
@@ -1671,7 +1671,10 @@ async fn lands_in_the_same_call<A: RepoApi>(side: &Side<A>) -> Vec<String> {
     // A commit on a workspace still at the base, landed rebased onto main's head: the
     // changeset landed is committed by the repository.
     side.clock.set(2000);
-    let info = repo.make_workspace(&ws("w"), Some(base)).await.unwrap();
+    let info = repo
+        .make_workspace(&ws("w"), Some(base), None)
+        .await
+        .unwrap();
     let mut call = commit(&ws("w"), info.version, edits(vec![("b", put("bee\n"))]));
     call.land = Some(main_ref());
     let edited = repo.commit_files(call).await.unwrap();
@@ -1714,7 +1717,7 @@ async fn lands_in_the_same_call<A: RepoApi>(side: &Side<A>) -> Vec<String> {
         .await
         .unwrap();
     let info = repo
-        .make_workspace(&ws("hotfix"), Some(base))
+        .make_workspace(&ws("hotfix"), Some(base), None)
         .await
         .unwrap();
     let mut call = graft(&ws("hotfix"), info.version, tip);
@@ -1749,7 +1752,10 @@ async fn land_refused<A: RepoApi>(side: &Side<A>) -> Vec<String> {
         .await
         .unwrap();
     side.clock.set(1000);
-    let first = repo.make_workspace(&ws("one"), Some(base)).await.unwrap();
+    let first = repo
+        .make_workspace(&ws("one"), Some(base), None)
+        .await
+        .unwrap();
     let mut call = commit(&ws("one"), first.version, edits(vec![("a", put("one\n"))]));
     call.land = Some(main_ref());
     let landed = repo.commit_files(call.clone()).await.unwrap();
@@ -1767,7 +1773,10 @@ async fn land_refused<A: RepoApi>(side: &Side<A>) -> Vec<String> {
     // The same file changed on another workspace from the base: the land is refused as
     // a conflict, and the workspace keeps its new changeset.
     side.clock.set(2000);
-    let second = repo.make_workspace(&ws("two"), Some(base)).await.unwrap();
+    let second = repo
+        .make_workspace(&ws("two"), Some(base), None)
+        .await
+        .unwrap();
     let mut call = commit(&ws("two"), second.version, edits(vec![("a", put("two\n"))]));
     call.land = Some(main_ref());
     let refused = repo.commit_files(call.clone()).await.unwrap_err();
@@ -1829,7 +1838,7 @@ fn a_land_in_the_same_call_is_told_to_the_watch_of_its_ref() {
             .unwrap();
         // A changeset of another line, to graft.
         client
-            .make_workspace(&ws("side"), Some(base))
+            .make_workspace(&ws("side"), Some(base), None)
             .await
             .unwrap();
         let other = make(
@@ -1856,7 +1865,7 @@ fn a_land_in_the_same_call_is_told_to_the_watch_of_its_ref() {
         call.land = Some(main_ref());
         let reverted = client.revert(call).await.unwrap();
         let info = client
-            .make_workspace(&ws("pick"), Some(base))
+            .make_workspace(&ws("pick"), Some(base), None)
             .await
             .unwrap();
         let mut call = graft(&ws("pick"), info.version, other);

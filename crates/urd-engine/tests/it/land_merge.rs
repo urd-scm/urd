@@ -132,7 +132,10 @@ async fn stack(
     stack: Vec<Vec<(&str, FileChange)>>,
     millis: i64,
 ) -> u64 {
-    let info = engine.make_workspace(&ws(name), Some(base)).await.unwrap();
+    let info = engine
+        .make_workspace(&ws(name), Some(base), None)
+        .await
+        .unwrap();
     let mut parent = base;
     let mut batch = Vec::new();
     for (n, files) in stack.into_iter().enumerate() {

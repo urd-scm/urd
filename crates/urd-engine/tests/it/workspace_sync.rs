@@ -142,7 +142,10 @@ async fn stack(
     stack: Vec<Layer<'_>>,
     millis: i64,
 ) -> (Vec<ChangesetId>, u64) {
-    let info = engine.make_workspace(&ws(name), Some(base)).await.unwrap();
+    let info = engine
+        .make_workspace(&ws(name), Some(base), None)
+        .await
+        .unwrap();
     let mut parent = base;
     let mut ids = Vec::new();
     let mut batch = Vec::new();
@@ -180,7 +183,7 @@ async fn advance(
         Some(info) => info.version,
         None => {
             engine
-                .make_workspace(&other, Some(now.head))
+                .make_workspace(&other, Some(now.head), None)
                 .await
                 .unwrap()
                 .version
@@ -719,7 +722,10 @@ fn a_conflict_object_is_read_with_the_rights_of_its_path() {
             .put_contents_in(&ns, vec![ours.clone(), theirs.clone()])
             .await
             .unwrap();
-        let info = engine.make_workspace(&ws("w"), Some(root)).await.unwrap();
+        let info = engine
+            .make_workspace(&ws("w"), Some(root), None)
+            .await
+            .unwrap();
         let (bytes, _) = encoded(&work(root, vec![("people/f", common::write(&ours))], 10));
         let version = engine
             .create_changesets(&ws("w"), vec![bytes], info.version)

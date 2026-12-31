@@ -197,7 +197,10 @@ fn every_write_through_the_daemon_reaches_the_server_and_answers_as_it_does() {
 
         // A workspace made, restored to its first version, and deleted.
         let feature = WorkspaceName::new("feature").unwrap();
-        let made = through.make_workspace(&feature, Some(head)).await.unwrap();
+        let made = through
+            .make_workspace(&feature, Some(head), None)
+            .await
+            .unwrap();
         assert_eq!(made.head, Some(head));
         let on_server = || async { engine.workspace_info(&feature).await.unwrap() };
         assert_eq!(text(&Some(made.clone())), text(&on_server().await));

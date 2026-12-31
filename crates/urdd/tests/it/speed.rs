@@ -491,7 +491,10 @@ async fn land_requests(server: &Running, main: &RefName) -> Vec<Vec<LandRequest>
             for land in 0..LANDS_EACH {
                 let name = format!("w{client}-{land}");
                 let workspace = WorkspaceName::new(name.clone()).unwrap();
-                let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
+                let info = repo
+                    .make_workspace(&workspace, Some(base), None)
+                    .await
+                    .unwrap();
                 let bytes = common::content(&name, 0);
                 repo.put_contents(vec![bytes.clone()]).await.unwrap();
                 let file = format!("t{client}/{land}");
@@ -645,7 +648,10 @@ fn a_land_alone_and_a_commit_of_ten_files_alone() {
         let mut lands = Vec::with_capacity(ALONE);
         for run in 0..WARM + ALONE {
             let workspace = WorkspaceName::new(format!("land{run}")).unwrap();
-            let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
+            let info = repo
+                .make_workspace(&workspace, Some(base), None)
+                .await
+                .unwrap();
             let (encoded, contents) = ten_files(base, &format!("land{run}"));
             repo.put_contents(contents).await.unwrap();
             let created = repo
@@ -741,7 +747,10 @@ async fn stack(
     files: &[(&str, &[u8])],
 ) -> LandRequest {
     let workspace = WorkspaceName::new(name).unwrap();
-    let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
+    let info = repo
+        .make_workspace(&workspace, Some(base), None)
+        .await
+        .unwrap();
     repo.put_contents(files.iter().map(|(_, bytes)| bytes.to_vec()).collect())
         .await
         .unwrap();

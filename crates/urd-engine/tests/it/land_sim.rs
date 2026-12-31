@@ -88,7 +88,10 @@ async fn lands(env: SimEnv, stacks: Vec<Stack>) -> Result<(), String> {
     let mut prepared = Vec::new();
     for (agent, stack) in stacks.iter().enumerate() {
         let name = WorkspaceName::new(format!("agent{agent}")).unwrap();
-        let info = engine.make_workspace(&name, Some(root_id)).await.unwrap();
+        let info = engine
+            .make_workspace(&name, Some(root_id), None)
+            .await
+            .unwrap();
         let mut parent = root_id;
         let mut batch = Vec::new();
         let mut ids = Vec::new();

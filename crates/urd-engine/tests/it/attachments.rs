@@ -531,7 +531,7 @@ fn the_attachments_of_a_workspace_go_with_it_and_its_log_says_so() {
         let repo = Repo::new().await;
         let ada = as_user(&repo, "ada");
         let feature = ws("feature");
-        ada.make_workspace(&feature, None).await.unwrap();
+        ada.make_workspace(&feature, None, None).await.unwrap();
         let subject = AttachSubject::Workspace(feature.clone());
         let first = put(&repo, &plan(1)).await;
         let second = put(&repo, &plan(2)).await;
@@ -594,7 +594,7 @@ fn the_attachments_of_a_workspace_go_with_it_and_its_log_says_so() {
             ]
         );
         // A workspace made again under the name starts with none.
-        ada.make_workspace(&feature, None).await.unwrap();
+        ada.make_workspace(&feature, None, None).await.unwrap();
         assert_eq!(repo.engine.attachments(&subject, None).await.unwrap(), []);
         // And the room of the old one is free again.
         ada.set_attachment(&subject, &kind("plan"), &name("plan.md"), first, None)
@@ -609,7 +609,7 @@ fn keeping_attachments_copies_a_workspaces_plans_or_all_to_a_change_kind_and_nam
         let repo = Repo::new().await;
         let ada = as_user(&repo, "ada");
         let feature = ws("feature");
-        ada.make_workspace(&feature, None).await.unwrap();
+        ada.make_workspace(&feature, None, None).await.unwrap();
         let from = AttachSubject::Workspace(feature.clone());
         let first = put(&repo, &plan(1)).await;
         let second = put(&repo, &plan(2)).await;
@@ -1102,7 +1102,7 @@ fn a_workspace_deleted_while_an_attachment_is_set_takes_that_one_too() {
         let repo = Repo::new().await;
         let ada = as_user(&repo, "ada");
         let feature = ws("feature");
-        ada.make_workspace(&feature, None).await.unwrap();
+        ada.make_workspace(&feature, None, None).await.unwrap();
         let subject = AttachSubject::Workspace(feature.clone());
         let content = put(&repo, &plan(1)).await;
         let other = put(&repo, &plan(2)).await;

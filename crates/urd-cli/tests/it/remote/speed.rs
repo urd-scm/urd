@@ -289,7 +289,7 @@ fn speed_of_commit_switch_and_list_in_workspaces_on_a_server() {
         let client = server.client();
         for n in 0..LISTED {
             let name = WorkspaceName::new(format!("w{n:05}")).unwrap();
-            client.make_workspace(&name, None).await.unwrap();
+            client.make_workspace(&name, None, None).await.unwrap();
         }
         let (mut documents, mut pages) = (Vec::new(), Vec::new());
         for _ in 0..11 {

@@ -145,7 +145,10 @@ fn a_workspace_is_made_by_its_owner_at_a_changeset_with_its_log() {
         assert_eq!(repo.engine.caller().await.unwrap(), None);
 
         repo.clock.set(EPOCH_MILLIS + 5);
-        let made = ada.make_workspace(&ws("work"), Some(ids[1])).await.unwrap();
+        let made = ada
+            .make_workspace(&ws("work"), Some(ids[1]), None)
+            .await
+            .unwrap();
         assert_eq!(
             made,
             WorkspaceInfo {
@@ -155,6 +158,7 @@ fn a_workspace_is_made_by_its_owner_at_a_changeset_with_its_log() {
                 base: Some(ids[1]),
                 made: Some(EPOCH_MILLIS + 5),
                 moved: Some(EPOCH_MILLIS + 5),
+                onto: None,
             }
         );
         assert_eq!(
@@ -184,14 +188,14 @@ fn a_workspace_is_made_by_its_owner_at_a_changeset_with_its_log() {
         // Made again, by anyone: refused, naming the owner; nothing changes.
         let bob = repo.engine.clone().acting_for("bob");
         assert_eq!(
-            refusal(bob.make_workspace(&ws("work"), None).await),
+            refusal(bob.make_workspace(&ws("work"), None, None).await),
             Refusal::WorkspaceExists {
                 name: ws("work"),
                 owner: Some("ada".to_owned()),
             }
         );
         assert_eq!(
-            refusal(bob.make_workspace(&default_ws(), None).await),
+            refusal(bob.make_workspace(&default_ws(), None, None).await),
             Refusal::WorkspaceExists {
                 name: default_ws(),
                 owner: None,
@@ -200,20 +204,20 @@ fn a_workspace_is_made_by_its_owner_at_a_changeset_with_its_log() {
         // At a changeset no one made: refused.
         let stranger = ChangesetId::from_hash(urd_types::Hash::from_bytes([7; 32]));
         assert_eq!(
-            refusal(ada.make_workspace(&ws("other"), Some(stranger)).await),
+            refusal(ada.make_workspace(&ws("other"), Some(stranger), None).await),
             Refusal::UnknownChangeset(stranger)
         );
         // With no history, and by an engine that acts for no one: no owner.
         let empty = repo
             .engine
-            .make_workspace(&ws("empty"), None)
+            .make_workspace(&ws("empty"), None, None)
             .await
             .unwrap();
         assert_eq!((empty.head, empty.owner), (None, None));
         // An owner too long to note.
         let too_long = repo.engine.clone().acting_for("x".repeat(256));
         assert_eq!(
-            refusal(too_long.make_workspace(&ws("long"), None).await),
+            refusal(too_long.make_workspace(&ws("long"), None, None).await),
             Refusal::OwnerTooLong { len: 256, max: 255 }
         );
         assert_eq!(repo.engine.workspace_info(&ws("long")).await.unwrap(), None);
@@ -263,10 +267,10 @@ fn workspaces_are_listed_in_pages_all_or_one_owners() {
         let ada = repo.engine.clone().acting_for("ada");
         let ad = repo.engine.clone().acting_for("ad");
         for name in ["a1", "a2", "a3"] {
-            ada.make_workspace(&ws(name), None).await.unwrap();
+            ada.make_workspace(&ws(name), None, None).await.unwrap();
         }
         // An owner whose name starts another's: kept apart.
-        ad.make_workspace(&ws("b1"), None).await.unwrap();
+        ad.make_workspace(&ws("b1"), None, None).await.unwrap();
 
         let names = |page: &urd_engine::WorkspacesPage| -> Vec<String> {
             page.workspaces
@@ -333,7 +337,7 @@ fn a_restore_puts_the_head_back_as_a_new_version_on_the_version_read() {
     run(async {
         let repo = Repo::new().await;
         let ada = repo.engine.clone().acting_for("ada");
-        let made = ada.make_workspace(&ws("w"), None).await.unwrap();
+        let made = ada.make_workspace(&ws("w"), None, None).await.unwrap();
         let (one, v1) = commit(&ada, &ws("w"), None, made.version).await;
         let (two, v2) = commit(&ada, &ws("w"), Some(one), v1).await;
 
@@ -407,7 +411,7 @@ fn a_deleted_workspace_keeps_its_changesets_and_its_name_starts_a_new_life() {
     run(async {
         let repo = Repo::new().await;
         let ada = repo.engine.clone().acting_for("ada");
-        let made = ada.make_workspace(&ws("w"), None).await.unwrap();
+        let made = ada.make_workspace(&ws("w"), None, None).await.unwrap();
         let (one, v1) = commit(&ada, &ws("w"), None, made.version).await;
 
         // On a version no longer current: the lost race.
@@ -426,7 +430,7 @@ fn a_deleted_workspace_keeps_its_changesets_and_its_name_starts_a_new_life() {
         check_rules(&repo.objects, &repo.meta).await.unwrap();
 
         // Made again: a new life, whose log starts at its making.
-        let again = ada.make_workspace(&ws("w"), Some(one)).await.unwrap();
+        let again = ada.make_workspace(&ws("w"), Some(one), None).await.unwrap();
         let log = whole_log(&ada, &ws("w")).await;
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].version, again.version);
@@ -440,16 +444,16 @@ fn the_moves_of_a_name_are_read_after_a_version_oldest_first_across_its_lives() 
     run(async {
         let repo = Repo::new().await;
         let ada = repo.engine.clone().acting_for("ada");
-        let made = ada.make_workspace(&ws("w"), None).await.unwrap();
+        let made = ada.make_workspace(&ws("w"), None, None).await.unwrap();
         let (one, v1) = commit(&ada, &ws("w"), None, made.version).await;
         let (_, v2) = commit(&ada, &ws("w"), Some(one), v1).await;
         // Another workspace moves between: its moves are not those of `w`.
-        let other = ada.make_workspace(&ws("other"), None).await.unwrap();
+        let other = ada.make_workspace(&ws("other"), None, None).await.unwrap();
         let restored = ada.restore_workspace(&ws("w"), v1, v2).await.unwrap();
         ada.delete_workspace(&ws("w"), restored.version)
             .await
             .unwrap();
-        let again = ada.make_workspace(&ws("w"), Some(one)).await.unwrap();
+        let again = ada.make_workspace(&ws("w"), Some(one), None).await.unwrap();
         let all = moves_after(&ada, &ws("w"), 0, MAX_PAGE).await;
         let versions: Vec<u64> = all.iter().map(|entry| entry.version).collect();
         let deleted = versions[4];
@@ -532,14 +536,17 @@ fn each_move_of_a_workspace_is_told_once_after_its_transaction_by_every_way_it_m
             .await
             .unwrap();
         assert!(told.lock().unwrap().is_empty(), "a ref is no workspace");
-        let made = ada.make_workspace(&ws("w"), Some(root)).await.unwrap();
+        let made = ada
+            .make_workspace(&ws("w"), Some(root), None)
+            .await
+            .unwrap();
         let (one, v1) = commit(&ada, &ws("w"), Some(root), made.version).await;
         let (_, v2) = commit(&ada, &ws("w"), Some(one), v1).await;
         let restored = ada.restore_workspace(&ws("w"), v1, v2).await.unwrap();
         // A move that loses its race tells nothing.
         let _ = ada.restore_workspace(&ws("w"), made.version, v1).await;
         let _ = ada.delete_workspace(&ws("w"), v2).await;
-        let _ = ada.make_workspace(&ws("w"), None).await;
+        let _ = ada.make_workspace(&ws("w"), None, None).await;
         let landed = ada
             .land(LandRequest {
                 workspace: ws("w"),
@@ -586,7 +593,10 @@ fn each_move_of_a_workspace_is_told_once_after_its_transaction_by_every_way_it_m
         assert_eq!(logs[&ws("new")][0].moved.by.as_deref(), Some("ada"));
         // An engine told nothing tells no one, and moves all the same.
         let (_, quiet) = telling(repo.engine.clone());
-        repo.engine.make_workspace(&ws("q"), None).await.unwrap();
+        repo.engine
+            .make_workspace(&ws("q"), None, None)
+            .await
+            .unwrap();
         assert!(quiet.lock().unwrap().is_empty());
     });
 }
@@ -677,7 +687,7 @@ async fn check(ops: Vec<Op>) {
     let engine = engine.acting_for("ada");
     let name = ws("w");
     let mut model = Model::default();
-    let made = engine.make_workspace(&name, None).await.unwrap();
+    let made = engine.make_workspace(&name, None, None).await.unwrap();
     model.push(made.version, None, Cause::Made);
     // The head before the last undo, while undos follow each other: the next undo gives it
     // back.

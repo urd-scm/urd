@@ -515,7 +515,7 @@ fn the_history_of_a_workspaces_attachments_goes_with_it_and_the_log_keeps_its_re
         let repo = Repo::new().await;
         let ada = as_user(&repo, "ada");
         let feature = ws("feature");
-        ada.make_workspace(&feature, None).await.unwrap();
+        ada.make_workspace(&feature, None, None).await.unwrap();
         let subject = AttachSubject::Workspace(feature.clone());
         let (k, n) = (kind("plan"), name("plan.md"));
         let mut expected = None;
@@ -576,7 +576,7 @@ fn the_history_of_a_workspaces_attachments_goes_with_it_and_the_log_keeps_its_re
         let versions: Vec<u64> = sets.iter().map(|set| set.version).collect();
         assert_eq!(sequences, versions);
         // A workspace made again under the name starts with no history.
-        ada.make_workspace(&feature, None).await.unwrap();
+        ada.make_workspace(&feature, None, None).await.unwrap();
         assert_eq!(history(&repo, &subject, &k, &n, 10).await, []);
         let content = put(&repo, &plan(4)).await;
         let fresh = ada
@@ -619,7 +619,7 @@ fn a_workspace_whose_history_outgrows_one_transaction_is_deleted_whole() {
         let repo = Repo::new().await;
         let ada = as_user(&repo, "ada");
         let big = ws("big");
-        ada.make_workspace(&big, None).await.unwrap();
+        ada.make_workspace(&big, None, None).await.unwrap();
         let subject = AttachSubject::Workspace(big.clone());
         let (k, n) = (kind("plan"), name("p"));
         let contents = [put(&repo, &plan(1)).await, put(&repo, &plan(2)).await];

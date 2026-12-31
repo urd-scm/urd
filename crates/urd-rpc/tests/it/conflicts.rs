@@ -59,7 +59,10 @@ async fn held(client: &RemoteClient) -> (ChangesetId, ChangesetId, Synced) {
         .make_ref(&main, root, RefRules::default())
         .await
         .unwrap();
-    let info = client.make_workspace(&ws("w"), Some(root)).await.unwrap();
+    let info = client
+        .make_workspace(&ws("w"), Some(root), None)
+        .await
+        .unwrap();
     let (ours_bytes, _) = encoded(&known(client, Some(root), "f", b"1\nours\n3\n", 2).await);
     let created = client
         .create_changesets(&ws("w"), vec![ours_bytes], info.version)

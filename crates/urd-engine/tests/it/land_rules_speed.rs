@@ -159,7 +159,10 @@ where
             parent = id;
         }
         let workspace = WorkspaceName::new(name).unwrap();
-        let info = engine.make_workspace(&workspace, Some(base)).await.unwrap();
+        let info = engine
+            .make_workspace(&workspace, Some(base), None)
+            .await
+            .unwrap();
         let created = engine
             .create_changesets(&workspace, changesets, info.version)
             .await

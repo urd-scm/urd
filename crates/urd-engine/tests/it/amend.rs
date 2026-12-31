@@ -99,7 +99,10 @@ async fn stack<A: RepoApi>(
     stack: Vec<Vec<(&str, &[u8])>>,
     millis: i64,
 ) -> (Vec<ChangesetId>, u64) {
-    let info = api.make_workspace(&ws(name), Some(base)).await.unwrap();
+    let info = api
+        .make_workspace(&ws(name), Some(base), None)
+        .await
+        .unwrap();
     let mut parent = base;
     let mut ids = Vec::new();
     let mut batch = Vec::new();
@@ -1206,7 +1209,10 @@ async fn stacked(
 ) -> (Vec<BTreeMap<usize, Option<Vec<u8>>>>, Created) {
     let mut does: Vec<BTreeMap<usize, Option<Vec<u8>>>> = Vec::new();
     let mut tree = Model::new();
-    let info = engine.make_workspace(&ws("w"), Some(root)).await.unwrap();
+    let info = engine
+        .make_workspace(&ws("w"), Some(root), None)
+        .await
+        .unwrap();
     let mut batch = Vec::new();
     let mut parent = root;
     for (step, files) in drawn.iter().enumerate() {

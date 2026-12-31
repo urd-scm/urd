@@ -126,7 +126,7 @@ fn amend(
 /// Commits ten files and amends the head with ten files, in turns, on the workspace `name`
 /// of `repo`: the times of each.
 async fn heads<A: RepoApi>(repo: &A, name: &WorkspaceName) -> (Vec<Duration>, Vec<Duration>) {
-    let made = repo.make_workspace(name, None).await.unwrap();
+    let made = repo.make_workspace(name, None, None).await.unwrap();
     let (mut head, mut version) = (None::<ChangesetId>, made.version);
     let files: Vec<usize> = (0..FILES).collect();
     let (mut commits, mut amends) = (Vec::new(), Vec::new());
@@ -171,7 +171,7 @@ async fn heads<A: RepoApi>(repo: &A, name: &WorkspaceName) -> (Vec<Duration>, Ve
 /// Amends, again and again, the changeset five below the head of a stack of ten on the
 /// workspace `name` of `repo`, each time with a file none above touches: the times.
 async fn below<A: RepoApi>(repo: &A, name: &WorkspaceName) -> Vec<Duration> {
-    let made = repo.make_workspace(name, None).await.unwrap();
+    let made = repo.make_workspace(name, None, None).await.unwrap();
     let mut stack: Vec<ChangesetId> = Vec::new();
     let mut version = made.version;
     for n in 0..STACK {
@@ -217,7 +217,7 @@ async fn below<A: RepoApi>(repo: &A, name: &WorkspaceName) -> Vec<Duration> {
 /// Gives a change fifty versions, by forty-nine amends of the head of the workspace `name`
 /// of `repo`, then reads them again and again: the times of the reads.
 async fn versions<A: RepoApi>(repo: &A, name: &WorkspaceName) -> Vec<Duration> {
-    let made = repo.make_workspace(name, None).await.unwrap();
+    let made = repo.make_workspace(name, None, None).await.unwrap();
     let contents = bytes(300, 0);
     repo.put_contents(vec![contents.clone()]).await.unwrap();
     let mut changeset = common::changeset(&[], "v", &contents, 0);

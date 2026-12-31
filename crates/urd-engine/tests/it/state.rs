@@ -181,6 +181,7 @@ fn the_bytes_of_a_workspace_are_frozen() {
         base: Some(id(1)),
         made: Some(1_767_225_600_000),
         moved: Some(-5),
+        onto: None,
     };
     let whole_bytes = [
         &[0xa5, 0x00][..],
@@ -530,12 +531,12 @@ fn a_workspace_decodes_strictly_and_names_its_key() {
         assert_eq!(head(bytes), wrong(key, StateProblem::Cbor(error)));
     }
     assert_eq!(head(&[0x80]), wrong(key, StateProblem::NotAMap));
-    // {5: id}: unknown.
-    let unknown = [&[0xa1, 0x05][..], &id_bytes(1)].concat();
-    assert_eq!(head(&unknown), wrong(key, StateProblem::UnknownField(5)));
-    // {0: id, 5: 0}: unknown after a known field.
-    let after = [&[0xa2, 0x00][..], &id_bytes(1), &[0x05, 0x00]].concat();
-    assert_eq!(head(&after), wrong(key, StateProblem::UnknownField(5)));
+    // {6: id}: unknown.
+    let unknown = [&[0xa1, 0x06][..], &id_bytes(1)].concat();
+    assert_eq!(head(&unknown), wrong(key, StateProblem::UnknownField(6)));
+    // {0: id, 6: 0}: unknown after a known field.
+    let after = [&[0xa2, 0x00][..], &id_bytes(1), &[0x06, 0x00]].concat();
+    assert_eq!(head(&after), wrong(key, StateProblem::UnknownField(6)));
     // {1: 0}: an owner not a text; {2: "a"}: a base not an id; {3: "a"}, {4: 2^63}: times
     // not times.
     assert_eq!(
@@ -581,16 +582,20 @@ fn a_move_decodes_strictly_and_names_its_key() {
         moved(&[0xa1, 0x02, 0x00]),
         wrong(key, StateProblem::MissingField(3))
     );
-    // {2: 0, 3: 5}: an unknown cause.
+    // {2: 0, 3: 6}: an unknown cause.
     assert_eq!(
-        moved(&[0xa2, 0x02, 0x00, 0x03, 0x05]),
-        wrong(key, StateProblem::UnknownCause(5))
+        moved(&[0xa2, 0x02, 0x00, 0x03, 0x06]),
+        wrong(key, StateProblem::UnknownCause(6))
     );
     // {2: 0, 3: 4}: a land with no head after.
     assert_eq!(
         moved(&[0xa2, 0x02, 0x00, 0x03, 0x04]),
         wrong(key, StateProblem::Inconsistent)
     );
+    // {0: id, 2: 0, 3: 5}: the ref set, the head moved; {2: 0, 3: 5}: the ref set, no head.
+    let retargeted = [&[0xa3, 0x00][..], &id_bytes(1), &[0x02, 0x00, 0x03, 0x05]].concat();
+    assert_eq!(moved(&retargeted), wrong(key, StateProblem::Inconsistent));
+    assert_eq!(moved(&[0xa2, 0x02, 0x00, 0x03, 0x05]), Ok(()));
     // {2: 0, 3: 0, 8: 0}: an unknown field.
     assert_eq!(
         moved(&[0xa3, 0x02, 0x00, 0x03, 0x00, 0x08, 0x00]),

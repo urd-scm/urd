@@ -610,6 +610,7 @@ handlers! {
     create_changesets: CreateChangesetsRequest => CreateChangesetsResponse,
     restore_workspace: RestoreWorkspaceRequest => RestoreWorkspaceResponse,
     delete_workspace: DeleteWorkspaceRequest => DeleteWorkspaceResponse,
+    set_workspace_onto: SetWorkspaceOntoRequest => SetWorkspaceOntoResponse,
     land: LandRequest => LandResponse [landed],
     commit_files: CommitFilesRequest => CommitFilesResponse [made_landed: land],
     revert: RevertRequest => RevertResponse [made_landed: land],
@@ -828,7 +829,11 @@ mod calls {
     ) -> Answer<pb::MakeWorkspaceResponse> {
         let name = wire::workspace_name(&request.name)?;
         let base = wire::maybe_id(request.base.as_deref(), "base")?;
-        let info = repo.make_workspace(&name, base).await.map_err(failed)?;
+        let onto = wire::maybe_ref_name(request.onto.as_deref(), "onto")?;
+        let info = repo
+            .make_workspace(&name, base, onto.as_ref())
+            .await
+            .map_err(failed)?;
         Ok(pb::MakeWorkspaceResponse {
             workspace: buffa::MessageField::some(wire::workspace_info_message(&info)),
             ..Default::default()
@@ -913,6 +918,24 @@ mod calls {
             .await
             .map_err(failed)?;
         Ok(pb::DeleteWorkspaceResponse::default())
+    }
+
+    pub(super) async fn set_workspace_onto<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        request: pb::SetWorkspaceOntoRequest,
+    ) -> Answer<pb::SetWorkspaceOntoResponse> {
+        let name = wire::workspace_name(&request.name)?;
+        let onto = wire::maybe_ref_name(request.onto.as_deref(), "onto")?;
+        owned(repo, who, &name).await?;
+        let info = repo
+            .set_workspace_onto(&name, onto.as_ref(), request.expected)
+            .await
+            .map_err(failed)?;
+        Ok(pb::SetWorkspaceOntoResponse {
+            workspace: buffa::MessageField::some(wire::workspace_info_message(&info)),
+            ..Default::default()
+        })
     }
 
     pub(super) async fn create_changesets<A: RepoApi>(

@@ -226,6 +226,8 @@ enum Cause {
   // Its stack was rebased onto a newer base: its head is the last changeset rebased, or
   // the base for a workspace of no changesets of its own.
   CAUSE_SYNCED = 8;
+  // The ref its work goes onto was set: its head did not move.
+  CAUSE_RETARGETED = 9;
 }
 
 // One move of the head of a workspace, as its log keeps it, and as `urd.repo.v1.WorkspaceMove`

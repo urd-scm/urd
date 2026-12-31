@@ -317,7 +317,7 @@ async fn check(count: usize, steps: Vec<Step>) {
     let client = &watched.client;
     let names: Vec<WorkspaceName> = (0..count).map(|n| ws(&format!("w{n}"))).collect();
     for name in &names {
-        client.make_workspace(name, None).await.unwrap();
+        client.make_workspace(name, None, None).await.unwrap();
     }
     let mut watchers = Vec::new();
     let mut n = 0;
@@ -361,7 +361,7 @@ async fn check(count: usize, steps: Vec<Step>) {
             }
             Step::Make(at) => {
                 if client.workspace(&names[at]).await.unwrap().is_none() {
-                    client.make_workspace(&names[at], None).await.unwrap();
+                    client.make_workspace(&names[at], None, None).await.unwrap();
                 }
             }
             Step::Watch(asked) => {
@@ -456,7 +456,7 @@ fn a_watch_gives_the_workspace_as_it_is_then_each_move_with_its_cause() {
     run(async {
         let watched = Watched::start().await;
         let client = &watched.client;
-        let made = client.make_workspace(&ws("w"), None).await.unwrap();
+        let made = client.make_workspace(&ws("w"), None, None).await.unwrap();
         let mut watch = client
             .watch_workspaces(&[(ws("w"), None), (ws("gone"), None)])
             .await
@@ -606,8 +606,11 @@ fn a_move_told_late_out_of_order_or_twice_is_given_once_in_order_from_the_log() 
         )
         .await;
         let client = server.client(&env, "mono");
-        let made = client.make_workspace(&ws("w"), None).await.unwrap();
-        let other = client.make_workspace(&ws("other"), None).await.unwrap();
+        let made = client.make_workspace(&ws("w"), None, None).await.unwrap();
+        let other = client
+            .make_workspace(&ws("other"), None, None)
+            .await
+            .unwrap();
         let mut watch = client.watch_workspaces(&[(ws("w"), None)]).await.unwrap();
         assert!(watch.next().await.unwrap().unwrap().current);
         let (mut head, mut version) = (None, made.version);
@@ -648,7 +651,7 @@ fn a_watch_cut_by_the_servers_stop_opens_again_where_it_was_and_misses_nothing()
     run(async {
         let watched = Watched::start().await;
         let client = &watched.client;
-        let made = client.make_workspace(&ws("w"), None).await.unwrap();
+        let made = client.make_workspace(&ws("w"), None, None).await.unwrap();
         let mut watch = client
             .watch_workspaces(&[(ws("w"), Some(made.version))])
             .await
@@ -683,7 +686,7 @@ fn a_watch_cut_by_the_servers_stop_opens_again_where_it_was_and_misses_nothing()
             };
         }
         engine.delete_workspace(&ws("w"), version).await.unwrap();
-        engine.make_workspace(&ws("w"), head).await.unwrap();
+        engine.make_workspace(&ws("w"), head, None).await.unwrap();
         // Served again: from the last version it saw, every move since, once.
         let again = Watched::serve(env, repo, &ServiceOptions::default()).await;
         let seen_at = seen[&ws("w")].version().unwrap();
@@ -723,7 +726,7 @@ fn a_watcher_too_slow_to_keep_up_is_ended_and_the_next_watch_catches_up_from_the
         let watched = Watched::start().await;
         let made = watched
             .client
-            .make_workspace(&ws("w"), None)
+            .make_workspace(&ws("w"), None, None)
             .await
             .unwrap();
         let mut watch = watched
@@ -798,7 +801,11 @@ fn a_watch_needs_a_token_that_reads_the_repository_as_reading_a_workspace_does()
             .with_interceptor(Arc::new(Guard::repositories(env.clone(), verifier)));
         let repo = Repo::new(env.clone()).await;
         let watched = Watched::serve(env.clone(), repo, &options).await;
-        let made = watched.engine.make_workspace(&ws("w"), None).await.unwrap();
+        let made = watched
+            .engine
+            .make_workspace(&ws("w"), None, None)
+            .await
+            .unwrap();
         let mint = |repos: Repos, op: Op| {
             key.mint(
                 &env,

@@ -109,7 +109,10 @@ async fn overlapping<A: RepoApi>(engine: &A, files: usize) -> Vec<LandRequest> {
     let mut requests = Vec::new();
     for (n, name) in names.iter().enumerate() {
         let workspace = WorkspaceName::new(format!("w{n}")).unwrap();
-        let info = engine.make_workspace(&workspace, Some(root)).await.unwrap();
+        let info = engine
+            .make_workspace(&workspace, Some(root), None)
+            .await
+            .unwrap();
         let bytes = common::changeset_of(&[root], &[(name, OURS)], 3 + i64::try_from(n).unwrap());
         let created = engine
             .create_changesets(&workspace, vec![bytes], info.version)

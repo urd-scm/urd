@@ -181,7 +181,7 @@ impl<E: Env, O: ObjectBackend + Clone, M: MetaBackend + Clone> World<E, O, M> {
     async fn stack(&self, workspace: &str, files: &[(&str, Vec<u8>)], millis: i64) -> u64 {
         let info = self
             .engine
-            .make_workspace(&ws(workspace), Some(self.root))
+            .make_workspace(&ws(workspace), Some(self.root), None)
             .await
             .unwrap();
         let (bytes, _) = self.commit(self.root, files, millis).await;

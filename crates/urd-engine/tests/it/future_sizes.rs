@@ -35,7 +35,7 @@ fn size4<A, B, C, D, F: Future>(_: impl FnOnce(A, B, C, D) -> F) -> usize {
 #[test]
 fn the_futures_of_the_calls_that_make_or_name_changesets_stay_small() {
     let create = size4(<Repo as RepoApi>::create_changesets);
-    let workspace = size3(<Repo as RepoApi>::make_workspace);
+    let workspace = size4(<Repo as RepoApi>::make_workspace);
     for (name, size, bound) in [
         ("create_changesets", create, 512),
         (

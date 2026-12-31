@@ -100,7 +100,10 @@ async fn stack<A: RepoApi>(
     stack: Vec<Vec<(&str, FileChange)>>,
     millis: i64,
 ) -> (Vec<ChangesetId>, u64) {
-    let info = api.make_workspace(&ws(name), Some(base)).await.unwrap();
+    let info = api
+        .make_workspace(&ws(name), Some(base), None)
+        .await
+        .unwrap();
     let mut parent = base;
     let mut ids = Vec::new();
     let mut batch = Vec::new();
@@ -451,7 +454,10 @@ fn a_snapshot_in_the_stack_is_refused() {
             ))
             .await
             .unwrap();
-        let info = engine.make_workspace(&ws("snap"), Some(id)).await.unwrap();
+        let info = engine
+            .make_workspace(&ws("snap"), Some(id), None)
+            .await
+            .unwrap();
         assert_eq!(
             land_refusal(engine.land(request("snap", info.version)).await),
             LandRefusal::Snapshot { id }
@@ -691,7 +697,10 @@ fn an_empty_stack_is_up_to_date_and_moves_nothing() {
     run(async {
         let (repo, root) = repository().await;
         let engine = &repo.engine;
-        let info = engine.make_workspace(&ws("w"), Some(root)).await.unwrap();
+        let info = engine
+            .make_workspace(&ws("w"), Some(root), None)
+            .await
+            .unwrap();
         let landed = engine.land(request("w", info.version)).await.unwrap();
         let now = engine.reference(&main_ref()).await.unwrap().unwrap();
         assert!(landed.up_to_date());
@@ -761,7 +770,7 @@ fn a_changeset_that_landed_already_does_not_land_again() {
         let landed = engine.land(request("w", version)).await.unwrap();
         // The same changeset, from another workspace, after the ref moved back.
         let info = engine
-            .make_workspace(&ws("again"), Some(ids[0]))
+            .make_workspace(&ws("again"), Some(ids[0]), None)
             .await
             .unwrap();
         let now = engine.reference(&main_ref()).await.unwrap().unwrap();

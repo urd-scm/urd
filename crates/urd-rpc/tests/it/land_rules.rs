@@ -195,7 +195,10 @@ async fn work(
     file: &str,
     n: u64,
 ) -> (ChangesetId, u64) {
-    let info = client.make_workspace(&ws(name), Some(base)).await.unwrap();
+    let info = client
+        .make_workspace(&ws(name), Some(base), None)
+        .await
+        .unwrap();
     let changes = BTreeMap::from([(path(file), write(&content(n)))]);
     let (bytes, id) = encoded(&changeset(
         &[base],

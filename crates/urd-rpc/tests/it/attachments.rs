@@ -74,7 +74,7 @@ impl Checked {
         engine
             .clone()
             .acting_for("ada")
-            .make_workspace(&feature(), None)
+            .make_workspace(&feature(), None, None)
             .await
             .unwrap();
         let engine = Arc::new(engine);
@@ -473,7 +473,7 @@ fn the_answers_and_refusals_over_the_wire_are_the_engines() {
             .await
             .unwrap();
         let local = Arc::new(engine.acting_for("ada"));
-        local.make_workspace(&feature(), None).await.unwrap();
+        local.make_workspace(&feature(), None, None).await.unwrap();
         let server = Server::start(&env, vec![("mono", Arc::clone(&local))]).await;
         let remote = server.client(&env, "mono");
         let content = put(&remote, b"# plan\n").await;
@@ -725,7 +725,7 @@ fn the_history_and_the_old_versions_over_the_wire_are_the_engines() {
             .await
             .unwrap();
         let local = Arc::new(engine.acting_for("ada"));
-        local.make_workspace(&feature(), None).await.unwrap();
+        local.make_workspace(&feature(), None, None).await.unwrap();
         let server = Server::start(&env, vec![("mono", Arc::clone(&local))]).await;
         let remote = server.client(&env, "mono");
         let (plan, notes) = (name("dir/plan.md"), name("notes.md"));

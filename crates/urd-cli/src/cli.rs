@@ -173,7 +173,8 @@ pub enum Command {
     Unmount(UnmountArgs),
     /// Serve paths of a virtual working copy, as a build's output, from folders on the local disk
     Redirect(RedirectArgs),
-    /// Make, list, show, watch or delete workspaces, and read their logs
+    /// Make, list, show, watch or delete workspaces, set the ref their work goes onto, and
+    /// read their logs
     Ws(WsArgs),
     /// Follow another workspace, or a ref, with the files of its head
     Switch(SwitchArgs),
@@ -770,7 +771,7 @@ pub struct CommitFilesArgs {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
 pub struct SyncArgs {
     /// In a working copy that follows a workspace, the ref the server rebases its stack onto
-    /// when the ref moved past its base: `main` if not given
+    /// when the ref moved past its base: the workspace's own if not given, else `main`
     #[arg(long, value_name = "REF", value_parser = ref_name)]
     pub onto: Option<RefName>,
 }
@@ -845,9 +846,13 @@ pub enum WsCommand {
         /// The workspace's name: lowercase letters, digits, `.`, `_` and `-`
         #[arg(value_name = "NAME", value_parser = workspace_name)]
         name: WorkspaceName,
-        /// The changeset it starts at
+        /// The changeset it starts at: a ref named here is the one its work goes onto
         #[arg(long, value_name = "REVISION", default_value = "@")]
         from: String,
+        /// The ref its work goes onto, which `urd sync` and `urd land` take when not given
+        /// one: the ref `--from` names if not given
+        #[arg(long, value_name = "REF", value_parser = ref_name)]
+        onto: Option<RefName>,
     },
     /// List the workspaces, each with its owner and its head
     List {
@@ -866,6 +871,16 @@ pub enum WsCommand {
         /// The workspace
         #[arg(value_name = "NAME", value_parser = workspace_name)]
         name: Option<WorkspaceName>,
+    },
+    /// Set the ref a workspace's work goes onto, which `urd sync` and `urd land` take when
+    /// not given one
+    SetOnto {
+        /// The workspace
+        #[arg(value_name = "NAME", value_parser = workspace_name)]
+        name: WorkspaceName,
+        /// The ref, which the repository must have
+        #[arg(value_name = "REF", value_parser = ref_name)]
+        reference: RefName,
     },
     /// Show the log of a workspace, its newest version first: every move of its head
     Log {
@@ -1004,7 +1019,7 @@ pub struct ResolveArgs {
 /// The arguments of `urd land`.
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
 pub struct LandArgs {
-    /// The ref to land onto: `main` if not given
+    /// The ref to land onto: the workspace's own if not given, else `main`
     #[arg(long, value_name = "REF", value_parser = ref_name)]
     pub onto: Option<RefName>,
     /// Land the stack as one changeset of its net changes

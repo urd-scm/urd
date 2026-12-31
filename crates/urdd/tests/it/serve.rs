@@ -550,7 +550,10 @@ fn lands_at_once_through_the_server_each_land_once_committed_as_its_committer() 
         let mut requests = Vec::new();
         for n in 0..25_u64 {
             let workspace = urd_engine::WorkspaceName::new(format!("w{n}")).unwrap();
-            let info = repo.make_workspace(&workspace, Some(base)).await.unwrap();
+            let info = repo
+                .make_workspace(&workspace, Some(base), None)
+                .await
+                .unwrap();
             let file = if n == 24 {
                 "g0".to_owned()
             } else {
@@ -895,7 +898,7 @@ fn a_graft_and_its_land_in_the_same_call_are_committed_as_the_server() {
             .unwrap();
         // main moves on with a file of its own, by files committed and landed at once.
         let other = urd_engine::WorkspaceName::new("other").unwrap();
-        let info = repo.make_workspace(&other, Some(base)).await.unwrap();
+        let info = repo.make_workspace(&other, Some(base), None).await.unwrap();
         let edits = BTreeMap::from([(
             common::path("h"),
             urd_engine::Edit::Put {
@@ -922,7 +925,7 @@ fn a_graft_and_its_land_in_the_same_call_are_committed_as_the_server() {
         // The fix grafted on a workspace at the base, and landed onto main, rebased past
         // `h`: the graft and the changeset landed are both committed by the server.
         let pick = urd_engine::WorkspaceName::new("pick").unwrap();
-        let info = repo.make_workspace(&pick, Some(base)).await.unwrap();
+        let info = repo.make_workspace(&pick, Some(base), None).await.unwrap();
         let grafted = repo
             .graft(urd_engine::Graft {
                 workspace: pick.clone(),

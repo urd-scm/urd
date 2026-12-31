@@ -113,7 +113,7 @@ async fn stack<A: RepoApi>(
     round: usize,
     shared: &[String],
 ) -> u64 {
-    let made = repo.make_workspace(name, Some(base)).await.unwrap();
+    let made = repo.make_workspace(name, Some(base), None).await.unwrap();
     let mut parent = base;
     let mut batch = Vec::new();
     for n in 0..STACK {
@@ -216,7 +216,7 @@ fn report(what: &str, durations: &[Duration], budget: Duration) {
 async fn measure<A: RepoApi>(repo: &A, on: &str) {
     let main = RefName::new("main").unwrap();
     let made = repo
-        .make_workspace(&WorkspaceName::new("root").unwrap(), None)
+        .make_workspace(&WorkspaceName::new("root").unwrap(), None, None)
         .await
         .unwrap();
     let contents = bytes("root", "base");

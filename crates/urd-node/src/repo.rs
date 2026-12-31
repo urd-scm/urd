@@ -380,8 +380,9 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         &self,
         name: &WorkspaceName,
         base: Option<ChangesetId>,
+        onto: Option<&RefName>,
     ) -> Result<WorkspaceInfo, Error> {
-        self.written(self.upstream.make_workspace(name, base).await)
+        self.written(self.upstream.make_workspace(name, base, onto).await)
     }
 
     async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
@@ -417,6 +418,15 @@ impl<E: Env> RepoApi for NodeRepo<E> {
                 .restore_workspace(name, version, expected)
                 .await,
         )
+    }
+
+    async fn set_workspace_onto(
+        &self,
+        name: &WorkspaceName,
+        onto: Option<&RefName>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.written(self.upstream.set_workspace_onto(name, onto, expected).await)
     }
 
     async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {

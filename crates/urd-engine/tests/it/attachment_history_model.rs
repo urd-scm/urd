@@ -391,7 +391,7 @@ async fn step(repo: &Repo, model: &mut Model, seen: &Seen, op: &Op, millis: i64)
             repo.engine
                 .clone()
                 .acting_for("ada")
-                .make_workspace(&WorkspaceName::new(WORKSPACE).unwrap(), None)
+                .make_workspace(&WorkspaceName::new(WORKSPACE).unwrap(), None, None)
                 .await
                 .unwrap();
             model.workspace = true;
@@ -505,7 +505,7 @@ async fn check(ops: Vec<Op>, seen: &Seen) {
     repo.engine
         .clone()
         .acting_for("ada")
-        .make_workspace(&WorkspaceName::new(WORKSPACE).unwrap(), None)
+        .make_workspace(&WorkspaceName::new(WORKSPACE).unwrap(), None, None)
         .await
         .unwrap();
     let mut model = Model {

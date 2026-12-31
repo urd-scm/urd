@@ -8,7 +8,7 @@
 //! |---|---|
 //! | [`FORMAT_KEY`], `engine/format` | [`FORMAT`], the ASCII bytes `1` |
 //! | [`KNOWN_KEY`], `engine/known` | empty: put by every transaction that writes entries of the index |
-//! | `ws/<name>` ([`workspace_key`]) | the workspace: its head, owner, base and times ([`encode_workspace`]) |
+//! | `ws/<name>` ([`workspace_key`]) | the workspace: its head, owner, base, times and the ref its work goes onto ([`encode_workspace`]) |
 //! | `wslog/<name>/`, then 8 bytes ([`log_prefix`]) | one move of the head ([`Move`]) |
 //! | `wsown/`, the length of an owner's name in one byte, the name, then a workspace's ([`owner_key`]) | empty ([`DIR_VALUE`]): the workspace is the owner's |
 //! | `idx/cs/`, then the 32 bytes of an id ([`index_key`]) | empty ([`INDEX_VALUE`]) |
@@ -1053,11 +1053,12 @@ pub fn decode_mapped(key: &[u8], bytes: &[u8]) -> Result<ChangesetId, StateError
 /// A workspace as its key holds it: its head, and what is known of it besides. The
 /// version is the key's, not in the value.
 ///
-/// Its bytes are the map `{0: head, 1: owner, 2: base, 3: made, 4: moved}`: the head and the
-/// base, each the 32 bytes of an id; the owner's name, a text; the times it was made and
-/// last moved, in milliseconds since the Unix epoch. Each field is left out when it has no
-/// value: a workspace made before owners were kept holds its head alone, and reads as a
-/// workspace of no owner, no base and no times.
+/// Its bytes are the map `{0: head, 1: owner, 2: base, 3: made, 4: moved, 5: onto}`: the
+/// head and the base, each the 32 bytes of an id; the owner's name, a text; the times it
+/// was made and last moved, in milliseconds since the Unix epoch; the name of the ref its
+/// work goes onto, a text. Each field is left out when it has no value: a workspace made
+/// before owners were kept holds its head alone, and reads as a workspace of no owner, no
+/// base and no times; one made before the ref was kept reads as one of no ref.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct WorkspaceRecord {
     /// The changeset it is at: `None` in a repository without history.
@@ -1071,6 +1072,9 @@ pub struct WorkspaceRecord {
     pub made: Option<i64>,
     /// When its head last moved, in milliseconds since the Unix epoch.
     pub moved: Option<i64>,
+    /// The ref its work goes onto: the one it was made from, or set since. `None` for a
+    /// workspace made from a changeset alone, or before the ref was kept.
+    pub onto: Option<RefName>,
 }
 
 /// The bytes of `record`, a workspace: see [`WorkspaceRecord`].
@@ -1097,6 +1101,9 @@ pub fn encode_workspace(record: &WorkspaceRecord) -> Vec<u8> {
     if let Some(moved) = record.moved {
         fields.push((4, Value::int(moved)));
     }
+    if let Some(onto) = &record.onto {
+        fields.push((5, Value::Text(onto.as_str().to_owned())));
+    }
     encode(&Value::Map(fields))
 }
 
@@ -1113,6 +1120,7 @@ pub fn decode_workspace(key: &[u8], bytes: &[u8]) -> Result<WorkspaceRecord, Sta
     let base = fields.id(2)?;
     let made = fields.optional_millis(3)?;
     let moved = fields.optional_millis(4)?;
+    let onto = fields.reference(5)?;
     fields.finish()?;
     Ok(WorkspaceRecord {
         head,
@@ -1120,6 +1128,7 @@ pub fn decode_workspace(key: &[u8], bytes: &[u8]) -> Result<WorkspaceRecord, Sta
         base,
         made,
         moved,
+        onto,
     })
 }
 
@@ -1155,15 +1164,15 @@ pub fn decode_head(key: &[u8], bytes: &[u8]) -> Result<Option<ChangesetId>, Stat
 /// restored, 7: how}`: the heads before and after the move, each the 32 bytes of an id and
 /// left out when there was none; the time of the move, in milliseconds since the Unix epoch
 /// (an integer, negative before it); the cause, `0` for [`Cause::Made`], `1` for
-/// [`Cause::Created`], [`Cause::Amended`] and [`Cause::Synced`], `2` for [`Cause::Restored`] and
-/// [`Cause::Undone`], `3` for [`Cause::Deleted`] and `4` for [`Cause::Landed`]; who moved
-/// it, a text, left out when the engine acted for no one; the version of the workspace
-/// before the move, left out when there was none; for a restore or an undo, the version
-/// whose head it restored; and how the move did what its cause says, `1` for an amend
-/// among creations and for an undo among restores, `2` for a sync among creations, left
-/// out otherwise. A move written
-/// before owners were kept has none of the keys from 4; one written before amends and
-/// undos has no key 7, and reads as a creation or a restore.
+/// [`Cause::Created`], [`Cause::Amended`] and [`Cause::Synced`], `2` for
+/// [`Cause::Restored`] and [`Cause::Undone`], `3` for [`Cause::Deleted`], `4` for
+/// [`Cause::Landed`] and `5` for [`Cause::Retargeted`]; who moved it, a text, left out when
+/// the engine acted for no one; the version of the workspace before the move, left out when
+/// there was none; for a restore or an undo, the version whose head it restored; and how
+/// the move did what its cause says, `1` for an amend among creations and for an undo among
+/// restores, `2` for a sync among creations, left out otherwise. A move written before
+/// owners were kept has none of the keys from 4; one written before amends and undos has no
+/// key 7, and reads as a creation or a restore.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Move {
     /// The head before the move.
@@ -1216,6 +1225,10 @@ pub enum Cause {
     /// the head after is the last changeset rebased, or the base itself for a workspace of
     /// no changesets of its own.
     Synced,
+    /// The ref its work goes onto was set
+    /// ([`RepoApi::set_workspace_onto`](crate::RepoApi::set_workspace_onto)): the head
+    /// after is the head before, which did not move; the workspace's record holds the ref.
+    Retargeted,
 }
 
 impl Cause {
@@ -1226,6 +1239,7 @@ impl Cause {
             Self::Restored { .. } | Self::Undone { .. } => 2,
             Self::Deleted => 3,
             Self::Landed => 4,
+            Self::Retargeted => 5,
         }
     }
 
@@ -1235,9 +1249,12 @@ impl Cause {
         match self {
             Self::Amended | Self::Undone { .. } => Some(HOW_OTHER),
             Self::Synced => Some(HOW_SYNCED),
-            Self::Made | Self::Created | Self::Restored { .. } | Self::Deleted | Self::Landed => {
-                None
-            }
+            Self::Made
+            | Self::Created
+            | Self::Restored { .. }
+            | Self::Deleted
+            | Self::Landed
+            | Self::Retargeted => None,
         }
     }
 
@@ -1250,7 +1267,8 @@ impl Cause {
             | Self::Deleted
             | Self::Landed
             | Self::Amended
-            | Self::Synced => None,
+            | Self::Synced
+            | Self::Retargeted => None,
         }
     }
 }
@@ -1292,8 +1310,9 @@ impl Move {
     /// The move whose bytes are `bytes`, at `key`: the reverse of [`encode`](Self::encode).
     ///
     /// A move that made the workspace has no head before; one of created changesets, or of
-    /// an amend, has a head after; a deletion has none after; a restore or an undo, and only
-    /// they, name the version they restored; key 7 is only of an amend, a sync or an undo.
+    /// an amend, has a head after; a deletion has none after; a setting of the ref has the
+    /// same head before and after; a restore or an undo, and only they, name the version
+    /// they restored; key 7 is only of an amend, a sync or an undo.
     ///
     /// # Errors
     ///
@@ -1319,7 +1338,8 @@ impl Move {
             (2, Some(version), Some(HOW_OTHER)) => Cause::Undone { version },
             (3, None, None) => Cause::Deleted,
             (4, None, None) => Cause::Landed,
-            (0..=4, _, _) => return Err(fields.error(StateProblem::Inconsistent)),
+            (5, None, None) => Cause::Retargeted,
+            (0..=5, _, _) => return Err(fields.error(StateProblem::Inconsistent)),
             (code, _, _) => return Err(fields.error(StateProblem::UnknownCause(code))),
         };
         let consistent = match cause {
@@ -1327,6 +1347,7 @@ impl Move {
             Cause::Created | Cause::Landed | Cause::Amended | Cause::Synced => after.is_some(),
             Cause::Restored { .. } | Cause::Undone { .. } => true,
             Cause::Deleted => after.is_none(),
+            Cause::Retargeted => before == after,
         };
         if !consistent {
             return Err(fields.error(StateProblem::Inconsistent));
@@ -2604,6 +2625,13 @@ impl<'a> Fields<'a> {
             .text(n)?
             .ok_or_else(|| self.error(StateProblem::MissingField(n)))?;
         AttachmentKind::new(text).map_err(|_| self.error(StateProblem::Malformed(n)))
+    }
+
+    /// The field `n`, the name of a ref, if the map has it.
+    fn reference(&mut self, n: u64) -> Result<Option<RefName>, StateError> {
+        self.text(n)?
+            .map(|text| RefName::new(text).map_err(|_| self.error(StateProblem::Malformed(n))))
+            .transpose()
     }
 
     /// The field `n`, the name of an attachment.

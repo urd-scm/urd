@@ -117,7 +117,8 @@ fn remembering_a_refusal_of_ten_files_costs_the_refusal_little() {
             let mut requests = Vec::new();
             for side in ["w", "o"] {
                 let workspace = WorkspaceName::new(format!("{side}{run}")).unwrap();
-                let info = engine.make_workspace(&workspace, Some(root)).await.unwrap();
+                let made = engine.make_workspace(&workspace, Some(root), None);
+                let info = made.await.unwrap();
                 let millis = 10 + i64::try_from(run).unwrap();
                 let (bytes, _) = encoded(&changeset(&[root], all(&ours), millis));
                 let created = engine

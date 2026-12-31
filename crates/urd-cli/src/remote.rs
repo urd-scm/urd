@@ -845,8 +845,9 @@ impl<E: Env> RepoApi for Remote<E> {
         &self,
         name: &WorkspaceName,
         base: Option<ChangesetId>,
+        onto: Option<&RefName>,
     ) -> Result<WorkspaceInfo, Error> {
-        self.inner.client.make_workspace(name, base).await
+        self.inner.client.make_workspace(name, base, onto).await
     }
 
     async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
@@ -881,6 +882,37 @@ impl<E: Env> RepoApi for Remote<E> {
             .client
             .restore_workspace(name, version, expected)
             .await
+    }
+
+    async fn set_workspace_onto(
+        &self,
+        name: &WorkspaceName,
+        onto: Option<&RefName>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        let set = self
+            .inner
+            .client
+            .set_workspace_onto(name, onto, expected)
+            .await?;
+        // The head did not move: a checkout of the workspace at the version set from takes
+        // the new one, or its next commit would be refused as a move of another.
+        let checkout = self.checkout();
+        if checkout.follows == Follows::Workspace(name.clone())
+            && checkout.version == expected
+            && checkout.base == set.head
+            && checkout.target.is_none()
+            && set.version != expected
+        {
+            let moved = Checkout {
+                version: set.version,
+                ..checkout
+            };
+            self.set_checkout(moved)
+                .await
+                .map_err(|failure| checkout_failure(&failure))?;
+        }
+        Ok(set)
     }
 
     async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {

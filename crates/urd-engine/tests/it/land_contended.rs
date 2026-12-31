@@ -122,7 +122,10 @@ pub(crate) async fn work(
         .put_contents(files.iter().map(|(_, bytes)| bytes.clone()).collect())
         .await
         .unwrap();
-    let info = engine.make_workspace(&ws(name), Some(base)).await.unwrap();
+    let info = engine
+        .make_workspace(&ws(name), Some(base), None)
+        .await
+        .unwrap();
     let mut made: Changeset = changeset(
         &[base],
         changes(files.iter().map(|(file, bytes)| (*file, text(bytes)))),

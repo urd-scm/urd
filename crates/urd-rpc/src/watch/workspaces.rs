@@ -572,6 +572,7 @@ fn move_event(name: &WorkspaceName, entry: &LogEntry) -> pw::WorkspaceEvent {
         Cause::Amended => (pw::Cause::CAUSE_AMENDED, None),
         Cause::Undone { version } => (pw::Cause::CAUSE_UNDONE, Some(version)),
         Cause::Synced => (pw::Cause::CAUSE_SYNCED, None),
+        Cause::Retargeted => (pw::Cause::CAUSE_RETARGETED, None),
     };
     pw::WorkspaceEvent {
         name: name.as_str().to_owned(),
@@ -627,6 +628,7 @@ fn move_entry(message: &pw::__buffa::view::WorkspaceMoveView<'_>) -> Read<LogEnt
         (buffa::EnumValue::Known(pw::Cause::CAUSE_LANDED), None) => Cause::Landed,
         (buffa::EnumValue::Known(pw::Cause::CAUSE_AMENDED), None) => Cause::Amended,
         (buffa::EnumValue::Known(pw::Cause::CAUSE_SYNCED), None) => Cause::Synced,
+        (buffa::EnumValue::Known(pw::Cause::CAUSE_RETARGETED), None) => Cause::Retargeted,
         (buffa::EnumValue::Known(pw::Cause::CAUSE_UNDONE), Some(version)) => {
             Cause::Undone { version }
         }

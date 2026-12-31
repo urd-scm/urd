@@ -116,7 +116,10 @@ async fn stack<A: RepoApi>(
     stack: Vec<Vec<(&str, FileChange)>>,
     millis: i64,
 ) -> (Vec<ChangesetId>, u64) {
-    let info = api.make_workspace(&ws(name), Some(base)).await.unwrap();
+    let info = api
+        .make_workspace(&ws(name), Some(base), None)
+        .await
+        .unwrap();
     let mut parent = base;
     let mut ids = Vec::new();
     let mut batch = Vec::new();

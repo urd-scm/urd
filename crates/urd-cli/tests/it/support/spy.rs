@@ -492,8 +492,9 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         &self,
         name: &WorkspaceName,
         base: Option<ChangesetId>,
+        onto: Option<&RefName>,
     ) -> Result<WorkspaceInfo, Error> {
-        self.inner.make_workspace(name, base).await
+        self.inner.make_workspace(name, base, onto).await
     }
 
     async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
@@ -525,6 +526,15 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         expected: u64,
     ) -> Result<WorkspaceInfo, Error> {
         self.inner.restore_workspace(name, version, expected).await
+    }
+
+    async fn set_workspace_onto(
+        &self,
+        name: &WorkspaceName,
+        onto: Option<&RefName>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.inner.set_workspace_onto(name, onto, expected).await
     }
 
     async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {

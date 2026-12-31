@@ -385,7 +385,7 @@ async fn workspace<M: MetaBackend>(
         state.made_workspaces += 1;
         WorkspaceName::new(format!("a{agent}.{}", state.made_workspaces)).unwrap()
     };
-    engine.make_workspace(&name, Some(head)).await?;
+    engine.make_workspace(&name, Some(head), None).await?;
     lock(record).agents[agent].workspace = Some(name.clone());
     Ok(name)
 }
@@ -724,7 +724,7 @@ async fn snapshot<M: MetaBackend>(
         state.made_workspaces += 1;
         WorkspaceName::new(format!("a{agent}.{}", state.made_workspaces)).unwrap()
     };
-    let info = engine.make_workspace(&name, Some(id)).await?;
+    let info = engine.make_workspace(&name, Some(id), None).await?;
     let mut record = lock(record);
     record.made.insert(
         id,
@@ -1437,7 +1437,7 @@ async fn codemod<M: MetaBackend>(
         state.made_workspaces += 1;
         WorkspaceName::new(format!("a{agent}.{}", state.made_workspaces)).unwrap()
     };
-    let info = engine.make_workspace(&name, Some(base)).await?;
+    let info = engine.make_workspace(&name, Some(base), None).await?;
     lock(record).agents[agent].workspace = Some(name.clone());
     let at = path(TOOLS);
     let Some(Entry::File { content, .. }) = engine.entry(base, &at).await? else {

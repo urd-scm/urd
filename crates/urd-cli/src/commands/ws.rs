@@ -1,5 +1,5 @@
-//! `urd ws`: the workspaces of a repository, made, listed, shown and deleted, and their
-//! logs read.
+//! `urd ws`: the workspaces of a repository, made, listed, shown and deleted, the ref their
+//! work goes onto set, and their logs read.
 //!
 //! A workspace is a head that moves: by the commits of the working copies that follow it,
 //! and by `urd undo` and `urd restore`. Each has an owner, the user who made it, who alone
@@ -8,14 +8,26 @@
 //! writes it); anyone who reads the repository reads every workspace. Its log keeps every
 //! version: the head, who moved it there, when, and why.
 //!
-//! - `urd ws new NAME [--from REVISION]` makes a workspace at a changeset, `@` if none is
-//!   given, owned by the user: on a server, the user of the token; in a local repository,
-//!   the configured `user.name`. It does not switch to it (`urd switch` does).
+//! - `urd ws new NAME [--from REVISION] [--onto REF]` makes a workspace at a changeset, `@`
+//!   if none is given, owned by the user: on a server, the user of the token; in a local
+//!   repository, the configured `user.name`. It does not switch to it (`urd switch` does).
+//!   Its work goes onto the ref `--onto` names, which must be there (`no-such-reference`);
+//!   else onto the ref `--from` names, if it names one: a name or `ref#NAME`, with no `~`,
+//!   not the start of an id nor a tag. `urd sync` and `urd land` take that ref when they
+//!   are not given one, and `main` for a workspace of none (`urd clone` makes its workspace
+//!   for `main`).
+//! - `urd ws set-onto NAME REF` sets the ref its work goes onto, which must be there: one
+//!   version of its log (`retargeted`), whose head is where it was. On a server only its
+//!   owner sets it, or a token that administers the repository, as for every write of a
+//!   workspace (`denied`); a workspace moved meanwhile is read again, up to 4 times. The
+//!   working copy that follows it at its head takes the new version; another takes it at
+//!   its next `urd sync`, as after any move of the workspace. An undo puts back a head,
+//!   never the ref.
 //! - `urd ws list [--mine]` lists the workspaces in the order of names, each with its owner
 //!   and its head; the one the working copy follows is marked `*`. For a program, a page of
 //!   at most `--limit` (100 if absent), after `--after`, and `more`.
-//! - `urd ws show [NAME]` shows a workspace: its owner, where it started, its head, its
-//!   version, when it was made and last moved.
+//! - `urd ws show [NAME]` shows a workspace: its owner, where it started, the ref its work
+//!   goes onto, its head, its version, when it was made and last moved.
 //! - `urd ws log [NAME]` lists its versions, newest first: for a program, a page of at most
 //!   `--limit`, before the version `--before`, and `more`.
 //! - `urd ws watch [NAME…]` prints, for each workspace named (the one the working copy
@@ -28,8 +40,9 @@
 //!   copy follows is not deleted (`followed`).
 //!
 //! The answers are the documents `urd.ws-new.v1`, `urd.ws-list.v1`, `urd.ws-show.v1`,
-//! `urd.ws-log.v1`, `urd.ws.move.v1` and `urd.ws-delete.v1`. Times are milliseconds since
-//! the Unix epoch.
+//! `urd.ws-set-onto.v1`, `urd.ws-log.v1`, `urd.ws.move.v1` and `urd.ws-delete.v1`; a
+//! workspace in them names the ref its work goes onto (`onto`, `null` for none). Times are
+//! milliseconds since the Unix epoch.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -39,7 +52,7 @@ use std::time::Duration;
 use serde::Serialize;
 use urd_engine::state::{Cause, Move};
 use urd_engine::{
-    Error, LogEntry, RepoApi, Transport, TransportKind, WorkspaceInfo, WorkspaceName,
+    Error, LogEntry, RefName, RepoApi, Transport, TransportKind, WorkspaceInfo, WorkspaceName,
 };
 use urd_env::Env;
 use urd_rpc::{RemoteClient, WorkspaceEvent};
@@ -48,6 +61,7 @@ use urd_types::id::ChangesetId;
 
 use crate::changeset::time_text;
 use crate::checkout::Follows;
+use crate::commands::switch::no_such_reference;
 use crate::commands::sync::no_such_workspace;
 use crate::commands::{document_limit, person_page};
 use crate::context::Context;
@@ -56,6 +70,7 @@ use crate::output::{Answer, Document, Parts, Stop, write_document};
 use crate::repo::{self, Access, engine_failure};
 use crate::repository::Location;
 use crate::resolve::Resolver;
+use crate::revision::Base;
 
 /// A workspace, as a document writes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -68,6 +83,8 @@ pub struct WorkspaceEntry {
     pub head: Option<String>,
     /// Where it started, if that is known.
     pub base: Option<String>,
+    /// The ref its work goes onto, if it has one.
+    pub onto: Option<String>,
     /// Its version.
     pub version: u64,
     /// When it was made, if that is known.
@@ -85,6 +102,7 @@ impl WorkspaceEntry {
             owner: info.owner.clone(),
             head: id(info.head),
             base: id(info.base),
+            onto: info.onto.as_ref().map(ToString::to_string),
             version: info.version,
             made: info.made,
             moved: info.moved,
@@ -130,37 +148,44 @@ impl Document for Made {
 impl Answer for Made {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let ws = &self.workspace;
+        let onto = ws
+            .onto
+            .as_deref()
+            .map_or_else(String::new, |onto| format!(", onto {onto}"));
         match &ws.head {
-            Some(head) => writeln!(out, "made {} at {}", ws.name, short_text(Some(head))),
-            None => writeln!(out, "made {}, with no changeset", ws.name),
+            Some(head) => writeln!(out, "made {} at {}{onto}", ws.name, short_text(Some(head))),
+            None => writeln!(out, "made {}, with no changeset{onto}", ws.name),
         }
     }
 }
 
-/// Runs `urd ws new`.
+/// Runs `urd ws new`: the workspace `name` made at `from`, its work going onto `onto`, else
+/// the ref `from` names.
 ///
 /// # Errors
 ///
-/// `workspace-exists` if there is one of that name; the failures of resolving `from`, and
-/// of the repository.
+/// `workspace-exists` if there is one of that name; `no-such-reference` for an `onto` that
+/// is not there; the failures of resolving `from`, and of the repository.
 pub async fn new<E: Env>(
     name: &WorkspaceName,
     from: &str,
+    onto: Option<&RefName>,
     context: &mut Context<E>,
 ) -> Result<Made, Failure> {
     let location = context.repository().await?;
     let opened = repo::open_api(context, &location, Access::Writing).await?;
-    let made = make(&opened.engine, &location, name, from).await;
+    let made = make(&opened.engine, &location, name, (from, onto)).await;
     opened.close(context).await;
     made
 }
 
-/// Makes the workspace `name` at `from` through `api`.
+/// Makes the workspace `name` at `from` through `api`, its work going onto `given`, else
+/// the ref `from` names.
 async fn make<A: RepoApi>(
     api: &A,
     location: &Location,
     name: &WorkspaceName,
-    from: &str,
+    (from, given): (&str, Option<&RefName>),
 ) -> Result<Made, Failure> {
     let mut resolver = Resolver::new(api, location);
     // A repository without history: a workspace made at `@` has no head either.
@@ -169,13 +194,74 @@ async fn make<A: RepoApi>(
     } else {
         Some(resolver.parse(from).await?)
     };
+    let onto = match given {
+        Some(onto) => {
+            there(api, location, onto).await?;
+            Some(onto.clone())
+        }
+        None => named_ref(api, location, from, base).await?,
+    };
     let info = api
-        .make_workspace(name, base)
+        .make_workspace(name, base, onto.as_ref())
         .await
         .map_err(|error| workspace_failure(&error, name, location))?;
     Ok(Made {
         workspace: WorkspaceEntry::of(name, &info),
     })
+}
+
+/// The ref `from` names, a revision that resolved to `base`, if it names one: a name or
+/// `ref#NAME`, with no `~`, that is a ref at `base`. None for `@`, the start of an id, a
+/// tag, a commit of an imported source, or an expression.
+async fn named_ref<A: RepoApi>(
+    api: &A,
+    location: &Location,
+    from: &str,
+    base: Option<ChangesetId>,
+) -> Result<Option<RefName>, Failure> {
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    if from.contains('~') {
+        return Ok(None);
+    }
+    let Ok(revision) = crate::revision::revision(from) else {
+        return Ok(None);
+    };
+    let name = match revision.base {
+        Base::Name(name) | Base::Ref(name) => name,
+        // Digits in lowercase that named a ref of that name.
+        Base::Prefix {
+            also_name: true, ..
+        } => match RefName::new(from) {
+            Ok(name) => name,
+            Err(_) => return Ok(None),
+        },
+        Base::WorkingCopy | Base::Prefix { .. } | Base::Tag(_) | Base::Mapped { .. } => {
+            return Ok(None);
+        }
+    };
+    let found = api
+        .reference(&name)
+        .await
+        .map_err(|error| engine_failure(&error, location))?;
+    Ok(found.filter(|found| found.head == base).map(|_| name))
+}
+
+/// Checks, through `api`, that the repository has the ref `onto`.
+///
+/// # Errors
+///
+/// `no-such-reference` if it has not; the failures of the repository.
+async fn there<A: RepoApi>(api: &A, location: &Location, onto: &RefName) -> Result<(), Failure> {
+    match api
+        .reference(onto)
+        .await
+        .map_err(|error| engine_failure(&error, location))?
+    {
+        Some(_) => Ok(()),
+        None => Err(no_such_reference(onto)),
+    }
 }
 
 /// What a failure of a call on the workspace `name` is: `workspace-exists`,
@@ -420,6 +506,7 @@ impl Answer for Shown {
         let _ = writeln!(text, "owner     {}", ws.owner.as_deref().unwrap_or("-"));
         let _ = writeln!(text, "head      {}", id(&ws.head));
         let _ = writeln!(text, "base      {}", id(&ws.base));
+        let _ = writeln!(text, "onto      {}", id(&ws.onto));
         let _ = writeln!(text, "version   {}", ws.version);
         let _ = writeln!(text, "made      {}", time(ws.made));
         let _ = writeln!(text, "moved     {}", time(ws.moved));
@@ -441,7 +528,7 @@ pub(crate) fn named(
 
 /// The failure of a command on the workspace of a working copy that follows the ref
 /// `reference`.
-pub(crate) fn not_a_workspace(reference: &urd_engine::RefName) -> Failure {
+pub(crate) fn not_a_workspace(reference: &RefName) -> Failure {
     Failure::new(
         format!("the working copy follows the ref `{reference}`, not a workspace"),
         Some(
@@ -496,8 +583,9 @@ pub async fn show<E: Env>(
 pub struct LogEntryDoc {
     /// The version.
     pub version: u64,
-    /// Why the head moved: `made`, `created`, `restored`, `deleted`, `landed`, `amended` or
-    /// `undone`.
+    /// Why the head moved: `made`, `created`, `restored`, `deleted`, `landed`, `amended`,
+    /// `synced`, `undone`, or `retargeted` for the ref its work goes onto set, the head
+    /// where it was.
     pub cause: &'static str,
     /// The head before, if any.
     pub before: Option<String>,
@@ -533,6 +621,7 @@ impl LogEntryDoc {
             Cause::Amended => ("amended", None),
             Cause::Synced => ("synced", None),
             Cause::Undone { version } => ("undone", Some(*version)),
+            Cause::Retargeted => ("retargeted", None),
         };
         Self {
             version: entry.version,
@@ -701,8 +790,8 @@ pub enum WatchedDoc {
         workspace: String,
         /// The version it made.
         version: u64,
-        /// Why the head moved: `made`, `created`, `restored`, `deleted`, `landed`, `amended`
-        /// or `undone`.
+        /// Why the head moved: `made`, `created`, `restored`, `deleted`, `landed`,
+        /// `amended`, `synced`, `undone` or `retargeted`.
         cause: &'static str,
         /// The head before, if any.
         before: Option<String>,
@@ -931,6 +1020,100 @@ fn not_remote() -> Failure {
 }
 
 // ---------------------------------------------------------------------------------------
+// `urd ws set-onto`.
+
+/// The answer of `urd ws set-onto`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SetOnto {
+    /// The workspace.
+    pub name: String,
+    /// The ref its work goes onto now.
+    pub onto: String,
+    /// The ref it went onto before, if any.
+    pub before: Option<String>,
+    /// Whether the ref changed: not when the workspace had it already.
+    pub changed: bool,
+    /// Its version now: the one it was at when the ref did not change.
+    pub version: u64,
+}
+
+impl Document for SetOnto {
+    const SCHEMA: &'static str = "urd.ws-set-onto.v1";
+}
+
+impl Answer for SetOnto {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        let (name, onto) = (&self.name, &self.onto);
+        match (&self.before, self.changed) {
+            (_, false) => writeln!(out, "{name} goes onto {onto} already"),
+            (Some(before), true) => writeln!(out, "{name} goes onto {onto} now, not {before}"),
+            (None, true) => writeln!(out, "{name} goes onto {onto} now"),
+        }
+    }
+}
+
+/// How many times `urd ws set-onto` reads the workspace and sets its ref, when another
+/// moved it in between: the ref does not depend on the head.
+const SET_ONTO_TRIES: usize = 4;
+
+/// Runs `urd ws set-onto`.
+///
+/// # Errors
+///
+/// `no-such-reference` for a ref that is not there; `no-such-workspace`; `denied` for a
+/// workspace of another; `workspace-moved` if others moved it each time; the failures of
+/// the repository.
+pub async fn set_onto<E: Env>(
+    name: &WorkspaceName,
+    onto: &RefName,
+    context: &mut Context<E>,
+) -> Result<SetOnto, Failure> {
+    let location = context.repository().await?;
+    let opened = repo::open_api(context, &location, Access::Writing).await?;
+    let set = retarget(&opened.engine, &location, name, onto).await;
+    opened.close(context).await;
+    set
+}
+
+/// Sets the ref the work of the workspace `name` goes onto, `onto`, through `api`.
+async fn retarget<A: RepoApi>(
+    api: &A,
+    location: &Location,
+    name: &WorkspaceName,
+    onto: &RefName,
+) -> Result<SetOnto, Failure> {
+    there(api, location, onto).await?;
+    let mut tries = 1;
+    loop {
+        let info = api
+            .workspace_info(name)
+            .await
+            .map_err(|error| engine_failure(&error, location))?
+            .ok_or_else(|| no_such_workspace(name))?;
+        match api.set_workspace_onto(name, Some(onto), info.version).await {
+            Ok(set) => {
+                return Ok(SetOnto {
+                    name: name.to_string(),
+                    onto: onto.to_string(),
+                    before: info.onto.as_ref().map(ToString::to_string),
+                    changed: set.version != info.version,
+                    version: set.version,
+                });
+            }
+            Err(Error::Moved { now: Some(_) }) if tries < SET_ONTO_TRIES => tries += 1,
+            Err(Error::Moved { now: Some(now) }) => {
+                return Err(crate::commands::commit::moved(
+                    name,
+                    info.version,
+                    Some(now),
+                ));
+            }
+            Err(error) => return Err(workspace_failure(&error, name, location)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // `urd ws delete`.
 
 /// The answer of `urd ws delete`.
@@ -1041,11 +1224,12 @@ pub(crate) fn personal_stem(user: &str, folder: &str) -> String {
     stem.trim_end_matches('-').to_owned()
 }
 
-/// Makes a workspace of the caller's own at `base` through `api`, for the working copy at
-/// `location`: named `<user>-<folder>`, the folder the last name of its top, numbered if a
-/// workspace has the name. The user is the one the repository takes the caller for, else `fallback`. Where
-/// `reuse`, a workspace of the name that is the user's and at `base` is taken as it is: a
-/// publish run again finds the one it made.
+/// Makes a workspace of the caller's own at `base` through `api`, its work going onto
+/// `onto`, for the working copy at `location`: named `<user>-<folder>`, the folder the last
+/// name of its top, numbered if a workspace has the name. The user is the one the
+/// repository takes the caller for, else `fallback`. Where `reuse`, a workspace of the name
+/// that is the user's and at `base` is taken as it is: a publish run again finds the one it
+/// made.
 ///
 /// # Errors
 ///
@@ -1054,7 +1238,7 @@ pub(crate) async fn personal<A: RepoApi>(
     api: &A,
     location: &Location,
     fallback: Option<String>,
-    base: Option<ChangesetId>,
+    (base, onto): (Option<ChangesetId>, Option<&RefName>),
     reuse: bool,
 ) -> Result<(WorkspaceName, WorkspaceInfo), Failure> {
     let failed = |error: &Error| engine_failure(error, location);
@@ -1084,7 +1268,7 @@ pub(crate) async fn personal<A: RepoApi>(
                 },
             )
         })?;
-        match api.make_workspace(&name, base).await {
+        match api.make_workspace(&name, base, onto).await {
             Ok(info) => return Ok((name, info)),
             Err(Error::Refused(urd_engine::Refusal::WorkspaceExists { .. })) => {
                 if reuse

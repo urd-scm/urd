@@ -1,7 +1,7 @@
 //! Workspaces: made by a user at a changeset, listed, read with their logs, put back to a
-//! version of their logs, and deleted. Each write is one transaction with the entry of the
-//! workspace's log, on the condition of the version the caller read. A deletion takes the
-//! workspace's attachments in its transaction.
+//! version of their logs, given the ref their work goes onto, and deleted. Each write is
+//! one transaction with the entry of the workspace's log, on the condition of the version
+//! the caller read. A deletion takes the workspace's attachments in its transaction.
 
 use std::ops::Bound;
 
@@ -17,8 +17,8 @@ use crate::state::{
     encode_workspace, land_conflicts_key, log_prefix, owner_key, owner_prefix, workspace_key,
 };
 use crate::{
-    Damage, Error, LogEntry, LogPage, MovesPage, Refusal, Workspace, WorkspaceInfo, WorkspaceName,
-    WorkspacesPage,
+    Damage, Error, LogEntry, LogPage, MovesPage, RefName, Refusal, Workspace, WorkspaceInfo,
+    WorkspaceName, WorkspacesPage,
 };
 
 /// How many times a making of a workspace is tried again when the workspace it found in
@@ -42,6 +42,7 @@ pub(crate) fn info(record: WorkspaceRecord, version: u64) -> WorkspaceInfo {
         base: record.base,
         made: record.made,
         moved: record.moved,
+        onto: record.onto,
     }
 }
 
@@ -54,7 +55,7 @@ fn note_of(owner: &str, name: &WorkspaceName) -> Result<Vec<u8>, Error> {
 }
 
 /// What a workspace made by `engine` holds at its making: its owner, its note among its
-/// owner's, and the times.
+/// owner's, and the times; no ref.
 pub(crate) fn made_by<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     name: &WorkspaceName,
@@ -73,16 +74,18 @@ pub(crate) fn made_by<E: Env, O: ObjectBackend, M: MetaBackend>(
         base,
         made: Some(millis),
         moved: Some(millis),
+        onto: None,
     };
     Ok((record, note))
 }
 
-/// Makes the workspace `name` at `base`. See
+/// Makes the workspace `name` at `base`, its work going onto `onto`. See
 /// [`RepoApi::make_workspace`](crate::RepoApi::make_workspace).
 pub(crate) async fn make<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     name: &WorkspaceName,
     base: Option<ChangesetId>,
+    onto: Option<&RefName>,
 ) -> Result<WorkspaceInfo, Error> {
     if let Some(base) = base
         && !engine.known_named(base).await?
@@ -92,7 +95,8 @@ pub(crate) async fn make<E: Env, O: ObjectBackend, M: MetaBackend>(
     let key = workspace_key(name);
     for _ in 0..MAKE_TRIES {
         let millis = engine.millis();
-        let (record, note) = made_by(engine, name, base, base, millis)?;
+        let (mut record, note) = made_by(engine, name, base, base, millis)?;
+        record.onto = onto.cloned();
         let entry = Move {
             before: None,
             after: base,
@@ -427,6 +431,50 @@ pub(crate) async fn restore<E: Env, O: ObjectBackend, M: MetaBackend>(
         Outcome::Committed { revision } => {
             engine.tell_move(name, revision, &moved);
             Ok(info(restored, revision))
+        }
+        Outcome::Conflict { .. } => Err(lost(engine, name).await),
+    }
+}
+
+/// Sets the ref the work of the workspace `name` goes onto. See
+/// [`RepoApi::set_workspace_onto`](crate::RepoApi::set_workspace_onto).
+pub(crate) async fn set_onto<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    name: &WorkspaceName,
+    onto: Option<&RefName>,
+    expected: u64,
+) -> Result<WorkspaceInfo, Error> {
+    let record = at_expected(engine, name, expected).await?;
+    if record.onto.as_ref() == onto {
+        return Ok(info(record, expected));
+    }
+    let set = WorkspaceRecord {
+        onto: onto.cloned(),
+        ..record.clone()
+    };
+    let moved = Move {
+        before: record.head,
+        after: record.head,
+        millis: engine.millis(),
+        cause: Cause::Retargeted,
+        by: engine.actor().map(str::to_owned),
+        previous: Some(expected),
+    };
+    let key = workspace_key(name);
+    let txn = Txn::new(
+        vec![Cond::VersionEq(key.clone(), expected)],
+        vec![
+            Write::Put(key, encode_workspace(&set)),
+            Write::Append {
+                prefix: log_prefix(name),
+                value: moved.encode(),
+            },
+        ],
+    );
+    match engine.meta.txn(txn).await.map_err(Error::meta)? {
+        Outcome::Committed { revision } => {
+            engine.tell_move(name, revision, &moved);
+            Ok(info(set, revision))
         }
         Outcome::Conflict { .. } => Err(lost(engine, name).await),
     }
