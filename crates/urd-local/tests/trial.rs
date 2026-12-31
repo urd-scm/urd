@@ -44,6 +44,7 @@ fn the_repository_keeps_its_promises_under_the_nemesis() {
         assert!(
             stats.objects > 30
                 && stats.region_objects > 3
+                && stats.bubble_objects > 3
                 && stats.records > 15
                 && stats.conflicts > 2
                 && stats.checks > 3
@@ -101,6 +102,7 @@ fn a_repository_that_defers_keeps_its_promises_under_the_nemesis() {
         assert!(
             stats.objects > 30
                 && stats.region_objects > 3
+                && stats.bubble_objects > 3
                 && stats.records > 15
                 && stats.checks > 3
                 && stats.power_cuts > 3,

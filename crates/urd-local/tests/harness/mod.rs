@@ -30,9 +30,9 @@
 //! `URD_LOCAL_DIR_SYNC` says what a sync of a directory makes durable on the simulated
 //! disk: `journal` (the default) or `own` (see [`DirSync`]).
 //!
-//! Some objects live in the namespace of a region (see [`space`]): their puts make and write
-//! the stores of the regions, and they are checked in their namespace, and absent from the
-//! public one, as the others are in theirs.
+//! Some objects live in the namespace of a region, or of a bubble (see [`space`]): their
+//! puts make and write the stores of the regions and of the bubbles, and they are checked in
+//! their namespace, and absent from the public one, as the others are in theirs.
 //!
 //! **The setup that defers durability** ([`Setup::Deferred`]) opens the repository to defer
 //! it, and runs beside the clients a task that makes a barrier at moments the seed chooses.
@@ -60,7 +60,9 @@ use urd_env::sim::{
 use urd_env::{Env, Fs};
 use urd_local::{Bug, CallError, Local, OpenError, Options};
 use urd_meta::MetaError;
-use urd_store::{MemObjects, Namespace, ObjectBackend, RegionId, SetOnce, StoreError, Stored};
+use urd_store::{
+    BubbleId, MemObjects, Namespace, ObjectBackend, RegionId, SetOnce, StoreError, Stored,
+};
 use urd_types::Hash;
 use urd_types::object::ObjectType;
 
@@ -122,20 +124,28 @@ fn object(n: u64) -> (ObjectType, Hash, Vec<u8>) {
 }
 
 /// The namespace of object `n`: contents and chunks of one number in four are in a region,
-/// of two, the others public.
+/// of two; one object in eight is in a bubble's public part, and contents and chunks of one
+/// number in eight in the namespace of a region inside that bubble; the others public.
 fn space(n: u64) -> Namespace {
     let (ty, _, _) = object(n);
+    let bubble = BubbleId::from_bytes([0xb0; 16]);
     let region = match n % 8 {
-        1 => "r",
+        1 | 7 => "r",
         5 => "s.2",
+        3 => return Namespace::PUBLIC.in_bubble(bubble),
         _ => return Namespace::Public,
     };
     if !matches!(ty, ObjectType::Content | ObjectType::Chunk) {
         return Namespace::Public;
     }
-    match RegionId::new(region) {
+    let region = match RegionId::new(region) {
         Ok(region) => Namespace::Region(region),
         Err(error) => unreachable!("{region:?} is a region's id: {error}"),
+    };
+    if n % 8 == 7 {
+        region.in_bubble(bubble)
+    } else {
+        region
     }
 }
 
@@ -172,6 +182,8 @@ pub(crate) struct Stats {
     pub(crate) objects: usize,
     /// Of them, those put in a region.
     pub(crate) region_objects: usize,
+    /// Of them, those put in a bubble.
+    pub(crate) bubble_objects: usize,
     pub(crate) records: usize,
     pub(crate) conflicts: usize,
     pub(crate) reads: usize,
@@ -199,6 +211,7 @@ impl std::ops::AddAssign<&Stats> for Stats {
         self.links += other.links;
         self.objects += other.objects;
         self.region_objects += other.region_objects;
+        self.bubble_objects += other.bubble_objects;
         self.records += other.records;
         self.conflicts += other.conflicts;
         self.reads += other.reads;
@@ -414,7 +427,11 @@ fn by_the_disk(error: &StoreError) -> bool {
         return false;
     };
     match cause.downcast_ref::<CallError>() {
-        Some(CallError::Objects(error) | CallError::Region { error, .. }) => matches!(
+        Some(
+            CallError::Objects(error)
+            | CallError::Region { error, .. }
+            | CallError::Bubble { error, .. },
+        ) => matches!(
             error,
             urd_segstore::StoreError::Io(_) | urd_segstore::StoreError::Poisoned(_)
         ),
@@ -1035,7 +1052,8 @@ async fn put(local: &Local<SimEnv>, record: &Shared, n: u64) -> bool {
         Ok(_) => {
             let mut record = lock(record);
             record.stats.objects += 1;
-            record.stats.region_objects += usize::from(!ns.is_public());
+            record.stats.region_objects += usize::from(ns.region().is_some());
+            record.stats.bubble_objects += usize::from(ns.bubble().is_some());
             record.note_object(n);
             true
         }

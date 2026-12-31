@@ -6,6 +6,7 @@
 mod harness;
 mod support;
 
+mod bubbles;
 mod contract;
 mod deferred;
 mod determinism;

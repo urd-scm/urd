@@ -24,6 +24,9 @@
 //! | `meta/` | the metadata store, a [`LocalMeta`], whose file is `meta.redb`; it holds the records, the index of the store of objects, and the state of the layers above |
 //! | `meta/raft/` | in a repository whose metadata is a group, the group's log and snapshot (see [The metadata as a group](#the-metadata-as-a-group)) |
 //! | `regions/<id>/` | the store of objects of the region `<id>`, a [`SegStore`]: made by the first put in the region (see [Regions](#regions)) |
+//! | `bubbles/<id>/objects/` | the store of objects of the public part of the bubble `<id>` (32 hexadecimal digits), a [`SegStore`]: made by the first put in it (see [Bubbles](#bubbles)) |
+//! | `bubbles/<id>/regions/<region>/` | the store of objects of the namespace of the region `<region>` in the bubble `<id>`, a [`SegStore`]: made by the first put in it |
+//! | `trash/<id>/` | the folder of the bubble `<id>`, dropped: as it was in `bubbles/` |
 //!
 //! Other programs of Urd may keep files of their own in the directory. This crate ignores
 //! every name it does not own: it never lists, reads or removes them.
@@ -190,8 +193,9 @@
 //! transaction for all of them, where a read of each would make one of each. The metadata
 //! store takes keys long enough for the prefix and the longest record key. [`Local::meta`] gives it for
 //! everything else; nothing but the records may write under `once/`, nothing but the store
-//! of objects under `objects/`, and nothing but the stores of the regions under
-//! `regions/`.
+//! of objects under `objects/`, nothing but the stores of the regions under `regions/`, and
+//! nothing but the stores of the bubbles and their trash under `bubbles/` and
+//! `bubbletrash/`.
 //!
 //! # Regions
 //!
@@ -222,6 +226,40 @@
 //!
 //! An older version of this crate ignores `regions/` and the keys of their indexes, as it
 //! ignores every name it does not own: it sees the public namespace alone.
+//!
+//! # Bubbles
+//!
+//! [`Local`] keeps bubbles ([`urd_store::Namespace::Bubble`] and
+//! [`urd_store::Namespace::BubbleRegion`]), as it keeps regions: each namespace of a bubble
+//! is a store of objects of its own, made by the first put in it, never by a read, opened at
+//! the first call that needs it, synced by a barrier and closed by the close. A bubble's
+//! stores are in its folder, `bubbles/<id>/`: its public part in `objects/`, a region's
+//! namespace in it in `regions/<region>/`. Their indexes live in the metadata store under
+//! the keys that start with [`BUBBLE_INDEX_PREFIX`], the bubble's id, `/`, then the same
+//! names: `objects/` or `regions/<region>/`. A bubble's records are records like the others,
+//! under `once/` and the bubble's prefix ([`urd_store::bubble_records_prefix`]).
+//!
+//! A bubble goes through a trash, and the key [`BUBBLE_TRASH_PREFIX`] and its id, in the
+//! metadata store, says that it is there: while the key is there, no store of the bubble
+//! opens, and every call in its namespaces is refused with [`StoreError::InTrash`]. The key
+//! holds `dropped`, or `removing` once a removal began.
+//!
+//! - A drop ([`ObjectBackend::drop_bubbles`]) writes the key, makes it durable with all
+//!   that came before it (a barrier, in a repository that defers), closes the bubble's
+//!   stores, each synced, and renames its folder to `trash/<id>/`, durably.
+//! - A restore ([`ObjectBackend::restore_bubble`]) renames the folder back to `bubbles/`,
+//!   durably, then deletes the key. It refuses a bubble whose key says `removing`, with
+//!   [`StoreError::BeingRemoved`]: part of it may be gone.
+//! - A removal ([`ObjectBackend::remove_bubbles`]), of a bubble whose key is there and no
+//!   other, sets the key to `removing` and makes it durable with all that came before;
+//!   then removes the folder, from the trash, or from `bubbles/` if a crash stopped the
+//!   drop before it moved; then the keys of the bubble's indexes and its records; and the
+//!   key of the trash last.
+//!
+//! A power cut anywhere leaves a bubble whole, out of the trash or in it, or being removed,
+//! and the same call again finishes. A folder is never renamed onto another: a drop or a
+//! restore that finds both fails rather than lose one. An older version of this crate
+//! ignores `bubbles/`, `trash/` and their keys, as it ignores every name it does not own.
 //!
 //! # Durability, and errors of the disk
 //!
@@ -332,6 +370,7 @@ macro_rules! planted {
 }
 
 mod activity;
+mod bubbles;
 mod error;
 mod layout;
 mod lock;
@@ -352,8 +391,8 @@ use urd_raft::{GroupOptions, RaftMeta};
 use meta::Meta;
 use urd_segstore::SegStore;
 use urd_store::{
-    Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored, check_key, check_keys,
-    check_namespace, check_record, check_records,
+    BubbleId, Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored, check_key,
+    check_keys, check_namespace, check_record, check_records,
 };
 use urd_types::Hash;
 use urd_types::frame::MAX_PAYLOAD_LEN;
@@ -369,6 +408,7 @@ pub use lock::LOCK_RETRY;
 pub use options::Bug;
 pub use options::{Options, TREE_LEVEL};
 
+use bubbles::{Bubbles, bubble_failed};
 use layout::MAX_FOUND;
 use lock::Refused;
 use regions::{Regions, index_prefix, region_failed};
@@ -386,6 +426,23 @@ pub const REGION_INDEX_PREFIX: &[u8] = b"regions/";
 /// The name of the directory of the stores of the regions: the store of a region is in the
 /// directory named by its id, in it.
 pub const REGIONS_DIR: &str = "regions";
+
+/// What the keys of the indexes of the stores of the bubbles start with in the metadata
+/// store: the bubble's id follows, then `/`, then the name of the store's folder in the
+/// bubble's, `objects/` or `regions/<region>/` (see [Bubbles](crate#bubbles)).
+pub const BUBBLE_INDEX_PREFIX: &[u8] = b"bubbles/";
+
+/// What the key of the metadata store that says a bubble is in the trash starts with: the
+/// bubble's id follows (see [Bubbles](crate#bubbles)).
+pub const BUBBLE_TRASH_PREFIX: &[u8] = b"bubbletrash/";
+
+/// The name of the directory of the bubbles: each bubble's stores are in the directory
+/// named by its id, in it.
+pub const BUBBLES_DIR: &str = "bubbles";
+
+/// The name of the directory of the trash: a bubble dropped is moved there whole, in the
+/// directory named by its id.
+pub const TRASH_DIR: &str = "trash";
 
 /// A repository in one directory: see the [crate documentation](crate).
 ///
@@ -424,6 +481,8 @@ struct Stores<E: Env> {
     meta: Meta<E>,
     /// The stores of the regions, opened as calls come.
     regions: Arc<Regions<E>>,
+    /// The stores of the bubbles, opened as calls come, and their trash.
+    bubbles: Arc<Bubbles<E>>,
     /// Whether they defer durability to a barrier.
     defer: bool,
     /// The gate that a put passes while it runs, and that a barrier, or a close, shuts
@@ -462,6 +521,7 @@ impl<E: Env> Stores<E> {
             meta.clone(),
             writing,
         ));
+        let bubbles = Bubbles::new(env.clone(), dir, options, meta.clone(), writing);
         let for_log = match &meta {
             Meta::Group(group) => {
                 let for_log = Arc::new(ForLog {
@@ -477,6 +537,7 @@ impl<E: Env> Stores<E> {
             objects,
             meta,
             regions,
+            bubbles: Arc::new(bubbles),
             defer: writing && options.defers(),
             gate: Arc::new(RwLock::new(())),
             options: options.clone(),
@@ -578,6 +639,7 @@ impl<E: Env> Stores<E> {
             Ok(())
         };
         self.regions.close().await;
+        self.bubbles.close().await;
         self.objects.close().await;
         let closed = self.meta.close().await.map_err(meta_failed);
         synced.and(closed)
@@ -636,7 +698,10 @@ impl<E: Env> Stores<E> {
     /// not durable, and must never become durable.
     async fn sync_objects(&self) -> Result<(), StoreError> {
         let synced = match self.objects.sync().await {
-            Ok(()) => self.regions.sync().await,
+            Ok(()) => match self.regions.sync().await {
+                Ok(()) => self.bubbles.sync().await,
+                Err(error) => Err(error),
+            },
             Err(error) => Err(objects_failed(error)),
         };
         if synced.is_err() {
@@ -857,6 +922,7 @@ impl<E: Env> Local<E> {
         };
         let stores = Stores::open(env, dir, options, false).await?;
         stores.regions.close().await;
+        stores.bubbles.close().await;
         stores.objects.close().await;
         // A metadata store that the disk stopped, as the entries the store of objects writes
         // as it closes may, closes as a crash would: still to repair, and its close answers
@@ -1179,22 +1245,12 @@ impl<E: Env> Local<E> {
         check_namespace(ns, ty, id)?;
         self.check_writable()?;
         let stores = &self.inner.stores;
-        let region = match ns {
-            Namespace::Public => None,
-            Namespace::Region(region) => {
-                let store = stores.regions.store(region, true).await?;
-                // A store made on demand is there once made.
-                store.map(|store| (region, store))
-            }
-            Namespace::Bubble(bubble) | Namespace::BubbleRegion(bubble, _) => {
-                return Err(StoreError::NoBubbles { bubble: *bubble });
-            }
+        // A store made on demand is there once made.
+        let Some(objects) = self.store_of(ns, true).await? else {
+            return Err(StoreError::failed(CallError::Closed));
         };
-        let objects = region.as_ref().map_or(&stores.objects, |(_, store)| store);
-        let failed = |error| match &region {
-            None => objects_failed(error),
-            Some((region, _)) => region_failed(region, error),
-        };
+        let failed = |error| objects.failed(error);
+        let objects = &objects.store;
         // In a repository that defers, a put waits for a barrier under way: an object
         // answered after the barrier synced the objects could be named by a transaction it
         // then makes durable.
@@ -1226,26 +1282,35 @@ impl<E: Env> Local<E> {
         }
     }
 
-    /// The store of objects of `ns`, and how its failures read: `None` for a region whose
-    /// store was never made, which holds nothing.
+    /// The store of objects of `ns`, and how its failures read: `None` for a region or a
+    /// bubble whose store was never made, which holds nothing.
     async fn objects_of(&self, ns: &Namespace) -> Result<Option<Objects<E>>, StoreError> {
         self.check_open()?;
-        match ns {
-            Namespace::Public => Ok(Some(Objects {
-                store: self.inner.stores.objects.clone(),
-                region: None,
-            })),
-            Namespace::Region(region) => {
-                let store = self.inner.stores.regions.store(region, false).await?;
-                Ok(store.map(|store| Objects {
-                    store,
-                    region: Some(region.clone()),
-                }))
+        self.store_of(ns, false).await
+    }
+
+    /// The store of objects of `ns`, made if `make` asks, and how its failures read: `None`
+    /// for a store of a region or a bubble never made, unless `make` asks to make it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InTrash`] in a bubble in the trash; a failure if the store does not
+    /// open.
+    async fn store_of(&self, ns: &Namespace, make: bool) -> Result<Option<Objects<E>>, StoreError> {
+        let stores = &self.inner.stores;
+        let store = match ns {
+            Namespace::Public => Some(stores.objects.clone()),
+            Namespace::Region(region) => stores.regions.store(region, make).await?,
+            Namespace::Bubble(bubble) => stores.bubbles.store(&(*bubble, None), make).await?,
+            Namespace::BubbleRegion(bubble, region) => {
+                let space = (*bubble, Some(region.clone()));
+                stores.bubbles.store(&space, make).await?
             }
-            Namespace::Bubble(bubble) | Namespace::BubbleRegion(bubble, _) => {
-                Err(StoreError::NoBubbles { bubble: *bubble })
-            }
-        }
+        };
+        Ok(store.map(|store| Objects {
+            store,
+            ns: ns.clone(),
+        }))
     }
 
     /// The object `id` of `objects`.
@@ -1261,18 +1326,22 @@ impl<E: Env> Local<E> {
     }
 }
 
-/// A store of objects of a repository, the public one or a region's.
+/// A store of objects of a repository, the public one, a region's or a bubble's, with its
+/// namespace.
 struct Objects<E: Env> {
     store: SegStore<E>,
-    region: Option<RegionId>,
+    ns: Namespace,
 }
 
 impl<E: Env> Objects<E> {
     /// The failure of the store.
     fn failed(&self, error: urd_segstore::StoreError) -> StoreError {
-        match &self.region {
-            None => objects_failed(error),
-            Some(region) => region_failed(region, error),
+        match &self.ns {
+            Namespace::Public => objects_failed(error),
+            Namespace::Region(region) => region_failed(region, error),
+            Namespace::Bubble(bubble) | Namespace::BubbleRegion(bubble, _) => {
+                bubble_failed(bubble, error)
+            }
         }
     }
 }
@@ -1534,6 +1603,56 @@ impl<E: Env> ObjectBackend for Local<E> {
         .await?;
         stores.barrier().await?;
         stores.regions.remove_aside(region).await
+    }
+
+    /// Writes the key of the trash of each bubble, and makes it durable with all that came
+    /// before; then closes the bubble's stores, each synced, and moves its folder to the
+    /// trash, durably. Stopped anywhere, the bubble is in the trash with its folder in one
+    /// place or the other, and the drop done again finishes. See [Bubbles](crate#bubbles).
+    async fn drop_bubbles(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
+        self.check_writable()?;
+        let stores = &self.inner.stores;
+        let moving = stores.bubbles.moving().await?;
+        stores.bubbles.mark(&moving, bubbles).await?;
+        stores.barrier().await?;
+        stores.bubbles.move_to_trash(&moving, bubbles).await
+    }
+
+    /// Moves the folder back from the trash, durably, then takes the key of the trash away.
+    async fn restore_bubble(&self, bubble: &BubbleId) -> Result<bool, StoreError> {
+        self.check_writable()?;
+        let stores = &self.inner.stores;
+        let moving = stores.bubbles.moving().await?;
+        stores.bubbles.restore(&moving, bubble).await
+    }
+
+    /// Marks each bubble in the trash as being removed, and makes that durable with all that
+    /// came before; then removes its folder, the keys of its indexes, its records, and the
+    /// key of the trash last.
+    async fn remove_bubbles(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
+        self.check_writable()?;
+        let stores = &self.inner.stores;
+        let moving = stores.bubbles.moving().await?;
+        let marked: Vec<BubbleId> = stores.bubbles.marked(bubbles).await?.into_keys().collect();
+        if marked.is_empty() {
+            return Ok(());
+        }
+        stores.bubbles.mark_removing(&moving, &marked).await?;
+        // The drops that put them in the trash, and the marks of this removal, durable
+        // before anything is removed: no power cut brings back what is gone.
+        stores.barrier().await?;
+        stores.bubbles.remove(&moving, &marked).await
+    }
+
+    async fn bubbles_in_trash(&self) -> Result<Vec<BubbleId>, StoreError> {
+        self.check_open()?;
+        self.inner.stores.bubbles.trash().await
+    }
+
+    /// The bytes of the files of the bubble's folder, wherever it is.
+    async fn bubble_bytes(&self, bubble: &BubbleId) -> Result<u64, StoreError> {
+        self.check_open()?;
+        self.inner.stores.bubbles.bytes(bubble).await
     }
 
     /// One read of the metadata store for every key: one blocking work, one read

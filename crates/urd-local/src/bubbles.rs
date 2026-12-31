@@ -1,0 +1,598 @@
+//! The stores of objects of the bubbles of a repository, and their trash.
+//!
+//! Each namespace of a bubble is a [`SegStore`] of its own, in the bubble's folder
+//! `bubbles/<id>/`: its public part in `objects/`, the namespace of a region in it in
+//! `regions/<region>/`. Each store is made by the first put in it, opened at the first call
+//! that needs it, and closed with the rest. Their indexes live in the metadata store under
+//! the same names: `bubbles/<id>/objects/` and `bubbles/<id>/regions/<region>/`.
+//!
+//! A bubble dropped goes to the trash whole: its folder is renamed `trash/<id>/`, and the
+//! key `bubbletrash/<id>` of the metadata store says it is there. The key is the truth. It
+//! is written, and made durable, before the folder moves, and taken away only once the
+//! folder is back or removed; while it is there, no store of the bubble opens, so no call
+//! reads the bubble or puts in it, and no put makes a new folder for it beside the one in
+//! the trash. Its value says how far the bubble went: [`DROPPED`], or [`REMOVING`] once a
+//! removal began.
+//!
+//! A restore renames the folder back, then takes the key away; it refuses a bubble being
+//! removed, part of which may be gone. A removal sets the key to [`REMOVING`], durably, then
+//! removes the folder, wherever a crash left it, then the keys of its indexes, its records,
+//! and the key last. Each step can be done again after a crash, and finishes.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use tokio::sync::{Mutex, MutexGuard};
+use urd_env::{EntryKind, Env, Fs};
+use urd_meta::{KeyRange, MetaBackend, Txn, Write};
+use urd_segstore::SegStore;
+use urd_store::{BubbleId, RegionId, StoreError, bubble_records_prefix};
+
+use crate::meta::Meta;
+use crate::regions::{is_dir, remove_tree};
+use crate::{
+    BUBBLE_INDEX_PREFIX, BUBBLE_TRASH_PREFIX, BUBBLES_DIR, CallError, DELETES, Options,
+    RECORD_PREFIX, TRASH_DIR, meta_failed,
+};
+
+/// A namespace of a bubble: the bubble, and the region of a region's namespace in it.
+pub(crate) type Space = (BubbleId, Option<RegionId>);
+
+/// The stores of objects of the bubbles of a repository, opened as calls come, and the
+/// trash.
+pub(crate) struct Bubbles<E: Env> {
+    env: E,
+    /// The directory of the repository.
+    dir: PathBuf,
+    options: Options,
+    /// The metadata store, which holds the index of each store, and the keys of the trash.
+    meta: Meta<E>,
+    /// Whether the repository was opened for writing: a store of a bubble is opened for
+    /// writing then, for reading only else.
+    writing: bool,
+    /// The stores opened, by namespace.
+    open: RwLock<BTreeMap<Space, SegStore<E>>>,
+    /// Held while a store opens, and while bubbles go to the trash, come back or are
+    /// removed ([`Moving`]); and by the close. It holds whether the repository is closed.
+    moving: Mutex<bool>,
+}
+
+/// The right to move bubbles: no store of a bubble opens while it is held, and no other
+/// bubble moves.
+pub(crate) struct Moving<'a>(
+    #[expect(dead_code, reason = "held for its lock")] MutexGuard<'a, bool>,
+);
+
+impl<E: Env> Bubbles<E> {
+    /// None opened yet, for the repository in `dir`, whose metadata store is `meta`.
+    pub(crate) fn new(env: E, dir: &Path, options: &Options, meta: Meta<E>, writing: bool) -> Self {
+        Self {
+            env,
+            dir: dir.to_path_buf(),
+            options: options.clone(),
+            meta,
+            writing,
+            open: RwLock::default(),
+            moving: Mutex::new(false),
+        }
+    }
+
+    /// The right to move bubbles, once the stores of bubbles opening have opened.
+    ///
+    /// # Errors
+    ///
+    /// A failure if the repository is closed.
+    pub(crate) async fn moving(&self) -> Result<Moving<'_>, StoreError> {
+        let closed = self.moving.lock().await;
+        if *closed {
+            return Err(StoreError::failed(CallError::Closed));
+        }
+        Ok(Moving(closed))
+    }
+
+    /// The folder of `bubble`, out of the trash.
+    fn folder(&self, bubble: &BubbleId) -> PathBuf {
+        self.dir.join(BUBBLES_DIR).join(bubble.to_string())
+    }
+
+    /// The folder of `bubble` in the trash.
+    fn trashed(&self, bubble: &BubbleId) -> PathBuf {
+        self.dir.join(TRASH_DIR).join(bubble.to_string())
+    }
+
+    /// The directory of the store of `space`.
+    fn dir_of(&self, (bubble, region): &Space) -> PathBuf {
+        let folder = self.folder(bubble);
+        match region {
+            None => folder.join(OBJECTS_IN_BUBBLE),
+            Some(region) => folder.join(REGIONS_IN_BUBBLE).join(region.as_str()),
+        }
+    }
+
+    /// The store of `space`, opened if it was not. `None` if it was never made, unless
+    /// `make` asks to make it: a store of a bubble is made by its first put, never by a
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InTrash`] if the bubble is in the trash; a failure if the disk or the
+    /// metadata store fails, or the repository is closed.
+    pub(crate) async fn store(
+        &self,
+        space: &Space,
+        make: bool,
+    ) -> Result<Option<SegStore<E>>, StoreError> {
+        if let Some(store) = self.opened(space) {
+            return Ok(Some(store));
+        }
+        let moving = self.moving().await?;
+        // Another call may have opened it meanwhile.
+        if let Some(store) = self.opened(space) {
+            return Ok(Some(store));
+        }
+        let bubble = space.0;
+        if self.marked(&[bubble]).await?.contains_key(&bubble) {
+            return Err(StoreError::InTrash { bubble });
+        }
+        let dir = self.dir_of(space);
+        let failed = |error| bubble_io_failed(&bubble, error);
+        let (fs, at) = (self.env.fs().clone(), dir.clone());
+        let there = self.env.blocking(move || is_dir(&fs, &at)).await;
+        if !there.map_err(failed)? && !make {
+            return Ok(None);
+        }
+        let options = self.options.objects_of(&self.meta, &index_prefix(space));
+        let opened = if self.writing {
+            // Each folder above the store's, made durable in its parent, before the store
+            // makes its own in it.
+            let (fs, top, at) = (self.env.fs().clone(), self.dir.clone(), dir.clone());
+            let parents = self.env.blocking(move || make_parents(&fs, &top, &at));
+            parents.await.map_err(failed)?;
+            let options = options.with_defer(self.options.defers());
+            SegStore::open(self.env.clone(), &dir, options).await
+        } else {
+            SegStore::open_reading(self.env.clone(), &dir, options).await
+        };
+        let (store, _recovery) = opened.map_err(|error| bubble_failed(&bubble, error))?;
+        self.open
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(space.clone(), store.clone());
+        drop(moving);
+        Ok(Some(store))
+    }
+
+    /// The store of `space`, if it is open.
+    fn opened(&self, space: &Space) -> Option<SegStore<E>> {
+        self.open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(space)
+            .cloned()
+    }
+
+    /// Those of `bubbles` the metadata store says are in the trash, in the order of their
+    /// ids, each with the value of its key ([`DROPPED`] or [`REMOVING`]): one read for all.
+    pub(crate) async fn marked(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> Result<BTreeMap<BubbleId, Vec<u8>>, StoreError> {
+        let keys = bubbles.iter().map(trash_key).collect();
+        let found = self.meta.get_many(keys).await.map_err(meta_failed)?.value;
+        Ok(bubbles
+            .iter()
+            .zip(found)
+            .filter_map(|(bubble, entry)| Some((*bubble, entry?.value)))
+            .collect())
+    }
+
+    /// Syncs what each store open wrote, and has its index take their entries: the first
+    /// failure, once each was asked.
+    pub(crate) async fn sync(&self) -> Result<(), StoreError> {
+        let all: Vec<(Space, SegStore<E>)> = self
+            .open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(space, store)| (space.clone(), store.clone()))
+            .collect();
+        let mut first = Ok(());
+        for ((bubble, _), store) in all {
+            if let Err(error) = store.sync().await
+                && first.is_ok()
+            {
+                first = Err(bubble_failed(&bubble, error));
+            }
+        }
+        first
+    }
+
+    /// The first step of a drop: writes the key of the trash of each of `bubbles` that is
+    /// not in the trash yet, as [`DROPPED`], in transactions of at most [`DELETES`] keys.
+    /// From then on, none of their stores opens. The caller makes the keys durable before
+    /// the second step, [`move_to_trash`](Self::move_to_trash).
+    pub(crate) async fn mark(
+        &self,
+        _: &Moving<'_>,
+        bubbles: &[BubbleId],
+    ) -> Result<(), StoreError> {
+        let marked = self.marked(bubbles).await?;
+        let puts: Vec<Write> = bubbles
+            .iter()
+            .filter(|bubble| !marked.contains_key(bubble))
+            .map(|bubble| Write::Put(trash_key(bubble), DROPPED.to_vec()))
+            .collect();
+        self.commit(puts).await
+    }
+
+    /// The first step of a removal: sets the key of the trash of each of `bubbles`, which
+    /// the caller found in the trash, to [`REMOVING`]. From then on, none of them is
+    /// restored. The caller makes the keys durable before
+    /// [`remove`](Self::remove) removes anything.
+    pub(crate) async fn mark_removing(
+        &self,
+        _: &Moving<'_>,
+        bubbles: &[BubbleId],
+    ) -> Result<(), StoreError> {
+        let puts = bubbles
+            .iter()
+            .map(|bubble| Write::Put(trash_key(bubble), REMOVING.to_vec()));
+        self.commit(puts.collect()).await
+    }
+
+    /// The second step of a drop: closes the stores open of each of `bubbles` that the
+    /// metadata store says is in the trash, each synced first, and moves its folder to
+    /// `trash/`, durably. A bubble restored since the first step stays where it is.
+    ///
+    /// # Errors
+    ///
+    /// A failure if a store or the disk fails, or if a bubble has a folder in the trash
+    /// already beside its own, which it never overwrites.
+    pub(crate) async fn move_to_trash(
+        &self,
+        _: &Moving<'_>,
+        bubbles: &[BubbleId],
+    ) -> Result<(), StoreError> {
+        let marked: Vec<BubbleId> = self.marked(bubbles).await?.into_keys().collect();
+        self.close_stores_of(&marked).await?;
+        let renames: Vec<(BubbleId, PathBuf, PathBuf)> = marked
+            .iter()
+            .map(|bubble| (*bubble, self.folder(bubble), self.trashed(bubble)))
+            .collect();
+        let Some(&(first, _, _)) = renames.first() else {
+            return Ok(());
+        };
+        let (fs, top) = (self.env.fs().clone(), self.dir.clone());
+        let done = self
+            .env
+            .blocking(move || -> Result<(), (BubbleId, io::Error)> {
+                make_dir(&fs, &top, TRASH_DIR).map_err(|error| (first, error))?;
+                let mut any = false;
+                for (bubble, from, to) in &renames {
+                    any |= rename_whole(&fs, from, to).map_err(|error| (*bubble, error))?;
+                }
+                if any {
+                    for parent in [BUBBLES_DIR, TRASH_DIR] {
+                        fs.sync_dir(&top.join(parent))
+                            .map_err(|error| (first, error))?;
+                    }
+                }
+                Ok(())
+            });
+        done.await
+            .map_err(|(bubble, error)| bubble_io_failed(&bubble, error))
+    }
+
+    /// Takes the stores open of `bubbles` out of those open, and closes each, synced first:
+    /// what a put answered before is durable then, as a barrier would have made it. The
+    /// first failure, once each was closed.
+    async fn close_stores_of(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
+        let closing: Vec<(BubbleId, SegStore<E>)> = {
+            let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
+            let spaces: Vec<Space> = open
+                .keys()
+                .filter(|(bubble, _)| bubbles.contains(bubble))
+                .cloned()
+                .collect();
+            spaces
+                .into_iter()
+                .filter_map(|space| Some((space.0, open.remove(&space)?)))
+                .collect()
+        };
+        let mut first = Ok(());
+        for (bubble, store) in closing {
+            let synced = store.sync().await;
+            store.close().await;
+            if let Err(error) = synced
+                && first.is_ok()
+            {
+                first = Err(bubble_failed(&bubble, error));
+            }
+        }
+        first
+    }
+
+    /// Brings `bubble` back from the trash: renames its folder back, durably, then takes
+    /// the key of the trash away. `false` if the key says it is not in the trash.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::BeingRemoved`] if its removal began: part of it may be gone.
+    pub(crate) async fn restore(
+        &self,
+        _: &Moving<'_>,
+        bubble: &BubbleId,
+    ) -> Result<bool, StoreError> {
+        match self.marked(&[*bubble]).await?.get(bubble) {
+            None => return Ok(false),
+            Some(value) if value == REMOVING => {
+                return Err(StoreError::BeingRemoved { bubble: *bubble });
+            }
+            Some(_) => {}
+        }
+        let (fs, top) = (self.env.fs().clone(), self.dir.clone());
+        let (from, to) = (self.trashed(bubble), self.folder(bubble));
+        let moved = self.env.blocking(move || -> io::Result<()> {
+            make_dir(&fs, &top, BUBBLES_DIR)?;
+            if rename_whole(&fs, &from, &to)? {
+                fs.sync_dir(&top.join(TRASH_DIR))?;
+                fs.sync_dir(&top.join(BUBBLES_DIR))?;
+            }
+            Ok(())
+        });
+        moved
+            .await
+            .map_err(|error| bubble_io_failed(bubble, error))?;
+        self.commit(vec![Write::Delete(trash_key(bubble))]).await?;
+        Ok(true)
+    }
+
+    /// Removes each of `bubbles`, whose key the caller set to [`REMOVING`] and made durable:
+    /// its folder, in the trash, or still out of it if a crash stopped its drop; then the
+    /// keys of its indexes, its records, and last the key of the trash.
+    pub(crate) async fn remove(
+        &self,
+        _: &Moving<'_>,
+        bubbles: &[BubbleId],
+    ) -> Result<(), StoreError> {
+        let folders: Vec<(BubbleId, PathBuf, PathBuf)> = bubbles
+            .iter()
+            .map(|bubble| (*bubble, self.trashed(bubble), self.folder(bubble)))
+            .collect();
+        let Some(&(first, _, _)) = folders.first() else {
+            return Ok(());
+        };
+        let (fs, top) = (self.env.fs().clone(), self.dir.clone());
+        let removed = self
+            .env
+            .blocking(move || -> Result<(), (BubbleId, io::Error)> {
+                for (bubble, trashed, folder) in &folders {
+                    remove_tree(&fs, trashed).map_err(|error| (*bubble, error))?;
+                    remove_tree(&fs, folder).map_err(|error| (*bubble, error))?;
+                }
+                for parent in [TRASH_DIR, BUBBLES_DIR] {
+                    match fs.sync_dir(&top.join(parent)) {
+                        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                            return Err((first, error));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            });
+        removed
+            .await
+            .map_err(|(bubble, error)| bubble_io_failed(&bubble, error))?;
+        for bubble in bubbles {
+            self.delete_prefix(&bubble_prefix(bubble)).await?;
+            let records = [RECORD_PREFIX, &bubble_records_prefix(bubble)].concat();
+            self.delete_prefix(&records).await?;
+        }
+        let keys = bubbles
+            .iter()
+            .map(|bubble| Write::Delete(trash_key(bubble)));
+        self.commit(keys.collect()).await
+    }
+
+    /// Deletes every key of the metadata store that starts with `prefix`, a transaction of
+    /// at most [`DELETES`] keys at a time.
+    async fn delete_prefix(&self, prefix: &[u8]) -> Result<(), StoreError> {
+        loop {
+            let found = self.meta.scan(KeyRange::prefix(prefix), DELETES).await;
+            let found = found.map_err(meta_failed)?.value;
+            if found.is_empty() {
+                return Ok(());
+            }
+            self.commit(
+                found
+                    .into_iter()
+                    .map(|(key, _)| Write::Delete(key))
+                    .collect(),
+            )
+            .await?;
+        }
+    }
+
+    /// Commits `writes`, in transactions of at most [`DELETES`] of them.
+    async fn commit(&self, writes: Vec<Write>) -> Result<(), StoreError> {
+        for part in writes.chunks(DELETES) {
+            let txn = Txn::new(Vec::new(), part.to_vec());
+            self.meta.txn(txn).await.map_err(meta_failed)?;
+        }
+        Ok(())
+    }
+
+    /// The bubbles the metadata store says are in the trash, in the order of their ids.
+    pub(crate) async fn trash(&self) -> Result<Vec<BubbleId>, StoreError> {
+        let mut found = Vec::new();
+        let mut range = KeyRange::prefix(BUBBLE_TRASH_PREFIX);
+        loop {
+            let page = self.meta.scan(range.clone(), DELETES).await;
+            let page = page.map_err(meta_failed)?.value;
+            found.extend(page.iter().filter_map(|(key, _)| {
+                let id = key.strip_prefix(BUBBLE_TRASH_PREFIX)?;
+                std::str::from_utf8(id).ok()?.parse::<BubbleId>().ok()
+            }));
+            match page.last() {
+                Some((last, _)) if page.len() == DELETES => {
+                    let next = [last.as_slice(), &[0]].concat();
+                    range = KeyRange::new(Bound::Included(next), range.end);
+                }
+                _ => return Ok(found),
+            }
+        }
+    }
+
+    /// The bytes of the files of the folder of `bubble`, in the trash or not.
+    pub(crate) async fn bytes(&self, bubble: &BubbleId) -> Result<u64, StoreError> {
+        let fs = self.env.fs().clone();
+        let (folder, trashed) = (self.folder(bubble), self.trashed(bubble));
+        let walked = self.env.blocking(move || -> io::Result<u64> {
+            Ok(size_of(&fs, &folder)?.saturating_add(size_of(&fs, &trashed)?))
+        });
+        walked
+            .await
+            .map_err(|error| bubble_io_failed(bubble, error))
+    }
+
+    /// Closes every store open, and opens none after: each writes the entries of its index
+    /// as it closes, so they close before the metadata store.
+    pub(crate) async fn close(&self) {
+        let mut closed = self.moving.lock().await;
+        *closed = true;
+        let all = std::mem::take(&mut *self.open.write().unwrap_or_else(PoisonError::into_inner));
+        drop(closed);
+        for store in all.into_values() {
+            store.close().await;
+        }
+    }
+}
+
+/// The value of the key of the trash of a bubble dropped.
+pub(crate) const DROPPED: &[u8] = b"dropped";
+
+/// The value of the key of the trash of a bubble whose removal began: it is never restored.
+pub(crate) const REMOVING: &[u8] = b"removing";
+
+/// The name of the folder, in a bubble's, of the store of its public part.
+const OBJECTS_IN_BUBBLE: &str = "objects";
+
+/// The name of the folder, in a bubble's, of the stores of the namespaces of regions in it.
+const REGIONS_IN_BUBBLE: &str = "regions";
+
+/// The key of the metadata store that says `bubble` is in the trash:
+/// [`BUBBLE_TRASH_PREFIX`] and its id.
+fn trash_key(bubble: &BubbleId) -> Vec<u8> {
+    [BUBBLE_TRASH_PREFIX, bubble.to_string().as_bytes()].concat()
+}
+
+/// What every key of the indexes of the stores of `bubble` starts with:
+/// [`BUBBLE_INDEX_PREFIX`], its id and `/`.
+fn bubble_prefix(bubble: &BubbleId) -> Vec<u8> {
+    [BUBBLE_INDEX_PREFIX, bubble.to_string().as_bytes(), b"/"].concat()
+}
+
+/// The prefix of the keys of the index of the store of `space` in the metadata store: that
+/// of the bubble, then `objects/` for its public part, or `regions/`, the region's id and
+/// `/` for a region's namespace in it, as the folders are named.
+fn index_prefix((bubble, region): &Space) -> Vec<u8> {
+    let start = bubble_prefix(bubble);
+    match region {
+        None => [&start[..], OBJECTS_IN_BUBBLE.as_bytes(), b"/"].concat(),
+        Some(region) => [
+            &start[..],
+            REGIONS_IN_BUBBLE.as_bytes(),
+            b"/",
+            region.as_str().as_bytes(),
+            b"/",
+        ]
+        .concat(),
+    }
+}
+
+/// Makes the folder `name` in `top`, the repository's, unless it is there, and makes its
+/// entry durable there, whoever made it.
+fn make_dir<F: Fs>(fs: &F, top: &Path, name: &str) -> io::Result<()> {
+    fs.create_dir_all(&top.join(name))?;
+    fs.sync_dir(top)
+}
+
+/// Makes every folder between `top`, the repository's, and `dir`, a store's, unless it is
+/// there, each made durable in its parent: not `dir` itself, which the store makes.
+fn make_parents<F: Fs>(fs: &F, top: &Path, dir: &Path) -> io::Result<()> {
+    let Ok(below) = dir.strip_prefix(top) else {
+        return Ok(());
+    };
+    let mut components: Vec<_> = below.components().collect();
+    components.pop();
+    let mut parent = top.to_path_buf();
+    for component in components {
+        let child = parent.join(component);
+        if !is_dir(fs, &child)? {
+            fs.create_dir_all(&child)?;
+            fs.sync_dir(&parent)?;
+        }
+        parent = child;
+    }
+    Ok(())
+}
+
+/// Renames the folder `from` to `to`, if `from` is there: `true` if it moved.
+///
+/// # Errors
+///
+/// An error if both are there: a folder is never put in the place of another, which may
+/// hold objects too.
+fn rename_whole<F: Fs>(fs: &F, from: &Path, to: &Path) -> io::Result<bool> {
+    if !is_dir(fs, from)? {
+        return Ok(false);
+    }
+    if is_dir(fs, to)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{} is there, and {} can't take its place",
+                to.display(),
+                from.display()
+            ),
+        ));
+    }
+    fs.rename(from, to)?;
+    Ok(true)
+}
+
+/// The bytes of the files under `path`: 0 if it is missing.
+fn size_of<F: Fs>(fs: &F, path: &Path) -> io::Result<u64> {
+    let entries = match fs.read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = 0u64;
+    for entry in entries {
+        let inner = path.join(&entry.name);
+        let size = match entry.kind {
+            EntryKind::Dir => size_of(fs, &inner)?,
+            EntryKind::File => fs.metadata(&inner)?.len,
+            EntryKind::Symlink | EntryKind::Other => 0,
+        };
+        bytes = bytes.saturating_add(size);
+    }
+    Ok(bytes)
+}
+
+/// The failure of a store of `bubble`.
+pub(crate) fn bubble_failed(bubble: &BubbleId, error: urd_segstore::StoreError) -> StoreError {
+    StoreError::failed(CallError::Bubble {
+        bubble: *bubble,
+        error,
+    })
+}
+
+/// A failure of the disk under the folder of `bubble`.
+fn bubble_io_failed(bubble: &BubbleId, error: io::Error) -> StoreError {
+    bubble_failed(bubble, urd_segstore::StoreError::Io(Arc::new(error)))
+}
