@@ -145,7 +145,8 @@
 //! | `diverged` | 2 | `urd sync` where the working copy and the ref it follows went separate ways, neither ahead of the other |
 //! | `not-empty` | 1 | `urd clone` into a directory that holds files |
 //! | `no-such-workspace` | 1 | a workspace named is not there, or the one the working copy follows is gone |
-//! | `workspace-exists` | 1 | `urd ws new` of a name a workspace has |
+//! | `workspace-exists` | 1 | `urd ws new` of a name a workspace has, or `urd ws undelete` of one |
+//! | `workspace-dropped` | 1 | a call on a workspace that was deleted, or dropped at its expiry: `urd ws undelete` brings it back while the trash holds it, and is refused after |
 //! | `not-forward` | 3 | `urd promote` to a changeset that does not descend from the ref's head |
 //! | `ref-moved` | 2 | another moved the ref while `urd promote` ran: the ref is named as it is |
 //! | `no-such-version` | 1 | `urd restore` of a version the log of the workspace does not hold |
@@ -534,7 +535,7 @@ async fn dispatch_remote<E: Env>(
             ),
         },
         Command::Publish(args) => reply(commands::publish::run(&args, context, err).await),
-        Command::Clone(args) => reply(commands::clone::run(&args, context, err).await),
+        Command::Clone(args) => reply(Box::pin(commands::clone::run(&args, context, err)).await),
         Command::Sync(args) => reply(Box::pin(commands::sync::run(&args, context, err)).await),
         Command::Unmount(args) => reply(commands::unmount::run(&args, context).await),
         Command::Redirect(args) => match args.command {
@@ -617,7 +618,9 @@ async fn dispatch_workspaces<E: Env>(
 ) -> Result<Given, Stop> {
     let command = match command {
         Command::Ws(args) => args.command,
-        Command::Switch(args) => return reply(commands::switch::run(&args, context, err).await),
+        Command::Switch(args) => {
+            return reply(Box::pin(commands::switch::run(&args, context, err)).await);
+        }
         Command::Undo => return reply(commands::undo::undo(context, err).await),
         Command::Restore { number } => {
             return reply(commands::undo::restore(number, context, err).await);
@@ -662,11 +665,24 @@ async fn dispatch_ws<E: Env>(
 ) -> Result<Given, Stop> {
     use commands::ws;
     match command {
-        WsCommand::New { name, from, onto } => {
-            reply(ws::new(&name, &from, onto.as_ref(), context).await)
-        }
-        WsCommand::List { mine, after, limit } => {
-            let args = ws::ListArgs { mine, after, limit };
+        WsCommand::New {
+            name,
+            from,
+            onto,
+            expires,
+        } => reply(Box::pin(ws::new(&name, (&from, onto.as_ref()), expires, context)).await),
+        WsCommand::List {
+            mine,
+            unused_for,
+            after,
+            limit,
+        } => {
+            let args = ws::ListArgs {
+                mine,
+                after,
+                limit,
+                unused_for,
+            };
             if json {
                 document(ws::list_document(&args, context).await)
             } else {
@@ -697,6 +713,10 @@ async fn dispatch_ws<E: Env>(
             written(Box::pin(ws::watch(&names, json, context, &mut Parts::new(out))).await)
         }
         WsCommand::Delete { name } => reply(ws::delete(&name, context).await),
+        WsCommand::Undelete { name } => reply(Box::pin(ws::undelete(&name, context)).await),
+        WsCommand::SetExpiry { name, expiry } => {
+            reply(Box::pin(ws::set_expiry(&name, expiry, context)).await)
+        }
     }
 }
 
@@ -803,15 +823,17 @@ async fn dispatch<E: Env>(
             written(Box::pin(commands::show::text(&args, context, &mut Parts::new(out))).await)
         }
         Some(Command::Diff(args)) if json => {
-            document(commands::diff::document(&args, context).await)
+            document(Box::pin(commands::diff::document(&args, context)).await)
         }
         Some(Command::Diff(args)) => {
-            written(commands::diff::text(&args, context, &mut Parts::new(out)).await)
+            written(Box::pin(commands::diff::text(&args, context, &mut Parts::new(out))).await)
         }
-        Some(Command::Cat(args)) => reply(commands::cat::run(&args, context).await),
-        Some(Command::Ls(args)) if json => document(commands::ls::document(&args, context).await),
+        Some(Command::Cat(args)) => reply(Box::pin(commands::cat::run(&args, context)).await),
+        Some(Command::Ls(args)) if json => {
+            document(Box::pin(commands::ls::document(&args, context)).await)
+        }
         Some(Command::Ls(args)) => {
-            written(commands::ls::text(&args, context, &mut Parts::new(out)).await)
+            written(Box::pin(commands::ls::text(&args, context, &mut Parts::new(out))).await)
         }
         Some(Command::Refs(args)) if json => {
             document(commands::refs::document(&args, context).await)

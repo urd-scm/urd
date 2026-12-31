@@ -10,6 +10,7 @@ mod amend_speed;
 mod attach_speed;
 mod attest_speed;
 mod auth;
+mod bubbles;
 mod catalog;
 mod connections;
 mod durable;

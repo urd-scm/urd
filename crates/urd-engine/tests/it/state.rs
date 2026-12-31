@@ -20,11 +20,15 @@ use urd_engine::state::{
     CopyJob, REGION_COPY_PREFIX, RecordedVersion, VersionsEntry, WITHDRAWN_PREFIX, region_copy_key,
     versions_prefix, withdrawn_key,
 };
+use urd_engine::state::{
+    DropCause, DroppedWorkspace, decode_dropped, decode_expiry_key, decode_trash_key, dropped_key,
+    encode_dropped, expiry_key, trash_key,
+};
 use urd_engine::{
     Annotation, InvalidWorkspaceName, Moves, RefName, RefRules, SourceId, SourceName, Tag, Tagger,
     VersionCause, WorkspaceName,
 };
-use urd_store::RegionId;
+use urd_store::{BubbleId, RegionId};
 use urd_types::Hash;
 use urd_types::cbor;
 use urd_types::changeset::{Person, Timestamp};
@@ -182,6 +186,8 @@ fn the_bytes_of_a_workspace_are_frozen() {
         made: Some(1_767_225_600_000),
         moved: Some(-5),
         onto: None,
+        bubble: None,
+        expires: None,
     };
     let whole_bytes = [
         &[0xa5, 0x00][..],
@@ -208,6 +214,84 @@ fn the_bytes_of_a_workspace_are_frozen() {
     let empty_bytes = [0xa3, 0x01, 0x61, b'b', 0x03, 0x00, 0x04, 0x00];
     assert_eq!(encode_workspace(&empty), empty_bytes);
     assert_eq!(decode_workspace(b"ws/a", &empty_bytes), Ok(empty));
+}
+
+#[test]
+fn the_bytes_of_a_bubble_and_an_expiry_are_frozen() {
+    // {0: head, 6: 16 bytes, 7: 2026-01-01}.
+    let time = [0x1b, 0x00, 0x00, 0x01, 0x9b, 0x76, 0xda, 0xa8, 0x00];
+    let record = WorkspaceRecord {
+        head: Some(id(7)),
+        bubble: Some(BubbleId::from_bytes([0xb0; 16])),
+        expires: Some(1_767_225_600_000),
+        ..WorkspaceRecord::default()
+    };
+    let bytes = [
+        &[0xa3, 0x00][..],
+        &id_bytes(7),
+        &[0x06, 0x50],
+        &[0xb0; 16],
+        &[0x07],
+        &time,
+    ]
+    .concat();
+    assert_eq!(encode_workspace(&record), bytes);
+    assert_eq!(decode_workspace(b"ws/a", &bytes), Ok(record));
+    // A bubble of another length is refused.
+    let short = [&[0xa1, 0x06, 0x4f][..], &[0xb0; 15]].concat();
+    assert!(decode_workspace(b"ws/a", &short).is_err());
+}
+
+#[test]
+fn the_bytes_of_a_workspace_dropped_and_the_keys_of_the_trash_are_frozen() {
+    let record = WorkspaceRecord {
+        head: Some(id(7)),
+        bubble: Some(BubbleId::from_bytes([0xb0; 16])),
+        ..WorkspaceRecord::default()
+    };
+    let dropped = DroppedWorkspace {
+        record: record.clone(),
+        dropped: 5,
+        cause: DropCause::Expired,
+        removed: Some(9),
+    };
+    // {0: {0: head, 6: bubble}, 1: 5, 2: 1, 3: 9}.
+    let bytes = [
+        &[0xa4, 0x00, 0xa2, 0x00][..],
+        &id_bytes(7),
+        &[0x06, 0x50],
+        &[0xb0; 16],
+        &[0x01, 0x05, 0x02, 0x01, 0x03, 0x09],
+    ]
+    .concat();
+    assert_eq!(encode_dropped(&dropped), bytes);
+    assert_eq!(decode_dropped(b"wsdropped/a", &bytes), Ok(dropped));
+    let deleted = DroppedWorkspace {
+        record,
+        dropped: 5,
+        cause: DropCause::Deleted,
+        removed: None,
+    };
+    let bytes = encode_dropped(&deleted);
+    assert_eq!(&bytes[bytes.len() - 4..], [0x01, 0x05, 0x02, 0x00]);
+    assert_eq!(decode_dropped(b"wsdropped/a", &bytes), Ok(deleted));
+
+    let bubble = BubbleId::from_bytes([0xb0; 16]);
+    let key = trash_key(0x0102, &bubble);
+    assert_eq!(
+        key,
+        [&b"wstrash/"[..], &[0, 0, 0, 0, 0, 0, 1, 2], &[0xb0; 16]].concat()
+    );
+    assert_eq!(decode_trash_key(&key), Some((0x0102, bubble)));
+    assert!(trash_key(1, &bubble) < trash_key(256, &bubble), "by time");
+    let name = WorkspaceName::new("w").unwrap();
+    let key = expiry_key(7, &name);
+    assert_eq!(
+        key,
+        [&b"wsexpire/"[..], &[0, 0, 0, 0, 0, 0, 0, 7], b"w"].concat()
+    );
+    assert_eq!(decode_expiry_key(&key), Some((7, name.clone())));
+    assert_eq!(dropped_key(&name), b"wsdropped/w");
 }
 
 #[test]
@@ -531,12 +615,15 @@ fn a_workspace_decodes_strictly_and_names_its_key() {
         assert_eq!(head(bytes), wrong(key, StateProblem::Cbor(error)));
     }
     assert_eq!(head(&[0x80]), wrong(key, StateProblem::NotAMap));
-    // {6: id}: unknown.
-    let unknown = [&[0xa1, 0x06][..], &id_bytes(1)].concat();
-    assert_eq!(head(&unknown), wrong(key, StateProblem::UnknownField(6)));
-    // {0: id, 6: 0}: unknown after a known field.
-    let after = [&[0xa2, 0x00][..], &id_bytes(1), &[0x06, 0x00]].concat();
-    assert_eq!(head(&after), wrong(key, StateProblem::UnknownField(6)));
+    // {8: id}: unknown.
+    let unknown = [&[0xa1, 0x08][..], &id_bytes(1)].concat();
+    assert_eq!(head(&unknown), wrong(key, StateProblem::UnknownField(8)));
+    // {0: id, 8: 0}: unknown after a known field.
+    let after = [&[0xa2, 0x00][..], &id_bytes(1), &[0x08, 0x00]].concat();
+    assert_eq!(head(&after), wrong(key, StateProblem::UnknownField(8)));
+    // {6: id}: a bubble is 16 bytes.
+    let bubble = [&[0xa1, 0x06][..], &id_bytes(1)].concat();
+    assert_eq!(head(&bubble), wrong(key, StateProblem::Malformed(6)));
     // {1: 0}: an owner not a text; {2: "a"}: a base not an id; {3: "a"}, {4: 2^63}: times
     // not times.
     assert_eq!(

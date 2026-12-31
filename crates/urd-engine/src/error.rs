@@ -239,6 +239,16 @@ pub enum Refusal {
         /// token that writes.
         owner: Option<String>,
     },
+    /// A call on a workspace that was dropped: deleted, or its expiry passed. Its bubble is
+    /// in the trash, and an undeletion brings it back, until a sweep removes it.
+    WorkspaceDropped {
+        /// The workspace, if the refusal names it: an object read in a bubble in the trash
+        /// does not.
+        name: Option<WorkspaceName>,
+        /// Whether its objects are gone for good: removed from the trash, or too long in it
+        /// to be brought back.
+        removed: bool,
+    },
     /// A workspace made for a user whose name is longer than the keys of the metadata store
     /// hold.
     OwnerTooLong {
@@ -941,10 +951,19 @@ impl Error {
         Self::Damaged(Box::new(damage))
     }
 
-    /// A failure of the store of objects: a failure proper, or damage.
+    /// A failure of the store of objects: a failure proper, or damage; a write in a bubble
+    /// in the trash, the workspace's drop.
     pub(crate) fn objects(error: StoreError) -> Self {
         match error {
             StoreError::Failed(_) => Self::Failed(Failure::Objects(error)),
+            StoreError::InTrash { .. } => Self::Refused(Refusal::WorkspaceDropped {
+                name: None,
+                removed: false,
+            }),
+            StoreError::BeingRemoved { .. } => Self::Refused(Refusal::WorkspaceDropped {
+                name: None,
+                removed: true,
+            }),
             _ => Self::damaged(Damage::Objects(error)),
         }
     }
@@ -1151,6 +1170,7 @@ impl fmt::Display for Refusal {
             Self::WorkspaceExists { .. }
             | Self::NoSuchVersion { .. }
             | Self::NotOwner { .. }
+            | Self::WorkspaceDropped { .. }
             | Self::OwnerTooLong { .. } => workspace_text(self, f),
             Self::NotReader { region } => write!(
                 f,
@@ -1277,6 +1297,17 @@ fn workspace_text(refusal: &Refusal, f: &mut fmt::Formatter<'_>) -> fmt::Result 
         ),
         Refusal::OwnerTooLong { len, max } => {
             write!(f, "a workspace's owner of {len} bytes, more than {max}")
+        }
+        Refusal::WorkspaceDropped { name, removed } => {
+            match name {
+                Some(name) => write!(f, "the workspace {name} was dropped")?,
+                None => f.write_str("the workspace was dropped")?,
+            }
+            if *removed {
+                f.write_str(", and its objects are gone from the trash")
+            } else {
+                f.write_str(": `urd ws undelete` brings it back while it is in the trash")
+            }
         }
         _ => Ok(()),
     }

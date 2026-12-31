@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use urd_derive::{GraphRecord, RootTree, mapping_key};
 use urd_store::{
-    Namespace, ObjectBackend, Put, REGION_RECORDS_PREFIX, RegionId, SetOnce, StoreError, Stored,
-    check_key, check_keys, check_object, check_record, check_records,
+    BubbleId, Namespace, ObjectBackend, Put, REGION_RECORDS_PREFIX, RegionId, SetOnce, StoreError,
+    Stored, check_key, check_keys, check_object, check_record, check_records,
 };
 use urd_types::Hash;
 use urd_types::id::ChangesetId;
@@ -190,6 +190,9 @@ struct State {
     read: BTreeMap<Hash, Stored>,
     /// Their bytes, together.
     read_bytes: usize,
+    /// The objects it wrote to the store below, of those that waited: the store holds them
+    /// in its public namespace.
+    written: BTreeSet<Hash>,
 }
 
 impl State {
@@ -275,6 +278,12 @@ impl<O: ObjectBackend> Overlay<O> {
         }
     }
 
+    /// The objects it wrote to the store below so far, of those that waited: the store
+    /// holds each in its public namespace.
+    pub(crate) fn written(&self) -> BTreeSet<Hash> {
+        self.lock().written.clone()
+    }
+
     /// Takes the derived values of the changeset `id` as absent from the store below: its
     /// tree and its graph record, which a member derives as it makes it (see
     /// [`absent`](Self::absent)).
@@ -321,6 +330,7 @@ impl<O: ObjectBackend> Overlay<O> {
             for put in puts {
                 put?;
             }
+            self.lock().written.extend(turn.iter().map(|(id, _)| *id));
         }
         if !records.is_empty() {
             self.inner.set_records(records.clone()).await?;
@@ -578,6 +588,38 @@ impl<O: ObjectBackend> ObjectBackend for Overlay<O> {
         region: &RegionId,
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.inner.drop_region(region)
+    }
+
+    fn drop_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.inner.drop_bubbles(bubbles)
+    }
+
+    fn restore_bubble(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.inner.restore_bubble(bubble)
+    }
+
+    fn remove_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.inner.remove_bubbles(bubbles)
+    }
+
+    fn bubbles_in_trash(&self) -> impl Future<Output = Result<Vec<BubbleId>, StoreError>> + Send {
+        self.inner.bubbles_in_trash()
+    }
+
+    fn bubble_bytes(
+        &self,
+        bubble: &BubbleId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        self.inner.bubble_bytes(bubble)
     }
 }
 

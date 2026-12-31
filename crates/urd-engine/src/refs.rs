@@ -7,6 +7,7 @@ use urd_meta::{Cond, KeyRange, Limits, MetaBackend, MetaError, Outcome, Txn, Wri
 use urd_store::ObjectBackend;
 use urd_types::id::ChangesetId;
 
+use crate::bubbles::promote;
 use crate::engine::Engine;
 use crate::query::{is_ancestor, page_limit};
 use crate::regions::is_user_name;
@@ -223,7 +224,9 @@ pub(crate) async fn make_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
     rules: RefRules,
 ) -> Result<Ref, Error> {
     let rules = kept(rules)?;
-    if !engine.known_named(head).await? {
+    // A ref names only what the permanent store holds: never a workspace's bubble. Named
+    // by a caller in a workspace, its work is promoted first.
+    if !Box::pin(promote::for_ref(engine, head)).await? {
         return Err(Error::Refused(Refusal::UnknownChangeset(head)));
     }
     Box::pin(refuse_conflicted(engine, head)).await?;
@@ -275,7 +278,9 @@ pub(crate) async fn move_ref<E: Env, O: ObjectBackend, M: MetaBackend>(
     to: ChangesetId,
     expected: u64,
 ) -> Result<Ref, Error> {
-    if !engine.known_named(to).await? {
+    // A ref names only what the permanent store holds: never a workspace's bubble. Named
+    // by a caller in a workspace, its work is promoted first.
+    if !Box::pin(promote::for_ref(engine, to)).await? {
         return Err(Error::Refused(Refusal::UnknownChangeset(to)));
     }
     Box::pin(refuse_conflicted(engine, to)).await?;
@@ -521,7 +526,9 @@ pub(crate) async fn make_tag<E: Env, O: ObjectBackend, M: MetaBackend>(
             max,
         }));
     }
-    if !engine.known_named(made.changeset).await? {
+    // A tag names only what the permanent store holds: never a workspace's bubble. Named
+    // by a caller in a workspace, its work is promoted first.
+    if !Box::pin(promote::for_ref(engine, made.changeset)).await? {
         return Err(Error::Refused(Refusal::UnknownChangeset(made.changeset)));
     }
     // A tag names a changeset with its ancestors, as a ref does.

@@ -102,6 +102,7 @@ fn all_holds_every_code() {
             | Code::NotEmpty
             | Code::NoSuchWorkspace
             | Code::WorkspaceExists
+            | Code::WorkspaceDropped
             | Code::NotForward
             | Code::RefMoved
             | Code::NoSuchVersion
@@ -125,7 +126,7 @@ fn all_holds_every_code() {
             | Code::ConflictsLeft => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 70);
+    assert_eq!(Code::ALL.len(), 71);
 }
 
 #[test]

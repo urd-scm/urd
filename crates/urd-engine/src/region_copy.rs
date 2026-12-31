@@ -35,8 +35,8 @@ use crate::engine::{Engine, tree_error};
 use crate::query::index_id;
 use crate::state::{
     CopyJob, INDEX_PREFIX, KNOWN_KEY, REGION_COPY_PREFIX, REGION_LOG_PREFIX, REGIONS_KEY,
-    StateError, StateProblem, decode_withdrawn, encode_region_change, encode_regions, index_key,
-    region_copy_key, withdrawn_key,
+    StateError, StateProblem, decode_index, decode_withdrawn, encode_region_change, encode_regions,
+    index_key, region_copy_key, withdrawn_key,
 };
 use crate::{CopyProgress, Damage, Error, Refusal, Region, RegionChange, RegionMap, RegionState};
 
@@ -890,35 +890,35 @@ impl Changesets {
         }
     }
 
-    /// The next page: empty once every changeset was given.
+    /// The next page: empty once every changeset was given. The changesets of workspaces'
+    /// bubbles are left out: their contents stay in their bubbles until a land promotes
+    /// them, to the namespaces of the regions as they are then. A page of the index that
+    /// holds only those is passed over, so that a page given is empty only at the end.
     pub(crate) async fn next_page<E: Env, O: ObjectBackend, M: MetaBackend>(
         &mut self,
         engine: &Engine<E, O, M>,
     ) -> Result<Vec<ChangesetId>, Error> {
-        if self.done {
-            return Ok(Vec::new());
-        }
-        let start = match self.last.take() {
-            None => Bound::Included(INDEX_PREFIX.to_vec()),
-            Some(key) => Bound::Excluded(key),
-        };
-        let range = KeyRange::new(start, KeyRange::prefix(INDEX_PREFIX).end);
-        let read = engine
-            .meta
-            .scan(range, SCAN_PAGE)
-            .await
-            .map_err(Error::meta)?;
-        self.done = read.value.len() < SCAN_PAGE;
-        let mut ids = Vec::with_capacity(read.value.len());
-        for (key, _) in read.value {
-            ids.push(
-                index_id(&key)
-                    .ok_or_else(|| Error::damaged(Damage::IndexKey { key: key.clone() }))?,
-            );
-            self.last = Some(key);
-        }
-        if ids.is_empty() {
-            self.done = true;
+        let mut ids = Vec::new();
+        while ids.is_empty() && !self.done {
+            let start = match self.last.take() {
+                None => Bound::Included(INDEX_PREFIX.to_vec()),
+                Some(key) => Bound::Excluded(key),
+            };
+            let range = KeyRange::new(start, KeyRange::prefix(INDEX_PREFIX).end);
+            let read = engine
+                .meta
+                .scan(range, SCAN_PAGE)
+                .await
+                .map_err(Error::meta)?;
+            self.done = read.value.len() < SCAN_PAGE;
+            for (key, entry) in read.value {
+                let id = index_id(&key)
+                    .ok_or_else(|| Error::damaged(Damage::IndexKey { key: key.clone() }))?;
+                if decode_index(&key, &entry.value)?.is_none() {
+                    ids.push(id);
+                }
+                self.last = Some(key);
+            }
         }
         Ok(ids)
     }

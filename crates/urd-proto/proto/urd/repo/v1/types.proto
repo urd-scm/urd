@@ -40,6 +40,13 @@ message WorkspaceInfo {
   optional int64 moved = 6;
   // The name of the ref its work goes onto; absent if it has none.
   optional string onto = 7;
+  // The 16 bytes of the bubble its unlanded objects go to; absent for a workspace made
+  // before bubbles, whose objects go to the permanent store.
+  optional bytes bubble = 8;
+  // When it expires, in milliseconds since the Unix epoch; absent unless someone set one.
+  optional int64 expires = 9;
+  // How many bytes its bubble takes in the store; absent unless the answer counted them.
+  optional uint64 bytes = 10;
 }
 
 // Why the head of a workspace moved.

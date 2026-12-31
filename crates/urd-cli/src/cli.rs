@@ -6,6 +6,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
@@ -17,6 +18,7 @@ use urd_types::agent::ModelPattern;
 use urd_types::id::TreeId;
 use urd_types::path::RepoPath;
 
+use crate::commands::ws::Expiry;
 use crate::failure::{Details, Failure};
 
 /// Version control for people and for programs.
@@ -173,8 +175,8 @@ pub enum Command {
     Unmount(UnmountArgs),
     /// Serve paths of a virtual working copy, as a build's output, from folders on the local disk
     Redirect(RedirectArgs),
-    /// Make, list, show, watch or delete workspaces, set the ref their work goes onto, and
-    /// read their logs
+    /// Make, list, show, watch, delete or bring back workspaces, set the ref their work goes
+    /// onto or when they expire, and read their logs
     Ws(WsArgs),
     /// Follow another workspace, or a ref, with the files of its head
     Switch(SwitchArgs),
@@ -853,12 +855,19 @@ pub enum WsCommand {
         /// one: the ref `--from` names if not given
         #[arg(long, value_name = "REF", value_parser = ref_name)]
         onto: Option<RefName>,
+        /// Drop it once this long has passed, as `30d`: in minutes (m), hours (h), days (d)
+        /// or weeks (w). It never expires if not given
+        #[arg(long, value_name = "SPAN", value_parser = lifetime)]
+        expires: Option<Duration>,
     },
-    /// List the workspaces, each with its owner and its head
+    /// List the workspaces, each with its owner, its head, its size and its last use
     List {
         /// List the user's own only
         #[arg(long)]
         mine: bool,
+        /// List those whose head has not moved for this long only, as `30d`
+        #[arg(long, value_name = "SPAN", value_parser = span)]
+        unused_for: Option<Duration>,
         /// List the workspaces after this name only
         #[arg(long, value_name = "NAME", value_parser = workspace_name)]
         after: Option<WorkspaceName>,
@@ -901,11 +910,28 @@ pub enum WsCommand {
         #[arg(value_name = "NAME", value_parser = workspace_name)]
         names: Vec<WorkspaceName>,
     },
-    /// Delete a workspace; its changesets and its log stay
+    /// Delete a workspace: `urd ws undelete` brings it back, with its work, for the days
+    /// the server keeps it in its trash
     Delete {
         /// The workspace
         #[arg(value_name = "NAME", value_parser = workspace_name)]
         name: WorkspaceName,
+    },
+    /// Bring back a workspace deleted, or dropped at its expiry, while it is in the trash
+    Undelete {
+        /// The workspace
+        #[arg(value_name = "NAME", value_parser = workspace_name)]
+        name: WorkspaceName,
+    },
+    /// Set when a workspace is dropped, from now: `never` for never
+    SetExpiry {
+        /// The workspace
+        #[arg(value_name = "NAME", value_parser = workspace_name)]
+        name: WorkspaceName,
+        /// How long from now, as `30d`, in minutes (m), hours (h), days (d) or weeks (w); or
+        /// `never`
+        #[arg(value_name = "SPAN", value_parser = expiry)]
+        expiry: Expiry,
     },
 }
 
@@ -1326,6 +1352,54 @@ fn sample_size(text: &str) -> Result<u64, String> {
 }
 
 /// A limit: a number from 1.
+/// The longest span a command takes: about a hundred years.
+const MAX_SPAN_DAYS: u64 = 36_525;
+
+/// A span of time, a number then its unit: `m` for minutes, `h` for hours, `d` for days,
+/// `w` for weeks, as `30d`.
+fn span(text: &str) -> Result<Duration, String> {
+    let unit = text
+        .chars()
+        .last()
+        .ok_or_else(|| "a span is a number then m, h, d or w, as 30d".to_owned())?;
+    let minutes = match unit {
+        'm' => 1,
+        'h' => 60,
+        'd' => 24 * 60,
+        'w' => 7 * 24 * 60,
+        _ => {
+            return Err(format!(
+                "{text:?} is not a span: a number then m, h, d or w, as 30d"
+            ));
+        }
+    };
+    let count: u64 = text[..text.len() - 1]
+        .parse()
+        .map_err(|_| format!("{text:?} is not a span: a number then m, h, d or w, as 30d"))?;
+    let minutes = count
+        .checked_mul(minutes)
+        .filter(|&minutes| minutes <= MAX_SPAN_DAYS * 24 * 60)
+        .ok_or_else(|| format!("{text:?} is longer than a hundred years"))?;
+    Ok(Duration::from_secs(minutes * 60))
+}
+
+/// The span a workspace lives, from now: at least a minute.
+fn lifetime(text: &str) -> Result<Duration, String> {
+    match span(text)? {
+        Duration::ZERO => Err("a workspace lives at least a minute".to_owned()),
+        lifetime => Ok(lifetime),
+    }
+}
+
+/// When a workspace expires: `never`, or a span from now ([`lifetime`]).
+fn expiry(text: &str) -> Result<Expiry, String> {
+    if text == "never" {
+        Ok(Expiry::Never)
+    } else {
+        lifetime(text).map(Expiry::After)
+    }
+}
+
 fn limit(text: &str) -> Result<usize, String> {
     match text.parse::<usize>() {
         Ok(0) => Err("a limit is at least 1".to_owned()),

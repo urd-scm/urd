@@ -114,6 +114,8 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (REPO, "RestoreWorkspace", Op::Write),
     (REPO, "DeleteWorkspace", Op::Write),
     (REPO, "SetWorkspaceOnto", Op::Write),
+    (REPO, "UndeleteWorkspace", Op::Write),
+    (REPO, "SetWorkspaceExpiry", Op::Write),
     (REPO, "Reference", Op::Read),
     (REPO, "Refs", Op::Read),
     (REPO, "MakeRef", Op::Write),
@@ -179,12 +181,15 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
 ];
 
 /// The methods of the service of a repository that write a workspace, which only its owner
-/// or a token that administers the repository may call on it, if it has an owner.
+/// or a token that administers the repository may call on it, if it has an owner. An
+/// undeletion is not one: the workspace it brings back keeps its owner, who alone writes it
+/// then, so any writer of the repository may bring it back.
 pub const OWNED: &[&str] = &[
     "CreateChangesets",
     "RestoreWorkspace",
     "DeleteWorkspace",
     "SetWorkspaceOnto",
+    "SetWorkspaceExpiry",
     "Land",
     "CommitFiles",
     "Revert",

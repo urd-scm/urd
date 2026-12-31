@@ -8,10 +8,13 @@
 //! |---|---|
 //! | [`FORMAT_KEY`], `engine/format` | [`FORMAT`], the ASCII bytes `1` |
 //! | [`KNOWN_KEY`], `engine/known` | empty: put by every transaction that writes entries of the index |
-//! | `ws/<name>` ([`workspace_key`]) | the workspace: its head, owner, base, times and the ref its work goes onto ([`encode_workspace`]) |
+//! | `ws/<name>` ([`workspace_key`]) | the workspace: its head, owner, base, times, the ref its work goes onto, its bubble and its expiry ([`encode_workspace`]) |
+//! | `wsdropped/<name>` ([`dropped_key`]) | the workspace last dropped under the name: its record as it was, when and why it was dropped, and when its bubble was removed ([`encode_dropped`]) |
+//! | `wstrash/`, the time of a drop in 8 bytes, then the 16 bytes of a bubble ([`trash_key`]) | the name of the workspace dropped with the bubble, which is in the trash |
+//! | `wsexpire/`, a time in 8 bytes, then a workspace's name ([`expiry_key`]) | empty: the workspace expires then |
 //! | `wslog/<name>/`, then 8 bytes ([`log_prefix`]) | one move of the head ([`Move`]) |
 //! | `wsown/`, the length of an owner's name in one byte, the name, then a workspace's ([`owner_key`]) | empty ([`DIR_VALUE`]): the workspace is the owner's |
-//! | `idx/cs/`, then the 32 bytes of an id ([`index_key`]) | empty ([`INDEX_VALUE`]) |
+//! | `idx/cs/`, then the 32 bytes of an id ([`index_key`]) | empty ([`INDEX_VALUE`]) for a changeset of the permanent store; the 16 bytes of a bubble for one made in a workspace's bubble ([`decode_index`]) |
 //! | `ref/<name>` ([`ref_key`]) | the head of the ref and its rules ([`encode_ref`]) |
 //! | `reflog/<name>`, the byte 0, then 8 bytes ([`ref_log_prefix`]) | one move of the ref ([`RefMove`]), the lands of one transaction ([`RefLand`]), or a change of its rules ([`RefRulesChange`]); [`RefLogEntry`] reads them all |
 //! | `refdir/<directory>` ([`ref_dir_key`]) | empty ([`DIR_VALUE`]): a ref's name is below it |
@@ -145,7 +148,7 @@ use urd_types::cbor::{self, DecodeError, Value};
 use urd_types::changeset::{Person, Timestamp};
 use urd_types::id::{ChangeId, ChangesetId, ContentId, PatchId, TreeId};
 
-use urd_store::RegionId;
+use urd_store::{BubbleId, RegionId};
 use urd_text::Step;
 use urd_types::path::RepoPath;
 
@@ -239,9 +242,33 @@ pub const ATTACHMENT_GENERATION_PREFIX: &[u8] = b"attachgen/";
 /// the place of the version and its revision follow ([`attachment_versions_prefix`]).
 pub const ATTACHMENT_VERSION_PREFIX: &[u8] = b"attachver/";
 
-/// The value of an entry of the index of changesets: empty. The metadata store takes an
-/// empty value as a value.
+/// The value of an entry of the index of changesets of the permanent store: empty. The
+/// metadata store takes an empty value as a value.
 pub const INDEX_VALUE: &[u8] = b"";
+
+/// The value of the entry of the index of a changeset made in a bubble, `bubble`, or in
+/// the permanent store for `None`.
+pub fn encode_index(bubble: Option<BubbleId>) -> Vec<u8> {
+    bubble.map_or_else(|| INDEX_VALUE.to_vec(), |bubble| bubble.as_bytes().to_vec())
+}
+
+/// Where the changeset of the index entry `key` is, as its value `value` says: the bubble
+/// it was made in, `None` for the permanent store.
+///
+/// # Errors
+///
+/// [`StateProblem::Malformed`] for a value that is neither empty nor the 16 bytes of a
+/// bubble.
+pub fn decode_index(key: &[u8], value: &[u8]) -> Result<Option<BubbleId>, StateError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let bytes: [u8; BubbleId::LEN] = value.try_into().map_err(|_| StateError {
+        key: key.to_vec(),
+        problem: StateProblem::Malformed(0),
+    })?;
+    Ok(Some(BubbleId::from_bytes(bytes)))
+}
 
 /// What the key that says a workspace is an owner's starts with.
 pub const OWNER_PREFIX: &[u8] = b"wsown/";
@@ -253,6 +280,62 @@ pub const MAX_OWNER_LEN: usize = 255;
 /// The key of the workspace `name`: `ws/<name>`.
 pub fn workspace_key(name: &WorkspaceName) -> Vec<u8> {
     [WORKSPACE_PREFIX, name.as_str().as_bytes()].concat()
+}
+
+/// What the key of a workspace dropped starts with: the name follows.
+pub const DROPPED_PREFIX: &[u8] = b"wsdropped/";
+
+/// What the key of a bubble in the trash starts with: the time of its drop and its id follow.
+pub const TRASH_PREFIX: &[u8] = b"wstrash/";
+
+/// What the key of a workspace's expiry starts with: the time and the name follow.
+pub const EXPIRY_PREFIX: &[u8] = b"wsexpire/";
+
+/// The key of the workspace last dropped under the name `name`: `wsdropped/<name>`.
+pub fn dropped_key(name: &WorkspaceName) -> Vec<u8> {
+    [DROPPED_PREFIX, name.as_str().as_bytes()].concat()
+}
+
+/// The bytes a time takes in a key: its milliseconds since the Unix epoch, big-endian, so
+/// that keys sort as their times; a time before the epoch as the epoch.
+fn time_bytes(millis: i64) -> [u8; 8] {
+    u64::try_from(millis).unwrap_or(0).to_be_bytes()
+}
+
+/// The key of the bubble `bubble`, in the trash since a drop at `dropped`: `wstrash/`, the
+/// time in 8 bytes, then the 16 bytes of the bubble. The keys sort by the time of their
+/// drop, so that a sweep reads the oldest first and stops at the first too young.
+pub fn trash_key(dropped: i64, bubble: &BubbleId) -> Vec<u8> {
+    [TRASH_PREFIX, &time_bytes(dropped), bubble.as_bytes()].concat()
+}
+
+/// The time and the bubble of a key of the trash, or `None` if it is not one.
+pub fn decode_trash_key(key: &[u8]) -> Option<(i64, BubbleId)> {
+    let rest = key.strip_prefix(TRASH_PREFIX)?;
+    let (time, bubble) = rest.split_first_chunk::<8>()?;
+    let bubble = <[u8; BubbleId::LEN]>::try_from(bubble).ok()?;
+    let millis = i64::try_from(u64::from_be_bytes(*time)).ok()?;
+    Some((millis, BubbleId::from_bytes(bubble)))
+}
+
+/// The key that says the workspace `name` expires at `expires`: `wsexpire/`, the time in 8
+/// bytes, then the name. The keys sort by time, so that the expired are read first.
+pub fn expiry_key(expires: i64, name: &WorkspaceName) -> Vec<u8> {
+    [
+        EXPIRY_PREFIX,
+        &time_bytes(expires),
+        name.as_str().as_bytes(),
+    ]
+    .concat()
+}
+
+/// The time and the workspace of a key of expiry, or `None` if it is not one.
+pub fn decode_expiry_key(key: &[u8]) -> Option<(i64, WorkspaceName)> {
+    let rest = key.strip_prefix(EXPIRY_PREFIX)?;
+    let (time, name) = rest.split_first_chunk::<8>()?;
+    let millis = i64::try_from(u64::from_be_bytes(*time)).ok()?;
+    let name = WorkspaceName::new(std::str::from_utf8(name).ok()?).ok()?;
+    Some((millis, name))
 }
 
 /// The prefix of the log of the workspace `name`: `wslog/<name>/`. Each entry's key is it,
@@ -1053,12 +1136,15 @@ pub fn decode_mapped(key: &[u8], bytes: &[u8]) -> Result<ChangesetId, StateError
 /// A workspace as its key holds it: its head, and what is known of it besides. The
 /// version is the key's, not in the value.
 ///
-/// Its bytes are the map `{0: head, 1: owner, 2: base, 3: made, 4: moved, 5: onto}`: the
-/// head and the base, each the 32 bytes of an id; the owner's name, a text; the times it
-/// was made and last moved, in milliseconds since the Unix epoch; the name of the ref its
-/// work goes onto, a text. Each field is left out when it has no value: a workspace made
-/// before owners were kept holds its head alone, and reads as a workspace of no owner, no
-/// base and no times; one made before the ref was kept reads as one of no ref.
+/// Its bytes are the map `{0: head, 1: owner, 2: base, 3: made, 4: moved, 5: onto, 6:
+/// bubble, 7: expires}`: the head and the base, each the 32 bytes of an id; the owner's
+/// name, a text; the times it was made and last moved, in milliseconds since the Unix
+/// epoch; the name of the ref its work goes onto, a text; the 16 bytes of its bubble; the
+/// time it expires, in milliseconds since the Unix epoch. Each field is left out when it
+/// has no value: a workspace made before owners were kept holds its head alone, and reads
+/// as a workspace of no owner, no base and no times; one made before the ref was kept reads
+/// as one of no ref; one made before bubbles as one of no bubble, whose objects go to the
+/// permanent store; and one that nobody gave an expiry never expires.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct WorkspaceRecord {
     /// The changeset it is at: `None` in a repository without history.
@@ -1075,6 +1161,12 @@ pub struct WorkspaceRecord {
     /// The ref its work goes onto: the one it was made from, or set since. `None` for a
     /// workspace made from a changeset alone, or before the ref was kept.
     pub onto: Option<RefName>,
+    /// The bubble its unlanded objects go to: `None` for a workspace made before bubbles,
+    /// whose objects go to the permanent store.
+    pub bubble: Option<BubbleId>,
+    /// When it expires, in milliseconds since the Unix epoch: `None`, unless someone set
+    /// one. Once it passes, the workspace is dropped, as a deletion drops it.
+    pub expires: Option<i64>,
 }
 
 /// The bytes of `record`, a workspace: see [`WorkspaceRecord`].
@@ -1104,6 +1196,12 @@ pub fn encode_workspace(record: &WorkspaceRecord) -> Vec<u8> {
     if let Some(onto) = &record.onto {
         fields.push((5, Value::Text(onto.as_str().to_owned())));
     }
+    if let Some(bubble) = &record.bubble {
+        fields.push((6, Value::Bytes(bubble.as_bytes().to_vec())));
+    }
+    if let Some(expires) = record.expires {
+        fields.push((7, Value::int(expires)));
+    }
     encode(&Value::Map(fields))
 }
 
@@ -1121,6 +1219,8 @@ pub fn decode_workspace(key: &[u8], bytes: &[u8]) -> Result<WorkspaceRecord, Sta
     let made = fields.optional_millis(3)?;
     let moved = fields.optional_millis(4)?;
     let onto = fields.reference(5)?;
+    let bubble = fields.bubble(6)?;
+    let expires = fields.optional_millis(7)?;
     fields.finish()?;
     Ok(WorkspaceRecord {
         head,
@@ -1129,6 +1229,8 @@ pub fn decode_workspace(key: &[u8], bytes: &[u8]) -> Result<WorkspaceRecord, Sta
         made,
         moved,
         onto,
+        bubble,
+        expires,
     })
 }
 
@@ -1156,6 +1258,84 @@ pub fn encode_head(head: Option<ChangesetId>) -> Vec<u8> {
 /// writes.
 pub fn decode_head(key: &[u8], bytes: &[u8]) -> Result<Option<ChangesetId>, StateError> {
     decode_workspace(key, bytes).map(|record| record.head)
+}
+
+/// Why a workspace was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DropCause {
+    /// Someone deleted it.
+    Deleted,
+    /// The expiry someone set passed.
+    Expired,
+}
+
+/// A workspace dropped, under the key [`dropped_key`]: what it was, and what became of its
+/// bubble.
+///
+/// Its bytes are the map `{0: workspace, 1: dropped, 2: cause, 3: removed}`: the record
+/// of the workspace as it was ([`encode_workspace`]'s map, nested); the time of the drop,
+/// in milliseconds since the Unix epoch; the cause, `0` for [`DropCause::Deleted`] and `1`
+/// for [`DropCause::Expired`]; the time its bubble was removed from the trash, left out
+/// while it is there.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DroppedWorkspace {
+    /// The workspace as it was when it was dropped, its bubble and its head included.
+    pub record: WorkspaceRecord,
+    /// When it was dropped, in milliseconds since the Unix epoch.
+    pub dropped: i64,
+    /// Why.
+    pub cause: DropCause,
+    /// When its bubble was removed from the trash: `None` while the workspace can still be
+    /// brought back.
+    pub removed: Option<i64>,
+}
+
+/// The bytes of `dropped`: see [`DroppedWorkspace`].
+pub fn encode_dropped(dropped: &DroppedWorkspace) -> Vec<u8> {
+    let record = cbor::decode(&encode_workspace(&dropped.record)).unwrap_or(Value::Map(Vec::new()));
+    let cause = match dropped.cause {
+        DropCause::Deleted => 0,
+        DropCause::Expired => 1,
+    };
+    let mut fields = vec![
+        (0, record),
+        (1, Value::int(dropped.dropped)),
+        (2, Value::Unsigned(cause)),
+    ];
+    if let Some(removed) = dropped.removed {
+        fields.push((3, Value::int(removed)));
+    }
+    encode(&Value::Map(fields))
+}
+
+/// The workspace dropped whose bytes, at `key`, are `bytes`: the reverse of
+/// [`encode_dropped`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not exactly what [`encode_dropped`]
+/// writes.
+pub fn decode_dropped(key: &[u8], bytes: &[u8]) -> Result<DroppedWorkspace, StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let record = match fields.take(0) {
+        Some(value @ Value::Map(_)) => decode_workspace(key, &encode(&value))?,
+        Some(_) => return Err(fields.error(StateProblem::Malformed(0))),
+        None => return Err(fields.error(StateProblem::MissingField(0))),
+    };
+    let dropped = fields.millis(1)?;
+    let cause = match fields.unsigned(2)? {
+        0 => DropCause::Deleted,
+        1 => DropCause::Expired,
+        _ => return Err(fields.error(StateProblem::Malformed(2))),
+    };
+    let removed = fields.optional_millis(3)?;
+    fields.finish()?;
+    Ok(DroppedWorkspace {
+        record,
+        dropped,
+        cause,
+        removed,
+    })
 }
 
 /// One move of the head of a workspace: an entry of its log.
@@ -1226,8 +1406,10 @@ pub enum Cause {
     /// no changesets of its own.
     Synced,
     /// The ref its work goes onto was set
-    /// ([`RepoApi::set_workspace_onto`](crate::RepoApi::set_workspace_onto)): the head
-    /// after is the head before, which did not move; the workspace's record holds the ref.
+    /// ([`RepoApi::set_workspace_onto`](crate::RepoApi::set_workspace_onto)), or its expiry
+    /// ([`RepoApi::set_workspace_expiry`](crate::RepoApi::set_workspace_expiry)): the head
+    /// after is the head before, which did not move; the workspace's record holds the ref
+    /// and the expiry.
     Retargeted,
 }
 
@@ -2509,6 +2691,18 @@ impl<'a> Fields<'a> {
             None => Ok(None),
             Some(Value::Bytes(bytes)) => match <[u8; Hash::LEN]>::try_from(bytes) {
                 Ok(bytes) => Ok(Some(ChangesetId::from_hash(Hash::from_bytes(bytes)))),
+                Err(_) => Err(self.error(StateProblem::Malformed(n))),
+            },
+            Some(_) => Err(self.error(StateProblem::Malformed(n))),
+        }
+    }
+
+    /// The field `n`, if the map has it, of the 16 bytes of a bubble.
+    fn bubble(&mut self, n: u64) -> Result<Option<BubbleId>, StateError> {
+        match self.take(n) {
+            None => Ok(None),
+            Some(Value::Bytes(bytes)) => match <[u8; BubbleId::LEN]>::try_from(bytes) {
+                Ok(bytes) => Ok(Some(BubbleId::from_bytes(bytes))),
                 Err(_) => Err(self.error(StateProblem::Malformed(n))),
             },
             Some(_) => Err(self.error(StateProblem::Malformed(n))),

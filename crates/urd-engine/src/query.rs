@@ -20,7 +20,8 @@ use urd_types::tree::{self, Leaf};
 
 use crate::engine::{Engine, Known};
 use crate::join::join_all;
-use crate::state::{INDEX_PREFIX, index_key};
+use crate::scope::Scoped;
+use crate::state::{INDEX_PREFIX, decode_index, index_key};
 use crate::{
     ChangesPage, Damage, Error, FilesPage, Found, HistoryPage, HistoryRange, MAX_MATCHES, MAX_PAGE,
     MAX_RANGE, Refusal,
@@ -50,11 +51,19 @@ pub(crate) async fn find_changesets<E: Env, O: ObjectBackend, M: MetaBackend>(
         .scan(range, MAX_MATCHES + 1)
         .await
         .map_err(Error::meta)?;
-    let mut ids = read
-        .value
-        .into_iter()
-        .map(|(key, _)| index_id(&key).ok_or_else(|| Error::damaged(Damage::IndexKey { key })))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut ids = Vec::with_capacity(read.value.len());
+    for (key, entry) in read.value {
+        let id =
+            index_id(&key).ok_or_else(|| Error::damaged(Damage::IndexKey { key: key.clone() }))?;
+        // One of a workspace's bubble, only where the engine sees it.
+        let seen = match decode_index(&key, &entry.value)? {
+            None => true,
+            Some(bubble) => engine.sees_bubble(bubble, id).await?,
+        };
+        if seen {
+            ids.push(id);
+        }
+    }
     Ok(match ids.as_slice() {
         [] => Found::None,
         [id] => Found::One(*id),
@@ -322,7 +331,7 @@ pub(crate) async fn changed_files<E: Env, O: ObjectBackend, M: MetaBackend>(
 
 /// The graph records of `engine`'s store, as the source of the queries of
 /// [`urd_graph::stored`].
-fn records<E, O, M>(engine: &Engine<E, O, M>) -> StoredRecords<'_, O> {
+fn records<E, O, M>(engine: &Engine<E, O, M>) -> StoredRecords<'_, Scoped<O>> {
     StoredRecords::new(&engine.objects)
 }
 

@@ -206,7 +206,9 @@ pub(crate) async fn map_ids<E: Env, O: ObjectBackend, M: MetaBackend>(
             .filter(|(id, changeset)| !mapped.contains_key(id) && !known.contains_key(changeset))
             .map(|(_, changeset)| *changeset)
             .collect();
-        let found = join_all(unseen.iter().map(|&id| engine.known(id))).await;
+        // A map names only what the permanent store holds, as a ref does.
+        let permanent = engine.in_bubble(None);
+        let found = join_all(unseen.iter().map(|&id| permanent.known(id))).await;
         let mut unindexed = Vec::new();
         for (id, found) in unseen.into_iter().zip(found) {
             let found = found?;
@@ -218,7 +220,7 @@ pub(crate) async fn map_ids<E: Env, O: ObjectBackend, M: MetaBackend>(
         // A changeset an entry names has its index entry, as one a head names; one stored
         // without it that the regions now refuse is not known.
         if !unindexed.is_empty() {
-            let passed = engine.index(&unindexed).await?;
+            let passed = permanent.index(&unindexed).await?;
             for (id, passed) in unindexed.into_iter().zip(passed) {
                 known.insert(id, if passed { Known::Indexed } else { Known::No });
             }

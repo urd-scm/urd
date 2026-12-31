@@ -169,6 +169,95 @@ fn workspaces_are_made_listed_shown_logged_and_deleted() {
 }
 
 #[test]
+fn a_workspace_expires_only_when_told_and_a_deleted_one_comes_back() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    in_sim(|env: SimEnv| async move {
+        init(&env, Path::new("/w")).await;
+        write(&env, Path::new("/w/README"), b"one\n").await;
+        ok(&env, &["commit", "-m", "one"]).await;
+        let one = head(&env).await;
+        let now = i64::try_from(
+            env.now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+
+        // None by default; one set on purpose, from now.
+        let made = doc(&ok(&env, &["ws", "new", "topic", "--json"]).await);
+        assert_eq!(made["expires"], Value::Null, "{made}");
+        let made = doc(&ok(&env, &["ws", "new", "brief", "--expires", "30d", "--json"]).await);
+        let expires = made["expires"].as_i64().unwrap();
+        assert!(
+            (now + 30 * DAY..now + 31 * DAY).contains(&expires),
+            "{made}, from {now}"
+        );
+        let shown = doc(&ok(&env, &["ws", "show", "brief", "--json"]).await);
+        assert_eq!(shown["expires"], expires, "{shown}");
+        let text = ok(&env, &["ws", "show", "brief"]).await;
+        assert!(text.contains("expires"), "{text}");
+
+        // Set, then taken away.
+        let set = doc(&ok(&env, &["ws", "set-expiry", "topic", "2w", "--json"]).await);
+        assert_eq!(set["schema"], "urd.ws-set-expiry.v1", "{set}");
+        let expires = set["expires"].as_i64().unwrap();
+        assert!((now + 14 * DAY..now + 15 * DAY).contains(&expires), "{set}");
+        let set = doc(&ok(&env, &["ws", "set-expiry", "topic", "never", "--json"]).await);
+        assert_eq!(set["expires"], Value::Null, "{set}");
+        let text = ok(&env, &["ws", "set-expiry", "brief", "never"]).await;
+        assert!(text.contains("never"), "{text}");
+        assert_eq!(
+            ran(&env, &["ws", "set-expiry", "topic", "soon"]).await.exit,
+            Exit::Error
+        );
+        failed(
+            &ran(&env, &["ws", "set-expiry", "nowhere", "1d", "--json"]).await,
+            "no-such-workspace",
+            Exit::Error,
+        );
+
+        // The listing tells each one's size and last use, and keeps those unused long
+        // enough. The workspace the repository was made with has no bubble, and so no
+        // size.
+        let listed = doc(&ok(&env, &["ws", "list", "--json"]).await);
+        for entry in listed["workspaces"].as_array().unwrap() {
+            let bubbled = entry["name"] != "default";
+            assert_eq!(entry["bytes"].is_u64(), bubbled, "{listed}");
+            assert!(entry["moved"].is_i64(), "{listed}");
+        }
+        let text = ok(&env, &["ws", "list"]).await;
+        assert!(text.contains(" bytes  used "), "{text}");
+        let unused = doc(&ok(&env, &["ws", "list", "--unused-for", "30d", "--json"]).await);
+        assert_eq!(names(&unused), Vec::<String>::new(), "{unused}");
+        let unused = doc(&ok(&env, &["ws", "list", "--unused-for", "0d", "--json"]).await);
+        assert_eq!(names(&unused), ["brief", "default", "topic"], "{unused}");
+
+        // Deleted, then brought back whole: its head, its owner.
+        let deleted = ok(&env, &["ws", "delete", "topic"]).await;
+        assert!(deleted.contains("urd ws undelete topic"), "{deleted}");
+        let back = doc(&ok(&env, &["ws", "undelete", "topic", "--json"]).await);
+        assert_eq!(back["schema"], "urd.ws-undelete.v1", "{back}");
+        assert_eq!(back["name"], "topic", "{back}");
+        assert_eq!(back["head"], one.as_str(), "{back}");
+        assert_eq!(back["owner"], "Ada Lovelace", "{back}");
+        let listed = doc(&ok(&env, &["ws", "list", "--json"]).await);
+        assert_eq!(names(&listed), ["brief", "default", "topic"], "{listed}");
+        // Once back, not again; a name never dropped, not at all.
+        failed(
+            &ran(&env, &["ws", "undelete", "topic", "--json"]).await,
+            "workspace-exists",
+            Exit::Error,
+        );
+        failed(
+            &ran(&env, &["ws", "undelete", "nowhere", "--json"]).await,
+            "no-such-workspace",
+            Exit::Error,
+        );
+    });
+}
+
+#[test]
 fn a_switch_is_refused_over_changes_and_leaves_exactly_the_files_of_the_new_head() {
     in_sim(|env: SimEnv| async move {
         init(&env, Path::new("/w")).await;

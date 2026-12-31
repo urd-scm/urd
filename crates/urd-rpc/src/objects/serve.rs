@@ -33,7 +33,7 @@ use urd_types::path::RepoPath;
 
 use super::{MAX_EXPANDED, MAX_OBJECT_IDS, ObjectStore, PART_BYTES, READS_AHEAD, named_node, node};
 use crate::errors::to_connect;
-use crate::server::{Handlers, Resolve};
+use crate::server::{Handlers, InWorkspace, Resolve};
 use crate::wire::{self, Bad};
 
 /// How many objects `Has` looks for at once.
@@ -72,7 +72,8 @@ impl<R: Resolve> po::Objects for Handlers<R> {
         let repo = self.repo(&ctx)?;
         let map = repo.regions().await.map_err(|error| to_connect(&error))?;
         let store = self
-            .objects(&ctx)?
+            .objects_in(&ctx, repo.as_ref())
+            .await?
             .with_regions(map)
             .withdrawn_by(Arc::clone(&repo));
         let user = caller(&ctx);
@@ -198,6 +199,25 @@ fn check_access(
 }
 
 impl<R: Resolve> Handlers<R> {
+    /// The store of objects of the repository a call is for, `repo`, in the bubble of the
+    /// workspace the call is made in, if it names one ([`InWorkspace`]) and it has a bubble:
+    /// one read of the workspace's record. A workspace not there, or dropped, has none.
+    async fn objects_in(
+        &self,
+        ctx: &RequestContext,
+        repo: &R::Repo,
+    ) -> Result<ObjectStore, ConnectError> {
+        let store = self.objects(ctx)?;
+        let Some(InWorkspace(name)) = ctx.extensions().get::<InWorkspace>() else {
+            return Ok(store);
+        };
+        let info = repo
+            .workspace_info(name)
+            .await
+            .map_err(|error| to_connect(&error))?;
+        Ok(store.in_bubble(info.and_then(|info| info.bubble)))
+    }
+
     /// The store of objects of the repository a call is for, and the namespace the call
     /// names with `region`: for a region, with the repository's regions, read now, and the
     /// call refused if its caller may not read (or write) the region.
@@ -208,7 +228,10 @@ impl<R: Resolve> Handlers<R> {
         access: Access,
     ) -> Result<(ObjectStore, Namespace), ConnectError> {
         let repo = self.repo(ctx)?;
-        let store = self.objects(ctx)?.withdrawn_by(Arc::clone(&repo));
+        let store = self
+            .objects_in(ctx, repo.as_ref())
+            .await?
+            .withdrawn_by(Arc::clone(&repo));
         let Some(region) = region else {
             return Ok((store, Namespace::Public));
         };

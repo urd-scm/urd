@@ -153,7 +153,7 @@ use crate::mount::{HelperUse, Redirections, ServeOptions, URD_DIR_NAME};
 use crate::nfs::NfsRecord;
 use crate::place::{REDIRECTIONS_TRASH, remove_tree};
 use commit::{Followed, Prepared};
-use source::CacheSource;
+use source::{CacheSource, Following};
 use tokens::Legacy;
 
 /// The folder of the working copies, in the daemon's folder.
@@ -413,6 +413,9 @@ pub(crate) struct Workspaces<E: Env> {
     helper: std::sync::Mutex<Option<Arc<HelperLink>>>,
     /// The workers of the merge by syntax trees of the moves, or why there can be none.
     syntax: Result<urd_syntax::sandbox::Pool, String>,
+    /// The workspace each working copy mounted follows, by its id, which its source fetches
+    /// in: set before a move to another reads the base it moves to.
+    following: std::sync::Mutex<BTreeMap<String, Following>>,
 }
 
 /// How a daemon mounts its working copies.
@@ -450,6 +453,7 @@ impl<E: Env> Workspaces<E> {
             waited: tokio::sync::Notify::new(),
             tokens: Arc::new(tokens),
             resolutions: std::sync::Mutex::new(BTreeMap::new()),
+            following: std::sync::Mutex::new(BTreeMap::new()),
             settings: MountSettings::default(),
             helper: std::sync::Mutex::new(None),
             syntax: Err("the daemon was made without the merge by syntax trees".to_owned()),
@@ -682,7 +686,8 @@ impl<E: Env> Workspaces<E> {
     }
 
     /// The client of the repository of `record` on its server, with its user's token (or
-    /// `legacy`'s), and what it follows there.
+    /// `legacy`'s), and what it follows there: its calls made in the workspace it follows,
+    /// if it follows one, whose bubble keeps what it commits.
     async fn upstream(
         &self,
         record: &Record,
@@ -697,6 +702,10 @@ impl<E: Env> Workspaces<E> {
         let client = opened
             .client(&repo, token.as_ref())
             .map_err(|error| error.to_string())?;
+        let client = match &followed {
+            Followed::Workspace(name) => client.in_workspace(name),
+            Followed::Ref(_) => client,
+        };
         Ok((client, followed))
     }
 
@@ -733,12 +742,14 @@ impl<E: Env> Workspaces<E> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| lasting(format!("a folder left out: {error}")))?;
         let opened = self.shared.origins.open(&origin).await?;
+        let workspace: Following = Arc::new(std::sync::RwLock::new(workspace_of(&record.follows)));
+        lock(&self.following).insert(record.id.clone(), Arc::clone(&workspace));
         let source = CacheSource::new(
             Arc::clone(&self.shared),
             opened,
             repo.clone(),
             (Arc::clone(&self.tokens), Arc::clone(legacy)),
-            regions,
+            (regions, workspace),
         );
         let stats = source.stats();
         let mut overlay =
@@ -2251,14 +2262,33 @@ impl<E: Env> Workspaces<E> {
         allowed: Option<Allowed>,
     ) -> Result<MoveReport, String> {
         let merging = self.merging(record, allowed).await;
-        let report = vfs
+        // To another workspace: its source fetches there from now on, as what the move
+        // reads of the base it moves to may be unlanded work of that workspace. A move that
+        // fails leaves it as it was.
+        let following = lock(&self.following).get(&record.id).cloned();
+        let before = match (&following, &target.follows) {
+            (Some(following), Some(follows)) => Some(std::mem::replace(
+                &mut *write(following),
+                workspace_of(follows),
+            )),
+            _ => None,
+        };
+        let moved = vfs
             .move_base_with(
                 TreeId::from_hash(target.tree),
                 &MoveLabels::default(),
                 &merging,
             )
             .await
-            .map_err(|error| format!("moving its base: {error}"))?;
+            .map_err(|error| format!("moving its base: {error}"));
+        let report = match (moved, following, before) {
+            (Ok(report), ..) => report,
+            (Err(error), Some(following), Some(before)) => {
+                *write(&following) = before;
+                return Err(error);
+            }
+            (Err(error), ..) => return Err(error),
+        };
         let held = record
             .pending
             .as_mut()
@@ -2737,6 +2767,26 @@ fn new_id<E: Env>(env: &E) -> io::Result<String> {
         let _ = write!(id, "{byte:02x}");
         id
     }))
+}
+
+/// The workspace a record's `follows` names, if it names one.
+fn workspace_of(follows: &str) -> Option<urd_engine::WorkspaceName> {
+    match Followed::parse(follows) {
+        Some(Followed::Workspace(name)) => Some(name),
+        _ => None,
+    }
+}
+
+/// `mutex` locked: what a holder that panicked left is taken as it is.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `following` held to be written: what a holder that panicked left is taken as it is.
+fn write(
+    following: &Following,
+) -> std::sync::RwLockWriteGuard<'_, Option<urd_engine::WorkspaceName>> {
+    following.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The name of the folder of the contents read from the repository `repo` of `origin`

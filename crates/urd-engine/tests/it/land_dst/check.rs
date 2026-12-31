@@ -10,18 +10,20 @@ use std::future::Future;
 use std::ops::Bound;
 use std::pin::Pin;
 
+use urd_derive::{RootTree, derived};
 use urd_engine::state::{KnownResolution, RefLogEntry, known_hash, known_prefix, ref_log_prefix};
 use urd_engine::{Conflict, ConflictKind, Engine, LandMergedFile, LandRequest, Landed, RepoApi};
 use urd_env::sim::SimEnv;
 use urd_local::Local;
 use urd_meta::{APPEND_SUFFIX_LEN, KeyRange, MetaBackend, append_key};
-use urd_store::ObjectBackendExt;
+use urd_store::StoreFetch;
+use urd_store::{ObjectBackend, ObjectBackendExt};
 use urd_text::{Attributes, Known, Ladder, Resolution, Sides, Step};
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges};
 use urd_types::id::{ChangeId, ChangesetId, ContentId, TreeId};
 use urd_types::path::RepoPath;
-use urd_types::tree::Entry;
+use urd_types::tree::{Entry, Tree};
 
 use super::agent::{self, CHANGELOG, MANIFEST, TOOLS, VERSION};
 use super::{Meant, Phase, Record, RefusedSides, Shared, lock, main_ref};
@@ -273,6 +275,101 @@ async fn read_entry<M: MetaBackend>(
     })
 }
 
+/// Invariant 10: what the permanent store lacks of the changesets the entry `read` lands,
+/// read straight from it, with no workspace's context: each changeset, the record of its
+/// tree, and its tree whole. Each tree is walked below what it shares with its parent's,
+/// which was found whole when its own land was checked, or is the ref's first.
+async fn lacked(local: &Local<SimEnv>, read: &Read) -> Result<Vec<String>, Unavailable> {
+    let mut lacking = Vec::new();
+    let Some(RefLogEntry::Land(land)) = &read.entry else {
+        return Ok(lacking);
+    };
+    for &(_, id) in land.lands.iter().flat_map(|one| &one.pairs) {
+        let held = local.has(id.hash()).await.map_err(|_| Unavailable)?;
+        let tree = derived::<RootTree, _>(local, id)
+            .await
+            .map_err(|_| Unavailable)?;
+        let (true, Some(RootTree(tree))) = (held, tree) else {
+            lacking.push(format!(
+                "entry {}: the permanent store lacks changeset {id} or its tree's record",
+                read.revision
+            ));
+            continue;
+        };
+        let parent = match local.get_object::<Changeset>(id).await {
+            Ok(Some(changeset)) => changeset.parents.first().copied(),
+            _ => return Err(Unavailable),
+        };
+        let theirs = match parent {
+            Some(parent) => derived::<RootTree, _>(local, parent)
+                .await
+                .map_err(|_| Unavailable)?
+                .map(|RootTree(tree)| tree),
+            None => None,
+        };
+        if let Some(what) = Box::pin(whole_below(local, tree, theirs)).await? {
+            lacking.push(format!("entry {}: changeset {id}: {what}", read.revision));
+        }
+    }
+    Ok(lacking)
+}
+
+/// What the permanent store lacks of the tree `ours` below what it shares with the tree
+/// `theirs`, which it holds whole: `None` if nothing.
+async fn whole_below(
+    local: &Local<SimEnv>,
+    ours: TreeId,
+    theirs: Option<TreeId>,
+) -> Result<Option<String>, Unavailable> {
+    if Some(ours) == theirs {
+        return Ok(None);
+    }
+    let Some(tree) = read_tree(local, ours).await? else {
+        return Ok(Some(format!("it lacks the tree {ours}")));
+    };
+    let other = match theirs {
+        Some(theirs) => read_tree(local, theirs).await?.unwrap_or_default(),
+        None => Tree::default(),
+    };
+    for (name, entry) in tree.entries {
+        let before = other.entries.get(&name);
+        if before == Some(&entry) {
+            continue;
+        }
+        match entry {
+            Entry::Dir { tree, .. } => {
+                let theirs = match before {
+                    Some(Entry::Dir { tree, .. }) => Some(*tree),
+                    _ => None,
+                };
+                if let Some(what) = Box::pin(whole_below(local, tree, theirs)).await? {
+                    return Ok(Some(what));
+                }
+            }
+            Entry::File { content, .. } => {
+                if !local.has(content.hash()).await.map_err(|_| Unavailable)? {
+                    return Ok(Some(format!("it lacks the contents {content} of {name}")));
+                }
+            }
+            Entry::Conflict { .. } => return Ok(Some(format!("a conflict at {name}"))),
+        }
+    }
+    Ok(None)
+}
+
+/// The tree `id`, read whole from the permanent store: `None` if it lacks a node of it.
+async fn read_tree(local: &Local<SimEnv>, id: TreeId) -> Result<Option<Tree>, Unavailable> {
+    match Tree::read_async(id, StoreFetch::new(local)).await {
+        Ok(tree) => Ok(Some(tree)),
+        // A node missing, or the store stopped: the root tells which, as a missing shard
+        // under a root held is found missing again when it is read below.
+        Err(_) => match local.has(id.hash()).await {
+            Ok(false) => Ok(None),
+            _ => Err(Unavailable),
+        },
+    }
+}
+
 /// The ref's head and version, and the tree of its head.
 async fn read_ref<M: MetaBackend>(
     engine: &Eng<M>,
@@ -311,8 +408,15 @@ async fn step_now<M: MetaBackend>(
         reads.push(read_entry(engine, local, revision, bytes).await?);
     }
     let now = read_ref(engine).await?;
+    let mut lacking = Vec::new();
+    for read in &reads {
+        lacking.extend(lacked(local, read).await?);
+    }
     let mut record = lock(record);
     record.stats.steps += 1;
+    for what in lacking {
+        record.violation(what);
+    }
     for read in &reads {
         apply(&mut record, read);
     }

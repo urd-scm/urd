@@ -459,6 +459,41 @@ pub struct Held {
     pub version: u64,
 }
 
+/// The client of the repository of the virtual working copy `mounted`, its calls made in
+/// the workspace it `follows`, if it follows one: so that the server reads the workspace's
+/// unlanded work for it, as for a materialized working copy
+/// ([`in_followed`](crate::repo::in_followed)).
+///
+/// # Errors
+///
+/// `invalid-url` if its URL does not read; the errors of reading the token.
+pub async fn client<E: Env>(
+    context: &Context<E>,
+    mounted: &Mounted,
+    follows: &Follows,
+) -> Result<RemoteClient, Failure> {
+    let url = crate::url::RepoUrl::parse(&mounted.url)?;
+    let client = crate::repo::client(context, &url).await?;
+    Ok(match follows {
+        Follows::Workspace(name) => client.in_workspace(name),
+        Follows::Ref(_) => client,
+    })
+}
+
+/// As [`client`], in the workspace the daemon says `mounted` follows.
+///
+/// # Errors
+///
+/// As [`client`] and [`held`]; `no-daemon` if the daemon does not run.
+pub async fn client_asked<E: Env>(
+    context: &Context<E>,
+    mounted: &Mounted,
+) -> Result<RemoteClient, Failure> {
+    let control = control(context.env(), &mounted.node).await?;
+    let held = held(&control, mounted).await?;
+    client(context, mounted, &held.follows).await
+}
+
 /// What the daemon `control` keeps of the virtual working copy `mounted`.
 ///
 /// # Errors

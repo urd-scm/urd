@@ -84,7 +84,6 @@ use crate::progress::{self, Line};
 use crate::remote::{Remote, objects_failure};
 use crate::repo::{self, Access, engine_failure};
 use crate::repository::Location;
-use crate::url::RepoUrl;
 use urd_node::commands::Allowed;
 
 /// The answer of `urd sync`.
@@ -527,7 +526,7 @@ async fn of_mounted<E: Env>(
     let control = mounted::control(context.env(), &mounted.node).await?;
     let kept = mounted::held(&control, mounted).await?;
     no_stack_to_rebase(&kept.follows, onto)?;
-    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let client = mounted::client(context, mounted, &kept.follows).await?;
     let failed = |error: &Error| engine_failure(error, &location);
     let base = kept.changeset;
     let mut rebased = Rebased::default();

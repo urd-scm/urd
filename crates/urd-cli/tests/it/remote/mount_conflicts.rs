@@ -283,12 +283,10 @@ fn a_mount_keeps_its_conflicts_across_restarts_and_finishes_a_move_a_crash_cut()
         daemon.kill();
         let m = materialized(&env, &root, &vars, (&server, &workspace)).await;
         ok(&env, &m, &vars, &["sync"]).await;
-        let client = server.client();
-        let now = client
-            .workspace(&WorkspaceName::new(&workspace).unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+        // In the workspace, whose unlanded work only a call made in it reads.
+        let name = WorkspaceName::new(&workspace).unwrap();
+        let client = server.client().in_workspace(&name);
+        let now = client.workspace(&name).await.unwrap().unwrap();
         let head = now.head.unwrap();
         let tree = client.root_tree(head).await.unwrap();
         let there = client.conflicts(head).await.unwrap();

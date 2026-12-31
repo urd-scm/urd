@@ -49,7 +49,6 @@ use crate::output::{Answer, Document};
 use crate::progress::Line;
 use crate::repo::{self, Access, Opened, engine_failure};
 use crate::repository::Location;
-use crate::url::RepoUrl;
 
 /// The answer of `urd switch`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -152,8 +151,27 @@ pub(crate) async fn go<E: Env, M: MetaBackend>(
         Api::Remote(remote) => {
             let mut checkout = remote.checkout();
             let version = to.version.unwrap_or(checkout.version + 1);
+            // The files of a workspace's head are read in that workspace, whose bubble may
+            // hold them; those of the head left, in the cache or as before.
+            let moving = match &to.follows {
+                Follows::Workspace(name) if checkout.follows != to.follows => {
+                    remote.in_workspace(name)
+                }
+                _ => remote.clone(),
+            };
             checkout.follows = to.follows;
-            move_to(env, remote, location, &mut checkout, to.head, version, line).await?
+            let moved = move_to(
+                env,
+                &moving,
+                location,
+                &mut checkout,
+                to.head,
+                version,
+                line,
+            )
+            .await;
+            remote.take_from(&moving);
+            moved?
         }
         Api::Local(engine, followed) => {
             let before = match from {
@@ -235,7 +253,7 @@ async fn of_mounted<E: Env>(
     let location = Location::of_top(mounted.top.clone());
     let control = mounted::control(context.env(), &mounted.node).await?;
     let kept = mounted::held(&control, mounted).await?;
-    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let client = mounted::client(context, mounted, &kept.follows).await?;
     let failed = |error: urd_engine::Error| engine_failure(&error, &location);
     let (follows, head, version) = match (&args.workspace, &args.reference) {
         (Some(name), _) => {
@@ -271,6 +289,8 @@ async fn of_mounted<E: Env>(
             },
         ));
     };
+    // Read where it goes, which may be the unlanded work of the workspace it goes to.
+    let client = mounted::client(context, mounted, &follows).await?;
     let tree = client.root_tree(head).await.map_err(failed)?;
     let there = mounted::held_at(&client, head, &[]).await.map_err(failed)?;
     let moved = mounted::move_to(

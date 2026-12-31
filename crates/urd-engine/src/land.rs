@@ -89,7 +89,9 @@ use std::ops::Bound;
 use urd_derive::{GraphRecord, RootTree, info_key, mapping_key};
 use urd_env::Env;
 use urd_meta::{Cond, Entry as MetaEntry, KeyRange, MetaBackend, Outcome, Txn, Write, append_key};
-use urd_store::{MAX_RECORDS_READ, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
+use urd_store::{
+    BubbleId, MAX_RECORDS_READ, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch,
+};
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges, Timestamp, file_changes_async};
 use urd_types::id::{ChangeId, FileChangeListId, PatchId, TreeId};
@@ -103,6 +105,7 @@ use crate::create::Batch;
 use crate::engine::tree_error;
 use crate::join::join_all;
 use crate::query::is_ancestor;
+use crate::scope::Scoped;
 use crate::state::{
     Cause, INDEX_VALUE, KNOWN_KEY, LandEntry, Move, REGIONS_KEY, RecordedVersion, RefLand,
     RefLogEntry, RefusedFile, WorkspaceRecord, decode_land_conflicts, decode_landed,
@@ -699,7 +702,7 @@ pub fn default_committer() -> Person {
 // The algorithm.
 
 /// The most operations one transaction of the metadata store holds.
-const MAX_OPS: usize = 1024;
+pub(crate) const MAX_OPS: usize = 1024;
 
 /// The operations of a transaction of lands that its members do not add: the conditions on
 /// the ref and on the regions, the put of the ref and the entry of its log, and the put of
@@ -767,6 +770,7 @@ async fn fly<E: Env, O: ObjectBackend, M: MetaBackend>(
     let mut merged = None;
     let mut attempts = 0;
     let mut deadline = None;
+    let mut merging: Option<Engine<E, O, M>> = None;
     loop {
         let member = LandMember {
             engine: engine.clone(),
@@ -799,8 +803,14 @@ async fn fly<E: Env, O: ObjectBackend, M: MetaBackend>(
                 .millis()
                 .saturating_add(i64::try_from(limit).unwrap_or(i64::MAX))
         });
+        // What it merges lands, or no one names it: it reads the stack in the workspace's
+        // bubble, and writes the permanent store, as a round does.
+        let merging = match &merging {
+            Some(merging) => merging,
+            None => merging.insert(engine.in_round(engine.bubble_of(&request.workspace).await?)),
+        };
         let outside: Pin<Box<dyn Future<Output = Result<merge::Outside, Error>> + Send + '_>> =
-            Box::pin(merge::outside(engine, &request, deadline));
+            Box::pin(merge::outside(merging, &request, deadline));
         match outside.await? {
             merge::Outside::Merged(premerged) => merged = Some(premerged),
             merge::Outside::Refused(why, refused) => {
@@ -998,34 +1008,30 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
     members: &[LandMember<E, O, M>],
     pending: &[usize],
 ) -> Result<Round, Error> {
-    let mut done = Round::default();
     let Some(read) = read_round(engine, onto, members, pending).await? else {
-        done.answered = pending
-            .iter()
-            .map(|&index| {
-                (
-                    index,
-                    LandOutcome::answered(Err(Error::RefMoved { now: None })),
-                )
-            })
-            .collect();
-        return Ok(done);
+        return Ok(ref_gone(pending));
     };
+    let mut done = Round::default();
     let ReadRound {
         head,
         regions,
         regions_version,
         workspaces,
     } = read;
-    let overlay = Overlay::new(engine.objects.clone(), engine.landing.kept.clone());
-    let lands = engine.over(overlay.clone());
+    // The round reads the stacks in their workspaces' bubbles, and writes what lands in
+    // the permanent store.
+    let bubbles = bubbles_of(&workspaces);
+    let round_engine = engine.in_round(bubbles.iter().copied());
+    let round = round_engine.objects.scope().clone();
+    let overlay = Overlay::new(round_engine.objects, engine.landing.kept.clone());
+    let lands = engine.over(overlay.clone(), round.clone());
     let found = found_all(&lands, members, pending, &head, &regions, workspaces).await?;
     let millis = engine.millis();
     let mut tip = head.head;
     let mut ops = BATCH_OPS;
     let mut landing: Vec<(usize, Prepared)> = Vec::new();
     let mut taken = BTreeSet::new();
-    let mut nodes = Nodes::new(&overlay);
+    let mut nodes = Nodes::new(&lands.objects);
     let mut round_merge = merge::RoundMerge::default();
     let fresh = |id: ChangesetId| overlay.made(id);
     for (place, (&index, found)) in pending.iter().zip(found).enumerate() {
@@ -1037,7 +1043,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             done.later.push(index);
             continue;
         }
-        let caller = member.engine.over(overlay.clone());
+        let caller = member.engine.over(overlay.clone(), round.clone());
         let context = Context {
             engine: &lands,
             caller: &caller,
@@ -1078,12 +1084,16 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
                 .push((index, LandOutcome::answered(Err(error)))),
         }
     }
-    // What the members made, stored before anything names it: also that of a member
-    // refused, whose changesets stay stored (a tree to attest is read by its id).
-    overlay.flush().await.map_err(Error::objects)?;
+    let stored = stored(engine, &regions, landing, &mut done, (&overlay, bubbles));
+    let mut landing = Box::pin(stored).await?;
     if landing.is_empty() {
         return Ok(done);
     }
+    let tip = landing
+        .iter()
+        .rev()
+        .find_map(|(_, prepared)| prepared.tip())
+        .unwrap_or(head.head);
     let (txn, told) = transaction(onto, &head, regions_version, members, &landing, millis);
     match engine.meta.txn(txn).await.map_err(Error::meta)? {
         Outcome::Committed { revision } => {
@@ -1101,6 +1111,91 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
         }
     }
     Ok(done)
+}
+
+/// The round of the members `pending` onto a ref that is not there: each is answered so.
+fn ref_gone(pending: &[usize]) -> Round {
+    let answer = || LandOutcome::answered(Err(Error::RefMoved { now: None }));
+    Round {
+        answered: pending.iter().map(|&index| (index, answer())).collect(),
+        ..Round::default()
+    }
+}
+
+/// The bubbles of the workspaces `workspaces` as a round read them: those its scope reads.
+fn bubbles_of(workspaces: &[Result<Option<(WorkspaceRecord, u64)>, Error>]) -> Vec<BubbleId> {
+    workspaces
+        .iter()
+        .filter_map(|read| match read {
+            Ok(Some((record, _))) => record.bubble,
+            _ => None,
+        })
+        .collect()
+}
+
+/// Stores what the members of `landing` land, before the round's transaction: what lands
+/// out of their bubbles, promoted to the permanent store before what the round made names
+/// it; then what the round made, held in `overlay`, stored before anything names it (also
+/// that of a member refused, whose changesets stay stored: a tree to attest is read by its
+/// id); then what the round made checked whole in the permanent store, as the round did not
+/// write what it found in one of `bubbles`, those it read. Gives the members still landing.
+async fn stored<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    regions: &RegionMap,
+    landing: Vec<(usize, Prepared)>,
+    done: &mut Round,
+    (overlay, bubbles): (&Overlay<Scoped<O>>, Vec<BubbleId>),
+) -> Result<Vec<(usize, Prepared)>, Error> {
+    let landing = promoted(engine, regions, landing, done).await?;
+    overlay.flush().await.map_err(Error::objects)?;
+    if landing.is_empty() {
+        return Ok(landing);
+    }
+    let made: Vec<ChangesetId> = landing
+        .iter()
+        .flat_map(|(_, prepared)| prepared.made.iter().copied())
+        .collect();
+    let made = crate::bubbles::promote::made(engine, regions, (bubbles, overlay.written()), &made);
+    Box::pin(made).await?;
+    Ok(landing)
+}
+
+/// Promotes what each member of `landing` lands out of its workspace's bubble, in order
+/// (see [`promote`](crate::bubbles::promote)). A member whose promotion is refused is
+/// answered so, and the members after it, prepared on its tip, go to the next round.
+async fn promoted<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    regions: &RegionMap,
+    landing: Vec<(usize, Prepared)>,
+    done: &mut Round,
+) -> Result<Vec<(usize, Prepared)>, Error> {
+    let mut kept = Vec::with_capacity(landing.len());
+    let mut rest = landing.into_iter();
+    while let Some((index, prepared)) = rest.next() {
+        let Some(bubble) = prepared.record.bubble else {
+            kept.push((index, prepared));
+            continue;
+        };
+        let member = crate::bubbles::promote::Member {
+            bubble,
+            pairs: prepared.pairs.clone(),
+            made: prepared.made.clone(),
+        };
+        let members = [member];
+        let promotion = crate::bubbles::promote::promote(engine, regions, &members);
+        match Box::pin(promotion).await {
+            Ok(()) => kept.push((index, prepared)),
+            Err(error @ Error::Refused(_)) => {
+                done.answered
+                    .push((index, LandOutcome::answered(Err(error))));
+                done.later.extend(rest.map(|(index, _)| index));
+                done.later.sort_unstable();
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(kept)
 }
 
 /// What a round reads first, in one read: the ref, the regions with their version, and the
@@ -1201,7 +1296,7 @@ struct Stack {
 /// of their bases, the infos of the public contents they name (`regions` say which are),
 /// the land records of their changesets, and their own trees down the paths they change.
 async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
-    lands: &Engine<E, Overlay<O>, M>,
+    lands: &Engine<E, Overlay<Scoped<O>>, M>,
     members: &[LandMember<E, O, M>],
     pending: &[usize],
     head: &Ref,
@@ -1317,7 +1412,7 @@ async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
 /// Walks the tree of the top of `stack` down each path the stack changes or copies from,
 /// through the round's store, which keeps what it reads.
 async fn walk_stack<E: Env, O: ObjectBackend, M: MetaBackend>(
-    lands: &Engine<E, Overlay<O>, M>,
+    lands: &Engine<E, Overlay<Scoped<O>>, M>,
     stack: &Stack,
 ) -> Result<(), Error> {
     let Ok((last, sources)) = bounded(&stack.stacked, lands.landing.limits) else {
@@ -1334,7 +1429,7 @@ async fn walk_stack<E: Env, O: ObjectBackend, M: MetaBackend>(
 /// Reads together the trees of the changesets `ids`, their graph records if `graph`, and
 /// the records of keys `more`, into the round's store, which keeps them for the round.
 async fn read_ahead<E: Env, O: ObjectBackend, M: MetaBackend>(
-    lands: &Engine<E, Overlay<O>, M>,
+    lands: &Engine<E, Overlay<Scoped<O>>, M>,
     ids: &[ChangesetId],
     graph: bool,
     more: Vec<Vec<u8>>,
@@ -1433,6 +1528,8 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
     let mut told = Vec::with_capacity(landing.len());
     // The versions each land made, one entry per change for them all.
     let mut versions = Vec::new();
+    // Whether index entries are written.
+    let mut indexed = false;
     for (index, prepared) in landing {
         let Some(member) = members.get(*index) else {
             continue;
@@ -1478,9 +1575,9 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
                 versions.push((change, version));
             }
         }
-        for &made in &prepared.made {
-            moves.push(Write::Put(index_key(made), INDEX_VALUE.to_vec()));
-        }
+        let entries = index_writes(prepared);
+        indexed |= !entries.is_empty();
+        moves.extend(entries);
         if prepared.forgets {
             moves.push(Write::Delete(land_conflicts_key(name)));
         }
@@ -1506,15 +1603,31 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
         value: entry.encode(),
     });
     // As every write of index entries does: a new region is made on its condition.
-    if landing
-        .iter()
-        .any(|(_, prepared)| !prepared.made.is_empty())
-    {
+    if indexed {
         writes.push(Write::Put(KNOWN_KEY.to_vec(), Vec::new()));
     }
     writes.extend(moves);
     writes.extend(crate::amend::version_writes(versions, millis));
     (Txn::new(conditions, writes), told)
+}
+
+/// The index entries a land of `prepared` writes, all empty, as those of the permanent
+/// store: of each changeset the round made for it; and, for a workspace with a bubble, of
+/// each changeset of its stack that lands as it is, which the promotion copied out of the
+/// bubble (see [`promote`](crate::bubbles::promote)).
+fn index_writes(prepared: &Prepared) -> Vec<Write> {
+    let promoted = prepared
+        .pairs
+        .iter()
+        .map(|&(_, landed)| landed)
+        .filter(|landed| prepared.record.bubble.is_some() && !prepared.made.contains(landed));
+    prepared
+        .made
+        .iter()
+        .copied()
+        .chain(promoted)
+        .map(|id| Write::Put(index_key(id), INDEX_VALUE.to_vec()))
+        .collect()
 }
 
 /// What a member is prepared against.
@@ -1576,7 +1689,7 @@ fn refusal(why: LandRefusal) -> Error {
 /// stack against the tip, and rebases it there.
 async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: Context<'_, E, O, M>,
-    nodes: &mut Nodes<'_, O>,
+    nodes: &mut Nodes<'_, Scoped<O>>,
     found: Ahead,
     merged: Option<&merge::Premerged>,
     round_merge: &mut merge::RoundMerge,
@@ -1649,7 +1762,9 @@ async fn prepare<E: Env, O: ObjectBackend, M: MetaBackend>(
             // A squash makes one changeset of them all.
             made.dedup();
             let lesson = match (records, pairs.last()) {
-                (Some(files), Some(&(_, tip))) => known::lesson(&request.onto, &stack, files, tip),
+                (Some(files), Some(&(_, tip))) => {
+                    known::lesson(&request.onto, (&stack, record.bubble), files, tip)
+                }
                 _ => None,
             };
             Ok(Step::Land(Prepared {
@@ -1855,7 +1970,7 @@ impl<'a, O> Nodes<'a, O> {
     }
 }
 
-impl<O: ObjectBackend> Fetch for Nodes<'_, O> {
+impl<O: ObjectBackend> Fetch for Nodes<'_, Scoped<O>> {
     type Error = StoreError;
 
     async fn fetch(&mut self, hash: Hash) -> Result<Option<Vec<u8>>, StoreError> {
@@ -1885,7 +2000,7 @@ impl<O: ObjectBackend> Fetch for Nodes<'_, O> {
 
 /// Walks `path` down the tree `root` (none: the tree of no file).
 async fn walk<O: ObjectBackend>(
-    nodes: &mut Nodes<'_, O>,
+    nodes: &mut Nodes<'_, Scoped<O>>,
     root: Option<TreeId>,
     path: &RepoPath,
 ) -> Result<Walked, Error> {
@@ -2015,7 +2130,7 @@ type Found = (ConflictKind, Vec<LadderStep>);
 /// the member goes back to merge.
 async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
-    nodes: &mut Nodes<'_, O>,
+    nodes: &mut Nodes<'_, Scoped<O>>,
     stack: &[Stacked],
     base: Option<ChangesetId>,
     top: ChangesetId,
@@ -2126,7 +2241,7 @@ async fn check<E: Env, O: ObjectBackend, M: MetaBackend>(
 /// landed since and touched its path.
 async fn conflicted<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
-    nodes: &mut Nodes<'_, O>,
+    nodes: &mut Nodes<'_, Scoped<O>>,
     base: Option<ChangesetId>,
     [tip_tree, stack_tree]: [TreeId; 2],
     conflicts: BTreeMap<RepoPath, Found>,
@@ -2191,7 +2306,7 @@ fn folded(name: &str) -> String {
 /// has nothing): no new name that a system reserves, and no new name beside another of the
 /// same folded case, in the tip or among the stack's, that the stack keeps.
 async fn portability<O: ObjectBackend>(
-    nodes: &mut Nodes<'_, O>,
+    nodes: &mut Nodes<'_, Scoped<O>>,
     tip_tree: TreeId,
     walked_tip: &BTreeMap<RepoPath, Walked>,
     walked_stack: &BTreeMap<RepoPath, Walked>,
@@ -2282,7 +2397,7 @@ fn joined(dir: &str, name: &str) -> String {
 /// The names of the directory `dir` of the tree `root`, by their folded forms; none if it
 /// is not a directory there.
 async fn names_of<O: ObjectBackend>(
-    nodes: &mut Nodes<'_, O>,
+    nodes: &mut Nodes<'_, Scoped<O>>,
     root: TreeId,
     dir: &str,
 ) -> Result<BTreeMap<String, Vec<String>>, Error> {
@@ -2317,7 +2432,7 @@ async fn names_of<O: ObjectBackend>(
 /// [`MAX_NAMED`] each, and [`MAX_TOUCH_WALK`] changesets read.
 async fn touched<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
-    nodes: &mut Nodes<'_, O>,
+    nodes: &mut Nodes<'_, Scoped<O>>,
     tip: ChangesetId,
     base: Option<ChangesetId>,
     conflicts: &BTreeMap<RepoPath, Found>,

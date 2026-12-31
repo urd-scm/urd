@@ -79,7 +79,6 @@ use crate::output::{Answer, Document};
 use crate::progress::Line;
 use crate::repo::{self, Access, Opened, engine_failure};
 use crate::repository::Location;
-use crate::url::RepoUrl;
 
 /// The ref a land or a sync goes onto when none is given and the workspace has none.
 pub const DEFAULT_ONTO: &str = "main";
@@ -467,7 +466,7 @@ async fn of_mounted<E: Env>(
         Follows::Workspace(name) => name.clone(),
         Follows::Ref(reference) => return Err(not_a_workspace(reference)),
     };
-    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let client = mounted::client(context, mounted, &kept.follows).await?;
     let onto = onto_of(&client, &location, &name, asked.onto.as_ref()).await?;
     let keep = asked.keep;
     let request = LandRequest {

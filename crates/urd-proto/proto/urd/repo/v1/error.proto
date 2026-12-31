@@ -158,6 +158,10 @@ message Refusal {
     // A sync that breaks a rule of syncs: nothing moved. A number apart from the others,
     // so that the refusals added beside it keep theirs.
     SyncRefused sync = 110;
+    // A call on a workspace that was dropped: deleted, or past the expiry someone set. Its
+    // code is `failed_precondition`. A number apart from the others, so that the refusals
+    // added beside it keep theirs.
+    WorkspaceDropped workspace_dropped = 120;
   }
 }
 
@@ -472,6 +476,15 @@ message NoSuchVersion {
   string name = 1;
   // The version asked for.
   uint64 version = 2;
+}
+
+// A call on a workspace that was dropped. Its objects stay in the trash for a time, during
+// which an undeletion brings it back.
+message WorkspaceDropped {
+  // The workspace; absent if the refusal does not name it.
+  optional string name = 1;
+  // Whether its objects are gone for good: removed from the trash, or too long in it.
+  bool removed = 2;
 }
 
 // A write of a workspace by another than its owner.

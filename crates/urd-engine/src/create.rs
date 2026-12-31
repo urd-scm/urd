@@ -24,6 +24,7 @@ use urd_types::tree::Entry;
 
 use crate::conflicted::{self, Marker, Why};
 use crate::engine::{Engine, Known};
+use crate::scope::Scoped;
 use crate::state::{
     Cause, DIR_VALUE, Move, WorkspaceRecord, encode_workspace, log_prefix, workspace_key,
 };
@@ -127,7 +128,7 @@ pub(crate) struct Batch<'a, E, O, M> {
     trees: BTreeMap<ChangesetId, TreeId>,
     /// The trees of the changesets checked, derived together, with the objects of those
     /// changesets and of their trees, held until they are made known.
-    derived: TreeBatch<'a, O>,
+    derived: TreeBatch<'a, Scoped<O>>,
     /// The changesets checked and not made known yet, in order.
     waiting: Vec<ChangesetId>,
     /// With a deliberate bug, the changesets whose trees are derived after the head moves,
@@ -375,7 +376,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
                 .await
                 .map_err(Error::objects)?;
             self.late_trees.push((index, id));
-            derive::<GraphRecord, O>(&engine.objects, id)
+            derive::<GraphRecord, _>(&engine.objects, id)
                 .await
                 .map_err(Error::derive)?;
             engine.index(&[id]).await?;
@@ -420,7 +421,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
         self.derived.write().await.map_err(Error::derive)?;
         self.write_markers().await?;
         for id in std::mem::take(&mut self.waiting) {
-            derive::<GraphRecord, O>(&engine.objects, id)
+            derive::<GraphRecord, _>(&engine.objects, id)
                 .await
                 .map_err(Error::derive)?;
             if planted!(engine, IndexAfterHead) {
@@ -444,7 +445,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
         self.derived.write().await.map_err(Error::derive)?;
         self.write_markers().await?;
         for id in std::mem::take(&mut self.waiting) {
-            derive::<GraphRecord, O>(&engine.objects, id)
+            derive::<GraphRecord, _>(&engine.objects, id)
                 .await
                 .map_err(Error::derive)?;
         }
@@ -811,7 +812,7 @@ async fn derive_tree<E: Env, O: ObjectBackend, M: MetaBackend>(
     index: usize,
     id: ChangesetId,
 ) -> Result<TreeId, Error> {
-    match derive::<RootTree, O>(&engine.objects, id).await {
+    match derive::<RootTree, _>(&engine.objects, id).await {
         Ok(RootTree(tree)) => Ok(tree),
         Err(DeriveError::Refused(why)) => Err(refusal(index, id, ChangesetRefusal::Tree(why))),
         Err(error) => Err(Error::derive(error)),

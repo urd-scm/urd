@@ -365,6 +365,15 @@ pub struct WorkspaceInfo {
     /// when they are not given one. `None` for a workspace made without one, or before the
     /// ref was kept: the caller takes a ref of its own then.
     pub onto: Option<RefName>,
+    /// The bubble its unlanded objects go to: `None` for a workspace made before bubbles,
+    /// whose objects go to the permanent store (see [Bubbles](crate#bubbles)).
+    pub bubble: Option<urd_store::BubbleId>,
+    /// When it expires, in milliseconds since the Unix epoch: `None` unless someone set one
+    /// ([`RepoApi::set_workspace_expiry`]).
+    pub expires: Option<i64>,
+    /// How many bytes its bubble takes in the store, if it has one and the answer counted
+    /// them: a page of [`RepoApi::workspaces`] does.
+    pub bytes: Option<u64>,
 }
 
 impl WorkspaceInfo {
@@ -1176,9 +1185,13 @@ pub trait RepoApi: Send + Sync {
         expected: u64,
     ) -> impl Future<Output = Result<WorkspaceInfo, Error>> + Send;
 
-    /// Deletes the workspace `name`, if it is at version `expected`: one transaction, which
-    /// removes it and its note among its owner's, and appends the entry of the deletion to
-    /// its log. Its changesets and its log stay.
+    /// Deletes the workspace `name`, if it is at version `expected`: drops it. One
+    /// transaction removes it, its note among its owner's and its expiry, appends the entry
+    /// of the deletion to its log, and keeps what it was, marked dropped; then its bubble
+    /// goes to the trash (see [Bubbles](crate#bubbles)). Its log stays, and its changesets
+    /// with their objects stay in the trash for
+    /// [`Engine::trash_days`](crate::Engine::trash_days) days, during which
+    /// [`undelete_workspace`](Self::undelete_workspace) brings it all back.
     ///
     /// # Errors
     ///
@@ -1190,6 +1203,51 @@ pub trait RepoApi: Send + Sync {
         name: &WorkspaceName,
         expected: u64,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Brings back the workspace `name`, dropped less than
+    /// [`Engine::trash_days`](crate::Engine::trash_days) days ago: its bubble out of the
+    /// trash first, then, in one transaction, the workspace as it was, its head and its
+    /// owner, with an entry of its log. An expiry that passed is taken away, so that it is
+    /// not dropped again at once.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::WorkspaceExists`](crate::Refusal::WorkspaceExists) if a workspace has the
+    /// name now; [`Error::Moved`] with none if none has it, and none was dropped under it;
+    /// [`Refusal::WorkspaceDropped`](crate::Refusal::WorkspaceDropped), saying its objects
+    /// are gone, if it was dropped too long ago; [`Error::Failed`] if a store fails. The default keeps no workspace dropped:
+    /// [`Error::Moved`] with none.
+    fn undelete_workspace(
+        &self,
+        name: &WorkspaceName,
+    ) -> impl Future<Output = Result<WorkspaceInfo, Error>> + Send {
+        let _ = name;
+        std::future::ready(Err(Error::Moved { now: None }))
+    }
+
+    /// Sets when the workspace `name`, at version `expected`, expires, in milliseconds since
+    /// the Unix epoch, or that it never does for `None`. A workspace expires only when
+    /// someone set it so: once the time passes, a server drops it as a deletion does, and
+    /// its objects stay in the trash as long. One transaction writes the record and one
+    /// entry of its log, its head where it was ([`Cause::Retargeted`](crate::state::Cause::Retargeted));
+    /// an expiry set already changes nothing, and answers the version given.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Moved`] with the workspace as it is if it is not at version `expected`, or
+    /// with none if there is no workspace `name`;
+    /// [`Refusal::WorkspaceDropped`](crate::Refusal::WorkspaceDropped) if it was dropped;
+    /// [`Error::Failed`] if the store fails. The default keeps no expiry: [`Error::Moved`]
+    /// with none.
+    fn set_workspace_expiry(
+        &self,
+        name: &WorkspaceName,
+        expires: Option<i64>,
+        expected: u64,
+    ) -> impl Future<Output = Result<WorkspaceInfo, Error>> + Send {
+        let _ = (name, expires, expected);
+        std::future::ready(Err(Error::Moved { now: None }))
+    }
 
     /// Sets the ref the work of the workspace `name` goes onto ([`WorkspaceInfo::onto`]),
     /// `onto` or none, if the workspace is at version `expected`, as a new version: one

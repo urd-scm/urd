@@ -339,6 +339,25 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 
+    async fn undelete_workspace(&self, name: &WorkspaceName) -> Result<WorkspaceInfo, Error> {
+        match self {
+            Self::Local(api, _) => api.undelete_workspace(name).await,
+            Self::Remote(api) => Box::pin(api.undelete_workspace(name)).await,
+        }
+    }
+
+    async fn set_workspace_expiry(
+        &self,
+        name: &WorkspaceName,
+        expires: Option<i64>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        match self {
+            Self::Local(api, _) => api.set_workspace_expiry(name, expires, expected).await,
+            Self::Remote(api) => Box::pin(api.set_workspace_expiry(name, expires, expected)).await,
+        }
+    }
+
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
         match self {
             Self::Local(api, _) => api.reference(name).await,

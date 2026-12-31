@@ -20,7 +20,9 @@
 //! 3. That task makes the refused merge again (the ladder's steps that need no command and
 //!    no worker: the lines that align again, the rules of the attributes of the tree merged
 //!    against; the syntax-tree step did not settle the file then, or the land would not have
-//!    been refused, so its pieces are the same), and reads back from the file as it landed
+//!    been refused, so its pieces are the same), its sides read in the workspace's bubble,
+//!    where the side of the workspace that never landed is, and reads back from the file as
+//!    it landed
 //!    what took each conflict's place, where that place is certain
 //!    ([`Resolution::learn`]). It keeps each resolution **for that ref**, by the hash of the
 //!    path and of the conflict's three sides ([`known_hash`]): at most
@@ -40,7 +42,7 @@ use std::time::Duration;
 
 use urd_env::Env;
 use urd_meta::{Cond, KeyRange, MetaBackend, Outcome, Txn, Write};
-use urd_store::{Namespace, ObjectBackend};
+use urd_store::{BubbleId, Namespace, ObjectBackend};
 use urd_text::{Attributes, Known, Ladder, MergeRule, Resolution, Sides};
 use urd_types::Hash;
 use urd_types::changeset::FileKind;
@@ -137,12 +139,14 @@ pub struct Learnt {
 
 /// What a land left to learn from: what it landed onto `onto`, ending at `tip`, of each of
 /// `files`, files of the refused lands of its workspace onto that ref, which its stack
-/// changed.
+/// changed; and the bubble of the workspace, if it has one, which holds the sides of those
+/// files that never landed.
 #[derive(Clone, Debug)]
 pub(crate) struct Lesson {
     onto: RefName,
     tip: ChangesetId,
     files: Vec<RefusedFile>,
+    bubble: Option<BubbleId>,
 }
 
 /// What an engine and its clones share to learn: the lands waiting, what to tell when one
@@ -253,12 +257,12 @@ fn added(files: &mut Vec<RefusedFile>, refused: &[RefusedFile], most: usize) {
     files.drain(..drop);
 }
 
-/// What a land of `stack`, from its workspace whose refused lands left `files`, landed onto
-/// `onto` up to `tip`, leaves to learn: the files of those refused lands onto that ref that
-/// the stack changed.
+/// What a land of `stack`, from its workspace whose refused lands left `files` and whose
+/// bubble is `bubble`, landed onto `onto` up to `tip`, leaves to learn: the files of those
+/// refused lands onto that ref that the stack changed.
 pub(super) fn lesson(
     onto: &RefName,
-    stack: &[Stacked],
+    (stack, bubble): (&[Stacked], Option<BubbleId>),
     files: Vec<RefusedFile>,
     tip: ChangesetId,
 ) -> Option<Lesson> {
@@ -274,6 +278,7 @@ pub(super) fn lesson(
         onto: onto.clone(),
         tip,
         files,
+        bubble,
     })
 }
 
@@ -379,6 +384,8 @@ async fn lessons_of<E: Env, O: ObjectBackend, M: MetaBackend>(
     deadline: i64,
 ) -> Result<Vec<(Hash, Vec<u8>)>, Error> {
     let tip = engine.tree_of(lesson.tip).await?;
+    // The sides that never landed, the workspace's as it was refused, are in its bubble.
+    let sides = engine.in_bubble(lesson.bubble);
     let mut rules: BTreeMap<TreeId, Option<Arc<Attributes>>> = BTreeMap::new();
     let mut found = Vec::new();
     for file in &lesson.files {
@@ -406,10 +413,10 @@ async fn lessons_of<E: Env, O: ObjectBackend, M: MetaBackend>(
         };
         let ns = regions.namespace_of(&file.path);
         let (Some(base), Some(ours), Some(theirs), Some(landed)) = (
-            side(engine, &ns, file.base).await?,
-            side(engine, &ns, Some(file.ours)).await?,
-            side(engine, &ns, Some(file.theirs)).await?,
-            side(engine, &ns, Some(landed)).await?,
+            side(&sides, &ns, file.base).await?,
+            side(&sides, &ns, Some(file.ours)).await?,
+            side(&sides, &ns, Some(file.theirs)).await?,
+            side(&sides, &ns, Some(landed)).await?,
         ) else {
             continue;
         };

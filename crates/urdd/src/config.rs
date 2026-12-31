@@ -22,6 +22,7 @@
 //! | `login.ttl` | string | `8h` | how long the token of a sign-in with an SSH key lasts, such as `30m` or `12h`: at most 24 hours |
 //! | `login.addresses` | array of strings | none | the addresses a client names the server by, as `host` or `host:port`: a sign-in at another is refused. None: the DNS names of the certificate of TLS, alone and with the port served on; with no certificate either, signing in with an SSH key is off |
 //! | `login.per_second` | integer | 256 | the calls of signing in answered a second, in all |
+//! | `bubbles.trash_days` | integer | 7 | how many days a workspace deleted, or past the expiry someone set, keeps its objects in the trash, where an undeletion brings it back, before the server removes them; from 1 to 3,650 |
 //!
 //! `tls` gives both keys or neither. Without it the server speaks plain HTTP, which it does
 //! only on a loopback address unless told otherwise at its start (see
@@ -79,6 +80,28 @@ pub struct Config {
     pub land: Land,
     /// The bounds of sign-ins.
     pub login: Login,
+    /// The trash of workspaces' bubbles.
+    pub bubbles: Bubbles,
+}
+
+/// The trash of workspaces' bubbles: what a workspace dropped keeps, and how long (see
+/// [`urd_engine::Engine::sweep_trash`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bubbles {
+    /// How many days a workspace dropped keeps its objects in the trash, where an
+    /// undeletion brings it back: from 1 to [`MAX_TRASH_DAYS`].
+    pub trash_days: u32,
+}
+
+/// The most days the trash keeps a bubble: ten years.
+pub const MAX_TRASH_DAYS: u32 = 3650;
+
+impl Default for Bubbles {
+    fn default() -> Self {
+        Self {
+            trash_days: urd_engine::TRASH_DAYS,
+        }
+    }
 }
 
 /// The bounds of sign-ins with an SSH key (see [`crate::login`]).
@@ -196,6 +219,7 @@ impl Default for Config {
             committer: urd_engine::land::default_committer(),
             land: Land::default(),
             login: Login::default(),
+            bubbles: Bubbles::default(),
         }
     }
 }
@@ -310,6 +334,7 @@ impl Config {
                     }
                 }
                 "login" => config.login = login(table_of(name, value.get_ref())?)?,
+                "bubbles" => config.bubbles = bubbles(table_of(name, value.get_ref())?)?,
                 _ => return Err(bad(name, "unknown key")),
             }
         }
@@ -395,7 +420,12 @@ impl Config {
              # either, signing in with an SSH key is off.\n\
              addresses = [{addresses}]\n\
              # The calls of signing in answered a second, in all.\n\
-             per_second = {per_second}\n",
+             per_second = {per_second}\n\
+             \n\
+             [bubbles]\n\
+             # How many days a workspace deleted, or past the expiry someone set, keeps its\n\
+             # objects in the trash, where `urd ws undelete` brings it back.\n\
+             trash_days = {trash_days}\n",
             listen = self.listen,
             admin = self.admin,
             connections = limits.connections,
@@ -423,8 +453,28 @@ impl Config {
                 .collect::<Vec<_>>()
                 .join(", "),
             per_second = self.login.per_second,
+            trash_days = self.bubbles.trash_days,
         )
     }
+}
+
+/// The trash of bubbles that the table `bubbles` gives.
+fn bubbles(table: &DeTable<'_>) -> Result<Bubbles, ConfigError> {
+    let mut bubbles = Bubbles::default();
+    for (name, value) in table {
+        let full = format!("bubbles.{}", name.get_ref());
+        let n = positive(&full, value.get_ref())?;
+        match name.get_ref().as_ref() {
+            "trash_days" => {
+                bubbles.trash_days = u32::try_from(n)
+                    .ok()
+                    .filter(|&days| days <= MAX_TRASH_DAYS)
+                    .ok_or_else(|| bad(&full, format!("at most {MAX_TRASH_DAYS} days")))?;
+            }
+            _ => return Err(bad(&full, "unknown key")),
+        }
+    }
+    Ok(bubbles)
 }
 
 /// The bounds of sign-ins of the table `login`.

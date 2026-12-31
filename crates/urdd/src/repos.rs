@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use connectrpc::{ConnectError, Interceptor, RequestHead};
-use urd_engine::{OpenError as EngineOpenError, RepoApi};
+use urd_engine::{OpenError as EngineOpenError, RepoApi, WorkspaceName};
 use urd_env::{Env, Fs, LockKind, LockOf};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
 use urd_rpc::{ObjectStore, RefFeed, Resolve, WorkspaceFeed};
@@ -91,6 +91,8 @@ pub(crate) struct Repos<E: Env, A> {
     engine: OpenEngine<E, A>,
     /// The engine given, acting for a user, who writes the repository or does not.
     acting: fn(&A, &str, bool) -> A,
+    /// The engine given, acting in a workspace a call names.
+    in_workspace: fn(&A, &WorkspaceName) -> A,
 }
 
 /// A repository held open.
@@ -133,6 +135,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         (registry, roster): (Arc<Registry>, Arc<Roster>),
         engine: OpenEngine<E, A>,
         acting: fn(&A, &str, bool) -> A,
+        in_workspace: fn(&A, &WorkspaceName) -> A,
     ) -> Self {
         Self {
             env,
@@ -147,6 +150,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             watches_ended: AtomicBool::new(false),
             engine,
             acting,
+            in_workspace,
         }
     }
 
@@ -387,7 +391,7 @@ impl<E: Env, A: RepoApi + 'static> Resolve for Resolver<E, A> {
     /// guard said so ([`urd_rpc::Writes`], which it says for a call that attests): the
     /// repository as it is open for a call without a caller.
     fn resolve_for(&self, name: &str, extensions: &http::Extensions) -> Option<Arc<A>> {
-        match extensions.get::<urd_auth::Caller>() {
+        let repo = match extensions.get::<urd_auth::Caller>() {
             Some(caller) => {
                 let writes = extensions
                     .get::<urd_rpc::Writes>()
@@ -395,7 +399,15 @@ impl<E: Env, A: RepoApi + 'static> Resolve for Resolver<E, A> {
                 self.0.get_for(name, &caller.user, writes)
             }
             None => self.0.get(name),
-        }
+        }?;
+        // In the workspace the call names, if it names one: what it writes goes to the
+        // workspace's bubble.
+        Some(match extensions.get::<urd_rpc::InWorkspace>() {
+            Some(urd_rpc::InWorkspace(workspace)) => {
+                Arc::new((self.0.in_workspace)(&repo, workspace))
+            }
+            None => repo,
+        })
     }
 
     fn objects(&self, name: &str) -> Option<ObjectStore> {

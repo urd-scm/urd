@@ -34,7 +34,7 @@ use http::uri::{PathAndQuery, Uri};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use urd_engine::state::{encode_tag, tag_key};
-use urd_engine::{Error, RepoApi};
+use urd_engine::{Error, RepoApi, WorkspaceName};
 use urd_env::Listener;
 use urd_proto::attach::v1 as pt;
 use urd_proto::attest::v1 as pa;
@@ -319,6 +319,20 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 #[derive(Clone, Debug)]
 pub(crate) struct RepoName(pub(crate) String);
 
+/// The header of a call made in a workspace: the workspace's name. A client in a workspace
+/// sends it with each call ([`RemoteClient::in_workspace`](crate::RemoteClient::in_workspace)),
+/// so that what the call writes goes to the workspace's bubble, and what it reads is looked
+/// for there first.
+pub const WORKSPACE_HEADER: &str = "urd-workspace";
+
+/// The workspace a call is made in, as its header [`WORKSPACE_HEADER`] names it: what the
+/// server leaves in the extensions of the call, for a resolver to hand the repository it
+/// gives the call ([`Resolve::resolve_for`]), as an engine's
+/// [`in_workspace`](urd_engine::Engine::in_workspace). A header that names no workspace is
+/// left out, and the call is made in none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InWorkspace(pub WorkspaceName);
+
 /// Takes the name of the repository out of the path of each request, into the request's
 /// extensions, and hands the request on with the path the service knows.
 #[derive(Clone)]
@@ -346,6 +360,14 @@ where
                 *request.uri_mut() = uri;
                 request.extensions_mut().insert(RepoName(name));
             }
+        }
+        let named = request
+            .headers()
+            .get(WORKSPACE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|name| WorkspaceName::new(name).ok());
+        if let Some(name) = named {
+            request.extensions_mut().insert(InWorkspace(name));
         }
         self.inner.call(request)
     }
@@ -611,6 +633,8 @@ handlers! {
     restore_workspace: RestoreWorkspaceRequest => RestoreWorkspaceResponse,
     delete_workspace: DeleteWorkspaceRequest => DeleteWorkspaceResponse,
     set_workspace_onto: SetWorkspaceOntoRequest => SetWorkspaceOntoResponse,
+    undelete_workspace: UndeleteWorkspaceRequest => UndeleteWorkspaceResponse,
+    set_workspace_expiry: SetWorkspaceExpiryRequest => SetWorkspaceExpiryResponse,
     land: LandRequest => LandResponse [landed],
     commit_files: CommitFilesRequest => CommitFilesResponse [made_landed: land],
     revert: RevertRequest => RevertResponse [made_landed: land],
@@ -935,6 +959,36 @@ mod calls {
             .await
             .map_err(failed)?;
         Ok(pb::SetWorkspaceOntoResponse {
+            workspace: buffa::MessageField::some(wire::workspace_info_message(&info)),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn undelete_workspace<A: RepoApi>(
+        repo: &A,
+        _who: &Who,
+        request: pb::UndeleteWorkspaceRequest,
+    ) -> Answer<pb::UndeleteWorkspaceResponse> {
+        let name = wire::workspace_name(&request.name)?;
+        let info = repo.undelete_workspace(&name).await.map_err(failed)?;
+        Ok(pb::UndeleteWorkspaceResponse {
+            workspace: buffa::MessageField::some(wire::workspace_info_message(&info)),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn set_workspace_expiry<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        request: pb::SetWorkspaceExpiryRequest,
+    ) -> Answer<pb::SetWorkspaceExpiryResponse> {
+        let name = wire::workspace_name(&request.name)?;
+        owned(repo, who, &name).await?;
+        let info = repo
+            .set_workspace_expiry(&name, request.expires, request.expected)
+            .await
+            .map_err(failed)?;
+        Ok(pb::SetWorkspaceExpiryResponse {
             workspace: buffa::MessageField::some(wire::workspace_info_message(&info)),
             ..Default::default()
         })

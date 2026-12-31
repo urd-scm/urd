@@ -284,8 +284,30 @@ pub(crate) fn workspace_info_message(info: &WorkspaceInfo) -> pb::WorkspaceInfo 
         made: info.made,
         moved: info.moved,
         onto: info.onto.as_ref().map(|onto| onto.as_str().to_owned()),
+        bubble: info.bubble.map(|bubble| bubble.as_bytes().to_vec()),
+        expires: info.expires,
+        bytes: info.bytes,
         ..Default::default()
     }
+}
+
+/// The bubble whose bytes are `bytes`, if any.
+fn maybe_bubble(bytes: Option<&[u8]>) -> Read<Option<urd_store::BubbleId>> {
+    bytes
+        .map(|bytes| {
+            let array: [u8; urd_store::BubbleId::LEN] = bytes.try_into().map_err(|_| {
+                Bad::new(
+                    "bubble",
+                    format!(
+                        "{} bytes, where a bubble has {}",
+                        bytes.len(),
+                        urd_store::BubbleId::LEN
+                    ),
+                )
+            })?;
+            Ok(urd_store::BubbleId::from_bytes(array))
+        })
+        .transpose()
 }
 
 /// A workspace with its owner, its base, its times and its ref, from the wire.
@@ -298,6 +320,9 @@ pub(crate) fn workspace_info(message: &pb::WorkspaceInfo) -> Read<WorkspaceInfo>
         made: message.made,
         moved: message.moved,
         onto: maybe_ref_name(message.onto.as_deref(), "onto")?,
+        bubble: maybe_bubble(message.bubble.as_deref())?,
+        expires: message.expires,
+        bytes: message.bytes,
     })
 }
 

@@ -521,6 +521,48 @@ fn a_clash_settled_two_ways_settles_each_land_by_the_last_resolution_learned_bef
     });
 }
 
+impl MemWorld {
+    /// Makes the workspace `workspace` at the root: the same world, through an engine that
+    /// acts in it, which writes what it puts in its bubble.
+    async fn in_workspace(&self, workspace: &str) -> MemWorld {
+        let made = self
+            .engine
+            .make_workspace(&ws(workspace), Some(self.root), None)
+            .await
+            .unwrap();
+        assert!(made.bubble.is_some(), "a workspace made now has a bubble");
+        World {
+            engine: self.engine.in_workspace(&ws(workspace)),
+            objects: self.objects.clone(),
+            meta: self.meta.clone(),
+            root: self.root,
+        }
+    }
+}
+
+#[test]
+fn a_resolution_is_learned_from_the_bubble_of_the_workspace_that_landed() {
+    run(async {
+        let world = MemWorld::new(&["main"]).await;
+        let (a_in, b_in) = (world.in_workspace("a").await, world.in_workspace("b").await);
+        let a = a_in.extend("a", &[(FILE, in_the_stack())], 10).await;
+        let b = b_in.extend("b", &[(FILE, in_the_stack())], 11).await;
+        world.advance("main", &[(FILE, on_the_ref())], 20).await;
+        let settled = lines("e in the stack, and on the ref", "l");
+        a_in.refused_then_settled("a", a, "main", settled.clone())
+            .await;
+        // The stack's file as it was refused never landed: only the bubbles hold it.
+        let refused = ContentId::of(&in_the_stack());
+        assert!(!world.objects.has(refused.hash()).await.unwrap());
+        // The server learns from it all the same, as the workspace's.
+        assert_eq!(world.engine.learn().await.unwrap().kept, 1);
+        world.advance("main", &[(FILE, on_the_ref())], 40).await;
+        let landed = b_in.land("b", b, "main").await.unwrap();
+        assert_eq!(landed.merged, [merged(FILE, Some(Step::Known))]);
+        assert_eq!(world.file(landed.tip().unwrap(), FILE).await, settled);
+    });
+}
+
 #[test]
 fn a_workspace_that_never_lands_teaches_nothing_and_its_records_go_with_it() {
     run(async {

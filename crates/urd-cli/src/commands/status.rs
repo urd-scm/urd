@@ -66,7 +66,6 @@ use crate::mounted::{self, Mounted};
 use crate::output::{Answer, Document};
 use crate::repo::{self, for_person};
 use crate::repository::Location;
-use crate::url::RepoUrl;
 
 /// The answer of `urd status`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -648,8 +647,7 @@ async fn ask_mounted_why<E: Env>(
     if entries.iter().all(|entry| !entry.why.is_empty()) {
         return Ok(());
     }
-    let url = RepoUrl::parse(&mounted.url).map_err(|failure| failure.to_string())?;
-    let client = repo::client(context, &url)
+    let client = mounted::client_asked(context, mounted)
         .await
         .map_err(|failure| failure.to_string())?;
     let kept = client

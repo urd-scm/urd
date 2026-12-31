@@ -78,9 +78,11 @@ fn what_the_cache_lacks_is_read_from_the_server_and_kept() {
             &["clone", "--materialized", &server.url(), "b"],
         )
         .await;
-        // A commit made after the clone: its trees are on the server alone.
+        // A commit made after the clone: its trees are on the server alone. Landed, as the
+        // work of a workspace is another's to read once it lands.
         write(&env, &a.join("dir").join("f"), b"new\n").await;
         ok(&env, &a, &vars, &["commit", "-m", "two"]).await;
+        ok(&env, &a, &vars, &["land"]).await;
         let head = {
             let mut context = context(&env, &a, &vars);
             let location = Location::of_top(a.clone());

@@ -149,12 +149,13 @@ pub async fn run<E: Env>(
     };
     if let Some(url) = &args.url {
         let url = RepoUrl::parse(url)?;
-        let client = repo::client(context, &url).await?;
-        let location = Location::of_top(context.cwd().to_path_buf());
         let name = args
             .workspace
             .clone()
             .unwrap_or_else(WorkspaceName::default_workspace);
+        // In the workspace it commits to: the server keeps what it sends in its bubble.
+        let client = repo::client(context, &url).await?.in_workspace(&name);
+        let location = Location::of_top(context.cwd().to_path_buf());
         let committed = Box::pin(commit(&client, &location, &name, None, asked, edits)).await?;
         return Ok(committed.answer(&name, None));
     }

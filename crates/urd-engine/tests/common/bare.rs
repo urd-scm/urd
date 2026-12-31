@@ -119,6 +119,19 @@ impl<A: RepoApi> RepoApi for Bare<'_, A> {
         self.0.delete_workspace(name, expected).await
     }
 
+    async fn undelete_workspace(&self, name: &WorkspaceName) -> Result<WorkspaceInfo, Error> {
+        self.0.undelete_workspace(name).await
+    }
+
+    async fn set_workspace_expiry(
+        &self,
+        name: &WorkspaceName,
+        expires: Option<i64>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.0.set_workspace_expiry(name, expires, expected).await
+    }
+
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
         self.0.reference(name).await
     }

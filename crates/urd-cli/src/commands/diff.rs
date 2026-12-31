@@ -72,7 +72,6 @@ use crate::repo::{self, engine_failure, store_dir};
 use crate::repository::Location;
 use crate::resolve::Resolver;
 use crate::revision;
-use crate::url::RepoUrl;
 
 /// The document of `urd diff`: a page of the files that differ.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -287,7 +286,7 @@ async fn mounted_document<E: Env>(
         (head, Against::files(changes))
     } else {
         let location = Location::of_top(mounted.top.clone());
-        let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+        let client = mounted::client_asked(context, mounted).await?;
         match Box::pin(mounted_sides(&client, &location, args, head)).await? {
             Sides::Trees { from, to } => {
                 let page = tree_page(&client, &location, from, to, args.after.as_ref(), limit);
@@ -480,7 +479,7 @@ async fn mounted_text<E: Env>(
 ) -> Result<(), Stop> {
     let (head, changes) = mounted_status(context, mounted).await?;
     let location = Location::of_top(mounted.top.clone());
-    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let client = mounted::client_asked(context, mounted).await?;
     let env = context.env().clone();
     let cwd = context.cwd().to_path_buf();
     let asked = Asked {

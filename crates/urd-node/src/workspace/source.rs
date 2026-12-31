@@ -7,6 +7,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use urd_engine::WorkspaceName;
 use urd_env::Env;
 use urd_store::{Namespace, ObjectBackend};
 use urd_types::Hash;
@@ -31,6 +32,10 @@ pub struct SourceStats {
     pub fetched: AtomicU64,
 }
 
+/// The workspace a working copy follows, if it follows one, shared by its source and the
+/// daemon, which sets it when the working copy moves to another.
+pub(crate) type Following = Arc<std::sync::RwLock<Option<WorkspaceName>>>;
+
 /// The base of a working copy, from the daemon's cache of its repository.
 pub(crate) struct CacheSource<E: Env> {
     shared: Arc<Shared<E>>,
@@ -42,6 +47,10 @@ pub(crate) struct CacheSource<E: Env> {
     /// The namespaces of the regions whose contents the user reads: a content not in the
     /// public namespace is looked for in each.
     regions: Vec<Namespace>,
+    /// The workspace the working copy follows, if it follows one: each fetch is made in
+    /// it, so that the server reads its bubble, which holds its unlanded work. The daemon
+    /// sets it anew when the working copy moves to another.
+    workspace: Following,
     stats: Arc<SourceStats>,
     /// The id of the empty tree and its bytes, which a repository needs not hold.
     empty: (Hash, Vec<u8>),
@@ -53,7 +62,7 @@ impl<E: Env> CacheSource<E> {
         origin: Arc<Origin<E>>,
         repo: String,
         tokens: (Arc<UserTokens<E>>, Arc<Legacy>),
-        regions: Vec<Namespace>,
+        (regions, workspace): (Vec<Namespace>, Following),
     ) -> Self {
         let mut empty = (Hash::from_bytes([0; Hash::LEN]), Vec::new());
         let id = Tree::default().build(|object| empty = (object.hash, object.bytes));
@@ -64,6 +73,7 @@ impl<E: Env> CacheSource<E> {
             repo,
             tokens,
             regions,
+            workspace,
             stats: Arc::new(SourceStats::default()),
             empty,
         }
@@ -71,6 +81,14 @@ impl<E: Env> CacheSource<E> {
 
     pub(crate) fn stats(&self) -> Arc<SourceStats> {
         Arc::clone(&self.stats)
+    }
+
+    /// The workspace each fetch is made in now.
+    fn workspace(&self) -> Option<WorkspaceName> {
+        self.workspace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The bytes of the object `id` in the namespace `ns`, or `None` if the server lacks
@@ -84,7 +102,7 @@ impl<E: Env> CacheSource<E> {
         let held = authorize_token(
             &self.shared,
             &self.origin,
-            token.as_ref(),
+            (token.as_ref(), self.workspace().as_ref()),
             &self.repo,
             ns,
             &[id],
@@ -117,7 +135,7 @@ impl<E: Env> CacheSource<E> {
                 Arc::clone(&self.origin),
                 Arc::clone(&cache),
                 (self.repo.clone(), ns.clone()),
-                token,
+                (token, self.workspace()),
                 number,
                 flown,
             ));

@@ -2037,6 +2037,14 @@ impl ::buffa::Message for Refusal {
                         += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::refusal::Refusal::WorkspaceDropped(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -2320,6 +2328,14 @@ impl ::buffa::Message for Refusal {
                 __buffa::oneof::refusal::Refusal::Sync(x) => {
                     ::buffa::types::put_len_delimited_header(
                         110u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::refusal::Refusal::WorkspaceDropped(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        120u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -3041,6 +3057,26 @@ impl ::buffa::Message for Refusal {
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.refusal = ::core::option::Option::Some(
                         __buffa::oneof::refusal::Refusal::Sync(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            120u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::WorkspaceDropped(ref mut existing),
+                ) = self.refusal
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.refusal = ::core::option::Option::Some(
+                        __buffa::oneof::refusal::Refusal::WorkspaceDropped(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
@@ -6911,6 +6947,142 @@ impl ::buffa::Message for NoSuchVersion {
 }
 impl ::buffa::ExtensionSet for NoSuchVersion {
     const PROTO_FQN: &'static str = "urd.repo.v1.NoSuchVersion";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// A call on a workspace that was dropped. Its objects stay in the trash for a time, during
+/// which an undeletion brings it back.
+#[derive(Clone, PartialEq, Default)]
+pub struct WorkspaceDropped {
+    /// The workspace; absent if the refusal does not name it.
+    ///
+    /// Field 1: `name`
+    pub name: ::core::option::Option<::buffa::alloc::string::String>,
+    /// Whether its objects are gone for good: removed from the trash, or too long in it.
+    ///
+    /// Field 2: `removed`
+    pub removed: bool,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for WorkspaceDropped {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("WorkspaceDropped")
+            .field("name", &self.name)
+            .field("removed", &self.removed)
+            .finish()
+    }
+}
+impl WorkspaceDropped {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.WorkspaceDropped";
+}
+impl WorkspaceDropped {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::name`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_name(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.name = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(WorkspaceDropped);
+impl ::buffa::MessageName for WorkspaceDropped {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "WorkspaceDropped";
+    const FULL_NAME: &'static str = "urd.repo.v1.WorkspaceDropped";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.WorkspaceDropped";
+}
+impl ::buffa::Message for WorkspaceDropped {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let Some(ref v) = self.name {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        if self.removed {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let Some(ref v) = self.name {
+            ::buffa::types::put_string_field(1u32, v, buf);
+        }
+        if self.removed {
+            ::buffa::types::put_bool_field(2u32, self.removed, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.name.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.removed = ::buffa::types::decode_bool(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.name = ::core::option::Option::None;
+        self.removed = false;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for WorkspaceDropped {
+    const PROTO_FQN: &'static str = "urd.repo.v1.WorkspaceDropped";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -21360,6 +21532,9 @@ pub mod __buffa {
                 Amend(::buffa::alloc::boxed::Box<super::super::super::AmendRefused>),
                 Conflicted(::buffa::alloc::boxed::Box<super::super::super::Conflicted>),
                 Sync(::buffa::alloc::boxed::Box<super::super::super::SyncRefused>),
+                WorkspaceDropped(
+                    ::buffa::alloc::boxed::Box<super::super::super::WorkspaceDropped>,
+                ),
             }
             impl ::buffa::Oneof for Refusal {}
             impl From<super::super::super::TooManyBytes> for Refusal {
@@ -21633,6 +21808,17 @@ pub mod __buffa {
             impl From<super::super::super::SyncRefused>
             for ::core::option::Option<Refusal> {
                 fn from(v: super::super::super::SyncRefused) -> Self {
+                    Self::Some(Refusal::from(v))
+                }
+            }
+            impl From<super::super::super::WorkspaceDropped> for Refusal {
+                fn from(v: super::super::super::WorkspaceDropped) -> Self {
+                    Self::WorkspaceDropped(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::WorkspaceDropped>
+            for ::core::option::Option<Refusal> {
+                fn from(v: super::super::super::WorkspaceDropped) -> Self {
                     Self::Some(Refusal::from(v))
                 }
             }

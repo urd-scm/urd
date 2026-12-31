@@ -19,6 +19,7 @@ use super::{Context, LandRefusal, Nodes, Stacked, Unapproved};
 use crate::approvals::count;
 use crate::attest::of_kind;
 use crate::join::join_all;
+use crate::scope::Scoped;
 use crate::{Damage, Error, Subject};
 
 /// The refusal of a land that is not squashed onto a ref whose lands are.
@@ -34,7 +35,7 @@ pub(super) fn squash_required<E, O, M>(context: &Context<'_, E, O, M>) -> Option
 /// needs its own.
 pub(super) async fn approvals<E: Env, O: ObjectBackend, M: MetaBackend>(
     context: &Context<'_, E, O, M>,
-    nodes: &mut Nodes<'_, O>,
+    nodes: &mut Nodes<'_, Scoped<O>>,
     stack: &[Stacked],
     owner: Option<&str>,
 ) -> Result<Option<LandRefusal>, Error> {
@@ -94,7 +95,7 @@ fn authored(by: &str, author: &Person, owner: Option<&str>, lander: Option<&str>
 /// The patch id of `changeset`, a changeset of a stack: its list of changes read through
 /// `nodes` if it is sharded.
 async fn patch_of<O: ObjectBackend>(
-    nodes: &mut Nodes<'_, O>,
+    nodes: &mut Nodes<'_, Scoped<O>>,
     changeset: &urd_types::changeset::Changeset,
 ) -> Result<PatchId, Error> {
     changeset

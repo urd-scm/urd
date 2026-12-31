@@ -405,6 +405,8 @@ async fn work<M: MetaBackend>(
     rng: &Mutex<SimRng>,
 ) -> Result<(), Failed> {
     let name = workspace(agent, engine, record).await?;
+    // Its stack in its workspace's bubble, as an agent's working copy writes it.
+    let engine = &engine.in_workspace(&name);
     let Some(now) = engine.workspace(&name).await? else {
         // A power cut took back its making.
         lock(record).agents[agent].workspace = None;
@@ -1155,8 +1157,9 @@ async fn settle<M: MetaBackend>(
     stack: &Stack,
     conflicts: Vec<Conflict>,
 ) -> Result<(), Failed> {
-    let (engine, shared) = (with.engine, with.shared);
     let name = landing.request.workspace.clone();
+    let engine = &with.engine.in_workspace(&name);
+    let shared = with.shared;
     let mine = |path: &RepoPath| -> Option<SharedFile> {
         let record = lock(shared);
         stack
@@ -1438,6 +1441,7 @@ async fn codemod<M: MetaBackend>(
         WorkspaceName::new(format!("a{agent}.{}", state.made_workspaces)).unwrap()
     };
     let info = engine.make_workspace(&name, Some(base), None).await?;
+    let engine = &engine.in_workspace(&name);
     lock(record).agents[agent].workspace = Some(name.clone());
     let at = path(TOOLS);
     let Some(Entry::File { content, .. }) = engine.entry(base, &at).await? else {

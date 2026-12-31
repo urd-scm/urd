@@ -29,7 +29,7 @@ use connectrpc::{
 use futures_util::stream::{self, Stream, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 use urd_auth::Token;
-use urd_engine::{Error, Refusal, Transport, TransportKind};
+use urd_engine::{Error, Refusal, Transport, TransportKind, WorkspaceName};
 use urd_env::Env;
 use urd_proto::objects::v1 as po;
 use urd_rpc::{MAX_OBJECT_IDS, ObjectStore, ObjectsError, PART_BYTES};
@@ -92,7 +92,7 @@ impl<E: Env> po::Objects for NodeObjects<E> {
                 Arc::clone(&caller.origin),
                 Arc::clone(&cache),
                 (repo, ns.clone()),
-                caller.token.clone(),
+                (caller.token.clone(), caller.workspace.clone()),
                 number,
                 flown,
             ));
@@ -154,7 +154,7 @@ impl<E: Env> po::Objects for NodeObjects<E> {
                 Arc::clone(&caller.origin),
                 cache,
                 repo,
-                caller.token.clone(),
+                (caller.token.clone(), caller.workspace.clone()),
                 key,
                 sender,
             ));
@@ -193,7 +193,7 @@ impl<E: Env> po::Objects for NodeObjects<E> {
             Arc::clone(&caller.origin),
             Arc::clone(&cache),
             repo,
-            caller.token.clone(),
+            (caller.token.clone(), caller.workspace.clone()),
             key,
             sender,
         ));
@@ -209,7 +209,7 @@ impl<E: Env> po::Objects for NodeObjects<E> {
         let repo = repo_of(&ctx)?;
         let ns = namespace(request.region)?;
         let ids = asked(request.ids.iter().copied(), false)?;
-        let client = caller.origin.client(&repo, caller.token.as_ref())?;
+        let client = caller.client(&repo)?;
         let found = client.objects().has_in(&ns, &ids).await;
         let found =
             noted(&self.shared, &repo, &ns, &caller, found).map_err(|error| relayed(&error))?;
@@ -234,7 +234,7 @@ impl<E: Env> po::Objects for NodeObjects<E> {
         let repo = repo_of(&ctx)?;
         let ns = namespace(request.region)?;
         let frames: Vec<Vec<u8>> = request.frames.iter().map(|frame| frame.to_vec()).collect();
-        let client = caller.origin.client(&repo, caller.token.as_ref())?;
+        let client = caller.client(&repo)?;
         let put = client.objects().put_in(&ns, frames).await;
         // A put the server took trusts the token for nothing: only its refusal is noted.
         if let Err(error) = &put {
@@ -354,7 +354,8 @@ async fn authorize<E: Env>(
     ns: &Namespace,
     ids: &[Hash],
 ) -> Result<Option<Vec<bool>>, ConnectError> {
-    authorize_token(shared, &caller.origin, caller.token.as_ref(), repo, ns, ids).await
+    let upstream = (caller.token.as_ref(), caller.workspace.as_ref());
+    authorize_token(shared, &caller.origin, upstream, repo, ns, ids).await
 }
 
 /// [`authorize`], for `token` and the server of `origin`: for a call of the daemon's own,
@@ -362,7 +363,7 @@ async fn authorize<E: Env>(
 pub(crate) async fn authorize_token<E: Env>(
     shared: &Shared<E>,
     origin: &Origin<E>,
-    token: Option<&Token>,
+    (token, workspace): (Option<&Token>, Option<&WorkspaceName>),
     repo: &str,
     ns: &Namespace,
     ids: &[Hash],
@@ -371,7 +372,7 @@ pub(crate) async fn authorize_token<E: Env>(
     if shared.trust.trusted(repo, ns, key) {
         return Ok(None);
     }
-    let client = origin.client(repo, token)?;
+    let client = origin.client_in(repo, token, workspace)?;
     let held = client.objects().has_in(ns, ids).await;
     note(shared, repo, ns, key, held.as_ref().err());
     held.map(Some).map_err(|error| relayed(&error))
@@ -463,7 +464,7 @@ pub(crate) async fn fly<E: Env>(
     origin: Arc<Origin<E>>,
     cache: Arc<RepoCache<E>>,
     (repo, ns): (String, Namespace),
-    token: Option<Token>,
+    (token, workspace): (Option<Token>, Option<WorkspaceName>),
     number: u64,
     ids: Vec<Hash>,
 ) {
@@ -486,7 +487,7 @@ pub(crate) async fn fly<E: Env>(
         return;
     }
     let key = trust::key(token.as_ref());
-    let client = match origin.client(&repo, token.as_ref()) {
+    let client = match origin.client_in(&repo, token.as_ref(), workspace.as_ref()) {
         Ok(client) => client.objects(),
         Err(error) => {
             let error = Error::Transport(Transport {
@@ -608,7 +609,7 @@ async fn relay<E: Env>(
     origin: Arc<Origin<E>>,
     cache: Arc<RepoCache<E>>,
     repo: String,
-    token: Option<Token>,
+    (token, workspace): (Option<Token>, Option<WorkspaceName>),
     key: ExpandKey,
     sender: mpsc::Sender<Result<po::Frames, ConnectError>>,
 ) {
@@ -616,7 +617,7 @@ async fn relay<E: Env>(
         &shared,
         (&origin, &cache),
         &repo,
-        token.as_ref(),
+        (token.as_ref(), workspace.as_ref()),
         &key,
         &sender,
     )
@@ -638,7 +639,7 @@ async fn relayed_expansion<E: Env>(
     shared: &Shared<E>,
     (origin, cache): (&Origin<E>, &RepoCache<E>),
     repo: &str,
-    token: Option<&Token>,
+    (token, workspace): (Option<&Token>, Option<&WorkspaceName>),
     key: &ExpandKey,
     sender: &mpsc::Sender<Result<po::Frames, ConnectError>>,
 ) -> Result<(), Failure> {
@@ -646,7 +647,7 @@ async fn relayed_expansion<E: Env>(
     let (root, depth, up_to) = (*root, *depth, *up_to);
     let tokens = trust::key(token);
     let client = origin
-        .client(repo, token)
+        .client_in(repo, token, workspace)
         .map_err(|error| {
             failure(
                 ObjectsError::Remote(Error::Transport(Transport {
@@ -870,7 +871,7 @@ mod tests {
             Arc::clone(&origin),
             Arc::clone(&cache),
             ("mono".to_owned(), Namespace::Public),
-            None,
+            (None, None),
             number,
             flown,
         )

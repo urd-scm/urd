@@ -74,7 +74,6 @@ use crate::mounted::{self, Mounted};
 use crate::output::{Answer, Document};
 use crate::repo::{self, engine_failure};
 use crate::repository::Location;
-use crate::url::RepoUrl;
 
 /// What `urd resolve` was asked.
 #[derive(Clone, Copy, Debug)]
@@ -830,7 +829,7 @@ async fn of_mounted<E: Env>(
     let control = mounted::control(&env, &mounted.node).await?;
     let kept = mounted::held(&control, mounted).await?;
     let name = crate::commands::ws::named(None, &kept.follows)?;
-    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let client = mounted::client(context, mounted, &kept.follows).await?;
     let (onto, _) = amend::onto(&client, &location, None).await?;
     let request = pn::ResolveRequest {
         workspace: mounted.workspace.clone(),
@@ -945,7 +944,7 @@ async fn list_mounted<E: Env>(
         open.insert(path, id);
     }
     let failed = |error: &urd_engine::Error| engine_failure(error, &location);
-    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let client = mounted::client_asked(context, mounted).await?;
     let access = client.region_access().await.map_err(|e| failed(&e))?;
     let holders = holders(&client, &location, head, open.clone()).await?;
     // Why, where the daemon's record has none, as the repository keeps it with the head.

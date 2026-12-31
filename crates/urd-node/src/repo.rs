@@ -53,7 +53,7 @@ impl<E: Env> Resolve for NodeResolver<E> {
 
     fn resolve_for(&self, name: &str, extensions: &http::Extensions) -> Option<Arc<NodeRepo<E>>> {
         let caller = Caller::<E>::from_extensions(extensions).ok()?;
-        let upstream = caller.origin.client(name, caller.token.as_ref()).ok()?;
+        let upstream = caller.client(name).ok()?;
         Some(Arc::new(NodeRepo {
             shared: Arc::clone(&self.shared),
             caller,
@@ -431,6 +431,23 @@ impl<E: Env> RepoApi for NodeRepo<E> {
 
     async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
         self.written(self.upstream.delete_workspace(name, expected).await)
+    }
+
+    async fn undelete_workspace(&self, name: &WorkspaceName) -> Result<WorkspaceInfo, Error> {
+        self.written(self.upstream.undelete_workspace(name).await)
+    }
+
+    async fn set_workspace_expiry(
+        &self,
+        name: &WorkspaceName,
+        expires: Option<i64>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.written(
+            self.upstream
+                .set_workspace_expiry(name, expires, expected)
+                .await,
+        )
     }
 
     async fn move_ref(&self, name: &RefName, to: ChangesetId, expected: u64) -> Result<Ref, Error> {

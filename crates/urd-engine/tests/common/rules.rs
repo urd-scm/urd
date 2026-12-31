@@ -16,12 +16,17 @@ use urd_engine::state::{
     VERSIONS_PREFIX, VersionsEntry, WORKSPACE_PREFIX, decode_declaration, decode_known_count,
     decode_land_conflicts, decode_landed, decode_mapped, decode_ref, decode_tag, decode_workspace,
 };
+use urd_engine::state::{
+    DROPPED_PREFIX, DroppedWorkspace, EXPIRY_PREFIX, TRASH_PREFIX, decode_dropped,
+    decode_expiry_key, decode_index, decode_trash_key,
+};
 use urd_engine::{Moves, Oid, RefName, RefRules, Tag};
 use urd_meta::{APPEND_SUFFIX_LEN, Entry, KeyRange, MetaBackend, MetaError};
-use urd_store::{ObjectBackend, ObjectBackendExt, StoreError};
+use urd_store::{BubbleId, Namespace, ObjectBackend, ObjectBackendExt, StoreError};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
 use urd_types::id::{ChangeId, ChangesetId, ContentId};
+use urd_types::object::Object as _;
 use urd_types::shard::FetchError;
 
 use super::files::{Files, walk};
@@ -82,6 +87,9 @@ pub struct State {
     pub logs: BTreeMap<String, Vec<(u64, Move)>>,
     /// The changesets of the index.
     pub index: BTreeSet<ChangesetId>,
+    /// The changesets of the index made in a workspace's bubble, not promoted since: the
+    /// bubble its entry names.
+    pub index_bubbles: BTreeMap<ChangesetId, BubbleId>,
     /// Each ref by name: its head, its rules and its version.
     pub refs: BTreeMap<String, (ChangesetId, RefRules, u64)>,
     /// The log of each ref by name: the revision of each entry, and the entry.
@@ -109,6 +117,17 @@ pub struct State {
     /// The versions of each change that has some recorded: the revision of each entry, and
     /// the entry.
     pub versions: BTreeMap<ChangeId, Vec<(u64, VersionsEntry)>>,
+    /// The bubble of each workspace that has one, by name.
+    pub bubbles: BTreeMap<String, BubbleId>,
+    /// The expiry of each workspace that has one, by name.
+    pub expires: BTreeMap<String, i64>,
+    /// The workspace last dropped under each name.
+    pub dropped: BTreeMap<String, DroppedWorkspace>,
+    /// The bubbles in the trash: the time of each one's drop, and the name it was dropped
+    /// under.
+    pub trash: BTreeMap<BubbleId, (i64, String)>,
+    /// The keys of expiry: each time, and the workspace's name.
+    pub expiries: BTreeSet<(i64, String)>,
 }
 
 /// What a store of objects may keep in the metadata store, besides the engine: its records,
@@ -117,6 +136,8 @@ pub struct State {
 const OTHERS: &[&[u8]] = &[
     b"once/",
     urd_local::OBJECT_INDEX_PREFIX,
+    urd_local::BUBBLE_INDEX_PREFIX,
+    urd_local::BUBBLE_TRASH_PREFIX,
     urd_engine::state::ATTESTATION_PREFIX,
     urd_engine::state::ATTESTATION_LOG_PREFIX,
 ];
@@ -173,6 +194,12 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
             if let Some(user) = record.owner {
                 state.owners.insert(name.clone(), user);
             }
+            if let Some(bubble) = record.bubble {
+                state.bubbles.insert(name.clone(), bubble);
+            }
+            if let Some(expires) = record.expires {
+                state.expires.insert(name.clone(), expires);
+            }
             state.workspaces.insert(name, (record.head, entry.version));
         } else if let Some(rest) = key.strip_prefix(OWNER_PREFIX) {
             empty(&shown, &entry.value)?;
@@ -209,13 +236,15 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
                 .push((revision, moved));
         } else if let Some(rest) = key.strip_prefix(INDEX_PREFIX) {
             let id = id(rest).ok_or_else(|| broken(format!("{shown}: not an id")))?;
-            if !entry.value.is_empty() {
-                return Err(broken(format!("{shown}: a value in the index")));
+            let bubble = decode_index(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
+            if let Some(bubble) = bubble {
+                state.index_bubbles.insert(id, bubble);
             }
             latest = latest.max(Some(entry.version));
             state.index.insert(id);
         } else if !read_named(&mut state, &key, &entry)?
             && !read_known(&mut state, &key, &entry)?
+            && !read_dropped(&mut state, &key, &entry)?
             && !OTHERS.iter().any(|prefix| key.starts_with(prefix))
         {
             return Err(broken(format!("{shown}: a key of no one")));
@@ -231,7 +260,73 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
         )));
     }
     check_resolutions(&state)?;
+    check_bubbles(&state)?;
     Ok(state)
+}
+
+/// Reads into `state` the entry `entry` of `key`, if it is a key of the workspaces dropped,
+/// of the trash or of expiries: whether it is.
+fn read_dropped(state: &mut State, key: &[u8], entry: &Entry) -> Result<bool, Problem> {
+    let shown = key.escape_ascii().to_string();
+    if let Some(name) = key.strip_prefix(DROPPED_PREFIX) {
+        let dropped = decode_dropped(key, &entry.value).map_err(|e| broken(e.to_string()))?;
+        state.dropped.insert(text(name)?, dropped);
+    } else if key.starts_with(TRASH_PREFIX) {
+        let (dropped, bubble) =
+            decode_trash_key(key).ok_or_else(|| broken(format!("{shown}: not of the trash")))?;
+        let name = text(&entry.value)?;
+        if state.trash.insert(bubble, (dropped, name)).is_some() {
+            return Err(broken(format!("{shown}: a bubble twice in the trash")));
+        }
+    } else if key.starts_with(EXPIRY_PREFIX) {
+        empty(&shown, &entry.value)?;
+        let (expires, name) =
+            decode_expiry_key(key).ok_or_else(|| broken(format!("{shown}: not an expiry")))?;
+        state.expiries.insert((expires, name.as_str().to_owned()));
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Checks that no two workspaces share a bubble; that each expiry set has its key, and each
+/// key its expiry; that no workspace there is has its bubble in the trash; and that each
+/// workspace dropped, whose bubble is not removed, has its bubble in the trash.
+fn check_bubbles(state: &State) -> Result<(), Problem> {
+    let mut seen = BTreeMap::new();
+    for (name, bubble) in &state.bubbles {
+        if let Some(other) = seen.insert(*bubble, name) {
+            return Err(broken(format!(
+                "{name} and {other} share the bubble {bubble}"
+            )));
+        }
+        if state.trash.contains_key(bubble) {
+            return Err(broken(format!(
+                "the bubble of {name}, there, is in the trash"
+            )));
+        }
+    }
+    let expected: BTreeSet<(i64, String)> = state
+        .expires
+        .iter()
+        .map(|(name, expires)| (*expires, name.clone()))
+        .collect();
+    if expected != state.expiries {
+        return Err(broken(format!(
+            "the expiries set {expected:?}, their keys {:?}",
+            state.expiries
+        )));
+    }
+    for (name, dropped) in &state.dropped {
+        if let (Some(bubble), None) = (dropped.record.bubble, dropped.removed)
+            && state.trash.get(&bubble) != Some(&(dropped.dropped, name.clone()))
+        {
+            return Err(broken(format!(
+                "{name} was dropped, and its bubble {bubble} is not in the trash"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The byte 0 that ends the name of a ref in `rest`, the rest of a key after its prefix:
@@ -727,10 +822,15 @@ pub async fn check_versions<O: ObjectBackend>(
         for (revision, entry) in entries {
             for version in &entry.versions {
                 for id in [version.changeset, version.from] {
-                    let changeset = objects
-                        .get_object::<Changeset>(id)
+                    // One of a bubble that is not a workspace's now is not read: the
+                    // trash keeps it, or a sweep removed it.
+                    let Some(changeset) = kept_changeset(objects, state, id)
                         .await
                         .map_err(|e| e.to_string())?
+                    else {
+                        continue;
+                    };
+                    let changeset = changeset
                         .ok_or_else(|| format!("version {id} of {change} is not stored"))?;
                     if changeset.change_id != Some(*change) {
                         return Err(format!(
@@ -744,6 +844,38 @@ pub async fn check_versions<O: ObjectBackend>(
         }
     }
     Ok(named)
+}
+
+/// The changeset `id`, read where its index entry says it is: in the permanent store, or in
+/// the bubble it names, then in the permanent store. `None` for one of a bubble that is no
+/// workspace's now, which is not read; `Some(None)` for one not stored where it should be.
+async fn kept_changeset<O: ObjectBackend>(
+    objects: &O,
+    state: &State,
+    id: ChangesetId,
+) -> Result<Option<Option<Changeset>>, Problem> {
+    let in_bubble = match state.index_bubbles.get(&id) {
+        None => None,
+        Some(bubble) if state.bubbles.values().any(|live| live == bubble) => Some(*bubble),
+        Some(_) => return Ok(None),
+    };
+    if let Some(bubble) = in_bubble {
+        let ns = Namespace::Public.in_bubble(bubble);
+        if let Some(stored) = objects
+            .get_in(&ns, id.hash())
+            .await
+            .map_err(Problem::Objects)?
+        {
+            let changeset = Changeset::from_bytes(&stored.bytes)
+                .map_err(|e| broken(format!("{id} in its bubble: {e}")))?;
+            return Ok(Some(Some(changeset)));
+        }
+    }
+    let changeset = objects
+        .get_object::<Changeset>(id)
+        .await
+        .map_err(Problem::Objects)?;
+    Ok(Some(changeset))
 }
 
 /// Whether changeset `id` is known: stored, with its tree and its graph record.
@@ -777,19 +909,60 @@ pub async fn check_known<O: ObjectBackend>(
         if verified.contains(&id) {
             continue;
         }
-        verify(objects, id, files).await?;
-        let changeset = objects
-            .get_object::<Changeset>(id)
-            .await
-            .map_err(Problem::Objects)?
-            .ok_or_else(|| broken(format!("{id} is not stored")))?;
+        let permanent = !state.index_bubbles.contains_key(&id);
+        if permanent {
+            verify(objects, id, files).await?;
+        }
+        // One of a bubble no workspace has now is not read: the trash keeps it, or a sweep
+        // removed it.
+        let Some(changeset) = kept_changeset(objects, state, id).await? else {
+            continue;
+        };
+        let changeset = changeset.ok_or_else(|| broken(format!("{id} is not stored")))?;
+        if permanent
+            && let Some(parent) = changeset
+                .parents
+                .iter()
+                .find(|parent| state.index_bubbles.contains_key(*parent))
+        {
+            return Err(broken(format!(
+                "{id}, of the permanent store, has a parent in a bubble, {parent}"
+            )));
+        }
         next.extend(changeset.parents);
         verified.insert(id);
     }
     for &id in &state.index {
-        if !verified.contains(&id) {
+        if !verified.contains(&id) && !state.index_bubbles.contains_key(&id) {
             verify(objects, id, files).await?;
             verified.insert(id);
+        }
+    }
+    Ok(())
+}
+
+/// Checks that every changeset a ref, a tag or an entry of a map names is the permanent
+/// store's: none is in a bubble, which a land promotes out of before the ref moves.
+pub fn check_named_permanent(state: &State) -> Result<(), String> {
+    let named = state
+        .refs
+        .iter()
+        .map(|(name, (head, _, _))| (format!("the ref {name}"), *head))
+        .chain(
+            state
+                .tags
+                .iter()
+                .map(|(name, tag)| (format!("the tag {name}"), tag.changeset)),
+        )
+        .chain(
+            state
+                .map
+                .iter()
+                .map(|((source, _), id)| (format!("the map of {source}"), *id)),
+        );
+    for (what, id) in named {
+        if let Some(bubble) = state.index_bubbles.get(&id) {
+            return Err(format!("{what} names {id}, kept in the bubble {bubble}"));
         }
     }
     Ok(())
@@ -944,6 +1117,7 @@ pub async fn check_rules<O: ObjectBackend, M: MetaBackend>(
     meta: &M,
 ) -> Result<State, String> {
     let state = read_state(meta).await.map_err(|e| e.to_string())?;
+    check_named_permanent(&state)?;
     let mut named = check_logs(&state)?;
     named.extend(
         check_refs(objects, &state)

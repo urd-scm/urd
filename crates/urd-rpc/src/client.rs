@@ -194,6 +194,9 @@ pub struct RemoteClient {
     headers: Option<Arc<HeaderHook>>,
     /// The value of the header `Authorization` of each call.
     token: Option<HeaderValue>,
+    /// The workspace each call is made in, as its header says
+    /// ([`WORKSPACE_HEADER`](crate::WORKSPACE_HEADER)).
+    workspace: Option<HeaderValue>,
 }
 
 impl fmt::Debug for RemoteClient {
@@ -334,6 +337,7 @@ impl RemoteClient {
             timeout: DEFAULT_TIMEOUT,
             headers: None,
             token: None,
+            workspace: None,
         };
         client.rebuild();
         Ok(client)
@@ -383,6 +387,15 @@ impl RemoteClient {
                 value.set_sensitive(true);
                 value
             });
+        self
+    }
+
+    /// The same client, making each call in the workspace `name`: the server writes what
+    /// the calls write in the workspace's bubble, and reads there first (see
+    /// [`InWorkspace`](crate::InWorkspace)). A workspace's name is always a header's value.
+    #[must_use]
+    pub fn in_workspace(mut self, name: &WorkspaceName) -> Self {
+        self.workspace = HeaderValue::from_str(name.as_str()).ok();
         self
     }
 
@@ -458,7 +471,7 @@ impl RemoteClient {
     /// The options of each call: its headers, and its token.
     pub(crate) fn options(&self) -> CallOptions {
         let options = CallOptions::default().with_max_message_size(MAX_MESSAGE_BYTES);
-        if self.headers.is_none() && self.token.is_none() {
+        if self.headers.is_none() && self.token.is_none() && self.workspace.is_none() {
             return options;
         }
         let mut headers = HeaderMap::new();
@@ -467,6 +480,9 @@ impl RemoteClient {
         }
         if let Some(token) = &self.token {
             headers.insert(AUTHORIZATION, token.clone());
+        }
+        if let Some(workspace) = &self.workspace {
+            headers.insert(crate::WORKSPACE_HEADER, workspace.clone());
         }
         options.with_headers(
             headers
@@ -1051,6 +1067,43 @@ impl RepoApi for RemoteClient {
         )
         .await?;
         Ok(())
+    }
+
+    async fn undelete_workspace(&self, name: &WorkspaceName) -> Result<WorkspaceInfo, Error> {
+        let request = pb::UndeleteWorkspaceRequest {
+            name: name.as_str().to_owned(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .undelete_workspace_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(required_workspace(&answer.workspace))
+    }
+
+    async fn set_workspace_expiry(
+        &self,
+        name: &WorkspaceName,
+        expires: Option<i64>,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        let request = pb::SetWorkspaceExpiryRequest {
+            name: name.as_str().to_owned(),
+            expires,
+            expected,
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .set_workspace_expiry_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(required_workspace(&answer.workspace))
     }
 
     async fn refs(&self, after: Option<&RefName>, limit: usize) -> Result<RefsPage, Error> {
