@@ -18,6 +18,8 @@ mod land_load;
 mod limits;
 mod login;
 mod login_speed;
+mod mint_speed;
+mod minting;
 mod process;
 mod regions;
 mod serve;

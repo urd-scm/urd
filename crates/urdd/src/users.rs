@@ -427,13 +427,23 @@ impl User {
         Ok(())
     }
 
-    /// What a sign-in with `key` gives: the user's rights within its scope
-    /// ([`User::rights`]), each grant lowered to its cap if it has one; and the users right
-    /// only for a cap of `admin` or none, since that right is an admin's to give and more
-    /// than writing.
+    /// What a sign-in with `key` gives: the user's rights within its scope, under its cap
+    /// ([`User::rights_capped`]).
     pub fn rights_with(&self, key: &UserKey) -> (Vec<(Repos, Op)>, Vec<Repos>) {
-        let (grants, users) = self.rights(&key.scope);
-        let cap = key.cap();
+        self.rights_capped(&key.scope, key.cap())
+    }
+
+    /// What a token of the scope `scope` and the cap `cap` gives: the user's rights within
+    /// the scope ([`User::rights`]), each grant lowered to the cap; and the users right only
+    /// for a cap of `admin`, since that right is an admin's to give and more than writing.
+    /// What a sign-in gives, and what a token minted for the user does
+    /// ([`crate::minting`]).
+    pub fn rights_capped(
+        &self,
+        scope: &BTreeSet<String>,
+        cap: Op,
+    ) -> (Vec<(Repos, Op)>, Vec<Repos>) {
+        let (grants, users) = self.rights(scope);
         if cap == Op::Admin {
             return (grants, users);
         }

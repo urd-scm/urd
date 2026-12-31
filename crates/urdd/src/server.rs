@@ -47,6 +47,7 @@ use crate::limits::{Admission, ConnectionSlots, Metered};
 use crate::linger;
 use crate::log::Logged;
 use crate::login::{self, Login};
+use crate::minting::{self, Minter};
 use crate::repos::{Opened, Opener, Opening, Repos, Resolver};
 use crate::tls;
 use crate::tokens::Revocations;
@@ -346,9 +347,9 @@ impl<E: Env> Server<E> {
         (repos_router, admin_router)
     }
 
-    /// `router`, with the services of signing in and of users beside the repositories', each
-    /// call through `admission` first, sign-ins taken at `addresses`: none if it is empty,
-    /// which the log says.
+    /// `router`, with the services of signing in, of users and of minted tokens beside the
+    /// repositories', each call through `admission` first, sign-ins taken at `addresses`:
+    /// none if it is empty, which the log says.
     fn signing(
         &self,
         router: axum::Router,
@@ -379,6 +380,13 @@ impl<E: Env> Server<E> {
             Arc::clone(&self.verifier),
             login,
         ));
+        let mints =
+            urd_proto::auth::v1::TokensServer::new(minting::Service(Arc::new(Minter::new(
+                self.env.clone(),
+                &self.dir,
+                Arc::clone(&self.key),
+                Arc::clone(&self.verifier),
+            ))));
         router
             .route_service(
                 &format!("/{}/{{*method}}", urd_proto::AUTH_SERVICE),
@@ -387,6 +395,10 @@ impl<E: Env> Server<E> {
             .route_service(
                 &format!("/{}/{{*method}}", urd_proto::USERS_SERVICE),
                 served(people, admission, time_limit),
+            )
+            .route_service(
+                &format!("/{}/{{*method}}", urd_proto::TOKENS_SERVICE),
+                served(mints, admission, time_limit),
             )
     }
 
