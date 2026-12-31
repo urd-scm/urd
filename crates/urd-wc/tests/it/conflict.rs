@@ -285,6 +285,71 @@ fn a_conflicted_path_is_resolved_once_its_markers_or_its_side_files_are_gone() {
 }
 
 #[test]
+fn how_each_conflict_stands_asks_only_of_a_file_between_markers_that_changed() {
+    let (record, markers) = record();
+    let regular = |bytes: &[u8]| FileState::of(bytes, FileKind::Regular);
+    let settled = b"uno ONE\n".as_slice();
+    let changes = [
+        Change::Removed {
+            path: path("data.bin.~ours"),
+            was: regular(b"\0ours"),
+        },
+        Change::Modified {
+            path: path("notes.txt"),
+            was: regular(&markers),
+            now: regular(settled),
+        },
+    ];
+    let now_at = |at: &RepoPath| {
+        let change = changes.iter().find(|change| change.path() == at)?;
+        Some(change.now().copied())
+    };
+    let mut asked = Vec::new();
+    let stands = run(conflict::stands(&record, now_at, |at: &RepoPath, now| {
+        asked.push((at.clone(), now));
+        std::future::ready(Ok::<_, Infallible>(false))
+    }))
+    .unwrap();
+    assert_eq!(
+        stands,
+        [
+            (State::Unresolved, None),
+            (State::Resolved, Some(regular(settled)))
+        ]
+    );
+    assert_eq!(asked, [(path("notes.txt"), regular(settled))]);
+
+    // As the rule of a status says, which reads the file.
+    let files = [(path("notes.txt"), settled.to_vec())]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        states(&record, &changes, &files),
+        stands.iter().map(|(state, _)| *state).collect::<Vec<_>>()
+    );
+
+    // Nothing changed: nothing asked; the file between markers as shown.
+    let mut asked = 0;
+    let stands = run(conflict::stands(
+        &record,
+        |_: &RepoPath| None,
+        |_: &RepoPath, _| {
+            asked += 1;
+            std::future::ready(Ok::<_, Infallible>(true))
+        },
+    ))
+    .unwrap();
+    assert_eq!(asked, 0);
+    assert_eq!(
+        stands,
+        [
+            (State::Unresolved, None),
+            (State::Unresolved, Some(regular(&markers)))
+        ]
+    );
+}
+
+#[test]
 fn a_record_names_its_conflicted_paths_side_files_and_the_changes_that_touch_them() {
     let (record, markers) = record();
     assert_eq!(
