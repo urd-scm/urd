@@ -11,7 +11,7 @@ use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, Deserialization
 
 use crate::key::PublicKey;
 use crate::revoked::Revoked;
-use crate::token::{ALL_REPOS, Agent, MintedBy, Op, hex};
+use crate::token::{ALL_REPOS, Agent, MintedBy, Op, Via, hex};
 
 /// The most verified tokens a [`Verifier`] keeps: past it, it forgets the oldest.
 pub const CACHED: usize = 4096;
@@ -39,6 +39,13 @@ const POLICY: &str = r#"allow if user($user), op($have), operation($need), repo(
     or user($user), right($repo, $have), operation($need), resource($resource), ($repo == "*" || $repo == $resource), ($have == $need || ($have == "admin" && ($need == "write" || $need == "read")) || ($have == "write" && $need == "read"))
     or user($user), users($repo), operation("users"), resource($resource), ($repo == "*" || $repo == $resource)
     or user($user), mint($repo), operation("mint"), resource($resource), ($repo == "*" || $repo == $resource)
+    or user($user), operation("account"), resource("*")"#;
+
+/// The policy of a person's token (see the crate's documentation): what the server's
+/// people give its user at the call, in the facts `right_now` and `users_now` it adds, or
+/// the account of the token's user. No fact of the token gives a right.
+const PERSON_POLICY: &str = r#"allow if user($user), right_now($repo, $have), operation($need), resource($resource), ($repo == "*" || $repo == $resource), ($have == $need || ($have == "admin" && ($need == "write" || $need == "read")) || ($have == "write" && $need == "read"))
+    or user($user), users_now($repo), operation("users"), resource($resource), ($repo == "*" || $repo == $resource)
     or user($user), operation("account"), resource("*")"#;
 
 /// What a call needs of a token: the value of its fact `operation`.
@@ -83,6 +90,47 @@ pub struct Call<'a> {
     pub target: Target<'a>,
     /// What it needs.
     pub op: Op,
+}
+
+/// What a server knows of its people at each call: the rights of a person's token
+/// ([`Person`](crate::Person)) as they are then, which a [`Verifier`] reads
+/// ([`Verifier::with_people`]).
+pub trait People: Send + Sync {
+    /// A number that changes after each change of the people, once [`People::rights`] gives
+    /// what it changed: rights read after this gave a number hold until it gives another.
+    /// A checker keeps the rights it read, and the answers it gave, for as long.
+    fn version(&self) -> u64;
+
+    /// What `user` may do now through `via`: for a sign-in, the user's grants within the
+    /// key's scope, lowered to its cap; for a mint, the user's grants on the repositories
+    /// asked, lowered to the operation asked.
+    ///
+    /// # Errors
+    ///
+    /// [`Gone`] if the user, or the key of the sign-in, is no longer the server's, or the
+    /// user can't be read.
+    fn rights(&self, user: &str, via: &Via) -> Result<Held, Gone>;
+}
+
+/// What a person may do at a call, as the server's [`People`] say it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The most each repository allows: a repository by its name, or every repository. Of
+    /// two that reach a repository, the larger holds.
+    pub grants: Vec<(crate::Repos, Op)>,
+    /// The repositories whose users the person manages.
+    pub users: Vec<crate::Repos>,
+}
+
+/// Why a person's token holds nothing any more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gone {
+    /// The server has no such user.
+    User,
+    /// The user no longer holds the key of the sign-in.
+    Key,
+    /// The user's record can't be read.
+    Unread,
 }
 
 /// Who made a call a token allowed.
@@ -132,27 +180,43 @@ struct Verified {
     maker: Option<Vec<u8>>,
     /// The expiry of its first block, in seconds since 1970.
     expires: u64,
+    /// How its person came to hold it, for a person's token: its rights are read at each
+    /// call.
+    via: Option<Via>,
+    /// The rights of its person as last read, and the version of the people they were read
+    /// at.
+    live: Mutex<Option<(u64, Read)>>,
     /// The answers of its checks in the last second it was checked in.
     answers: Mutex<Answers>,
 }
 
 /// The answers of the checks of a token in one second. A check runs on the token's facts,
-/// the call's and the time in whole seconds alone, so an answer holds for the same call
-/// within its second, and for no other: kept, it spares the next calls the engine.
-/// Revocation is not among them: it is looked at on every call.
+/// the call's, the time in whole seconds and, for a person's token, the rights its people
+/// give, alone: so an answer holds for the same call within its second and the version of
+/// the people, and for no other: kept, it spares the next calls the engine. Revocation is
+/// not among them: it is looked at on every call.
 #[derive(Default)]
 struct Answers {
     /// The second, since 1970.
     second: u64,
+    /// The version of the people, for a person's token; 0 for another.
+    version: u64,
     /// The resource and what each call needs, and its answer.
     calls: Vec<(Box<str>, Need, Result<(), Refusal>)>,
 }
 
 impl Verified {
-    /// The answer kept for a call that needs `need` of `resource`, in the second `now`.
-    fn answer(&self, resource: &str, need: Need, now: u64) -> Option<Result<(), Refusal>> {
+    /// The answer kept for a call that needs `need` of `resource`, in the second `now` and
+    /// the version `version` of the people.
+    fn answer(
+        &self,
+        resource: &str,
+        need: Need,
+        now: u64,
+        version: u64,
+    ) -> Option<Result<(), Refusal>> {
         let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
-        if answers.second != now {
+        if answers.second != now || answers.version != version {
             return None;
         }
         answers
@@ -162,12 +226,20 @@ impl Verified {
             .map(|(_, _, answer)| answer.clone())
     }
 
-    /// Keeps `answer` for a call that needs `need` of `resource`, in the second `now`: the
-    /// answers of another second are forgotten, and past [`ANSWERS`] a new one is not kept.
-    fn keep(&self, resource: &str, need: Need, now: u64, answer: &Result<(), Refusal>) {
+    /// Keeps `answer` for a call that needs `need` of `resource`, in the second `now` and
+    /// the version `version` of the people: the answers of another second or version are
+    /// forgotten, and past [`ANSWERS`] a new one is not kept.
+    fn keep(
+        &self,
+        resource: &str,
+        need: Need,
+        (now, version): (u64, u64),
+        answer: &Result<(), Refusal>,
+    ) {
         let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
-        if answers.second != now {
+        if answers.second != now || answers.version != version {
             answers.second = now;
+            answers.version = version;
             answers.calls.clear();
         }
         if answers.calls.len() < ANSWERS {
@@ -191,6 +263,10 @@ pub struct Verifier {
     run: AuthorizerLimits,
     /// The policy, read: an error, which refuses every token, if it did not read.
     policy: Result<Policy, String>,
+    /// The policy of a person's token, read so too.
+    person_policy: Result<Policy, String>,
+    /// What gives a person's token its rights at each call: none refuses every one.
+    people: Option<Arc<dyn People>>,
     revoked: RwLock<Arc<Revoked>>,
     cache: Mutex<Cache>,
     /// The most tokens `cache` keeps.
@@ -223,11 +299,14 @@ impl Verifier {
         };
         // A constant, which every test reads; were it not to read, no token would pass.
         let policy = Policy::try_from(POLICY).map_err(|error| error.to_string());
+        let person_policy = Policy::try_from(PERSON_POLICY).map_err(|error| error.to_string());
         Self {
             key: key.0,
             limits,
             run,
             policy,
+            person_policy,
+            people: None,
             revoked: RwLock::new(Arc::new(Revoked::none())),
             cache: Mutex::default(),
             keep: CACHED,
@@ -239,6 +318,14 @@ impl Verifier {
     #[must_use]
     pub fn keeping(mut self, most: usize) -> Self {
         self.keep = most.max(1);
+        self
+    }
+
+    /// The same checker, which reads the rights of a person's token from `people` at each
+    /// call. Without them, it refuses every person's token.
+    #[must_use]
+    pub fn with_people(mut self, people: Arc<dyn People>) -> Self {
+        self.people = Some(people);
         self
     }
 
@@ -307,8 +394,15 @@ impl Verifier {
         token: &str,
         now: SystemTime,
     ) -> Result<(Caller, Vec<crate::Repos>), Refusal> {
-        let verified = self.good(token, seconds(now))?;
-        let mut names = verified.users.clone();
+        let (verified, live) = self.good(token, seconds(now))?;
+        let mut names = match &live {
+            Some((_, held)) => held
+                .users
+                .iter()
+                .map(|repo| repo.as_str().to_owned())
+                .collect(),
+            None => verified.users.clone(),
+        };
         names.sort();
         names.dedup();
         let mut scope = Vec::new();
@@ -338,7 +432,7 @@ impl Verifier {
     ///
     /// [`Refusal::Unauthenticated`] if the token is not good, as [`Verifier::check`] says.
     pub fn caller(&self, token: &str, now: SystemTime) -> Result<Caller, Refusal> {
-        Ok(self.good(token, seconds(now))?.caller.clone())
+        Ok(self.good(token, seconds(now))?.0.caller.clone())
     }
 
     /// Checks the token `token` for a call that has the server mint tokens for `target`: for
@@ -371,8 +465,9 @@ impl Verifier {
     }
 
     /// The token `text`, verified, if it is not revoked and its first block has not
-    /// expired at `now`, in seconds since 1970.
-    fn good(&self, text: &str, now: u64) -> Result<Arc<Verified>, Refusal> {
+    /// expired at `now`, in seconds since 1970; and for a person's token, the rights its
+    /// person holds now, with the version of the people they hold for.
+    fn good(&self, text: &str, now: u64) -> Result<(Arc<Verified>, Live), Refusal> {
         let verified = self.verified(text)?;
         let revoked = self.revoked();
         if verified.ids.iter().any(|id| revoked.contains(id)) {
@@ -390,7 +485,55 @@ impl Verifier {
         if now > verified.expires {
             return Err(Refusal::Unauthenticated("the token has expired".to_owned()));
         }
-        Ok(verified)
+        let live = self.live(&verified)?;
+        Ok((verified, live))
+    }
+
+    /// The rights the person of `verified` holds now, as the people say, with the version
+    /// of the people they hold for: those read before if the people are the same since;
+    /// `None` for a token that is no person's.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Unauthenticated`] if the person is gone, or this checker reads no people.
+    fn live(&self, verified: &Verified) -> Result<Live, Refusal> {
+        let Some(via) = &verified.via else {
+            return Ok(None);
+        };
+        let people = self.people.as_ref().ok_or_else(|| {
+            Refusal::Unauthenticated(
+                "the token is a person's, and this checker reads no people to give it rights"
+                    .to_owned(),
+            )
+        })?;
+        let user = &verified.caller.user;
+        // Read before the rights: rights read after it hold for it.
+        let version = people.version();
+        let mut live = verified.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = match &*live {
+            Some((at, read)) if *at == version => read.clone(),
+            _ => {
+                let read = people.rights(user, via).map(Arc::new);
+                *live = Some((version, read.clone()));
+                read
+            }
+        };
+        drop(live);
+        let gone = |gone| {
+            Refusal::Unauthenticated(match (gone, via) {
+                (Gone::User, _) => format!("the server no longer has the user {user:?}"),
+                (Gone::Key, Via::Key(key)) => format!(
+                    "the user {user:?} no longer holds the key {key}: sign in with one of its keys"
+                ),
+                (Gone::Key, Via::Asked { .. }) => {
+                    format!("the user {user:?} no longer holds the key of the token")
+                }
+                (Gone::Unread, _) => {
+                    format!("the server can't read the user {user:?}: its admin can tell why")
+                }
+            })
+        };
+        read.map(|held| Some((version, held))).map_err(gone)
     }
 
     /// Checks the token `token` for a call that needs `need` of `target`, at `now`.
@@ -402,15 +545,18 @@ impl Verifier {
         now: SystemTime,
     ) -> Result<Caller, Refusal> {
         let now = seconds(now);
-        let verified = self.good(token, now)?;
+        let (verified, live) = self.good(token, now)?;
         let resource = match target {
             Target::Repo(repo) => repo,
             Target::Server => ALL_REPOS,
         };
-        if let Some(answer) = verified.answer(resource, need, now) {
+        let version = live.as_ref().map_or(0, |(version, _)| *version);
+        if let Some(answer) = verified.answer(resource, need, now, version) {
             return answer.map(|()| verified.caller.clone());
         }
-        let answer = match self.authorize(&verified.token, resource, need, now) {
+        let held = live.as_ref().map(|(_, held)| &**held);
+        let call = (resource, need, held);
+        let answer = match self.authorize(&verified.token, call, now) {
             Ok(()) => Ok(()),
             // Past a limit, which a busy machine may reach and an idle one not: never kept.
             Err(Failed::Limit(why)) => {
@@ -418,14 +564,14 @@ impl Verifier {
                     "the token's checks are past what this server runs: {why}"
                 )));
             }
-            Err(Failed::Denied) => match self.authorize(&verified.token, resource, need, 0) {
+            Err(Failed::Denied) => match self.authorize(&verified.token, call, 0) {
                 // Allowed earlier, refused now: a time its holder set has passed.
                 Ok(()) => Err(Refusal::Unauthenticated("the token has expired".to_owned())),
                 Err(Failed::Limit(_)) => return Err(denied(target, need)),
                 Err(Failed::Denied) => Err(denied(target, need)),
             },
         };
-        verified.keep(resource, need, now, &answer);
+        verified.keep(resource, need, (now, version), &answer);
         answer.map(|()| verified.caller.clone())
     }
 
@@ -481,6 +627,7 @@ impl Verifier {
             .maker(&mut authorizer)
             .map_err(unauthenticated)?
             .unzip();
+        let via = self.via(&mut authorizer).map_err(unauthenticated)?;
         let caller = Caller {
             user,
             token: ids.first().map_or_else(String::new, |id| hex(id)),
@@ -493,6 +640,8 @@ impl Verifier {
             users: managed.into_iter().map(|(repo,)| repo).collect(),
             maker,
             expires: seconds(expiry),
+            via,
+            live: Mutex::default(),
             answers: Mutex::default(),
         });
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -542,21 +691,58 @@ impl Verifier {
         Ok(Some((MintedBy { token, agent }, id)))
     }
 
+    /// How the person of the token of `authorizer` came to hold it, as its first block says:
+    /// the key of a sign-in, or what a mint asked; `None` for a token that is no person's.
+    fn via(&self, authorizer: &mut biscuit_auth::Authorizer) -> Result<Option<Via>, String> {
+        let keys: Vec<(String,)> = authorizer
+            .query_with_limits(
+                "found($key) <- key($key) trusting authority",
+                self.run.clone(),
+            )
+            .map_err(|error| error.to_string())?;
+        let asked: Vec<(String, String)> = authorizer
+            .query_with_limits(
+                "found($repo, $op) <- asked($repo, $op) trusting authority",
+                self.run.clone(),
+            )
+            .map_err(|error| error.to_string())?;
+        match (keys.as_slice(), asked.as_slice()) {
+            ([], []) => Ok(None),
+            ([(key,)], []) => Ok(Some(Via::Key(key.clone()))),
+            ([], [(_, op), ..]) => {
+                if asked.iter().any(|(_, other)| other != op) {
+                    return Err("its first block asks two operations".to_owned());
+                }
+                let op = op
+                    .parse()
+                    .map_err(|error: crate::TokenError| error.to_string())?;
+                let mut repos: Vec<String> = asked.into_iter().map(|(repo, _)| repo).collect();
+                repos.sort();
+                Ok(Some(Via::Asked { repos, op }))
+            }
+            _ => Err("its first block names two keys, or a key and what a mint asked".to_owned()),
+        }
+    }
+
     /// Whether `token` allows a call that needs `need` of `resource`, at `now`, in seconds
-    /// since 1970.
+    /// since 1970: for a person's token, with what its person `held` at the call.
     fn authorize(
         &self,
         token: &Biscuit,
-        resource: &str,
-        need: Need,
+        (resource, need, held): (&str, Need, Option<&Held>),
         now: u64,
     ) -> Result<(), Failed> {
-        let policy = self.policy.clone().map_err(Failed::Limit)?;
+        let policy = match held {
+            Some(_) => self.person_policy.clone(),
+            None => self.policy.clone(),
+        };
+        let policy = policy.map_err(Failed::Limit)?;
         let built = AuthorizerBuilder::new()
             .set_limits(self.run.clone())
             .fact(fact("time", &[Term::Date(now)]))
             .and_then(|builder| builder.fact(fact("resource", &[string(resource)])))
             .and_then(|builder| builder.fact(fact("operation", &[string(need.as_str())])))
+            .and_then(|builder| held_facts(builder, held, resource))
             .and_then(|builder| builder.policy(policy))
             .and_then(|builder| builder.build(token));
         let mut authorizer = match built {
@@ -569,6 +755,37 @@ impl Verifier {
             Err(error) => Err(Failed::Limit(error.to_string())),
         }
     }
+}
+
+/// What a person's token holds at a call, read when it was checked: `None` for a token
+/// that is no person's.
+type Live = Option<(u64, Arc<Held>)>;
+
+/// What the people said of a person's token when last asked.
+type Read = Result<Arc<Held>, Gone>;
+
+/// `builder`, with the facts of what a person `held` that reach `resource`: a
+/// `right_now($repo, $op)` per grant of it or of every repository, a `users_now($repo)` so
+/// for the users right. None for a token that is no person's.
+fn held_facts(
+    mut builder: AuthorizerBuilder,
+    held: Option<&Held>,
+    resource: &str,
+) -> Result<AuthorizerBuilder, biscuit_auth::error::Token> {
+    let Some(held) = held else {
+        return Ok(builder);
+    };
+    let reaches = |repo: &crate::Repos| repo.as_str() == ALL_REPOS || repo.as_str() == resource;
+    for (repo, op) in held.grants.iter().filter(|(repo, _)| reaches(repo)) {
+        builder = builder.fact(fact(
+            "right_now",
+            &[string(repo.as_str()), string(op.as_str())],
+        ))?;
+    }
+    for repo in held.users.iter().filter(|repo| reaches(repo)) {
+        builder = builder.fact(fact("users_now", &[string(repo.as_str())]))?;
+    }
+    Ok(builder)
 }
 
 /// The refusal of a call that needs `need` of `target` to a good token that does not allow

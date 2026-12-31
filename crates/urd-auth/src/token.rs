@@ -150,6 +150,44 @@ pub struct Rights {
     pub expires: SystemTime,
 }
 
+/// A person's token: who it is for, and how they came to hold it, from which the server
+/// reads their rights at each call. It holds no right of its own: what it allows is what
+/// the server's people give its user then ([`People`](crate::People)), narrowed by its
+/// holders' checks.
+///
+/// Its first block holds `user`, `key` or the `asked` facts, `minted_by` and `agent` for a
+/// minted token, and `expires` (see the crate's documentation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Person {
+    /// Who it is for.
+    pub user: String,
+    /// How they came to hold it.
+    pub via: Via,
+    /// Who asked for it, for a minted token: required with [`Via::Asked`], refused with
+    /// [`Via::Key`].
+    pub by: Option<MintedBy>,
+    /// When it expires, to the second.
+    pub expires: SystemTime,
+}
+
+/// How a person came to hold a token, which says how the server reads their rights at each
+/// call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// A sign-in with the SSH key of this fingerprint, as `ssh-keygen -l` prints it: the
+    /// user's grants within the key's scope, lowered to its cap, as they are at the call.
+    Key(String),
+    /// A mint at the call of a service acting for people: the user's grants on these
+    /// repositories, lowered to `op`, as they are at the call.
+    Asked {
+        /// The repositories, by their names: those asked that the service's mint right
+        /// covered.
+        repos: Vec<String>,
+        /// The operation asked: `read` or `write`.
+        op: Op,
+    },
+}
+
 /// The token of the mint right that had a token minted, and the agent it said acts: what a
 /// minted token carries of how it was made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -352,6 +390,67 @@ impl RootKey {
         }
         if let Some(by) = &rights.by {
             builder = minted_by(builder, by)?;
+        }
+        let builder = builder
+            .fact(fact("expires", &[expires]))
+            .and_then(|builder| builder.check(expiry))
+            .map_err(|error| invalid(&error))?;
+        self.sign(env, builder)
+    }
+
+    /// A token of `person`, signed by this key: what a sign-in gives a user, and what a
+    /// service acting for people has the server mint for one. It holds no right: the server
+    /// reads the person's at each call.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Invalid`] for an empty user or fingerprint; no repository asked, an
+    /// empty one or `*`; `admin` asked; a mint without who asked, or a sign-in with one; an
+    /// expiry before 1970. [`TokenError::Random`] if `env` has no randomness to give.
+    pub fn mint_person<E: Env>(&self, env: &E, person: &Person) -> Result<Token, TokenError> {
+        check_user(&person.user)?;
+        let expires = date(person.expires)?;
+        let expiry = expiry_check(person.expires)?;
+        let invalid_as = |why: &str| TokenError::Invalid {
+            why: why.to_owned(),
+        };
+        let mut builder = Biscuit::builder()
+            .fact(fact("user", &[string(&person.user)]))
+            .map_err(|error| invalid(&error))?;
+        match (&person.via, &person.by) {
+            (Via::Key(fingerprint), None) => {
+                if fingerprint.is_empty() {
+                    return Err(invalid_as("a sign-in's token names the key that signed"));
+                }
+                builder = builder
+                    .fact(fact("key", &[string(fingerprint)]))
+                    .map_err(|error| invalid(&error))?;
+            }
+            (Via::Asked { repos, op }, Some(by)) => {
+                if repos.is_empty() {
+                    return Err(invalid_as(
+                        "a minted token is asked for one repository or more",
+                    ));
+                }
+                if *op == Op::Admin {
+                    return Err(invalid_as("a minted token never allows admin"));
+                }
+                for repo in repos {
+                    check_repos(&Repos::One(repo.clone()))?;
+                    builder = builder
+                        .fact(fact("asked", &[string(repo), string(op.as_str())]))
+                        .map_err(|error| invalid(&error))?;
+                }
+                builder = minted_by(builder, by)?;
+            }
+            (Via::Key(_), Some(_)) => {
+                return Err(invalid_as("a sign-in's token is asked for by nobody"));
+            }
+            (Via::Asked { .. }, None) => {
+                return Err(invalid_as(
+                    "a minted token names the token that asked for it",
+                ));
+            }
         }
         let builder = builder
             .fact(fact("expires", &[expires]))
