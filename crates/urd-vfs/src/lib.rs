@@ -115,6 +115,12 @@
 //! Lookups that ignore case are not looked at by a move: a name of the new tree that
 //! differs from one of the workspace only by case shows as a second entry.
 //!
+//! A conflict a tree holds shows as every working copy shows it ([`urd_wc::conflict`]):
+//! one file of markers at its path, or its sides beside it, taken for the base's entries.
+//! A move compares the trees as they show: onto a conflict, its files appear; off it, they
+//! go, a file the workspace made at its path merged with the new tree's.
+//! [`Vfs::render_conflict`] gives what a conflict shows as, for a daemon that records it.
+//!
 //! Paths inside the core are paths of the repository ([`RepoPath`](urd_types::path::RepoPath))
 //! and names; files are reached only through the environment of `urd-env`.
 

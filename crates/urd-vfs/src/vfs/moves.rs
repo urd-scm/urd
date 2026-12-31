@@ -46,7 +46,8 @@ use crate::request::ROOT;
 use crate::source::Source;
 use crate::status::FileInfo;
 use crate::vfs::state::{
-    Body, Changes, Content, EXEC_PERM, FILE_PERM, Node, State, Stop, base_kind, find_entry, patched,
+    Body, Changes, Content, EXEC_PERM, FILE_PERM, Listing, Node, State, Stop, base_kind,
+    find_entry, patched,
 };
 use crate::vfs::walk::hash_file;
 use crate::vfs::{Invalidation, Vfs};
@@ -101,17 +102,51 @@ fn is_empty_dir(entry: Option<BaseEntry>) -> bool {
     matches!(entry, Some(BaseEntry::Dir { rollup, .. }) if rollup.files == 0 && rollup.dirs == 0)
 }
 
-/// `change` as a working copy sees it, which shows no conflict, as the listings leave them out
-/// (`tree_listing`): a conflict replaced is an entry added, an entry replaced by one is an
-/// entry removed; `None` if nothing is left.
-fn without_conflict(change: &Change<BaseEntry>) -> Option<Change<BaseEntry>> {
-    let shown = |entry: BaseEntry| (!matches!(entry, BaseEntry::Conflict { .. })).then_some(entry);
+/// Whether `change` names a conflict on either side.
+fn holds_conflict(change: &Change<BaseEntry>) -> bool {
     let (before, after) = sides(change);
-    match (before.and_then(shown), after.and_then(shown)) {
-        (None, None) => None,
-        (None, Some(after)) => Some(Change::Added(after)),
-        (Some(before), None) => Some(Change::Removed(before)),
-        (Some(before), Some(after)) => Some(Change::Changed { before, after }),
+    [before, after]
+        .iter()
+        .any(|entry| matches!(entry, Some(BaseEntry::Conflict { .. })))
+}
+
+/// What differs between the listings `before` and `after`, both sorted by name: the changes
+/// that make one the other.
+fn listing_changes(before: &Listing, after: &Listing) -> Changes {
+    let mut changes = Vec::new();
+    let (mut old, mut new) = (before.iter().peekable(), after.iter().peekable());
+    loop {
+        let change = match (old.peek(), new.peek()) {
+            (None, None) => return changes,
+            (Some((name, entry)), None) => {
+                old.next();
+                (name.clone(), Change::Removed(*entry))
+            }
+            (None, Some((name, entry))) => {
+                new.next();
+                (name.clone(), Change::Added(*entry))
+            }
+            (Some((a, before)), Some((b, after))) => match a.cmp(b) {
+                std::cmp::Ordering::Less => {
+                    old.next();
+                    (a.clone(), Change::Removed(*before))
+                }
+                std::cmp::Ordering::Greater => {
+                    new.next();
+                    (b.clone(), Change::Added(*after))
+                }
+                std::cmp::Ordering::Equal => {
+                    let (name, before, after) = (a.clone(), *before, *after);
+                    old.next();
+                    new.next();
+                    if before == after {
+                        continue;
+                    }
+                    (name, Change::Changed { before, after })
+                }
+            },
+        };
+        changes.push(change);
     }
 }
 
@@ -877,7 +912,7 @@ impl<E: Env, O: Overlay<File = FileOf<E>>> Walk<'_, E, O> {
                         let side = Side::of(Some(entry)).ok_or(Stop::Fail(Errno::Io))?;
                         Ok(Some((Some((side, Bytes::Base(content))), None, number)))
                     }
-                    // A listing leaves conflicts out (`tree_listing`): never met.
+                    // A listing shows a conflict as files (`tree_listing`): never met.
                     BaseEntry::Conflict { .. } => Ok(Some((None, None, number))),
                     BaseEntry::Dir { .. } => match self.state.child(dir, name.as_str()) {
                         Ok(Some(child)) => Ok(Some((None, Some(child), number))),
@@ -1789,6 +1824,43 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         Ok((!attributes.is_empty()).then(|| Arc::new(attributes)))
     }
 
+    /// What differs between the trees `a` and `b`, by name, as the workspace shows them: a
+    /// conflict as its listings show it (`tree_listing`), as files under names of their own,
+    /// so that a move onto a conflict shows its files, and a move off it takes them away.
+    async fn name_changes(
+        &self,
+        a: Option<TreeId>,
+        b: Option<TreeId>,
+    ) -> Result<Changes, VfsError> {
+        let mut diff = tree::diff_async(a, b, self.nodes());
+        let mut changes = Vec::new();
+        let mut held = false;
+        while let Some(item) = diff.next().await {
+            let (name, change) = item.map_err(|error| VfsError::Source(error.to_string()))?;
+            held |= holds_conflict(&change);
+            changes.push((name, change));
+        }
+        if !held {
+            return Ok(changes);
+        }
+        let listing = |tree: Option<TreeId>| async move {
+            match tree {
+                Some(tree) => self
+                    .tree_listing(tree)
+                    .await
+                    .map(Some)
+                    .map_err(|errno| VfsError::Source(format!("the tree {tree}: {errno}"))),
+                None => Ok(None),
+            }
+        };
+        let (before, after) = (listing(a).await?, listing(b).await?);
+        let empty: Arc<Listing> = Vec::new().into();
+        Ok(listing_changes(
+            before.as_ref().unwrap_or(&empty),
+            after.as_ref().unwrap_or(&empty),
+        ))
+    }
+
     /// Fetches what a round of a move lacks, compares the trees it names, and writes the
     /// merges it made.
     async fn gather(
@@ -1811,12 +1883,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         let failed = |errno: Errno| VfsError::Io(io::Error::other(errno.to_string()));
         let source = |error: &dyn std::fmt::Display| VfsError::Source(error.to_string());
         let names = join_all(wants.names.into_iter().map(|(a, b)| async move {
-            let mut diff = tree::diff_async(a, b, self.nodes());
-            let mut changes = Vec::new();
-            while let Some(item) = diff.next().await {
-                let (name, change) = item.map_err(|error| source(&error))?;
-                changes.extend(without_conflict(&change).map(|change| (name, change)));
-            }
+            let changes = self.name_changes(a, b).await?;
             Ok::<_, VfsError>(((a, b), Arc::new(changes)))
         }));
         let files = join_all(wants.files.into_iter().map(|(a, b)| async move {

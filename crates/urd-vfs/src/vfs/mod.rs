@@ -12,13 +12,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use urd_env::{Env, FileOf};
-use urd_types::changeset::FileKind;
-use urd_types::conflict::{Conflict, OURS_SUFFIX, THEIRS_SUFFIX};
+use urd_types::conflict::Conflict;
 use urd_types::id::{ConflictId, ContentId, TreeId};
 use urd_types::object::Object as _;
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::CheckedNodes;
 use urd_types::tree::{Entry, Tree};
+use urd_wc::conflict::{Form, Rendered};
 
 use crate::cache::FileCache;
 use crate::error::{Errno, VfsError};
@@ -304,66 +304,87 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         Ok(listing)
     }
 
-    /// The entries the conflict `id`, named `name`, shows as: a file named `name` holding
-    /// both sides between markers ([`urd_text::held_markers`]), of our side's kind, or
-    /// theirs where ours holds none; or, for sides shown whole
-    /// ([`Kind::shown_whole`](urd_types::conflict::Kind::shown_whole)), links, or
-    /// files that do not merge as text, each side that holds a file beside it, named with
-    /// [`OURS_SUFFIX`] or [`THEIRS_SUFFIX`]. None if the source lacks the conflict.
+    /// The entries the conflict `id`, named `name`, shows as, as every working copy shows
+    /// it ([`urd_wc::conflict`]): a file named `name` holding both sides between markers, or
+    /// each side that holds a file beside it, named with
+    /// [`OURS_SUFFIX`](urd_types::conflict::OURS_SUFFIX) or
+    /// [`THEIRS_SUFFIX`](urd_types::conflict::THEIRS_SUFFIX). None if the source lacks the
+    /// conflict.
     async fn conflict_entries(
         &self,
         name: &Name,
         id: ConflictId,
     ) -> Result<Vec<(Name, Entry)>, Errno> {
-        let Some(bytes) = self.source.conflict(id).await.map_err(|_| Errno::Io)? else {
+        let Some((_, rendered)) = self.rendered_conflict(id).await? else {
             return Ok(Vec::new());
         };
-        let conflict = Conflict::from_bytes(&bytes)
-            .ok()
-            .filter(|conflict| conflict.id() == id)
-            .ok_or(Errno::Io)?;
-        let (base, ours, theirs) = (conflict.base, conflict.ours(), conflict.theirs());
-        let link = [base, ours, theirs]
-            .iter()
-            .flatten()
-            .any(|file| file.kind == FileKind::Symlink);
-        if !conflict.kind.shown_whole() && !link {
-            let mut sides = Vec::with_capacity(3);
-            for file in [base, ours, theirs] {
-                sides.push(match file {
-                    Some(file) => self.checked_content(file.content).await?,
-                    None => Vec::new(),
-                });
-            }
-            if let [base_bytes, ours_bytes, theirs_bytes] = sides.as_slice()
-                && let Some(markers) = urd_text::held_markers(base_bytes, ours_bytes, theirs_bytes)
-            {
-                let content = ContentId::of(&markers);
-                let entry = Entry::File {
-                    content,
-                    size: markers.len() as u64,
-                    kind: ours.or(theirs).map_or(FileKind::Regular, |file| file.kind),
-                };
-                self.rendered
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(content, markers.into());
-                return Ok(vec![(name.clone(), entry)]);
-            }
-        }
-        Ok([(ours, OURS_SUFFIX), (theirs, THEIRS_SUFFIX)]
+        Ok(rendered
+            .form
+            .named(name.as_str())
             .into_iter()
-            .filter_map(|(file, suffix)| {
-                let file = file?;
-                let side = Name::new(format!("{name}{suffix}")).ok()?;
+            .filter_map(|(shown, file)| {
                 let entry = Entry::File {
                     content: file.content,
                     size: file.size,
                     kind: file.kind,
                 };
-                Some((side, entry))
+                Some((Name::new(shown).ok()?, entry))
             })
             .collect())
+    }
+
+    /// The conflict object `id`, and what a working copy shows for it
+    /// ([`urd_wc::conflict::render`]), read from the source and checked: the bytes of a file
+    /// of markers kept, for a listing that shows it. `None` if the source lacks the
+    /// conflict. For a daemon that records the conflicts its workspace shows, which it
+    /// shows as its listings do.
+    ///
+    /// # Errors
+    ///
+    /// If the source fails, or gives bytes that are not the object or the contents named.
+    pub async fn render_conflict(
+        &self,
+        id: ConflictId,
+    ) -> Result<Option<(Conflict, Rendered)>, VfsError> {
+        self.rendered_conflict(id)
+            .await
+            .map_err(|errno| VfsError::Source(format!("the conflict {id}: {errno}")))
+    }
+
+    /// The bytes of the content `id`, from the source, checked against the id: for a daemon
+    /// that writes a side of a conflict into its workspace, as a materialized working copy
+    /// writes it.
+    ///
+    /// # Errors
+    ///
+    /// If the source fails, lacks it, or gives bytes that are not it.
+    pub async fn base_content(&self, id: ContentId) -> Result<Vec<u8>, VfsError> {
+        self.checked_content(id)
+            .await
+            .map_err(|errno| VfsError::Source(format!("the content {id}: {errno}")))
+    }
+
+    /// [`Vfs::render_conflict`], its errors those of a request.
+    async fn rendered_conflict(
+        &self,
+        id: ConflictId,
+    ) -> Result<Option<(Conflict, Rendered)>, Errno> {
+        let Some(bytes) = self.source.conflict(id).await.map_err(|_| Errno::Io)? else {
+            return Ok(None);
+        };
+        let conflict = Conflict::from_bytes(&bytes)
+            .ok()
+            .filter(|conflict| conflict.id() == id)
+            .ok_or(Errno::Io)?;
+        let read = |file: urd_types::tree::File| self.checked_content(file.content);
+        let rendered = urd_wc::conflict::render(&conflict, read).await?;
+        if let (Form::Markers(file), Some(bytes)) = (&rendered.form, &rendered.bytes) {
+            self.rendered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(file.content, bytes.as_slice().into());
+        }
+        Ok(Some((conflict, rendered)))
     }
 
     /// The bytes of the content `id`, from the source, checked against the id.

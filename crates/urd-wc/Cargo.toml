@@ -27,6 +27,9 @@ path = "tests/trial.rs"
 
 [dependencies]
 urd-env.workspace = true
+# The file a conflict of the head shows as, both sides between markers, and whether a file
+# still holds them (`conflict`).
+urd-text = { path = "../urd-text" }
 urd-types.workspace = true
 
 [dev-dependencies]

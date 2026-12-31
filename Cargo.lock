@@ -3518,6 +3518,7 @@ dependencies = [
  "urd-meta",
  "urd-text",
  "urd-types",
+ "urd-wc",
 ]
 
 [[package]]
@@ -3541,6 +3542,7 @@ dependencies = [
  "proptest",
  "tokio",
  "urd-env",
+ "urd-text",
  "urd-types",
  "urd-wc",
 ]

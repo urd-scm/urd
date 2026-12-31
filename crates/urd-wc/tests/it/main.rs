@@ -10,6 +10,7 @@ mod support;
 
 mod cache;
 mod clock;
+mod conflict;
 mod determinism;
 mod ignore;
 mod ignore_git;
