@@ -180,8 +180,41 @@ impl Running {
         Self::serve(server, dir).await
     }
 
+    /// As [`Running::start`], known by its address on the loopback, `127.0.0.1:<port>`,
+    /// written as `[login] addresses` unless its configuration names addresses of its own:
+    /// a server that takes sign-ins.
+    pub async fn start_known(dir: &Path) -> Self {
+        let env = RealEnv::new();
+        let listener = env.net().bind(0).await.unwrap();
+        let admin = env.net().bind(0).await.unwrap();
+        let mut config = folder::read_config(&env, dir).await.unwrap();
+        if config.login.addresses.is_empty() {
+            let port = listener.local_port().unwrap();
+            config.login.addresses = vec![format!("127.0.0.1:{port}")];
+            write_file(
+                &dir.join(urdd::config::FILE_NAME),
+                config.to_toml().as_bytes(),
+            );
+        }
+        let server = Server::open(env, dir, Options::default()).await.unwrap();
+        Self::serve_on(server, dir, listener, admin).await
+    }
+
     /// Serves `server`, of the data folder `dir`, on free ports of the loopback.
     pub async fn serve(server: Server<RealEnv>, dir: &Path) -> Self {
+        let env = RealEnv::new();
+        let listener = env.net().bind(0).await.unwrap();
+        let admin = env.net().bind(0).await.unwrap();
+        Self::serve_on(server, dir, listener, admin).await
+    }
+
+    /// Serves `server`, of the data folder `dir`, on `listener` and `admin`.
+    pub async fn serve_on<L: Listener, M: Listener>(
+        server: Server<RealEnv>,
+        dir: &Path,
+        listener: L,
+        admin: M,
+    ) -> Self {
         let env = RealEnv::new();
         let revocations = server.revocations();
         let token = tokens::mint(
@@ -194,8 +227,6 @@ impl Running {
         )
         .await
         .unwrap();
-        let listener = env.net().bind(0).await.unwrap();
-        let admin = env.net().bind(0).await.unwrap();
         let (port, admin_port) = (listener.local_port().unwrap(), admin.local_port().unwrap());
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.run(listener, admin, async move {

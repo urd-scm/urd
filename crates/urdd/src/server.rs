@@ -134,6 +134,9 @@ pub struct Server<E: Env> {
     dir: PathBuf,
     config: Config,
     tls: Option<TlsAcceptor>,
+    /// The DNS names of the certificate of TLS: the addresses of sign-ins when the
+    /// configuration names none.
+    names: Vec<String>,
     options: Options,
     /// What merges the files of the lands of every repository by syntax trees.
     syntax: Arc<Syntax>,
@@ -193,13 +196,14 @@ impl<E: Env> Server<E> {
                     why: error.to_string(),
                 },
             })?;
-        let tls = match &config.tls {
-            Some(files) => Some(
-                tls::acceptor(&env, dir, files)
+        let (tls, names) = match &config.tls {
+            Some(files) => {
+                let (acceptor, names) = tls::acceptor(&env, dir, files)
                     .await
-                    .map_err(ServeError::Tls)?,
-            ),
-            None => None,
+                    .map_err(ServeError::Tls)?;
+                (Some(acceptor), names)
+            }
+            None => (None, Vec::new()),
         };
         let syntax = Arc::new(Syntax::without(NO_WORKERS));
         Ok(Self {
@@ -207,6 +211,7 @@ impl<E: Env> Server<E> {
             dir: dir.to_path_buf(),
             config,
             tls,
+            names,
             options,
             syntax,
             verifier,
@@ -286,11 +291,13 @@ impl<E: Env> Server<E> {
     }
 
     /// The services of the repositories and of the admin, each with its limits and its
-    /// log; their health checks answer as `accepting` says.
+    /// log; their health checks answer as `accepting` says; sign-ins are taken at
+    /// `addresses`.
     fn services<A: RepoApi + 'static>(
         &self,
         repos: &Arc<Repos<E, A>>,
         accepting: &Arc<AtomicBool>,
+        addresses: Vec<String>,
     ) -> (Logged<Metered<axum::Router>>, Logged<Metered<axum::Router>>) {
         let limits = &self.config.limits;
         let admitting = Admission::new(limits);
@@ -313,6 +320,7 @@ impl<E: Env> Server<E> {
             self.signing(
                 urd_rpc::router_with(Resolver(Arc::clone(repos)), &options),
                 &admission,
+                addresses,
             )
             .route("/healthz", health(accepting)),
             budget.clone(),
@@ -339,18 +347,30 @@ impl<E: Env> Server<E> {
     }
 
     /// `router`, with the services of signing in and of users beside the repositories', each
-    /// call through `admission` first.
+    /// call through `admission` first, sign-ins taken at `addresses`: none if it is empty,
+    /// which the log says.
     fn signing(
         &self,
         router: axum::Router,
         admission: &Arc<dyn connectrpc::Interceptor>,
+        addresses: Vec<String>,
     ) -> axum::Router {
         let time_limit = self.config.limits.call_time;
+        if addresses.is_empty() {
+            tracing::warn!(target: "urdd::login", "{}", login::OFF);
+        } else {
+            tracing::info!(
+                target: "urdd::login",
+                "signing in with an SSH key at {}",
+                addresses.join(", ")
+            );
+        }
         let login = Arc::new(Login::new(
             self.env.clone(),
             &self.dir,
             Arc::clone(&self.key),
             self.config.login.clone(),
+            addresses,
         ));
         let auth = urd_proto::auth::v1::AuthServer::new(login::Service(Arc::clone(&login)));
         let people = urd_proto::users::v1::UsersServer::new(accounts::Service::new(
@@ -385,7 +405,12 @@ impl<E: Env> Server<E> {
     {
         let limits = &self.config.limits;
         let accepting = Arc::new(AtomicBool::new(true));
-        let (repos_router, admin_router) = self.services(&repos, &accepting);
+        let addresses = login::addresses(
+            &self.config.login.addresses,
+            &self.names,
+            listener.local_port().ok(),
+        );
+        let (repos_router, admin_router) = self.services(&repos, &accepting, addresses);
         let listen = address(self.config.listen, listener.local_port().ok());
         let admin_at = address(self.config.admin, admin.local_port().ok());
         folder::write_serving(&self.env, &self.dir, &listen, &admin_at).await?;

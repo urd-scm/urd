@@ -16,7 +16,10 @@
 //
 // The address is the host of the URL the client called, and its port if the URL names
 // one, in lower case. A client signs only an address it called: a signature for one server
-// does not sign in to another. The signature is the armored text of an SSH signature
+// does not sign in to another. A server gives challenges only for the addresses it knows as
+// its own, and refuses another with `permission_denied`, so that no server in the middle
+// gets one in its own name for the user to sign; a server that knows none of its own
+// answers every call with `failed_precondition`. The signature is the armored text of an SSH signature
 // (`-----BEGIN SSH SIGNATURE-----`), in the namespace `urd-login`, of the hash `sha512` or
 // `sha256`, by a key of one of the types `ssh-ed25519`, `ecdsa-sha2-nistp256`,
 // `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`; the signature of a

@@ -43,6 +43,9 @@ http-body.workspace = true
 hyper-util = { workspace = true, features = ["tokio"] }
 # TLS, from a certificate and a key in PEM.
 rustls.workspace = true
+# The DNS names of the certificate: the addresses sign-ins are taken at, when the
+# configuration names none.
+rustls-webpki.workspace = true
 # The JSON encoding of the admin service's messages, which the generated code derives.
 serde.workspace = true
 # `signal` for the stop on SIGTERM and Ctrl-C, `rt-multi-thread` for the program's runtime.

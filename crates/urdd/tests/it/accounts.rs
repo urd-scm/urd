@@ -100,7 +100,7 @@ async fn allowed(
 /// A served folder with the repositories `mono` and `docs`.
 async fn served() -> (common::Scratch, std::path::PathBuf, Running) {
     let (scratch, dir) = folder_with(&Config::default(), &["mono", "docs"]).await;
-    let running = Running::start(&dir).await;
+    let running = Running::start_known(&dir).await;
     (scratch, dir, running)
 }
 

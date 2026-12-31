@@ -19,12 +19,18 @@
 //! | `land.merge_ms` | integer | 10,000 | the longest a land may take to merge the files its stack and the ref both changed |
 //! | `land.spares` | integer | 2 | the workers of the syntax-tree merge started ahead, each for one land, from 0 to 16 |
 //! | `login.ttl` | string | `8h` | how long the token of a sign-in with an SSH key lasts, such as `30m` or `12h`: at most 24 hours |
-//! | `login.addresses` | array of strings | none | the addresses a client names the server by, as `host` or `host:port`: a sign-in at another is refused. None: any |
+//! | `login.addresses` | array of strings | none | the addresses a client names the server by, as `host` or `host:port`: a sign-in at another is refused. None: the DNS names of the certificate of TLS, alone and with the port served on; with no certificate either, signing in with an SSH key is off |
 //! | `login.per_second` | integer | 256 | the calls of signing in answered a second, in all |
 //!
 //! `tls` gives both keys or neither. Without it the server speaks plain HTTP, which it does
 //! only on a loopback address unless told otherwise at its start (see
 //! [`Server::open`](crate::Server::open)).
+//!
+//! A server takes sign-ins with an SSH key only at addresses it knows as its own, so that
+//! no server in the middle relays a user's signature for this one in its own name:
+//! `login.addresses`, or else the DNS names of its certificate. A server of plain HTTP
+//! with no `login.addresses` takes none, and says so in its log at its start (see
+//! [`crate::login`]).
 //!
 //! A key this version does not know is an error, not a warning: a mistyped limit must not
 //! leave a server running without it.
@@ -75,7 +81,8 @@ pub struct Login {
     /// How long the token of a sign-in lasts: at most [`MAX_LOGIN_TTL`].
     pub ttl: Duration,
     /// The addresses a client names the server by, in lower case, as the host of a URL and
-    /// its port if the URL names one: a challenge for another is refused. Empty: any.
+    /// its port if the URL names one: a challenge for another is refused. Empty: the DNS
+    /// names of the certificate of TLS; with none, no sign-in (see [`crate::login`]).
     pub addresses: Vec<String>,
     /// The calls of the service of signing in answered a second, in all.
     pub per_second: u32,
@@ -366,7 +373,9 @@ impl Config {
              # How long the token of a sign-in with an SSH key lasts: at most 24h.\n\
              ttl = \"{ttl}s\"\n\
              # The addresses clients name this server by, as `host` or `host:port`, the port if\n\
-             # their URLs name it: a sign-in at another is refused. Empty: any.\n\
+             # their URLs name it: a sign-in at another is refused. Empty: the DNS names of\n\
+             # the certificate of TLS, alone and with the port served on; with no certificate\n\
+             # either, signing in with an SSH key is off.\n\
              addresses = [{addresses}]\n\
              # The calls of signing in answered a second, in all.\n\
              per_second = {per_second}\n",

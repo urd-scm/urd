@@ -133,7 +133,7 @@ fn a_whole_sign_in_on_the_loopback() {
         users::grant(&env, &dir, "ada", "mono", Access::Op(Op::Write), "urdd")
             .await
             .unwrap();
-        let running = Running::start(&dir).await;
+        let running = Running::start_known(&dir).await;
         let client = running.bare_client("mono");
         let line = key.line();
         let (mut asked, mut signed, mut whole) = (Vec::new(), Vec::new(), Vec::new());

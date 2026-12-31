@@ -22,9 +22,16 @@
 //!
 //! The address is the authority of the call, as its client sent it: what its URL names,
 //! the host and the port. A client signs only the address it called, so a signature for one
-//! server signs in to no other that knows its address as its own; a server that knows its
-//! addresses (`login.addresses`) gives no challenge for another, so that no server in the
-//! middle passes its own address for this one's.
+//! server signs in to no other that knows its address as its own; and a server gives no
+//! challenge for an address not its own, so that no server in the middle passes its own
+//! address for this one's: a server a user signs in to, asked a challenge of this one in
+//! its own name, would get one the user signs, and sign in as the user with it.
+//!
+//! **A server takes sign-ins only at the addresses it knows as its own** ([`addresses`]):
+//! those of `login.addresses`; or else each DNS name of its certificate of TLS, alone and
+//! with the port it listens on. One that knows none, plain HTTP with no `login.addresses`,
+//! answers every call of this service, and every proof of the service of users, with
+//! `failed_precondition` ([`OFF`]), and its log says so at its start.
 //!
 //! The calls of this service need no token. They are bounded by `login.per_second` a
 //! second, in all, as many at once after a quiet second, as well as by the limits of every
@@ -67,6 +74,30 @@ pub const FAILURE_WAIT: Duration = Duration::from_millis(250);
 
 /// The longest address of a server a challenge names.
 const MAX_ADDRESS: usize = 255;
+
+/// Why a server that knows no address of its own takes no sign-in.
+pub const OFF: &str = "signing in with an SSH key is off on this server: it knows no address \
+                       of its own, and would sign a user in from any server in the middle; \
+                       its admin sets `[login] addresses` in urdd.toml, or serves TLS with a \
+                       certificate that names the server";
+
+/// The addresses a server takes sign-ins at: those of the configuration, `configured`, if
+/// it names any; or else each of `names`, the DNS names of its certificate, alone, as the
+/// URL of the port of HTTPS names it, and with `port`, the port it listens on. Empty if
+/// neither gives one: then it takes none.
+pub fn addresses(configured: &[String], names: &[String], port: Option<u16>) -> Vec<String> {
+    if !configured.is_empty() {
+        return configured.to_vec();
+    }
+    let mut addresses = Vec::new();
+    for name in names {
+        addresses.push(name.clone());
+        if let Some(port) = port {
+            addresses.push(format!("{name}:{port}"));
+        }
+    }
+    addresses
+}
 
 /// The bytes a sign-in signs: [`MAGIC`], the address of the server, the user and the
 /// challenge in lowercase hexadecimal, each on its own line, with no newline at the end.
@@ -143,6 +174,8 @@ pub(crate) struct Login<E: Env> {
     dir: std::path::PathBuf,
     key: Arc<RootKey>,
     config: LoginConfig,
+    /// The addresses it takes sign-ins at: none if empty.
+    addresses: Vec<String>,
     open: Mutex<VecDeque<Open>>,
     bucket: Mutex<Bucket>,
 }
@@ -159,17 +192,20 @@ fn refused(error: &SshError) -> ConnectError {
 }
 
 impl<E: Env> Login<E> {
-    /// The sign-ins of the data folder `dir`, whose tokens `key` signs.
+    /// The sign-ins of the data folder `dir`, whose tokens `key` signs, taken at
+    /// `addresses` (see [`addresses`]).
     pub(crate) fn new(
         env: E,
         dir: &std::path::Path,
         key: Arc<RootKey>,
         config: LoginConfig,
+        addresses: Vec<String>,
     ) -> Self {
         Self {
             env,
             dir: dir.to_path_buf(),
             key,
+            addresses,
             open: Mutex::new(VecDeque::new()),
             bucket: Mutex::new(Bucket {
                 left: f64::from(config.per_second),
@@ -200,13 +236,17 @@ impl<E: Env> Login<E> {
         Ok(())
     }
 
-    /// The address `context` names, if the server takes it.
+    /// The address `context` names, if the server takes sign-ins at it.
     ///
     /// # Errors
     ///
+    /// `failed_precondition` if the server knows no address of its own ([`OFF`]);
     /// `invalid_argument` if the call names none, or one too long; `permission_denied` if
-    /// the server knows its addresses and this is none of them.
-    fn address(&self, context: &RequestContext) -> Result<String, ConnectError> {
+    /// it is none of the server's.
+    pub(crate) fn address(&self, context: &RequestContext) -> Result<String, ConnectError> {
+        if self.addresses.is_empty() {
+            return Err(ConnectError::failed_precondition(OFF));
+        }
         let Some(Authority(address)) = context.extensions().get::<Authority>() else {
             return Err(ConnectError::invalid_argument(
                 "the call names no address of the server: no authority, no Host",
@@ -217,10 +257,10 @@ impl<E: Env> Login<E> {
                 "the call's address of the server is empty, or longer than 255 bytes",
             ));
         }
-        if !self.config.addresses.is_empty() && !self.config.addresses.contains(address) {
+        if !self.addresses.contains(address) {
             return Err(ConnectError::permission_denied(format!(
                 "this server is not known as {address:?}: sign in at one of its addresses, {}",
-                self.config.addresses.join(", ")
+                self.addresses.join(", ")
             )));
         }
         Ok(address.clone())
