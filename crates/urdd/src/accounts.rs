@@ -158,7 +158,9 @@ fn key_message(key: &UserKey) -> pb::Key {
         public_key: key.line.to_string(),
         fingerprint: key.line.key.fingerprint(),
         scope: key.scope.iter().cloned().collect(),
-        max_op: key.max_op.map(Op::as_str).unwrap_or_default().to_owned(),
+        max_op: key
+            .max_op
+            .map_or_else(String::new, |cap| cap.as_str().to_owned()),
         added_by: key.added_by.clone(),
         added: i64::try_from(key.added.saturating_mul(1000)).unwrap_or(i64::MAX),
         ..Default::default()

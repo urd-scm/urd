@@ -283,6 +283,17 @@ fn a_key_with_a_cap_signs_in_with_no_more_and_without_the_users_right() {
     );
 }
 
+/// Adds the key of the line `line` to `user` of the data folder `dir`, with the scope
+/// `repos` and no cap, as the program does.
+async fn add_key(
+    dir: &std::path::Path,
+    user: &str,
+    line: &str,
+    repos: &[&str],
+) -> Result<users::UserKey, UsersError> {
+    users::add_key(&RealEnv::new(), dir, user, line, scope(repos), None, "urdd").await
+}
+
 #[test]
 fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
     run(async {
@@ -308,17 +319,7 @@ fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
         assert_eq!(users::list(&env, &dir).await.unwrap(), ["ada", "bob"]);
 
         let laptop = TestKey::new(1, "ada@laptop");
-        let added = users::add_key(
-            &env,
-            &dir,
-            "ada",
-            &laptop.line(),
-            scope(&["*"]),
-            None,
-            "urdd",
-        )
-        .await
-        .unwrap();
+        let added = add_key(&dir, "ada", &laptop.line(), &["*"]).await.unwrap();
         assert_eq!(added.line.key, laptop.key());
         assert_eq!(added.added_by, "urdd");
         let now = env
@@ -328,52 +329,19 @@ fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
             .as_secs();
         assert!(added.added.abs_diff(now) < 60, "{} {now}", added.added);
         assert!(matches!(
-            users::add_key(
-                &env,
-                &dir,
-                "ada",
-                &laptop.line(),
-                scope(&["*"]),
-                None,
-                "urdd"
-            )
-            .await,
+            add_key(&dir, "ada", &laptop.line(), &["*"]).await,
             Err(UsersError::Exists(_))
         ));
         // Another user may hold the same key: it signs in as whoever it names.
-        // With its cap, which the file keeps.
-        let capped = users::add_key(
-            &env,
-            &dir,
-            "bob",
-            &laptop.line(),
-            scope(&["mono"]),
-            Some(Op::Write),
-            "urdd",
-        )
-        .await
-        .unwrap();
-        assert_eq!(capped.max_op, Some(Op::Write));
-        let bob = users::read(&env, &dir, &name("bob"))
+        add_key(&dir, "bob", &laptop.line(), &["mono"])
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(bob.keys, [capped]);
         assert!(matches!(
-            users::add_key(
-                &env,
-                &dir,
-                "carol",
-                &laptop.line(),
-                scope(&["*"]),
-                None,
-                "urdd"
-            )
-            .await,
+            add_key(&dir, "carol", &laptop.line(), &["*"]).await,
             Err(UsersError::NoUser(_))
         ));
         let rsa = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 x";
-        match users::add_key(&env, &dir, "ada", rsa, scope(&["*"]), None, "urdd").await {
+        match add_key(&dir, "ada", rsa, &["*"]).await {
             Err(UsersError::Invalid(why)) => assert!(why.contains("unsupported-key"), "{why}"),
             other => panic!("{other:?}"),
         }
@@ -408,6 +376,33 @@ fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
         // Each user's file is a file of the folder's `users/`, which the check at a start
         // reads whole.
         assert_eq!(users::check_all(&env, &dir).await.unwrap(), 2);
+    });
+}
+
+#[test]
+fn a_key_added_with_a_cap_keeps_it_in_its_file() {
+    run(async {
+        let env = RealEnv::new();
+        let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
+        users::add(&env, &dir, "bob", "urdd").await.unwrap();
+        let key = TestKey::new(1, "bob@ci");
+        let capped = users::add_key(
+            &env,
+            &dir,
+            "bob",
+            &key.line(),
+            scope(&["mono"]),
+            Some(Op::Write),
+            "urdd",
+        )
+        .await
+        .unwrap();
+        assert_eq!(capped.max_op, Some(Op::Write));
+        let bob = users::read(&env, &dir, &name("bob"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bob.keys, [capped]);
     });
 }
 
