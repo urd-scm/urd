@@ -51,9 +51,9 @@ const ATTEST: &[&str] = &["urd/attest/v1/attest.proto"];
 /// message with the others.
 const ATTACH: &[&str] = &["urd/attach/v1/attach.proto"];
 
-/// The definitions of signing in: a package of its own, which shares no message with the
-/// others.
-const AUTH: &[&str] = &["urd/auth/v1/auth.proto"];
+/// The definitions of signing in and of the tokens minted for users: a package of its own,
+/// which shares no message with the others.
+const AUTH: &[&str] = &["urd/auth/v1/auth.proto", "urd/auth/v1/tokens.proto"];
 
 /// The definitions of the service of users: a package of its own, which shares no message
 /// with the others.
@@ -89,7 +89,7 @@ const ATTEST_FILE: &str = "urd.attest.v1.rs";
 /// The file the generation of the attachments' package writes.
 const ATTACH_FILE: &str = "urd.attach.v1.rs";
 
-/// The file the generation of the package of signing in writes.
+/// The file the generation of the package of signing in and of minted tokens writes.
 const AUTH_FILE: &str = "urd.auth.v1.rs";
 
 /// The file the generation of the users' package writes.

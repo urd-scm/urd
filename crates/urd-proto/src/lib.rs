@@ -31,6 +31,9 @@
 //!   and redacted, with the log of every one.
 //! - `urd.auth.v1.Auth`, signing in to a server with an SSH key: a challenge, signed with
 //!   the key as `ssh-keygen -Y sign` signs, for a token of the user's rights.
+//! - `urd.auth.v1.Tokens`, tokens a server mints for a user at the call of a service that
+//!   acts for people, such as a forge, which holds the mint right of some repositories: the
+//!   user's own grants there, reading or writing, for 15 minutes at most.
 //! - `urd.users.v1.Users`, the users of a server: their SSH keys and what each may do on
 //!   each repository, shown and changed by an admin, by a holder of the users right of some
 //!   repositories, or by a user for its own keys.
@@ -68,7 +71,8 @@
 //!   `urd.attest.v1`.
 //! - `attach.rs`: the service of attachments and its messages, in the package
 //!   `urd.attach.v1`.
-//! - `auth.rs`: the service of signing in and its messages, in the package `urd.auth.v1`.
+//! - `auth.rs`: the services of signing in and of minted tokens, and their messages, in the
+//!   package `urd.auth.v1`.
 //! - `users.rs`: the service of users and its messages, in the package `urd.users.v1`.
 //!
 //! The first two are of the package `urd.repo.v1`: the first is [`v1`], the second
@@ -217,9 +221,10 @@ pub mod attach {
     }
 }
 
-/// The package `urd.auth.v1`: signing in with an SSH key.
+/// The package `urd.auth.v1`: signing in with an SSH key, and tokens minted for users.
 pub mod auth {
-    /// The package `urd.auth.v1`: the service of signing in and its messages.
+    /// The package `urd.auth.v1`: the services of signing in and of minted tokens, and
+    /// their messages.
     #[allow(
         missing_docs,
         unreachable_pub,
@@ -278,6 +283,10 @@ pub const ATTACH_SERVICE: &str = "urd.attach.v1.Attachments";
 
 /// The name of the service of signing in, as it appears in the path of a call.
 pub const AUTH_SERVICE: &str = "urd.auth.v1.Auth";
+
+/// The name of the service of the tokens a server mints for its users, at the call of a
+/// service that acts for them, as it appears in the path of a call.
+pub const TOKENS_SERVICE: &str = "urd.auth.v1.Tokens";
 
 /// The name of the service of users, as it appears in the path of a call.
 pub const USERS_SERVICE: &str = "urd.users.v1.Users";
