@@ -120,6 +120,18 @@
 //!   before it durable in one commit.
 //!
 //! Both run the same code for the rules, and give the same answers to the same calls.
+//!
+//! # The state of a replicated group
+//!
+//! The rules depend on nothing but the state and the transaction, so a group of machines
+//! that agree on a log of transactions, and apply it in order, reach the same state. A
+//! [`LocalMeta`] can be the state of such a group: [`LocalMeta::apply_logged`] applies a
+//! batch of the log's entries and writes the group's record of what it applied (the last
+//! entry, the membership) **in the same commit**, so that after any crash the record names
+//! exactly the entries the state holds, none applied twice and none lost.
+//! [`LocalMeta::picture`] gives the durable state at one moment, with that record, for a
+//! snapshot, and [`LocalMeta::install`] replaces the whole state with a snapshot's, in one
+//! durable commit. The group decides what the record says; the store keeps its bytes.
 
 use std::future::Future;
 
@@ -135,7 +147,10 @@ mod txn;
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
 pub use error::MetaError;
-pub use local::{Activity, CommitterDoing, LOCAL_FILE, LocalMeta, LocalOptions};
+pub use local::{
+    Activity, CommitterDoing, Feed, GroupState, LOCAL_FILE, LocalMeta, LocalOptions, LoggedAnswers,
+    Picture,
+};
 pub use mem::MemMeta;
 pub use read::{Entry, KeyRange, Read};
 pub use txn::{

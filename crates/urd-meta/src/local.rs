@@ -76,6 +76,7 @@
 //! the state it knows, and leaves the others as they are.
 
 mod activity;
+mod group;
 #[cfg(test)]
 mod tests;
 
@@ -106,6 +107,8 @@ use crate::txn::{Key, Limits, Outcome, Txn};
 
 use activity::Counts;
 pub use activity::{Activity, CommitterDoing};
+pub use group::{Feed, GroupState, LoggedAnswers, Picture};
+use group::{Install, Logged, LoggedAnswer, PictureAnswer};
 
 /// The name of the store's file in its directory.
 pub const LOCAL_FILE: &str = "meta.redb";
@@ -256,13 +259,113 @@ impl Settled {
 /// A request to the committer.
 enum Msg {
     Txn(Txn, Answer),
+    /// Entries of a replicated group's log, each with its valid transaction or why it is not
+    /// valid, and the group's record to write in the same commit.
+    Logged(Logged, LoggedAnswer),
     /// Make durable every transaction answered before, and say so.
     Barrier(Done),
+    /// Make durable every transaction answered before, then picture the state.
+    Picture(PictureAnswer),
+    /// Replace the whole state.
+    Install(Box<Install>),
     /// Answer what was queued before, refuse the rest, and stop.
     Close(oneshot::Sender<()>),
 }
 
+impl Msg {
+    /// Refuses the request: the store closed.
+    fn refuse(self, closing: &mut Vec<oneshot::Sender<()>>) {
+        let closed = MetaError::Closed;
+        match self {
+            Self::Txn(_, answer) => drop(answer.send(Err(closed))),
+            Self::Logged(_, answer) => drop(answer.send(Err(closed))),
+            Self::Barrier(done) => drop(done.send(Err(closed))),
+            Self::Picture(answer) => drop(answer.send(Err(closed))),
+            Self::Install(install) => drop(install.done.send(Err(closed))),
+            Self::Close(ack) => closing.push(ack),
+        }
+    }
+}
+
 type Answer = oneshot::Sender<Result<Outcome, MetaError>>;
+
+/// A transaction of a group, or a batch of a log's entries, waiting for its commit.
+enum Pending {
+    Txn(Txn, Answer),
+    Logged(Logged, LoggedAnswer),
+}
+
+impl Pending {
+    /// What to apply, and where its answer goes.
+    fn split(self) -> (Work, Reply) {
+        match self {
+            Self::Txn(txn, answer) => (Work::Txn(txn), Reply::Txn(answer)),
+            Self::Logged(logged, answer) => (Work::Logged(logged), Reply::Logged(answer)),
+        }
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Self::Txn(txn, _) => txn.size(),
+            Self::Logged(logged, _) => logged.size(),
+        }
+    }
+}
+
+/// What a group applies.
+enum Work {
+    Txn(Txn),
+    Logged(Logged),
+}
+
+/// What applying a [`Work`] answered.
+#[derive(Clone, Debug)]
+enum Answered {
+    Txn(Result<Outcome, MetaError>),
+    Logged(LoggedAnswers),
+}
+
+impl Answered {
+    /// The revisions it committed at.
+    fn revisions(&self) -> impl Iterator<Item = u64> + '_ {
+        let one = match self {
+            Self::Txn(Ok(Outcome::Committed { revision })) => Some(*revision),
+            Self::Txn(_) | Self::Logged(_) => None,
+        };
+        let logged = match self {
+            Self::Logged(answers) => answers.as_slice(),
+            Self::Txn(_) => &[],
+        };
+        one.into_iter()
+            .chain(logged.iter().filter_map(|answer| match answer {
+                Some(Ok(Outcome::Committed { revision })) => Some(*revision),
+                _ => None,
+            }))
+    }
+}
+
+/// Where the answer to a [`Work`] goes.
+enum Reply {
+    Txn(Answer),
+    Logged(LoggedAnswer),
+}
+
+impl Reply {
+    fn send(self, answered: Result<Answered, MetaError>) {
+        match self {
+            Self::Txn(answer) => drop(answer.send(match answered {
+                Ok(Answered::Txn(outcome)) => outcome,
+                Ok(Answered::Logged(_)) => Err(MetaError::Internal("a log's answer".to_owned())),
+                Err(error) => Err(error),
+            })),
+            Self::Logged(answer) => drop(answer.send(match answered {
+                Ok(Answered::Logged(answers)) => Ok(answers),
+                Ok(Answered::Txn(_)) => Err(MetaError::Internal("a plain answer".to_owned())),
+                Err(error) => Err(error),
+            })),
+        }
+    }
+}
 
 /// The answer to a barrier.
 type Done = oneshot::Sender<Result<(), MetaError>>;
@@ -803,6 +906,16 @@ struct Committer<E> {
     counts: Arc<Counts>,
 }
 
+/// What the committer takes from its queue for one round.
+#[derive(Default)]
+struct Taken {
+    group: Vec<Pending>,
+    barriers: Vec<Done>,
+    pictures: Vec<PictureAnswer>,
+    installs: Vec<Install>,
+    closing: Vec<oneshot::Sender<()>>,
+}
+
 /// How a group is committed.
 #[derive(Clone, Copy, Debug)]
 struct Commit {
@@ -827,39 +940,32 @@ impl<E: Env> Committer<E> {
             let Some(first) = self.inbox.recv().await else {
                 break;
             };
-            let mut group = Vec::new();
-            let mut barriers = Vec::new();
-            let mut closing = Vec::new();
-            let mut bytes = 0_usize;
-            let mut next = Some(first);
-            while let Some(msg) = next.take() {
-                match msg {
-                    Msg::Txn(txn, answer) => {
-                        bytes = bytes.saturating_add(txn.size());
-                        group.push((txn, answer));
-                    }
-                    Msg::Barrier(done) => barriers.push(done),
-                    Msg::Close(ack) => closing.push(ack),
-                }
-                // A barrier ends its group: the transactions after it may wait for the next.
-                let open = closing.is_empty() && barriers.is_empty();
-                if open && group.len() < self.max_txns && bytes < self.max_bytes {
-                    next = self.inbox.try_recv().ok();
-                }
-            }
+            let Taken {
+                group,
+                mut barriers,
+                pictures,
+                installs,
+                mut closing,
+            } = self.take(first);
+            // A picture is taken after a durable commit: a barrier's.
+            let pictured = if pictures.is_empty() {
+                None
+            } else {
+                let (done, made) = oneshot::channel();
+                barriers.push(done);
+                Some(made)
+            };
             self.commit(group, barriers).await;
+            if let Some(made) = pictured {
+                self.picture(pictures, made).await;
+            }
+            for install in installs {
+                self.install(install).await;
+            }
             if !closing.is_empty() {
                 self.inbox.close();
                 while let Ok(msg) = self.inbox.try_recv() {
-                    match msg {
-                        Msg::Txn(_, answer) => {
-                            let _ = answer.send(Err(MetaError::Closed));
-                        }
-                        Msg::Barrier(done) => {
-                            let _ = done.send(Err(MetaError::Closed));
-                        }
-                        Msg::Close(ack) => closing.push(ack),
-                    }
+                    msg.refuse(&mut closing);
                 }
                 self.settled.stop();
                 for ack in closing {
@@ -871,11 +977,39 @@ impl<E: Env> Committer<E> {
         self.settled.stop();
     }
 
+    /// Takes `first` and what waits after it, up to the end of a group: a barrier, a
+    /// picture, an install or a close ends it, as do the limits of a group.
+    fn take(&mut self, first: Msg) -> Taken {
+        let mut taken = Taken::default();
+        let mut bytes = 0_usize;
+        let mut next = Some(first);
+        while let Some(msg) = next.take() {
+            match msg {
+                Msg::Txn(txn, answer) => taken.group.push(Pending::Txn(txn, answer)),
+                Msg::Logged(logged, answer) => taken.group.push(Pending::Logged(logged, answer)),
+                Msg::Barrier(done) => taken.barriers.push(done),
+                Msg::Picture(answer) => taken.pictures.push(answer),
+                Msg::Install(install) => taken.installs.push(*install),
+                Msg::Close(ack) => taken.closing.push(ack),
+            }
+            bytes = bytes.saturating_add(taken.group.last().map_or(0, Pending::size));
+            // A barrier ends its group: the transactions after it may wait for the next.
+            let open = taken.closing.is_empty()
+                && taken.barriers.is_empty()
+                && taken.pictures.is_empty()
+                && taken.installs.is_empty();
+            if open && taken.group.len() < self.max_txns && bytes < self.max_bytes {
+                next = self.inbox.try_recv().ok();
+            }
+        }
+        taken
+    }
+
     /// Applies `group` in one commit, and answers each transaction once it is durable, or in
     /// a store that defers, once it is applied; then answers `barriers`. With a barrier, in a
     /// store that defers, the commit is durable, and made even with no transaction if any is
     /// held back.
-    async fn commit(&self, group: Vec<(Txn, Answer)>, barriers: Vec<Done>) {
+    async fn commit(&self, group: Vec<Pending>, barriers: Vec<Done>) {
         let txns = group.len() as u64;
         self.apply(group, barriers).await;
         Counts::add(&self.counts.txns_answered, txns);
@@ -883,7 +1017,7 @@ impl<E: Env> Committer<E> {
     }
 
     /// [`Committer::commit`], uncounted.
-    async fn apply(&self, group: Vec<(Txn, Answer)>, mut barriers: Vec<Done>) {
+    async fn apply(&self, group: Vec<Pending>, mut barriers: Vec<Done>) {
         let held = self.status.held.load(Ordering::SeqCst);
         let durable = !self.defer || !barriers.is_empty() || self.breaks.durable_mid_session;
         let how = Commit {
@@ -899,10 +1033,11 @@ impl<E: Env> Committer<E> {
             }
             return;
         }
-        let (txns, mut answers): (Vec<Txn>, Vec<Answer>) = group.into_iter().unzip();
+        let (works, mut replies): (Vec<Work>, Vec<Reply>) =
+            group.into_iter().map(Pending::split).unzip();
         // Answered before the commit, with the deliberate bugs that do so.
         let early = if self.breaks.answer_before_durable {
-            std::mem::take(&mut answers)
+            std::mem::take(&mut replies)
         } else {
             Vec::new()
         };
@@ -920,9 +1055,9 @@ impl<E: Env> Committer<E> {
             self.env
                 .blocking(move || {
                     let db = db.as_ref().ok_or(MetaError::Closed)?;
-                    apply_group(db.database.writer()?, &txns, how, |outcomes| {
-                        for (answer, outcome) in early.into_iter().zip(outcomes) {
-                            let _ = answer.send(outcome.clone());
+                    apply_group(db.database.writer()?, &works, how, |answers| {
+                        for (reply, answered) in early.into_iter().zip(answers) {
+                            reply.send(Ok(answered.clone()));
                         }
                         for done in early_barriers {
                             let _ = done.send(Ok(()));
@@ -931,14 +1066,14 @@ impl<E: Env> Committer<E> {
                 })
                 .await
         };
-        let (outcomes, made) = match applied {
-            Ok((outcomes, Ok(made))) => (outcomes, made),
+        let (answers, made) = match applied {
+            Ok((answers, Ok(made))) => (answers, made),
             // The deliberate bug that answers a group whose commit failed as if it were
             // stored.
-            Ok((outcomes, Err(error))) if self.breaks.answer_failed_group => {
+            Ok((answers, Err(error))) if self.breaks.answer_failed_group => {
                 self.fail(&error);
-                for (answer, outcome) in answers.into_iter().zip(outcomes) {
-                    let _ = answer.send(outcome);
+                for (reply, answered) in replies.into_iter().zip(answers) {
+                    reply.send(Ok(answered));
                 }
                 for done in barriers {
                     let _ = done.send(Err(error.clone()));
@@ -947,8 +1082,8 @@ impl<E: Env> Committer<E> {
             }
             Ok((_, Err(error))) | Err(error) => {
                 self.fail(&error);
-                for answer in answers {
-                    let _ = answer.send(Err(error.clone()));
+                for reply in replies {
+                    reply.send(Err(error.clone()));
                 }
                 for done in barriers {
                     let _ = done.send(Err(error.clone()));
@@ -961,18 +1096,11 @@ impl<E: Env> Committer<E> {
         } else if made {
             self.status.held.store(true, Ordering::SeqCst);
         }
-        let last = outcomes
-            .iter()
-            .filter_map(|outcome| match outcome {
-                Ok(Outcome::Committed { revision }) => Some(*revision),
-                _ => None,
-            })
-            .max();
-        if let Some(last) = last {
+        if let Some(last) = answers.iter().flat_map(Answered::revisions).max() {
             self.settled.advance(last);
         }
-        for (answer, outcome) in answers.into_iter().zip(outcomes) {
-            let _ = answer.send(outcome);
+        for (reply, answered) in replies.into_iter().zip(answers) {
+            reply.send(Ok(answered));
         }
         for done in barriers {
             let _ = done.send(Ok(()));
@@ -1056,14 +1184,12 @@ fn version(
     }
 }
 
-/// The answer to each transaction of a group.
-type Outcomes = Vec<Result<Outcome, MetaError>>;
-
-/// Applies `txns` in order, in one write transaction committed as `how` says: with immediate
-/// durability, or held back. Calls `before_commit` with the answer of each, then commits;
-/// returns the answers and how the commit went: whether it made a commit. An error before
-/// the commit stores nothing of the group; a commit that failed may have stored all of it,
-/// or nothing.
+/// Applies `works` in order, in one write transaction committed as `how` says: with
+/// immediate durability, or held back. A batch of a log's entries writes the group's record
+/// in the same transaction as its writes. Calls `before_commit` with the answer of each,
+/// then commits; returns the answers and how the commit went: whether it made a commit. An
+/// error before the commit stores nothing of the group; a commit that failed may have
+/// stored all of it, or nothing.
 ///
 /// A durable commit is in two phases (see [`begin_write`]): two syncs, which the
 /// transactions of a group share, and which make durable every commit held back before it.
@@ -1071,15 +1197,15 @@ type Outcomes = Vec<Result<Outcome, MetaError>>;
 /// `how` says to make durable what is held back.
 fn apply_group(
     db: &Database,
-    txns: &[Txn],
+    works: &[Work],
     how: Commit,
-    before_commit: impl FnOnce(&[Result<Outcome, MetaError>]),
-) -> Result<(Outcomes, Result<bool, MetaError>), MetaError> {
+    before_commit: impl FnOnce(&[Answered]),
+) -> Result<(Vec<Answered>, Result<bool, MetaError>), MetaError> {
     let mut write = begin_write(db)?;
     if !how.durable {
         write.set_durability(Durability::None).map_err(engine)?;
     }
-    let mut answers = Vec::with_capacity(txns.len());
+    let mut answers = Vec::with_capacity(works.len());
     let changed = {
         let state = write.open_table(STATE).map_err(engine)?;
         let start = revision(&state)?;
@@ -1088,17 +1214,20 @@ fn apply_group(
             state,
             revision: start,
         };
-        for txn in txns {
-            match machine::apply(&mut group, txn) {
-                Ok(outcome) => answers.push(Ok(outcome)),
-                // Found before any write: the transaction changed nothing.
-                Err(error @ (MetaError::Invalid(_) | MetaError::RevisionExhausted)) => {
-                    answers.push(Err(error));
+        let mut record = None;
+        for work in works {
+            answers.push(match work {
+                Work::Txn(txn) => Answered::Txn(apply_one(&mut group, txn)?),
+                Work::Logged(logged) => {
+                    record = Some(&logged.state);
+                    Answered::Logged(group::apply_entries(&mut group, &logged.txns)?)
                 }
-                Err(error) => return Err(error),
-            }
+            });
         }
-        group.revision != start
+        if let Some(record) = record {
+            group::write_state(&write, record)?;
+        }
+        group.revision != start || record.is_some()
     };
     before_commit(&answers);
     let committed = if (changed && !how.roll_back) || how.always {
@@ -1107,6 +1236,17 @@ fn apply_group(
         write.abort().map(|()| false).map_err(engine)
     };
     Ok((answers, committed))
+}
+
+/// Applies the valid transaction `txn` to `group`: its outcome, or why it is invalid, found
+/// before any write; or the error of the store, which stops the group.
+fn apply_one(group: &mut Group<'_>, txn: &Txn) -> Result<Result<Outcome, MetaError>, MetaError> {
+    match machine::apply(group, txn) {
+        Ok(outcome) => Ok(Ok(outcome)),
+        // Found before any write: the transaction changed nothing.
+        Err(error @ (MetaError::Invalid(_) | MetaError::RevisionExhausted)) => Ok(Err(error)),
+        Err(error) => Err(error),
+    }
 }
 
 /// A write transaction that commits in two phases, with immediate durability.

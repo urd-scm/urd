@@ -9,6 +9,7 @@ mod support;
 mod agreement;
 mod deferred;
 mod determinism;
+mod group;
 mod local;
 mod many;
 mod placed;
