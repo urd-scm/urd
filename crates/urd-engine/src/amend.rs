@@ -353,8 +353,10 @@ async fn changes_of<E: Env, O: ObjectBackend, M: MetaBackend>(
         let before = file_at(engine, parent_tree, &path).await?;
         match change {
             FileChange::Delete => {
-                if before.is_none() && now.is_some() {
-                    // A file the changeset added, taken out.
+                let held = matches!(old.get(&path), Some(FileChange::Conflict { .. }));
+                if before.is_none() && (now.is_some() || held) {
+                    // A file the changeset added, or a conflict it holds where the parent
+                    // has no file, taken out.
                     changes.remove(&path);
                 } else {
                     // A file of the parent; or of neither, refused as the same deletion on a
