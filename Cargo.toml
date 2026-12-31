@@ -31,6 +31,7 @@ hyper-util = { version = "0.1.20", default-features = false }
 imara-diff = { version = "0.2.0", default-features = false }
 jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+openraft = { version = "0.10.2", default-features = false, features = ["tokio-rt"] }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 proptest = "1.12.0"
 protox = "0.10.0"
@@ -119,6 +120,7 @@ turmoil = "0.7.2"
 urd-env = { path = "crates/urd-env" }
 urd-meta = { path = "crates/urd-meta" }
 urd-proto = { path = "crates/urd-proto" }
+urd-raft = { path = "crates/urd-raft" }
 urd-segstore = { path = "crates/urd-segstore" }
 urd-store = { path = "crates/urd-store" }
 urd-types = { path = "crates/urd-types" }
