@@ -272,13 +272,14 @@ async fn of_mounted<E: Env>(
         ));
     };
     let tree = client.root_tree(head).await.map_err(failed)?;
+    let there = mounted::held_at(&client, head, &[]).await.map_err(failed)?;
     let moved = mounted::move_to(
         context.env(),
         &control,
         mounted,
         kept.changeset,
         (head, tree, version),
-        (Some(&follows), allowed),
+        (Some(&follows), allowed, there),
     )
     .await?;
     Ok(Switched {

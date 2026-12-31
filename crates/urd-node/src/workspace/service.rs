@@ -94,6 +94,17 @@ impl<E: Env> pn::Workspaces for WorkspaceService<E> {
         Response::ok(moved)
     }
 
+    async fn resolve(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pn::ResolveRequest>,
+    ) -> ServiceResult<pn::ResolveResponse> {
+        self.workspaces.ready().await;
+        // Boxed: a resolution holds the calls of its server, which are large.
+        let resolved = Box::pin(self.workspaces.resolve(request.to_owned_message())).await?;
+        Response::ok(resolved)
+    }
+
     async fn redirect(
         &self,
         _ctx: RequestContext,

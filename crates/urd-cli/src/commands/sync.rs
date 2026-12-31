@@ -70,7 +70,7 @@ use crate::checkout::{Checkout, Follows};
 use crate::cli::SyncArgs;
 use crate::commands::export::no_such;
 use crate::commands::land::DEFAULT_ONTO;
-use crate::conflicts::{self, HeldEntry};
+use crate::conflicts::{self, HeldEntry, WhyEntry};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::follow;
@@ -478,7 +478,7 @@ async fn keep_why<E: Env>(env: &E, location: &Location, held: &[HeldEntry]) -> R
             && let Some(shown) = record.held.get_mut(&path)
             && shown.conflict.to_string() == entry.conflict
         {
-            shown.why.clone_from(&entry.why);
+            shown.why = entry.why.iter().map(WhyEntry::why).collect();
             changed = true;
         }
     }
@@ -557,13 +557,16 @@ async fn of_mounted<E: Env>(
     let mut to = base;
     if let Some((head, version)) = target {
         let tree = client.root_tree(head).await.map_err(|e| failed(&e))?;
+        let held = mounted::held_at(&client, head, &rebased.held)
+            .await
+            .map_err(|e| failed(&e))?;
         moved = mounted::move_to(
             context.env(),
             &control,
             mounted,
             base,
             (head, tree, version),
-            (None, allowed),
+            (None, allowed, held),
         )
         .await?;
         to = head;

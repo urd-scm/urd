@@ -29,7 +29,9 @@
 //! problems, as such an entry can't be made there, and gives a `token`: `--since TOKEN`
 //! then gives only the files that changed since that answer, and says whether the daemon
 //! knew each change since (`complete`), giving every file that differs when it did not.
-//! `--since` is refused elsewhere.
+//! `--since` is refused elsewhere. Its conflicts are listed as in a materialized working
+//! copy, from the daemon's record of them, and why from the repository where the record
+//! has none.
 //!
 //! **Regions**: the folder of a region the user doesn't read is left out of the working copy
 //! (see [`access`](crate::access)), and of the head's tree the status compares it with:
@@ -43,10 +45,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Serialize, Serializer};
-use urd_engine::RegionAccess;
+use urd_engine::{RegionAccess, RepoApi as _};
 use urd_env::Env;
 use urd_proto::node::v1 as pn;
 use urd_types::changeset::FileKind;
+use urd_types::conflict::{OURS_SUFFIX, THEIRS_SUFFIX};
 use urd_types::hash::Hash;
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::path::{PathError, RepoPath};
@@ -60,6 +63,7 @@ use crate::mounted::{self, Mounted};
 use crate::output::{Answer, Document};
 use crate::repo::{self, for_person};
 use crate::repository::Location;
+use crate::url::RepoUrl;
 
 /// The answer of `urd status`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -119,7 +123,12 @@ impl HeldEntry {
             kind: held.shown.kind.word(),
             form: held.shown.form.word(),
             state: held.state.word(),
-            why: held.shown.why.clone(),
+            why: held
+                .shown
+                .why
+                .iter()
+                .map(conflicts::WhyEntry::from_why)
+                .collect(),
         }
     }
 
@@ -253,7 +262,7 @@ pub async fn run<E: Env>(args: &StatusArgs, context: &mut Context<E>) -> Result<
     let mut scanned = repo::scan(&env, &repo.engine, &location, &rules, &mut warnings).await;
     if let Ok(scanned) = &mut scanned {
         let head = scanned.workspace.head;
-        if let Err(error) = scanned.conflicts.ask_why(&repo.engine, head).await {
+        if let Err(error) = conflicts::ask_why(&mut scanned.conflicts, &repo.engine, head).await {
             warnings.push(format!(
                 "why the other side changed the conflicted paths is not known: {error}"
             ));
@@ -344,7 +353,7 @@ pub(crate) fn answer(
 ///
 /// `no-daemon` if its daemon does not run; the daemon's failures.
 async fn of_mounted<E: Env>(
-    context: &Context<E>,
+    context: &mut Context<E>,
     mounted: &Mounted,
     since: Option<&str>,
 ) -> Result<Status, Failure> {
@@ -354,9 +363,31 @@ async fn of_mounted<E: Env>(
         .status(&mounted.workspace, since)
         .await
         .map_err(|error| repo::engine_failure(&error, &location))?;
+    let head = answer
+        .workspace
+        .as_option()
+        .map(|workspace| id_of(&workspace.changeset))
+        .transpose()
+        .map_err(|error| bad_answer(&location, &error))?
+        .map(ChangesetId::from_hash);
+    let mut conflicted = answer
+        .conflicts
+        .iter()
+        .map(|held| held_entry(held, &location))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(head) = head
+        && let Err(error) = ask_mounted_why(context, mounted, head, &mut conflicted).await
+    {
+        context.warn(format!(
+            "why the other side changed the conflicted paths is not known: {error}"
+        ));
+    }
     let mut entries = Vec::with_capacity(answer.changes.len());
     let mut text = String::new();
     for change in &answer.changes {
+        if holds(&conflicted, &change.path) {
+            continue;
+        }
         let entry = mounted_change(change, &location)?;
         let letter = match entry.change {
             "added" => 'A',
@@ -368,24 +399,100 @@ async fn of_mounted<E: Env>(
         let _ = writeln!(text, "{letter}  {}", path.display());
         entries.push(entry);
     }
+    for entry in &conflicted {
+        let path = RepoPath::new(&entry.path).map_err(|error| bad_answer(&location, &error))?;
+        text.push_str(&entry.line(&for_person(
+            context.cwd(),
+            &system_path(&location.top, &path),
+        )));
+    }
     if text.is_empty() {
         text.push_str("no changes\n");
     }
-    let head = answer
-        .workspace
-        .as_option()
-        .map(|workspace| id_of(&workspace.changeset))
-        .transpose()
-        .map_err(|error| bad_answer(&location, &error))?
-        .map(ChangesetId::from_hash);
     Ok(Status {
         head,
         changes: entries,
         problems: Vec::new(),
-        conflicts: Vec::new(),
+        conflicts: conflicted,
         token: Some(answer.token.clone()),
         complete: since.map(|_| answer.complete),
         text,
+    })
+}
+
+/// The entry of the conflicted path `held` of a daemon's answer, for the working copy at
+/// `location`.
+fn held_entry(held: &pn::HeldConflict, location: &Location) -> Result<HeldEntry, Failure> {
+    let bad = |what: &str| bad_answer(location, &format!("{}: {what}", held.path));
+    let kind =
+        urd_wc::conflict::kind_named(&held.kind).ok_or_else(|| bad("a kind it knows not"))?;
+    let form = match held.form.as_str() {
+        "markers" => "markers",
+        "sides" => "sides",
+        _ => return Err(bad("a form it knows not")),
+    };
+    let state = match held.state.as_str() {
+        "unresolved" => "unresolved",
+        "resolved" => "resolved",
+        _ => return Err(bad("a state it knows not")),
+    };
+    Ok(HeldEntry {
+        path: held.path.clone(),
+        conflict: id_of(&held.conflict)
+            .map_err(|error| bad(&error))?
+            .to_string(),
+        kind: kind.word(),
+        form,
+        state,
+        why: held.why.iter().map(mounted::why_entry).collect(),
+    })
+}
+
+/// Gives each entry of `entries` that has no why the one the repository of the virtual
+/// working copy `mounted` keeps with `head`, as [`conflicts::ask_why`] does for a
+/// materialized one. Nothing is asked if each has one.
+///
+/// # Errors
+///
+/// Why the repository could not be asked.
+async fn ask_mounted_why<E: Env>(
+    context: &Context<E>,
+    mounted: &Mounted,
+    head: ChangesetId,
+    entries: &mut [HeldEntry],
+) -> Result<(), String> {
+    if entries.iter().all(|entry| !entry.why.is_empty()) {
+        return Ok(());
+    }
+    let url = RepoUrl::parse(&mounted.url).map_err(|failure| failure.to_string())?;
+    let client = repo::client(context, &url)
+        .await
+        .map_err(|failure| failure.to_string())?;
+    let kept = client
+        .conflicts(head)
+        .await
+        .map_err(|error| error.to_string())?;
+    for kept in kept {
+        let conflict = kept.conflict.to_string();
+        let entry = entries.iter_mut().find(|entry| {
+            entry.why.is_empty() && entry.path == kept.path.as_str() && entry.conflict == conflict
+        });
+        if let Some(entry) = entry {
+            entry.why = kept.why.iter().map(conflicts::WhyEntry::of).collect();
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is a conflicted path of `held`, or a side file shown for one: a status
+/// lists it apart from the changes.
+fn holds(held: &[HeldEntry], path: &str) -> bool {
+    held.iter().any(|entry| {
+        entry.path == path
+            || (entry.form == "sides"
+                && [OURS_SUFFIX, THEIRS_SUFFIX]
+                    .iter()
+                    .any(|suffix| path.strip_suffix(suffix) == Some(entry.path.as_str())))
     })
 }
 

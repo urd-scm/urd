@@ -195,6 +195,25 @@ impl Control {
         Ok(answer.into_owned())
     }
 
+    /// Settles conflicts the head of a working copy holds, as `request` says: what each path
+    /// takes amended into the changeset that holds its conflict, the working copy moved onto
+    /// the new head.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the call. A refusal of the daemon's own is in the answer.
+    pub async fn resolve(&self, request: pn::ResolveRequest) -> Result<pn::ResolveResponse, Error> {
+        let answer = self
+            .client
+            .call_with(|connection, config, options| async move {
+                pn::WorkspacesClient::new(connection, config)
+                    .resolve_with_options(request, options)
+                    .await
+            })
+            .await?;
+        Ok(answer.into_owned())
+    }
+
     /// Every working copy of the daemon.
     ///
     /// # Errors

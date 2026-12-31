@@ -21,6 +21,8 @@ mod links;
 #[cfg(unix)]
 mod login;
 #[cfg(target_os = "linux")]
+mod mount_conflicts;
+#[cfg(target_os = "linux")]
 mod mount_writes;
 #[cfg(target_os = "linux")]
 mod mounts;

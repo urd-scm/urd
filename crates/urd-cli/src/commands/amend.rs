@@ -853,6 +853,9 @@ fn refusal(
                 reference: String::new(),
             },
         ),
+        buffa::EnumValue::Known(pn::Refusal::REFUSAL_CONFLICTED) => {
+            commit::conflicted(refused, location, "an amend")
+        }
         _ => commit::refusal(refused, head, location, cwd),
     }
 }

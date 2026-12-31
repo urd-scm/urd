@@ -81,6 +81,20 @@
 //! server's head says it took the changeset, and is forgotten if it did not: the working
 //! copy is where the server's head says.
 //!
+//! # Conflicts
+//!
+//! A head that holds conflicts shows them as a materialized working copy writes them, and
+//! the record of the working copy keeps them: each conflicted path, its conflict, the
+//! files shown, and why the other side changed it, as the sync that held it said. A move
+//! request names the conflicts of where it goes, as the server says; the move keeps them in
+//! the record before it starts, so that one finished at the daemon's start keeps them too,
+//! and the record names them with the new head in one write. A working copy mounted asks
+//! the server; a commit's move keeps those of its parent. A status says how each stands, a
+//! commit of a change at one is refused before the server is asked, and a resolution
+//! ([`Control::resolve`](crate::Control::resolve)) amends the changesets that hold them, as
+//! a materialized working copy's `urd resolve` does, then moves the working copy onto the
+//! new head.
+//!
 //! # Over NFS
 //!
 //! A working copy mounted with the backend `nfs` is served over NFS version 3 on the
@@ -90,6 +104,7 @@
 //! changed through the mount. Its paths are not redirected.
 
 mod commit;
+mod conflicts;
 mod service;
 mod source;
 mod syntax;
@@ -213,6 +228,10 @@ struct Record {
     /// privileged helper only).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     allow_root: bool,
+    /// The conflicts its head holds, as its mount shows them, in the order of the paths
+    /// (see [`conflicts`]): written with the changeset, in the same record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    conflicts: Vec<conflicts::ConflictLine>,
 }
 
 /// Where a working copy is going, written in its record before it goes, durably: a commit
@@ -233,6 +252,11 @@ struct Pending {
     /// What it follows there, if not what it follows now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follows: Option<String>,
+    /// The conflicts the changeset holds, as the server said, with why the other side
+    /// changed each path, once known: `None` for those of the changeset it leaves, as a
+    /// commit, which may touch none, holds them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflicts: Option<Vec<conflicts::HeldLine>>,
 }
 
 type Overlay<E> = StoreOverlay<E, LocalMeta<E>>;
@@ -926,12 +950,13 @@ impl<E: Env> Workspaces<E> {
             binds: Vec::new(),
             nfs,
             allow_root: request.allow_root,
+            conflicts: Vec::new(),
         };
         let (fs, folder, written) = (env.fs().clone(), self.folder(&id), record.clone());
         env.blocking(move || write_record(&fs, &folder, &written))
             .await
             .map_err(unavailable("writing the working copy's record"))?;
-        let opened = self.open(record).await;
+        let mut opened = self.open(record).await;
         // A new one that does not mount is not kept, nor tried again.
         if let Some(error) = opened.error {
             let (fs, folder, top) = (env.fs().clone(), self.folder(&id), opened.record.top);
@@ -943,10 +968,51 @@ impl<E: Env> Workspaces<E> {
                 .await;
             return Err(ConnectError::failed_precondition(error));
         }
+        self.held_at_mount(&mut opened).await;
         let message = workspace(&opened);
         tracing::info!(%id, top = %opened.record.top.display(), url = %opened.record.url, "a working copy is mounted");
         kept.insert(id, opened);
         Ok(message)
+    }
+
+    /// Keeps in the record of the working copy `kept`, just mounted, the conflicts its head
+    /// holds, as the server says, each as its mount shows it: none, said in the log, if the
+    /// server can't say.
+    async fn held_at_mount(&self, kept: &mut Kept<E>) {
+        let Some(served) = &kept.served else {
+            return;
+        };
+        let vfs = Arc::clone(served.vfs());
+        let shown = async {
+            let (client, _) = self.upstream(&kept.record, &kept.legacy).await?;
+            let at = changeset_of(&kept.record).map_err(|error| error.to_string())?;
+            let held = conflicts::held_at(&client, at)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>(conflicts::moved(&vfs, &[], &held).await)
+        }
+        .await;
+        let lines = match shown {
+            Ok(lines) if lines.is_empty() => return,
+            Ok(lines) => lines,
+            Err(error) => {
+                tracing::warn!(id = %kept.record.id, %error, "the conflicts of a working copy mounted are not known");
+                return;
+            }
+        };
+        kept.record.conflicts = lines;
+        let env = &self.shared.env;
+        let (fs, folder, written) = (
+            env.fs().clone(),
+            self.folder(&kept.record.id),
+            kept.record.clone(),
+        );
+        if let Err(error) = env
+            .blocking(move || write_record(&fs, &folder, &written))
+            .await
+        {
+            tracing::warn!(id = %kept.record.id, %error, "the conflicts of a working copy mounted are not kept");
+        }
     }
 
     /// Unmounts the working copy `request` names, and forgets it: whether a program still
@@ -1322,12 +1388,14 @@ impl<E: Env> Workspaces<E> {
             })
     }
 
-    /// The status of the working copy `request` names, its changes made durable first.
+    /// The status of the working copy `request` names, its changes made durable first; and
+    /// how each conflict its head holds stands, as a materialized working copy's status
+    /// says it.
     pub(crate) async fn status(
         &self,
         request: &pn::StatusRequest,
     ) -> Result<pn::StatusResponse, ConnectError> {
-        let (vfs, message) = {
+        let (vfs, message, lines) = {
             let kept = self.kept.lock().await;
             let id = Self::named(&kept, &request.workspace, "")?;
             let kept = &kept[&id];
@@ -1338,14 +1406,19 @@ impl<E: Env> Workspaces<E> {
                     kept.error.as_deref().unwrap_or("unknown")
                 )));
             };
-            (Arc::clone(served.vfs()), workspace(kept))
+            let lines = kept.record.conflicts.clone();
+            (Arc::clone(served.vfs()), workspace(kept), lines)
         };
         let failed = |error: VfsError| ConnectError::unavailable(format!("its status: {error}"));
         // What a status says changed outlives a crash of the daemon: made durable first.
         vfs.sync().await.map_err(failed)?;
+        let record = conflicts::record_of(&lines);
+        let mut full: Option<Arc<Status>> = None;
         let (changes, token, complete) = if request.since.is_empty() {
             let status: Arc<Status> = vfs.status().await.map_err(failed)?;
-            (status.changes.clone(), status.token, true)
+            let answer = (status.changes.clone(), status.token, true);
+            full = Some(status);
+            answer
         } else {
             let since: JournalToken = request.since.parse().map_err(|_| {
                 ConnectError::invalid_argument(format!(
@@ -1356,11 +1429,22 @@ impl<E: Env> Workspaces<E> {
             let status = vfs.status_since(since).await.map_err(failed)?;
             (status.changes, status.token, status.complete)
         };
+        // A conflict stands by the whole status, whatever changed since a token.
+        let held = match full {
+            _ if record.held.is_empty() => Ok(Vec::new()),
+            Some(status) => conflicts::states(&vfs, &record, &status.changes).await,
+            None => {
+                let status = vfs.status().await.map_err(failed)?;
+                conflicts::states(&vfs, &record, &status.changes).await
+            }
+        }
+        .map_err(ConnectError::unavailable)?;
         Ok(pn::StatusResponse {
             changes: changes.iter().map(service::change).collect(),
             token: token.to_string(),
             complete,
             workspace: buffa::MessageField::some(message),
+            conflicts: held.iter().map(conflicts::message).collect(),
             ..Default::default()
         })
     }
@@ -1385,7 +1469,8 @@ impl<E: Env> Workspaces<E> {
             .await
             .map_err(ConnectError::unavailable)?;
         let parent = changeset_of(&record)?;
-        let made = match commit::prepare(&held.vfs, &client, parent, &request).await? {
+        let shown = conflicts::record_of(&record.conflicts);
+        let made = match commit::prepare(&held.vfs, &client, (parent, &shown), &request).await? {
             Prepared::Refused(refused) => {
                 return Ok(pn::CommitResponse {
                     refused: buffa::MessageField::some(refused),
@@ -1456,6 +1541,7 @@ impl<E: Env> Workspaces<E> {
             root_tree: Some(tree.hash().to_string()),
             version: Some(version),
             follows: None,
+            conflicts: None,
         });
         self.save(&record)
             .await
@@ -1519,7 +1605,9 @@ impl<E: Env> Workspaces<E> {
             .map(urd_engine::RefName::new)
             .transpose()
             .map_err(|error| ConnectError::invalid_argument(format!("onto: {error}")))?;
-        let prepared = commit::prepare_amend(&held.vfs, &client, (on, target), &request).await?;
+        let shown = conflicts::record_of(&record.conflicts);
+        let prepared =
+            commit::prepare_amend(&held.vfs, &client, (on, target, &shown), &request).await?;
         let commit::Edits {
             files: edits,
             added,
@@ -1550,14 +1638,9 @@ impl<E: Env> Workspaces<E> {
             .map_err(|error| commit::upstream(&error))?;
         if amended.changed() {
             let new_head = amended.workspace.head.unwrap_or(on);
-            self.follow_amend(
-                &held,
-                &mut record,
-                &client,
-                new_head,
-                amended.workspace.version,
-            )
-            .await?;
+            let to = (new_head, amended.workspace.version);
+            self.follow_amend(&held, &mut record, &client, to, Vec::new())
+                .await?;
         }
         let new = client
             .changesets(&[amended.new])
@@ -1578,18 +1661,26 @@ impl<E: Env> Workspaces<E> {
 
     /// Moves the working copy `held`, whose record is `record`, onto `to`, the new head an
     /// amend on the server made at version `version` of its workspace, as a commit moves it.
+    /// Its conflicts are those the server says `to` holds, if it held any: an amend touches
+    /// none. What the kernel is told of the move is told with the paths `changed` too.
     async fn follow_amend(
         &self,
         held: &Held<E>,
         record: &mut Record,
         client: &RemoteClient,
-        to: ChangesetId,
-        version: u64,
+        (to, version): (ChangesetId, u64),
+        changed: Vec<RepoPath>,
     ) -> Result<(), ConnectError> {
         let tree = client
             .root_tree(to)
             .await
             .map_err(|error| commit::upstream(&error))?;
+        let held_there = if record.conflicts.is_empty() {
+            None
+        } else {
+            let there = conflicts::held_at(client, to).await;
+            Some(there.map_err(|error| commit::upstream(&error))?)
+        };
         let target = Target {
             changeset: to.hash(),
             tree: tree.hash(),
@@ -1602,10 +1693,15 @@ impl<E: Env> Workspaces<E> {
             root_tree: Some(tree.hash().to_string()),
             version: Some(version),
             follows: None,
+            conflicts: held_there,
         });
         self.save(record).await.map_err(ConnectError::unavailable)?;
-        let report = self.go(record, &held.vfs, &target, None).await;
-        tell(held, &report.map_err(ConnectError::unavailable)?).await;
+        let mut report = self
+            .go(record, &held.vfs, &target, None)
+            .await
+            .map_err(ConnectError::unavailable)?;
+        report.changed.extend(changed);
+        tell(held, &report).await;
         Ok(())
     }
 
@@ -1664,11 +1760,15 @@ impl<E: Env> Workspaces<E> {
             version: request.version,
             follows: follows.clone(),
         };
+        // The conflicts it goes to, with why: named before it goes.
+        let held_there =
+            conflicts::held_of(&request.held).map_err(ConnectError::invalid_argument)?;
         record.pending = Some(Pending {
             changeset,
             root_tree: Some(tree),
             version: Some(request.version),
             follows,
+            conflicts: Some(held_there),
         });
         self.save(&record)
             .await
@@ -1698,6 +1798,183 @@ impl<E: Env> Workspaces<E> {
             refused_commands: report.refused.iter().map(service::refused).collect(),
             ..Default::default()
         })
+    }
+
+    /// Settles the conflicts of the working copy `request` names, as a materialized working
+    /// copy's `urd resolve` does: the paths named (each a conflicted path or a side file
+    /// shown for one), or all; what each takes, its file in the working copy or a side; the
+    /// changesets of the workspace that hold them, each amended on the server, the newest
+    /// first, the changesets above rebased; then the files of the sides taken written, the
+    /// side files removed, and the working copy moved onto the new head, as an amend moves
+    /// it, its record of conflicts with it. Refused, before the server is asked, for a path
+    /// that holds no conflict, or a working copy that follows a ref.
+    pub(crate) async fn resolve(
+        &self,
+        request: pn::ResolveRequest,
+    ) -> Result<pn::ResolveResponse, ConnectError> {
+        let held = self.hold(&request.workspace).await?;
+        let _busy = held.busy.lock().await;
+        let mut record = self.settle(&held).await?;
+        let side = match request.take.as_str() {
+            "" => None,
+            side @ ("ours" | "theirs" | "base") => Some(side),
+            other => {
+                return Err(ConnectError::invalid_argument(format!(
+                    "take: {other:?} is no side: ours, theirs or base"
+                )));
+            }
+        };
+        let paths = request
+            .paths
+            .iter()
+            .map(|path| repo_path(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let refuse = |refused: pn::Refused| async {
+            Ok(pn::ResolveResponse {
+                refused: buffa::MessageField::some(refused),
+                workspace: buffa::MessageField::some(self.message(&held.id).await?),
+                ..Default::default()
+            })
+        };
+        let (client, followed) = self
+            .upstream(&record, &held.legacy)
+            .await
+            .map_err(ConnectError::unavailable)?;
+        let Followed::Workspace(name) = followed else {
+            let refused = commit::refused(
+                pn::Refusal::REFUSAL_NO_STACK,
+                "the working copy follows a ref, not a workspace: there is no stack to amend"
+                    .to_owned(),
+            );
+            return refuse(refused).await;
+        };
+        let shown = conflicts::record_of(&record.conflicts);
+        let wanted = match conflicts::wanted(&shown, &paths) {
+            Ok(wanted) => wanted,
+            Err(path) => {
+                let refused = pn::Refused {
+                    refusal: pn::Refusal::REFUSAL_NOT_CONFLICTED.into(),
+                    message: format!("{path} holds no conflict in {}", record.changeset),
+                    path: path.as_str().to_owned(),
+                    ..Default::default()
+                };
+                return refuse(refused).await;
+            }
+        };
+        let status = held.vfs.status().await.map_err(|error| {
+            ConnectError::unavailable(format!("the working copy's status: {error}"))
+        })?;
+        let standing = conflicts::states(&held.vfs, &shown, &status.changes)
+            .await
+            .map_err(ConnectError::unavailable)?;
+        let mut taken = Vec::new();
+        let mut left = Vec::new();
+        for entry in &standing {
+            let chosen = if wanted.contains(&entry.path) {
+                conflicts::take(&held.vfs, entry, side, request.force)
+                    .await
+                    .map_err(ConnectError::unavailable)?
+            } else {
+                None
+            };
+            match chosen {
+                Some(chosen) => taken.push(chosen),
+                None => left.push(entry.path.as_str().to_owned()),
+            }
+        }
+        let call = (name, &request, client);
+        let (resolved, amended) = match self.amend_holders(&held, &mut record, call, taken).await? {
+            Ok(done) => done,
+            Err(refused) => return refuse(refused).await,
+        };
+        Ok(pn::ResolveResponse {
+            workspace: buffa::MessageField::some(self.message(&held.id).await?),
+            resolved,
+            amended,
+            left,
+            ..Default::default()
+        })
+    }
+
+    /// Amends the changesets that hold the conflicts of `taken`, of the workspace `name` of
+    /// the working copy `held` on the server of `client`, the newest first, as `request`
+    /// says who settles them; then writes the sides taken and moves the working copy onto
+    /// the new head. Each path resolved, and each changeset amended; or why the daemon
+    /// refused, before an amend.
+    async fn amend_holders(
+        &self,
+        held: &Held<E>,
+        record: &mut Record,
+        (name, request, client): (urd_engine::WorkspaceName, &pn::ResolveRequest, RemoteClient),
+        taken: Vec<conflicts::Taken>,
+    ) -> Result<Result<Resolution, pn::Refused>, ConnectError> {
+        let upstream = |error: Error| commit::upstream(&error);
+        let on = changeset_of(record)?;
+        if taken.is_empty() {
+            return Ok(Ok((Vec::new(), Vec::new())));
+        }
+        let open = taken.iter().map(|t| (t.path.clone(), t.conflict)).collect();
+        let holders = crate::conflicts::holders(&client, on, open)
+            .await
+            .map_err(upstream)?;
+        let send: Vec<urd_wc::Change> = taken.iter().filter_map(|t| t.send.clone()).collect();
+        if !send.is_empty() {
+            let access = client.region_access().await.map_err(upstream)?;
+            if let Some(refused) = commit::put_contents(&held.vfs, &client, &send, &access).await? {
+                return Ok(Err(refused));
+            }
+        }
+        let onto = request
+            .onto
+            .as_deref()
+            .map(urd_engine::RefName::new)
+            .transpose()
+            .map_err(|error| ConnectError::invalid_argument(format!("onto: {error}")))?;
+        let mut groups: BTreeMap<(usize, ChangesetId), BTreeMap<RepoPath, urd_engine::Edit>> =
+            BTreeMap::new();
+        let mut resolved = Vec::new();
+        for chosen in &taken {
+            if let Some(&(depth, holder)) = holders.get(&chosen.path) {
+                let edits = groups.entry((depth, holder)).or_default();
+                edits.insert(chosen.path.clone(), chosen.edit.clone());
+                resolved.push(pn::ResolvedConflict {
+                    path: chosen.path.as_str().to_owned(),
+                    changeset: holder.hash().as_bytes().to_vec(),
+                    taken: chosen.what.to_owned(),
+                    ..Default::default()
+                });
+            }
+        }
+        let mut version = record.version;
+        let mut new_head = None;
+        let mut amended = Vec::new();
+        for ((_, holder), edits) in groups {
+            let call = urd_engine::Amend {
+                workspace: name.clone(),
+                expected: version,
+                onto: onto.clone(),
+                target: holder,
+                edits,
+                message: None,
+                committer: Some(urd_types::changeset::Person {
+                    name: request.committer_name.clone(),
+                    email: request.committer_email.clone(),
+                }),
+                agent: None,
+            };
+            let done = client.amend(call).await.map_err(upstream)?;
+            version = done.workspace.version;
+            new_head = done.workspace.head;
+            amended.push(amended_holder(&done));
+        }
+        if let Some(to) = new_head {
+            let changed = conflicts::write_taken(&held.vfs, &taken)
+                .await
+                .map_err(ConnectError::unavailable)?;
+            self.follow_amend(held, record, &client, (to, version), changed)
+                .await?;
+        }
+        Ok(Ok((resolved, amended)))
     }
 
     /// What the merges of a move of the working copy of `record` use: the commands
@@ -1937,9 +2214,10 @@ impl<E: Env> Workspaces<E> {
         self.go(record, vfs, &target, None).await.map(Some)
     }
 
-    /// Moves `vfs` to `target`, then its record, durably. Its merges run the commands
-    /// `allowed`, if given, merge by syntax trees, and take and learn the resolutions of its
-    /// repository.
+    /// Moves `vfs` to `target`, then its record, durably, with the conflicts the move under
+    /// way names, as `vfs` shows them now (those it had, if it names none). Its merges run
+    /// the commands `allowed`, if given, merge by syntax trees, and take and learn the
+    /// resolutions of its repository.
     async fn go(
         &self,
         record: &mut Record,
@@ -1956,6 +2234,13 @@ impl<E: Env> Workspaces<E> {
             )
             .await
             .map_err(|error| format!("moving its base: {error}"))?;
+        let held = record
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.conflicts.take());
+        if let Some(held) = held {
+            record.conflicts = conflicts::moved(vfs, &record.conflicts, &held).await;
+        }
         record.changeset = target.changeset.to_string();
         record.root_tree = target.tree.to_string();
         record.version = target.version;
@@ -2390,6 +2675,27 @@ fn amended_response(amended: &urd_engine::Amended, counts: [u64; 3]) -> pn::Comm
     }
 }
 
+/// What a resolution did: each path resolved, and each changeset amended.
+type Resolution = (Vec<pn::ResolvedConflict>, Vec<pn::AmendedHolder>);
+
+/// The message of a changeset a resolution amended.
+fn amended_holder(amended: &urd_engine::Amended) -> pn::AmendedHolder {
+    pn::AmendedHolder {
+        original: amended.old.hash().as_bytes().to_vec(),
+        amended: amended.new.hash().as_bytes().to_vec(),
+        rebased: amended
+            .rebased
+            .iter()
+            .map(|(old, new)| pn::Rebased {
+                original: old.hash().as_bytes().to_vec(),
+                rebased: new.hash().as_bytes().to_vec(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
 /// Tells the kernel of the mount of `held` what the move of its base `report` tells of made
 /// stale. A failure is logged.
 async fn tell<E: Env>(held: &Held<E>, report: &MoveReport) {
@@ -2680,6 +2986,7 @@ mod tests {
             root_tree: Some("dd".to_owned()),
             version: Some(4),
             follows: Some("workspace ada".to_owned()),
+            conflicts: None,
         });
         let again: Record = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
         assert_eq!(again.pending, record.pending);
