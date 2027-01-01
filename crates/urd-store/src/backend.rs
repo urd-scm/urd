@@ -518,6 +518,27 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
         std::future::ready(Ok(()))
     }
 
+    /// Opens ahead what the reads in the public namespaces of `bubbles` need, at once: for
+    /// a call about to read in several bubbles, as a round of lands reads in the bubbles of
+    /// its members, so that its reads do not open them one after the other. It changes
+    /// nothing a call sees, and makes nothing: a bubble never put in, or in the trash, is
+    /// passed over.
+    ///
+    /// The default does nothing: a store that keeps no bubbles, or opens nothing for one,
+    /// has nothing to open.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the store fails: a read that needs what did not open then
+    /// tries again, and fails if it fails again.
+    fn open_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = bubbles;
+        std::future::ready(Ok(()))
+    }
+
     /// Puts each of `bubbles` in the trash, with what it holds (promise 13): from then on,
     /// every call in its namespaces is refused with [`StoreError::InTrash`], and its
     /// objects and its records stay as they are, until [`restore_bubble`](Self::restore_bubble)

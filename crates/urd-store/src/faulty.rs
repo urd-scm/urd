@@ -370,6 +370,11 @@ impl<B: ObjectBackend> ObjectBackend for Faulty<B> {
         self.inner.make_bubble(bubble).await
     }
 
+    /// Never faulted: it changes nothing a call sees.
+    async fn open_bubbles(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
+        self.inner.open_bubbles(bubbles).await
+    }
+
     /// Never faulted: what the store holds is the inner store's.
     async fn drop_bubbles(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
         self.inner.drop_bubbles(bubbles).await
