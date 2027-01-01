@@ -103,11 +103,12 @@ fn unreachable(why: &str) -> Unreachable<GroupTypes> {
     Unreachable::new(&AnyError::error(why))
 }
 
-/// openraft's error for a failed call: an unreachable peer waits before the next try, any
-/// other failure is tried again at once, a few times.
+/// openraft's error for a failed call: an unreachable peer waits before the next try, as
+/// does one whose replies don't decode, which will not change soon; a timeout is tried
+/// again at once, a few times. openraft assumes nothing of what the peer did either way.
 fn rpc_error(error: LinkError) -> RPCError<GroupTypes> {
     match error {
-        LinkError::Unreachable(why) | LinkError::Refused(why) => {
+        LinkError::Unreachable(why) | LinkError::Refused(why) | LinkError::BadReply(why) => {
             RPCError::Unreachable(unreachable(&why))
         }
         LinkError::Timeout => RPCError::Network(NetworkError::from_string("no reply in time")),
@@ -132,7 +133,7 @@ impl<E: Env> PeerLink<E> {
         let answer = links
             .call(self.target, &self.addr, self.group, bytes, timeout)
             .await?;
-        wire::decode_reply(&answer).map_err(|error| LinkError::Refused(error.to_string()))
+        wire::decode_reply(&answer).map_err(|error| LinkError::BadReply(error.to_string()))
     }
 
     async fn vote_call(
@@ -211,9 +212,9 @@ impl<E: Env> RaftNetworkV2<GroupTypes> for PeerLink<E> {
                 LinkError::Timeout => {
                     StreamingError::Network(NetworkError::from_string("no reply in time"))
                 }
-                LinkError::Unreachable(why) | LinkError::Refused(why) => {
-                    StreamingError::Unreachable(unreachable(&why))
-                }
+                LinkError::Unreachable(why)
+                | LinkError::Refused(why)
+                | LinkError::BadReply(why) => StreamingError::Unreachable(unreachable(&why)),
             }),
         }
     }
