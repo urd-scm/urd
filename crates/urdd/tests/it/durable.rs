@@ -60,8 +60,10 @@ const DEFAULT_SEEDS: u64 = 6;
 
 /// The simulated time the nemesis runs for, each seed: long enough that every seed lands,
 /// though each boot opens the repository's group twice (the check, then the first call),
-/// each opening electing its one voter, durably, before it answers.
-const TRIAL: Duration = Duration::from_secs(5);
+/// each opening electing its one voter, durably, before it answers; each workspace made
+/// makes its bubble's store, durably; and each land promotes what it lands out of its
+/// bubble, in two more durable steps before its transaction.
+const TRIAL: Duration = Duration::from_secs(7);
 
 const SERVER: &str = "server";
 const PORT: u16 = 7700;
@@ -322,8 +324,12 @@ async fn verify<O: ObjectBackend, M: MetaBackend>(
     violations
 }
 
-/// Pushes to `violations` what of `facts` is not in `repo`: each changeset read in the
-/// workspace it was made in.
+/// Pushes to `violations` what of `facts` is not in `repo`: each changeset read with no
+/// workspace's context, then, if it is not there, in the workspace it was made in.
+///
+/// A workspace reads the permanent store past its bubble, so a changeset found there reads
+/// in its workspace too; and a check that opened the store of every workspace's bubble, at
+/// every boot, would take the time of the trial from the server.
 async fn shown<O: ObjectBackend, M: MetaBackend>(
     repo: &Engine<SimEnv, O, M>,
     facts: &Facts,
@@ -337,20 +343,28 @@ async fn shown<O: ObjectBackend, M: MetaBackend>(
             }
         }
     }
-    let mut made: BTreeMap<Option<&str>, Vec<ChangesetId>> = BTreeMap::new();
-    for (id, workspace) in &facts.changesets {
-        made.entry(workspace.as_deref()).or_default().push(*id);
+    let made: Vec<ChangesetId> = facts.changesets.keys().copied().collect();
+    let mut missing: BTreeMap<Option<&str>, Vec<ChangesetId>> = BTreeMap::new();
+    for chunk in made.chunks(MAX_ITEMS) {
+        for (id, found) in chunk.iter().zip(repo.changesets(chunk).await?) {
+            if found.is_none() {
+                let workspace = facts.changesets[id].as_deref();
+                missing.entry(workspace).or_default().push(*id);
+            }
+        }
     }
-    for (workspace, changesets) in made {
-        let there = match workspace {
-            Some(name) => repo.in_workspace(&WorkspaceName::new(name).unwrap()),
-            None => repo.clone(),
+    for (workspace, changesets) in missing {
+        let Some(name) = workspace else {
+            for id in changesets {
+                violations.push(format!("changeset {id} shown landed, then lost"));
+            }
+            continue;
         };
+        let there = repo.in_workspace(&WorkspaceName::new(name).unwrap());
         for chunk in changesets.chunks(MAX_ITEMS) {
             for (id, found) in chunk.iter().zip(there.changesets(chunk).await?) {
                 if found.is_none() {
-                    let place = workspace.map_or("landed".to_owned(), |name| format!("in {name}"));
-                    violations.push(format!("changeset {id} shown {place}, then lost"));
+                    violations.push(format!("changeset {id} shown in {name}, then lost"));
                 }
             }
         }
@@ -386,7 +400,8 @@ async fn shown<O: ObjectBackend, M: MetaBackend>(
 }
 
 /// Pushes to `violations` each head of a ref or a workspace of `repo` whose changeset or
-/// tree does not read: a ref's with no workspace's context, a workspace's in it.
+/// tree does not read: a ref's with no workspace's context; a workspace's the same way, or
+/// in it if it is not in the permanent store, as [`shown`] reads.
 async fn whole<O: ObjectBackend, M: MetaBackend>(
     repo: &Engine<SimEnv, O, M>,
     violations: &mut Vec<String>,
@@ -396,14 +411,14 @@ async fn whole<O: ObjectBackend, M: MetaBackend>(
     heads.extend(
         refs.refs
             .iter()
-            .map(|(name, now)| (format!("ref {name}"), repo.clone(), now.head)),
+            .map(|(name, now)| (format!("ref {name}"), None, now.head)),
     );
     let mut after: Option<WorkspaceName> = None;
     loop {
         let page = repo.workspaces(None, after.as_ref(), MAX_PAGE).await?;
         for (name, info) in &page.workspaces {
             if let Some(head) = info.head {
-                heads.push((format!("workspace {name}"), repo.in_workspace(name), head));
+                heads.push((format!("workspace {name}"), Some(name.clone()), head));
             }
         }
         if !page.more {
@@ -411,8 +426,16 @@ async fn whole<O: ObjectBackend, M: MetaBackend>(
         }
         after = page.workspaces.last().map(|(name, _)| name.clone());
     }
-    for (what, repo, head) in heads {
-        match repo.changesets(&[head]).await {
+    for (what, workspace, head) in heads {
+        let mut there = repo.clone();
+        let mut read = there.changesets(&[head]).await;
+        if let (Ok(found), Some(name)) = (&read, workspace)
+            && found.first().is_some_and(Option::is_none)
+        {
+            there = repo.in_workspace(&name);
+            read = there.changesets(&[head]).await;
+        }
+        match read {
             Ok(found) if found.first().is_some_and(Option::is_some) => {}
             found => {
                 violations.push(format!(
@@ -421,7 +444,7 @@ async fn whole<O: ObjectBackend, M: MetaBackend>(
                 continue;
             }
         }
-        if let Err(error) = repo.list_dir(head, None, None, 10).await {
+        if let Err(error) = there.list_dir(head, None, None, 10).await {
             violations.push(format!(
                 "the tree of {head}, head of {what}, does not read: {error}"
             ));
