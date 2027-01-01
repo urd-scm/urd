@@ -392,8 +392,8 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// An undeletion that took its key away first keeps its bubble: the claim leaves that
     /// one out. Only then does the store move to its trash what a drop cut short left out
     /// of it, and remove the bubbles; then their keys go. Each transaction holds at most
-    /// [`SWEEP_OPS`] operations, the task yielding between two, so that reads meanwhile
-    /// wait behind no long commit.
+    /// 100 operations, the task yielding between two, so that reads meanwhile wait behind
+    /// no long commit.
     ///
     /// # Errors
     ///

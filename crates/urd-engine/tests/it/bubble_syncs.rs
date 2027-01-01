@@ -69,12 +69,9 @@ fn kind_of(detail: &str) -> Option<String> {
     // The outcome follows the operation.
     let detail = detail.split(" -> ").next().unwrap_or_default();
     let detail = detail.replace('\\', "/");
-    let (what, at) = if let Some(at) = detail.strip_prefix("sync_dir ") {
-        ("folder", at)
-    } else if let Some(at) = detail.strip_prefix("sync ") {
-        ("file", at)
-    } else {
-        return None;
+    let (what, at) = match detail.strip_prefix("sync_dir ") {
+        Some(at) => ("folder", at),
+        None => ("file", detail.strip_prefix("sync ")?),
     };
     let at = at.strip_prefix(DIR).unwrap_or(at);
     let place = if at.starts_with("/meta/raft") {
@@ -94,7 +91,7 @@ fn kind_of(detail: &str) -> Option<String> {
     } else if at == "/bubbles" || at.is_empty() || at == "/" {
         format!("the folder {at}")
     } else {
-        format!("{at}")
+        at.to_owned()
     };
     Some(format!("{what}: {place}"))
 }

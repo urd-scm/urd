@@ -127,6 +127,9 @@ type Step<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 /// there first; whether the permanent store holds an object, it always asks the store.
 pub(crate) type Held<'a> = &'a (dyn Fn(Hash) -> Option<Stored> + Send + Sync);
 
+/// A record, its key and its value.
+pub(crate) type Record = (Vec<u8>, Vec<u8>);
+
 /// A member of a round that lands, and keeps its work in a bubble.
 pub(crate) struct Member {
     /// Its workspace's bubble.
@@ -230,7 +233,7 @@ pub(crate) async fn made<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
     (bubbles, written, held): (Vec<BubbleId>, BTreeSet<Hash>, Held<'_>),
-    (made, set): (&[ChangesetId], &[(Vec<u8>, Vec<u8>)]),
+    (made, set): (&[ChangesetId], &[Record]),
 ) -> Result<Writes, Error> {
     if bubbles.is_empty() || made.is_empty() {
         return Ok(Writes::default());
