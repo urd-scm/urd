@@ -219,6 +219,8 @@ pub(crate) struct Run {
     pub(crate) end: BTreeMap<u64, NodeReport>,
     /// As [`Shared::cuts_receiving`].
     pub(crate) cuts_receiving: (u64, u64),
+    /// The fewest voters each group had in a membership committed during the run.
+    pub(crate) fewest_voters: BTreeMap<u64, usize>,
 }
 
 impl PartialEq for NodeReport {
@@ -431,6 +433,7 @@ impl World {
             audits,
             cuts_receiving: borrowed.cuts_receiving,
             end: borrowed.reports.clone(),
+            fewest_voters: borrowed.memory.fewest_voters.clone(),
         }
     }
 }

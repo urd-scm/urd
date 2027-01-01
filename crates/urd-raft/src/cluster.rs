@@ -38,7 +38,8 @@
 //! 5. replace the voters: the target's voters that are caught up (within
 //!    [`NodeOptions::catch_up`] entries of the leader's log), keeping as many old voters as
 //!    target voters still catching up, so that a group never has fewer voters while a new
-//!    one catches up; voters that leave become learners;
+//!    one catches up: a voter that leaves as its replacement joins keeps its vote until
+//!    the replacement is caught up; voters that leave become learners;
 //! 6. remove a learner that is no longer a member.
 //!
 //! A node that joins is so added as a learner to the directory, then to each group, and
@@ -649,8 +650,12 @@ fn next_change(status: &GroupStatus, target: &Target<'_>, catch_up: u64) -> Opti
 }
 
 /// The voters that should replace the current ones, if they differ: the target's that are
-/// caught up, and as many of the current ones outside the target, still wanted, as target
-/// voters still catching up.
+/// caught up, and as many of the current ones outside the target, still members of the
+/// cluster (leaving or not), as target voters still catching up: those still wanted first.
+///
+/// A node replaced, one joining as another leaves, so keeps its vote until its replacement
+/// is caught up: the group never counts on fewer voters meanwhile. A node forgotten by the
+/// directory is kept no more.
 fn next_voters(
     status: &GroupStatus,
     target: &Target<'_>,
@@ -676,11 +681,12 @@ fn next_voters(
         .copied()
         .collect();
     let waiting = target.voters.len() - next.len();
-    let keep = current
+    let outside = |id: &&u64| !target.voters.contains(id) && target.map.members.contains_key(id);
+    let (wanted, leaving): (Vec<u64>, Vec<u64>) = current
         .iter()
-        .filter(|id| !target.voters.contains(id) && target.wanted.contains(id))
-        .take(waiting);
-    next.extend(keep);
+        .filter(outside)
+        .partition(|id| target.wanted.contains(id));
+    next.extend(wanted.into_iter().chain(leaving).take(waiting));
     (!next.is_empty() && next != current).then_some(next)
 }
 

@@ -3,7 +3,10 @@
 //! node that leaves is demoted, then removed, group by group, the directory last, then
 //! forgotten. The checks of every run then say that the memberships are the directory's.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
+
+use urd_raft::{GroupStatus, SnapshotSending};
 
 use super::{Faults, Scripted, Setup, World, checks, run_and_check};
 
@@ -63,6 +66,55 @@ fn a_node_that_leaves_is_removed_everywhere_then_forgotten() {
         script: vec![(100, Scripted::Leave(4)), (3_000, Scripted::Restart(2))],
         ..quiet(4)
     });
+}
+
+/// A machine replaced: a node joins and another leaves at once, the new one on a disk whose
+/// syncs are slow and far behind a log purged, so that it catches up late. Every group
+/// keeps three voters all along: the leaving one votes until the new one is caught up.
+#[test]
+fn a_node_replaced_keeps_its_vote_until_its_replacement_catches_up() {
+    for seed in 0..3 {
+        let run = run_and_check(&Setup {
+            spares: 1,
+            domains: vec!["a", "b", "c", "d"],
+            snapshot_every: 10,
+            keep_logs: 0,
+            ballast: 24 << 10,
+            sending: SnapshotSending {
+                chunk: 1024,
+                window: 1,
+                ..Setup::new(seed).sending
+            },
+            script: vec![
+                (100, Scripted::SlowSyncs(4)),
+                (100, Scripted::Join(4)),
+                (100, Scripted::Leave(3)),
+            ],
+            ..quiet(20 + seed)
+        });
+        assert!(run.fewest_voters.len() >= 2, "{:?}", run.fewest_voters);
+        for (group, fewest) in &run.fewest_voters {
+            assert!(
+                *fewest >= 3,
+                "seed {}: group {group} had {fewest} voters in a membership committed while \
+                 the new node caught up",
+                20 + seed
+            );
+        }
+        let voters = run.end.values().find_map(|report| {
+            report
+                .groups
+                .get(&1)
+                .filter(|status| status.leading)
+                .map(GroupStatus::voters)
+        });
+        assert_eq!(
+            voters,
+            Some(BTreeSet::from([1, 2, 4])),
+            "seed {}",
+            20 + seed
+        );
+    }
 }
 
 #[test]
