@@ -129,15 +129,17 @@ mod watch;
 mod wire;
 
 pub use auth::{CLASSES, Guard, OWNED, Public, SIGNED, Writes, class};
-pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, RemoteClient};
+pub use client::{
+    DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, MOVED_TO, Protocol, RemoteClient,
+};
 pub use errors::{RemoteCause, connect_error};
 pub use objects::{
     Answer, BadAnswer, FetchProgress, Fetched, MAX_EXPANDED, MAX_OBJECT_IDS, Object, ObjectStore,
     ObjectsClient, ObjectsError, PART_BYTES, Part, Trees, Wrong, expanded, expanded_in,
 };
 pub use server::{
-    InWorkspace, Resolve, ServiceOptions, WORKSPACE_HEADER, called_repo, router, router_with,
-    router_with_objects, serve,
+    Found, InWorkspace, Resolve, ServiceOptions, WORKSPACE_HEADER, called_repo, router,
+    router_with, router_with_objects, serve,
 };
 pub use view::DEFAULT_PAGE;
 pub use watch::{

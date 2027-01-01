@@ -333,6 +333,23 @@ pub const WORKSPACE_HEADER: &str = "urd-workspace";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InWorkspace(pub WorkspaceName);
 
+/// The repository a server found for the name a call gives, which it leaves in the call's
+/// extensions before the interceptors: for a server whose repositories have permanent ids,
+/// and may be renamed, or called by a name they had.
+///
+/// The [`Guard`](crate::Guard) checks the token against the name the call gave and the id
+/// ([`Target::Known`](urd_auth::Target::Known)), and asks whether the repository is public
+/// of `id:` and the id; every handler of the call reaches the repository by `key`, through
+/// the server's [`Resolve`], so that the whole call reaches the one repository found, even
+/// if its name changes meanwhile. Its answers still name the repository as the call did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// What the server's [`Resolve`] finds the repository by.
+    pub key: String,
+    /// Its permanent id, in hexadecimal.
+    pub id: String,
+}
+
 /// Takes the name of the repository out of the path of each request, into the request's
 /// extensions, and hands the request on with the path the service knows.
 #[derive(Clone)]
@@ -409,7 +426,7 @@ impl<R: Resolve> Handlers<R> {
     pub(crate) fn repo(&self, ctx: &RequestContext) -> Result<Arc<R::Repo>, ConnectError> {
         let name = Self::name(ctx)?;
         self.resolver
-            .resolve_for(name, ctx.extensions())
+            .resolve_for(Self::key(ctx, name), ctx.extensions())
             .ok_or_else(|| ConnectError::not_found(format!("no repository named {name:?}")))
     }
 
@@ -417,7 +434,7 @@ impl<R: Resolve> Handlers<R> {
     pub(crate) fn ref_feed(&self, ctx: &RequestContext) -> Result<RefFeed, ConnectError> {
         self.repo(ctx)?;
         let name = Self::name(ctx)?;
-        self.resolver.ref_feed(name).ok_or_else(|| {
+        self.resolver.ref_feed(Self::key(ctx, name)).ok_or_else(|| {
             ConnectError::unimplemented(format!(
                 "the refs of the repository {name:?} are not watched here"
             ))
@@ -431,11 +448,13 @@ impl<R: Resolve> Handlers<R> {
     ) -> Result<WorkspaceFeed, ConnectError> {
         self.repo(ctx)?;
         let name = Self::name(ctx)?;
-        self.resolver.workspace_feed(name).ok_or_else(|| {
-            ConnectError::unimplemented(format!(
-                "the workspaces of the repository {name:?} are not watched here"
-            ))
-        })
+        self.resolver
+            .workspace_feed(Self::key(ctx, name))
+            .ok_or_else(|| {
+                ConnectError::unimplemented(format!(
+                    "the workspaces of the repository {name:?} are not watched here"
+                ))
+            })
     }
 
     /// Tells the feed of the repository a call is for, if it has one, that the ref `name`
@@ -444,7 +463,7 @@ impl<R: Resolve> Handlers<R> {
         let Ok(repo) = Self::name(ctx) else {
             return;
         };
-        let Some(feed) = self.resolver.ref_feed(repo) else {
+        let Some(feed) = self.resolver.ref_feed(Self::key(ctx, repo)) else {
             return;
         };
         // What the repository answered reads: it is written from its own values.
@@ -501,11 +520,19 @@ impl<R: Resolve> Handlers<R> {
     pub(crate) fn objects(&self, ctx: &RequestContext) -> Result<ObjectStore, ConnectError> {
         self.repo(ctx)?;
         let name = Self::name(ctx)?;
-        self.resolver.objects(name).ok_or_else(|| {
+        self.resolver.objects(Self::key(ctx, name)).ok_or_else(|| {
             ConnectError::unimplemented(format!(
                 "the objects of the repository {name:?} are not served here"
             ))
         })
+    }
+
+    /// What the resolver finds the repository of a call by, whose name is `name`: the key
+    /// of the repository the server found ([`Found`]), or the name.
+    fn key<'a>(ctx: &'a RequestContext, name: &'a str) -> &'a str {
+        ctx.extensions()
+            .get::<Found>()
+            .map_or(name, |found| found.key.as_str())
     }
 
     /// The name of the repository a call is for.
