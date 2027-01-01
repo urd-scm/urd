@@ -244,6 +244,7 @@ pub async fn mint_allowing<E: Env>(
             .collect(),
         users: given(Allows::Users),
         mint: given(Allows::Mint),
+        manage: Vec::new(),
         create: allows.contains(&Allows::Create),
         by: None,
         expires,

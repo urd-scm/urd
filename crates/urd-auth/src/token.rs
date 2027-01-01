@@ -69,8 +69,18 @@ impl FromStr for Op {
 pub enum Repos {
     /// Every repository of the server, written `*`.
     All,
-    /// One repository, by its name.
+    /// One repository, by its name: whichever repository the call finds by that name, a
+    /// repository that takes the name later included.
     One(String),
+    /// One repository, by its permanent id, whatever it is named: a repository that takes
+    /// one of its names later is never reached (see [`Target::Known`](crate::Target::Known)).
+    Id {
+        /// The value of the facts: `id:` and the id, in hexadecimal.
+        id: String,
+        /// Its name when the token was made, which the token carries beside the id for
+        /// display alone (`name($id, $name)`): never checked. Empty if unknown.
+        name: String,
+    },
     /// The repositories the token's own user made, written `+created`: which they are is
     /// asked of the server at each call (see [`People::made`](crate::People::made)), so a
     /// repository made after the token reaches it. Only in a token of written rights.
@@ -78,12 +88,21 @@ pub enum Repos {
 }
 
 impl Repos {
-    /// Its value in the facts `repo`, `right`, `users` and `mint`: the name, `*` or
-    /// `+created`.
+    /// The repository of the permanent id `id`, in hexadecimal, named `name` now.
+    pub fn of_id(id: &str, name: &str) -> Self {
+        Self::Id {
+            id: format!("{ID_PREFIX}{id}"),
+            name: name.to_owned(),
+        }
+    }
+
+    /// Its value in the facts `repo`, `right`, `users`, `mint`, `manage` and `asked`: the
+    /// name, `id:` and the id, `*` or `+created`.
     pub fn as_str(&self) -> &str {
         match self {
             Self::All => ALL_REPOS,
             Self::One(name) => name,
+            Self::Id { id, .. } => id,
             Self::Created => CREATED_REPOS,
         }
     }
@@ -98,8 +117,8 @@ impl fmt::Display for Repos {
 impl FromStr for Repos {
     type Err = TokenError;
 
-    /// `*` for every repository, `+created` for those the token's user made, or a
-    /// repository's name.
+    /// `*` for every repository, `+created` for those the token's user made, `id:` and an
+    /// id for a repository by its id, of no name known, or a repository's name.
     fn from_str(text: &str) -> Result<Self, TokenError> {
         match text {
             "" => Err(TokenError::Invalid {
@@ -107,6 +126,10 @@ impl FromStr for Repos {
             }),
             ALL_REPOS => Ok(Self::All),
             CREATED_REPOS => Ok(Self::Created),
+            id if id.starts_with(ID_PREFIX) => Ok(Self::Id {
+                id: id.to_owned(),
+                name: String::new(),
+            }),
             name => Ok(Self::One(name.to_owned())),
         }
     }
@@ -115,9 +138,13 @@ impl FromStr for Repos {
 /// The value of the facts `repo` and `resource` that stands for every repository.
 pub(crate) const ALL_REPOS: &str = "*";
 
-/// The value of the facts `right`, `users` and `mint` that stands for the repositories the
-/// token's user made: no repository's name starts with `+`.
+/// The value of the facts `right`, `users`, `mint` and `manage` that stands for the
+/// repositories the token's user made: no repository's name starts with `+`.
 pub(crate) const CREATED_REPOS: &str = "+created";
+
+/// What starts the value of a repository by its id in the facts: no repository's name holds
+/// a `:`.
+pub const ID_PREFIX: &str = "id:";
 
 /// What a token grants: the facts of its first block.
 ///
@@ -158,6 +185,9 @@ pub struct Rights {
     /// right of a service acting for them, such as a forge. As the users right, it gives no
     /// access to a repository and an admin's token does not hold it.
     pub mint: Vec<Repos>,
+    /// The repositories it manages: renames, deletes, restores and purges. It gives no
+    /// access to a repository; `admin` of a repository holds it there.
+    pub manage: Vec<Repos>,
     /// Whether it makes repositories: the create right, held on the server, which gives
     /// nothing else of admin, and an admin's token does not hold it either.
     pub create: bool,
@@ -197,9 +227,9 @@ pub enum Via {
     /// A mint at the call of a service acting for people: the user's grants on these
     /// repositories, lowered to `op`, as they are at the call.
     Asked {
-        /// The repositories, by their names: those asked that the service's mint right
-        /// covered.
-        repos: Vec<String>,
+        /// The repositories: those asked that the service's mint right covered, each by
+        /// its id ([`Repos::Id`]), or by its name in a token minted before ids.
+        repos: Vec<Repos>,
         /// The operation asked: `read` or `write`.
         op: Op,
     },
@@ -366,6 +396,7 @@ impl RootKey {
             .and_then(|builder| builder.fact(fact("expires", &[expires])))
             .and_then(|builder| builder.check(expiry))
             .map_err(|error| invalid(&error))?;
+        let builder = with_names(builder, [&grant.repos])?;
         self.sign(env, builder)
     }
 
@@ -385,6 +416,7 @@ impl RootKey {
             .map(|(repos, _)| repos)
             .chain(&rights.users)
             .chain(&rights.mint)
+            .chain(&rights.manage)
         {
             check_repos(repos)?;
         }
@@ -425,10 +457,20 @@ impl RootKey {
                 .fact(fact("mint", &[string(repos.as_str())]))
                 .map_err(|error| invalid(&error))?;
         }
+        for repos in &rights.manage {
+            builder = builder
+                .fact(fact("manage", &[string(repos.as_str())]))
+                .map_err(|error| invalid(&error))?;
+        }
         if let Some(by) = &rights.by {
             builder = minted_by(builder, by)?;
         }
-        let builder = builder
+        let named = rights.grants.iter().map(|(repos, _)| repos);
+        let named = named
+            .chain(&rights.users)
+            .chain(&rights.mint)
+            .chain(&rights.manage);
+        let builder = with_names(builder, named)?
             .fact(fact("expires", &[expires]))
             .and_then(|builder| builder.check(expiry))
             .map_err(|error| invalid(&error))?;
@@ -473,11 +515,17 @@ impl RootKey {
                     return Err(invalid_as("a minted token never allows admin"));
                 }
                 for repo in repos {
-                    check_repos(&Repos::One(repo.clone()))?;
+                    if matches!(repo, Repos::All | Repos::Created) {
+                        return Err(invalid_as(
+                            "a minted token is asked for repositories by their ids or names",
+                        ));
+                    }
+                    check_repos(repo)?;
                     builder = builder
-                        .fact(fact("asked", &[string(repo), string(op.as_str())]))
+                        .fact(fact("asked", &[string(repo.as_str()), string(op.as_str())]))
                         .map_err(|error| invalid(&error))?;
                 }
+                builder = with_names(builder, repos)?;
                 builder = minted_by(builder, by)?;
             }
             (Via::Key(_), Some(_)) => {
@@ -512,6 +560,24 @@ impl RootKey {
             .map_err(|error| invalid(&error))?;
         Ok(Token(token.to_base64().map_err(|error| invalid(&error))?))
     }
+}
+
+/// `builder`, with a fact `name($id, $name)` for each repository of `repos` by its id whose
+/// name is known: for display alone, never checked.
+fn with_names<'a>(
+    mut builder: biscuit_auth::builder::BiscuitBuilder,
+    repos: impl IntoIterator<Item = &'a Repos>,
+) -> Result<biscuit_auth::builder::BiscuitBuilder, TokenError> {
+    for repo in repos {
+        if let Repos::Id { id, name } = repo
+            && !name.is_empty()
+        {
+            builder = builder
+                .fact(fact("name", &[string(id), string(name)]))
+                .map_err(|error| invalid(&error))?;
+        }
+    }
+    Ok(builder)
 }
 
 /// `builder`, with the facts of `by`: `minted_by($id)`, and `agent($model, $id, $program)`
@@ -586,16 +652,31 @@ fn check_user(user: &str) -> Result<(), TokenError> {
     Ok(())
 }
 
-/// Checks that a repository `repos` names is one: not empty, nor `*` or `+created` itself.
+/// Checks that a repository `repos` names is one: a name not empty, nor `*` or `+created`
+/// itself, nor an id's; an id of hexadecimal digits after `id:`.
 fn check_repos(repos: &Repos) -> Result<(), TokenError> {
-    if let Repos::One(name) = repos
-        && (name.is_empty() || name == ALL_REPOS || name == CREATED_REPOS)
-    {
-        return Err(TokenError::Invalid {
-            why: format!("{name:?} is not the name of a repository"),
-        });
+    match repos {
+        Repos::One(name)
+            if name.is_empty()
+                || name == ALL_REPOS
+                || name == CREATED_REPOS
+                || name.starts_with(ID_PREFIX) =>
+        {
+            Err(TokenError::Invalid {
+                why: format!("{name:?} is not the name of a repository"),
+            })
+        }
+        Repos::Id { id, .. }
+            if id.strip_prefix(ID_PREFIX).is_none_or(|hex| {
+                hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            }) =>
+        {
+            Err(TokenError::Invalid {
+                why: format!("{id:?} is not the id of a repository"),
+            })
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// A token that does not read, for the reason `error`.

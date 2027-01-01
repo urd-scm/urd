@@ -332,7 +332,7 @@ impl People for Roster {
                 user.rights_capped(&self.scope_now(key), key.cap())
             }
             Via::Asked { repos, op } => {
-                let scope = repos.iter().cloned().collect();
+                let scope = repos.iter().map(|repo| repo.as_str().to_owned()).collect();
                 // Never the users right, whatever was asked.
                 let op = (*op).min(Op::Write);
                 (user.rights_capped(&scope, op).0, Vec::new())

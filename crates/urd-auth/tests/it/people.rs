@@ -216,7 +216,7 @@ fn the_people_are_asked_by_the_key_of_a_sign_in_or_what_a_mint_asked() {
             &Person {
                 user: "ada".to_owned(),
                 via: Via::Asked {
-                    repos: vec!["mono".to_owned(), "team/web".to_owned()],
+                    repos: vec![one("mono"), one("team/web")],
                     op: Op::Read,
                 },
                 by: Some(MintedBy {
@@ -246,7 +246,7 @@ fn the_people_are_asked_by_the_key_of_a_sign_in_or_what_a_mint_asked() {
             (
                 "ada".to_owned(),
                 Via::Asked {
-                    repos: vec!["mono".to_owned(), "team/web".to_owned()],
+                    repos: vec![one("mono"), one("team/web")],
                     op: Op::Read,
                 }
             ),
@@ -377,6 +377,7 @@ fn a_token_of_written_rights_keeps_them_and_the_people_are_not_asked() {
                 grants: vec![(one("mono"), Op::Write)],
                 users: vec![one("mono")],
                 mint: vec![],
+                manage: Vec::new(),
                 create: false,
                 by: None,
                 expires: now() + Duration::from_hours(8),
@@ -400,7 +401,7 @@ fn a_persons_token_is_minted_only_whole() {
         agent: None,
     };
     let asked = |repos: &[&str], op| Via::Asked {
-        repos: repos.iter().map(|repo| (*repo).to_owned()).collect(),
+        repos: repos.iter().map(|repo| one(repo)).collect(),
         op,
     };
     let key_of = |fingerprint: &str| Via::Key(fingerprint.to_owned());
