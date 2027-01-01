@@ -99,7 +99,7 @@ fn a_write_an_owner_cannot_take_goes_to_a_fallback_and_is_handed_back() {
 }
 
 #[test]
-fn records_an_owner_cannot_take_go_to_a_fallback_and_are_handed_back() {
+fn records_an_owner_cannot_take_stay_on_the_other_owners_until_a_read_repairs_it() {
     in_sim(4, |env| async move {
         let cluster = Cluster::start(&env, 5, 5).await;
         let store = cluster.store(Config::default());
@@ -114,28 +114,27 @@ fn records_an_owner_cannot_take_go_to_a_fallback_and_are_handed_back() {
         let set = store.set_records(vec![(key.clone(), b"v".to_vec())]).await;
         assert_eq!(set.unwrap(), [SetOnce::Stored]);
         settle().await;
-        let holders: Vec<_> = cluster
+        // On the two owners that answered, and on no fallback, with no hint.
+        let mut holders: Vec<_> = cluster
             .record_holders(&key)
             .await
             .into_iter()
             .map(|(n, _)| n)
             .collect();
-        assert!(
-            holders.contains(&owners.fallbacks[0]),
-            "{holders:?}, {owners:?}"
-        );
-        assert_eq!(cluster.hints().await, 1);
-        cluster.up(owners.owners[0]);
-        cluster.hand_off().await;
-        let holders: Vec<_> = cluster
-            .record_holders(&key)
-            .await
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
-        assert!(holders.contains(&owners.owners[0]), "{holders:?}");
+        holders.sort();
+        let mut up = owners.owners[1..].to_vec();
+        up.sort();
+        assert_eq!(holders, up, "{owners:?}");
         assert_eq!(cluster.hints().await, 0);
+        // Back, the owner lacks it until a read finds it on the two others.
+        cluster.up(owners.owners[0]);
         assert_eq!(store.record(&key).await.unwrap(), Some(b"v".to_vec()));
+        settle().await;
+        let holders = cluster.record_holders(&key).await;
+        assert!(
+            holders.iter().any(|(n, _)| *n == owners.owners[0]),
+            "{holders:?}"
+        );
     });
 }
 

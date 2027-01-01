@@ -51,44 +51,54 @@
 //!
 //! # Records
 //!
-//! A record lives on the owners of its key, as an object does on those of its id. A call of
-//! [`set_records`](ObjectBackend::set_records) cuts its records into **runs**: the longest
-//! stretches of records, in their order, whose keys have the same owners. Each run is
-//! written in two steps:
+//! A record lives on the owners of its key, as an object does on those of its id, but on
+//! them alone: never on a fallback. A call of [`set_records`](ObjectBackend::set_records)
+//! cuts its records into **runs**: the longest stretches of records, in their order, whose
+//! keys have the same owners. Each run is written in three steps:
 //!
-//! 1. to its **decider**, the owner with the lowest number (or, if it fails, the next): one
-//!    request for the run, which stores each record in order or finds it set, and stops at
-//!    the first that holds another value ([`StoreError::RecordConflict`]);
-//! 2. then to the other owners at once, with the records before the conflict if there was
-//!    one, with fallbacks and hints as for objects, until `W` copies, the decider's among
-//!    them, are durable.
+//! 1. its keys are read from its owners, all at once, until `R − W + 1` of them answered
+//!    (and [`Config::grace`] more for the others). A record acknowledged is durable on `W`
+//!    owners, so at least one of any `R − W + 1` owners holds it: if one holds a key with
+//!    another value, the run stops before that record, which answers
+//!    [`StoreError::RecordConflict`]. Fewer answers, and the call fails: no value could be
+//!    known to be absent;
+//! 2. the records before that are written to the run's **decider**, the owner with the
+//!    lowest number (or, if it fails, the next): one request, which stores each record in
+//!    order or finds it set, and stops at the first that holds another value;
+//! 3. then to the other owners at once, with the records the decider set, until `W`
+//!    copies, the decider's among them, are durable. An owner that fails is left out, with
+//!    no fallback and no hint: a record on a fallback could be missed by the first step's
+//!    reads. So a record is acknowledged only with `W` owners up; it reaches an owner that
+//!    lacked it when a read finds it on `W` others (below).
 //!
-//! The next run starts only once the one before is durable on `W` nodes. So the promise of
+//! The next run starts only once the one before is durable on `W` owners. So the promise of
 //! `set_records` holds across nodes: **no record is durable on any node before every record
-//! before it is durable on `W` nodes.** Within a run, each node sets the run's records in
+//! before it is durable on `W` owners.** Within a run, each node sets the run's records in
 //! order, each of its transactions durable after the one before, so a node holds a record
-//! only with the records before it. A reader that finds
-//! a record, on an owner or on a fallback, finds each record before it too, as long as fewer
-//! than `W` of the nodes that hold that one are lost: they are its owners, or fallbacks it
-//! asks, since a run takes as fallbacks only the nodes that are fallbacks of each of its
-//! records.
+//! only with the records before it. A reader that finds a record on an owner finds each
+//! record before it too, as long as fewer than `W` of its owners are lost.
 //!
-//! The decider settles races between values: every writer of a key asks the same decider
-//! first, which takes one value and refuses the others; a writer refused writes nothing else.
-//! Records carry facts that recomputing gives again, so two values are a bug elsewhere: if
-//! writers disagree on the decider (it was unreachable for one of them), two values may be
-//! stored, and a read that meets both fails rather than choose.
+//! A value acknowledged is never answered otherwise, and another value for its key is
+//! refused: step 1 meets it. The decider settles races between writers of two values at
+//! once: each asks the same decider first, which takes one value and refuses the others; a
+//! writer refused writes nothing else. What this does not settle: a writer that stopped
+//! between steps 2 and 3, its call failed, may leave a value on the decider alone; if the
+//! decider is then down while another writer sets another value for the key, two values
+//! are stored, one of them never acknowledged, and a read that meets both fails rather
+//! than choose. Records carry facts that recomputing gives again, so two values for a key
+//! are a bug elsewhere.
 //!
 //! A read of records asks the first owner of each key, all keys of one node in one request;
-//! then, for the keys not found, every other node of each at once. When two nodes answer a
-//! value, the values are compared. A key found nowhere is absent only if fewer than `W` of
-//! its nodes did not answer, as for objects.
+//! then, for the keys not found, every other owner of each at once. When two owners answer
+//! a value, the values are compared. A key found nowhere is absent only if fewer than `W`
+//! of its owners did not answer: then `R − W + 1` answered without it, and a record
+//! acknowledged is on `W` owners.
 //!
-//! A value found on `W` nodes or more, after an owner said it lacked it, is written back to
-//! that owner; a value found on fewer is not. Such a record may be one of a run that a
+//! A value found on `W` owners or more, after an owner said it lacked it, is written back
+//! to that owner; a value found on fewer is not. Such a record may be one of a run that a
 //! writer left on its decider alone when it stopped, and writing it elsewhere without the
-//! records before it would break the order: once on `W` nodes, every record before it is on
-//! `W` nodes too, and the repair loses nothing of the order.
+//! records before it would break the order: once on `W` owners, every record before it is
+//! on `W` owners too, and the repair loses nothing of the order.
 //!
 //! # Regions and bubbles
 //!

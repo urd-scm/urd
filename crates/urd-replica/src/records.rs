@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use urd_store::{SetOnce, StoreError};
 
 use crate::map::{ClusterMap, NodeId};
@@ -21,8 +23,6 @@ struct Run {
     end: usize,
     /// The owners, by number: the first is the decider, or the next if it fails.
     owners: Vec<NodeId>,
-    /// The nodes that are fallbacks of each record of the run, in the first one's order.
-    fallbacks: Vec<NodeId>,
 }
 
 /// The records to write back to each owner that lacked them.
@@ -77,27 +77,23 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
     fn runs(&self, placement: &Placement, records: &[(Vec<u8>, Vec<u8>)]) -> Vec<Run> {
         let mut runs: Vec<Run> = Vec::new();
         for (at, (key, _)) in records.iter().enumerate() {
-            let placed = self.placed(placement, Key::Record(key));
-            let mut owners = placed.owners;
+            let mut owners = self.placed(placement, Key::Record(key)).owners;
             owners.sort_unstable();
             match runs.last_mut() {
-                Some(run) if run.owners == owners => {
-                    run.end = at + 1;
-                    run.fallbacks.retain(|node| placed.fallbacks.contains(node));
-                }
+                Some(run) if run.owners == owners => run.end = at + 1,
                 _ => runs.push(Run {
                     start: at,
                     end: at + 1,
                     owners,
-                    fallbacks: placed.fallbacks,
                 }),
             }
         }
         runs
     }
 
-    /// Sets the records of `run`: on its decider first, then on its other owners until `W`
-    /// copies are durable. What the decider answered.
+    /// Sets the records of `run`: reads them from its owners first, then sets those before
+    /// the first that an owner holds with another value on its decider, then on its other
+    /// owners until `W` copies are durable. The records set, and the first conflict.
     async fn set_run(
         &self,
         placement: &Placement,
@@ -105,7 +101,28 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
         records: &Arc<Vec<(Vec<u8>, Vec<u8>)>>,
     ) -> Result<Decided, StoreError> {
         let (_, writes) = self.quorum(placement);
-        let slice = &records[run.start..run.end];
+        let mut slice = &records[run.start..run.end];
+        let held = self.held(run, slice, writes).await?;
+        if let Some((at, _)) = &held {
+            slice = &slice[..*at];
+        }
+        let early = held.map(|(_, conflict)| conflict);
+        if slice.is_empty() {
+            return Ok((Vec::new(), early));
+        }
+        let (set, conflict) = self.decided(run, slice, writes).await?;
+        // A conflict the decider found comes before the one the owners' values showed.
+        Ok((set, conflict.or(early)))
+    }
+
+    /// Sets `slice`, records of `run` that no owner holds with another value as far as the
+    /// owners read, on the decider, then on the other owners until `W` copies are durable.
+    async fn decided(
+        &self,
+        run: &Run,
+        slice: &[(Vec<u8>, Vec<u8>)],
+        writes: usize,
+    ) -> Result<Decided, StoreError> {
         let mut failures = Vec::new();
         let mut answered = None;
         for &decider in &run.owners {
@@ -169,9 +186,10 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
         }
     }
 
-    /// Writes `prefix`, set on `decider`, to the other owners of `run` at once, and to its
-    /// fallbacks with hints for those that fail, until `W` copies are durable, the
-    /// decider's among them. The calls left go on on a task of their own.
+    /// Writes `prefix`, set on `decider`, to the other owners of `run` at once, until `W`
+    /// copies are durable, the decider's among them; never to fallbacks, so that a record
+    /// acknowledged is on `W` owners, where [`held`](Self::held) finds it. The calls left go
+    /// on on a task of their own.
     async fn copy_run(
         &self,
         run: &Run,
@@ -190,7 +208,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             self.inner.config.timeout,
             request,
             judge_set,
-            run.fallbacks.clone(),
+            Vec::new(),
         );
         for &owner in run.owners.iter().filter(|&&owner| owner != decider) {
             quorum.send(owner, None);
@@ -205,19 +223,84 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
         answer
     }
 
+    /// Reads the records of `slice`, of `run`, from its owners, before any is written: the
+    /// first that an owner holds with another value, at its index in `slice`, with the
+    /// conflict to answer. Waits for the answers of `R − W + 1` owners, then [`grace`] for
+    /// the others: every record acknowledged is on `W` owners, so at least one of the owners
+    /// that answered holds it.
+    ///
+    /// [`grace`]: crate::Config::grace
+    async fn held(
+        &self,
+        run: &Run,
+        slice: &[(Vec<u8>, Vec<u8>)],
+        writes: usize,
+    ) -> Result<Option<(usize, StoreError)>, StoreError> {
+        let needed = (run.owners.len() + 1).saturating_sub(writes).max(1);
+        let keys: Vec<Vec<u8>> = slice.iter().map(|(key, _)| key.clone()).collect();
+        let timeout = self.inner.config.timeout;
+        let mut calls: FuturesUnordered<_> = run
+            .owners
+            .iter()
+            .map(|&node| {
+                let request = Request::GetRecords {
+                    repo: self.inner.repo,
+                    keys: keys.clone(),
+                };
+                let call = self.inner.transport.call(node, request);
+                async move { (node, tokio::time::timeout(timeout, call).await) }
+            })
+            .collect();
+        let (mut answered, mut failures, mut first) = (0, Vec::new(), None);
+        let mut until = None;
+        loop {
+            let next = match until {
+                None => calls.next().await,
+                Some(at) => match tokio::time::timeout_at(at, calls.next()).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                },
+            };
+            let Some((node, answer)) = next else { break };
+            match answer {
+                Ok(Ok(Response::Records(values))) if values.len() == slice.len() => {
+                    answered += 1;
+                    first = earliest(first, other_value(slice, &values));
+                    if answered == needed {
+                        until = Some(tokio::time::Instant::now() + self.inner.config.grace);
+                    }
+                }
+                Ok(Ok(other)) => failures.push(format!("{node}: an answer out of turn: {other:?}")),
+                Ok(Err(unreachable)) => failures.push(format!("{node}: {}", unreachable.why)),
+                Err(_) => failures.push(format!("{node}: no answer in time")),
+            }
+        }
+        if answered < needed {
+            return Err(StoreError::failed(format!(
+                "{answered} owners of the records answered, {needed} are needed to know no \
+                 other value is set ({})",
+                failures.join("; ")
+            )));
+        }
+        Ok(first.map(|(at, existing)| {
+            let key = slice[at].0.clone();
+            (at, StoreError::RecordConflict { key, existing })
+        }))
+    }
+
     /// The value of the record `key`.
     pub(crate) async fn read_record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let values = self.read_records(&[key.to_vec()]).await?;
         Ok(values.into_iter().next().flatten())
     }
 
-    /// The values of the records `keys`: each asked of its first node, then, for those not
-    /// found, of every other node of its key at once.
+    /// The values of the records `keys`: each asked of its first owner, then, for those not
+    /// found, of every other owner of its key at once.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Failed`] if two nodes hold two values for one key, or if a key is
-    /// found nowhere and `W` or more of its nodes did not answer.
+    /// [`StoreError::Failed`] if two owners hold two values for one key, or if a key is
+    /// found nowhere and `W` or more of its owners did not answer.
     pub(crate) async fn read_records(
         &self,
         keys: &[Vec<u8>],
@@ -240,12 +323,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             .iter()
             .enumerate()
             .filter(|(at, _)| seen[*at].value.is_none())
-            .flat_map(|(at, p)| {
-                p.owners[1..]
-                    .iter()
-                    .chain(&p.fallbacks)
-                    .map(move |&node| (at, node))
-            })
+            .flat_map(|(at, p)| p.owners[1..].iter().map(move |&node| (at, node)))
             .collect();
         self.ask_records(keys, &rest, &mut seen).await;
         let mut repairs: Repairs = BTreeMap::new();
@@ -276,7 +354,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 }
                 None if seen.unanswered >= writes => {
                     return Err(StoreError::failed(format!(
-                        "{} of the nodes of a record did not answer",
+                        "{} of the owners of a record did not answer",
                         seen.unanswered
                     )));
                 }
@@ -368,6 +446,30 @@ impl Seen {
 }
 
 /// What a node's answer to a write of records says.
+/// The first record of `slice` that `values`, a node's values of its keys, holds with another
+/// value: its index, and that value.
+fn other_value(
+    slice: &[(Vec<u8>, Vec<u8>)],
+    values: &[Option<Vec<u8>>],
+) -> Option<(usize, Vec<u8>)> {
+    slice
+        .iter()
+        .zip(values)
+        .position(|((_, mine), held)| held.as_ref().is_some_and(|held| held != mine))
+        .and_then(|at| values[at].clone().map(|held| (at, held)))
+}
+
+/// The earlier of two records found with another value.
+fn earliest(
+    one: Option<(usize, Vec<u8>)>,
+    two: Option<(usize, Vec<u8>)>,
+) -> Option<(usize, Vec<u8>)> {
+    match (one, two) {
+        (Some(one), Some(two)) => Some(if two.0 < one.0 { two } else { one }),
+        (one, two) => one.or(two),
+    }
+}
+
 fn judge_set(response: Response) -> Verdict<Vec<SetOnce>> {
     match response {
         Response::Set(Ok(set)) => Verdict::Durable(set),
