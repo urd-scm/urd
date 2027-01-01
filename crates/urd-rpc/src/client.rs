@@ -15,8 +15,9 @@
 //! gives it: these checks are a repository's first, so the answer is the same as if it had
 //! been sent.
 //!
-//! A server answers a call that gave an old name of a renamed repository with the header
-//! [`MOVED_TO`], the name it has now: the client keeps the last one it read
+//! A server answers a call that gave an old name of a renamed repository, from a caller who
+//! may read it, with the header [`MOVED_TO`], the name it has now: the client keeps the
+//! last one it read
 //! ([`RemoteClient::moved_to`]), for its user to learn where the repository moved.
 
 use std::fmt;

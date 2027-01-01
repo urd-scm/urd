@@ -128,7 +128,7 @@ mod view;
 mod watch;
 mod wire;
 
-pub use auth::{CLASSES, Guard, OWNED, Public, SIGNED, Writes, class};
+pub use auth::{CLASSES, Guard, OWNED, Passed, Public, SIGNED, Writes, class};
 pub use client::{
     DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, MOVED_TO, Protocol, RemoteClient,
 };
