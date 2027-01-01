@@ -459,6 +459,68 @@ fn a_resolution_learned_lands_the_lines_that_took_the_conflicts_place() {
     });
 }
 
+/// A clash settled two ways by two lands of the ref's history, as the simulation of landing
+/// met it: a line bumped on one side, pinned on the other. A land is settled by the last
+/// resolution the server learned before it merged, its sides as they come or swapped, even
+/// once a land before it taught the clash settled the other way and waits to be learned
+/// from; a resolution learned later replaces that one for the lands after, and changes
+/// nothing of what landed.
+#[test]
+fn a_clash_settled_two_ways_settles_each_land_by_the_last_resolution_learned_before_it() {
+    run(async {
+        let world = MemWorld::new(&["main"]).await;
+        let bumped = |last: &str| lines("e bumped", last);
+        let pinned = |last: &str| lines("e pinned", last);
+        // a and c bump the line from the root, b and d pin it; the ref pins it.
+        let a = world.stack("a", &[(FILE, bumped("l"))], 10).await;
+        let c = world.stack("c", &[(FILE, bumped("l"))], 11).await;
+        let b = world.stack("b", &[(FILE, pinned("l"))], 12).await;
+        let d = world
+            .stack("d", &[(FILE, pinned("l")), ("g", b"g of d\n".to_vec())], 13)
+            .await;
+        world.advance("main", &[(FILE, pinned("l"))], 20).await;
+        for (workspace, version) in [("a", a), ("c", c)] {
+            let refused = same(conflicts(world.land(workspace, version, "main").await));
+            assert_eq!(refused, [conflict(FILE)]);
+        }
+        // a keeps the ref's pin: the server learns it.
+        let version = world
+            .settle("a", "main", &[(FILE, pinned("l of a"))], 30)
+            .await;
+        world.land("a", version, "main").await.unwrap();
+        assert_eq!(world.engine.learn().await.unwrap().kept, 1);
+
+        // The ref bumps the pinned line; c syncs onto it and keeps the ref's bump. Its land
+        // teaches the same clash settled the other way, not learned yet.
+        world.advance("main", &[(FILE, bumped("l of a"))], 40).await;
+        let version = world
+            .settle("c", "main", &[(FILE, bumped("l of c"))], 41)
+            .await;
+        world.land("c", version, "main").await.unwrap();
+
+        // b pins the line the ref bumped: the clash, its sides swapped, settled by the pin.
+        let landed = world.land("b", b, "main").await.unwrap();
+        assert_eq!(landed.merged, [merged(FILE, Some(Step::Known))]);
+        let pinned_tip = landed.tip().unwrap();
+        assert_eq!(world.file(pinned_tip, FILE).await, pinned("l of c"));
+
+        // Learned from c: the bump replaces the pin.
+        assert_eq!(world.engine.learn().await.unwrap().kept, 1);
+        assert_eq!(world.known("main").await, 1);
+
+        // The ref bumps the line again: d, which pins it, is settled by the bump, and b's
+        // land is as it landed.
+        world.advance("main", &[(FILE, bumped("l of c"))], 50).await;
+        let landed = world.land("d", d, "main").await.unwrap();
+        assert_eq!(landed.merged, [merged(FILE, Some(Step::Known))]);
+        let tip = landed.tip().unwrap();
+        assert_eq!(world.file(tip, FILE).await, bumped("l of c"));
+        assert_eq!(world.file(tip, "g").await, b"g of d\n");
+        assert_eq!(world.file(pinned_tip, FILE).await, pinned("l of c"));
+        check_rules(&world.objects, &world.meta).await.unwrap();
+    });
+}
+
 #[test]
 fn a_workspace_that_never_lands_teaches_nothing_and_its_records_go_with_it() {
     run(async {
