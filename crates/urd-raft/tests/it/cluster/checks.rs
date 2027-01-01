@@ -161,7 +161,8 @@ pub(crate) fn problems(setup: &Setup, run: &Run) -> Vec<String> {
 
 /// Once quiet, each group's leader has replicated its whole log to every node of its
 /// membership: no node is left behind, as by a replication that waits on a reply lost with
-/// its node.
+/// its node. And no leader believes a node holds more of the log than the node says it
+/// does: a leader that counts entries a voter does not hold may count a quorum that is not.
 fn stragglers(run: &Run) -> Vec<String> {
     let mut problems = Vec::new();
     let groups: BTreeSet<u64> = run
@@ -176,6 +177,20 @@ fn stragglers(run: &Run) -> Vec<String> {
         for (&node, _) in leader.membership.nodes() {
             let matched = leader.matched.get(&node).copied().flatten();
             let index = matched.map(|log_id| log_id.index);
+            let held = run
+                .end
+                .get(&node)
+                .and_then(|report| report.groups.get(&group))
+                .map(|status| status.last_log_index);
+            if let Some(held) = held
+                && index > held
+            {
+                problems.push(format!(
+                    "group {group}: its leader {} believes node {node} holds the log up to \
+                     {index:?}, the node holds it up to {held:?}",
+                    leader.node
+                ));
+            }
             if index < leader.last_log_index {
                 problems.push(format!(
                     "group {group}: node {node} holds the log up to {index:?} once quiet, \
