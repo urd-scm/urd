@@ -190,6 +190,8 @@ pub(crate) struct Shared {
     pub(crate) memory: checks::Memory,
     /// The clients still running.
     pub(crate) clients_left: u64,
+    /// Whether the admin is at work on a question.
+    pub(crate) admin_busy: bool,
 }
 
 pub(crate) type SharedRef = Rc<RefCell<Shared>>;
@@ -385,6 +387,21 @@ impl World {
         chaos.heal(&mut self.sim, &self.shared);
     }
 
+    /// Runs until the admin has done every change asked of it, at most a minute: the
+    /// changes asked late in the faults are then under way before the cluster settles.
+    pub(crate) fn drain_admin(&mut self) {
+        let deadline = self.sim.elapsed() + Duration::from_secs(60);
+        while self.sim.elapsed() < deadline {
+            {
+                let shared = self.shared.borrow();
+                if shared.admin.is_empty() && !shared.admin_busy {
+                    return;
+                }
+            }
+            self.sim.step().unwrap();
+        }
+    }
+
     /// Lets the cluster settle for `duration`.
     pub(crate) fn settle(&mut self, duration: Duration) {
         self.sim.run_for(duration).unwrap();
@@ -409,10 +426,12 @@ impl World {
 }
 
 /// Runs `setup`: the cluster founded and its repository's group made, then the clients
-/// under the faults, then the cluster healed, quiet, read whole and audited.
+/// under the faults, then the cluster healed, the admin's changes done, quiet, read whole
+/// and audited.
 pub(crate) fn run(setup: &Setup) -> Run {
     let mut world = World::start(setup);
     world.run_clients();
+    world.drain_admin();
     world.settle(Duration::from_secs(10));
     world.finish()
 }
@@ -448,9 +467,14 @@ pub(crate) fn summary(run: &Run) -> String {
     let mut lines = Vec::new();
     for (node, report) in &run.end {
         for (group, status) in &report.groups {
+            let matched: BTreeMap<u64, Option<u64>> = status
+                .matched
+                .iter()
+                .map(|(&id, log_id)| (id, log_id.map(|log_id| log_id.index)))
+                .collect();
             lines.push(format!(
                 "node {node} group {group}: term {} leading {} leader {:?} voters {:?} \
-                 nodes {:?} applied {:?} stopped {}",
+                 nodes {:?} applied {:?} last {:?} matched {matched:?} stopped {}",
                 status.term,
                 status.leading,
                 status.leader,
@@ -461,6 +485,7 @@ pub(crate) fn summary(run: &Run) -> String {
                     .map(|(id, _)| *id)
                     .collect::<Vec<_>>(),
                 status.applied.map(|id| id.index),
+                status.last_log_index,
                 status.stopped
             ));
         }

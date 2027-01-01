@@ -66,9 +66,10 @@ pub(crate) fn admin(sim: &mut Sim<'_>, setup: &Setup, network: &SimNetwork, shar
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             };
+            shared.borrow_mut().admin_busy = true;
             let mut tries = 0;
             loop {
-                let node = 1 + rng.below(nodes);
+                let node = pick(&shared, &mut rng, nodes);
                 if let Ok(Answer::Done) = ask(&links, node, &question).await {
                     break;
                 }
@@ -80,9 +81,32 @@ pub(crate) fn admin(sim: &mut Sim<'_>, setup: &Setup, network: &SimNetwork, shar
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            shared.borrow_mut().admin_busy = false;
         }
     })
     .unwrap();
+}
+
+/// The node the admin asks: one that runs and whose replica of the directory is in its
+/// membership and knows a leader, as a real caller would ask a member it knows; any node if
+/// none does, such as before the cluster is founded.
+fn pick(shared: &SharedRef, rng: &mut SimRng, nodes: u64) -> u64 {
+    let members: Vec<u64> = shared
+        .borrow()
+        .reports
+        .iter()
+        .filter(|&(&id, report)| {
+            report.groups.get(&0).is_some_and(|directory| {
+                directory.leader.is_some() && directory.membership.get_node(&id).is_some()
+            })
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    if members.is_empty() {
+        1 + rng.below(nodes)
+    } else {
+        members[rng.index(members.len())]
+    }
 }
 
 /// What a client knows of a key: the value it last saw and its version.

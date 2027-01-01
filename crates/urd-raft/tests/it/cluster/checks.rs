@@ -158,7 +158,10 @@ pub(crate) fn problems(setup: &Setup, run: &Run) -> Vec<String> {
     problems
 }
 
-/// The replicas of each group that its membership holds, once quiet, must hold the same.
+/// The replicas of each group that its membership holds, once quiet, must hold the same: the
+/// same revision and the same hash. Their last applied entries may differ by entries that
+/// change no key (a membership, a new leader's first entry), which one may have applied as
+/// the audit read it, and not yet the other.
 fn disagreements(run: &Run) -> Vec<String> {
     // Each replica of each group: its node, and what it holds (applied, revision, hash).
     type Held = (u64, (u64, u64, [u8; 32]));
@@ -181,7 +184,11 @@ fn disagreements(run: &Run) -> Vec<String> {
             .iter()
             .filter(|(node, _)| members.contains(node))
             .collect();
-        if held.windows(2).any(|pair| pair[0].1 != pair[1].1) {
+        let state = |held: &&(u64, (u64, u64, [u8; 32]))| (held.1.1, held.1.2);
+        if held
+            .windows(2)
+            .any(|pair| state(&pair[0]) != state(&pair[1]))
+        {
             problems.push(format!(
                 "the replicas of group {group} disagree once quiet: {held:?}"
             ));

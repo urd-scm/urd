@@ -33,8 +33,9 @@ fn sweep_lane(lane: u64) {
             eprintln!(
                 "seed {seed} FAILED (run it alone: URD_CLUSTER_FIRST_SEED={seed} \
                  URD_CLUSTER_SEEDS=1 cargo test --release -p urd-raft --test it -- \
-                 --include-ignored cluster::sweep::): {}",
-                problems.join("\n")
+                 --include-ignored cluster::sweep::): {}\nat the end:\n{}",
+                problems.join("\n"),
+                super::summary(&run)
             );
             failed.push(seed);
         }
