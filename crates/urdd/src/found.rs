@@ -10,8 +10,11 @@
 //! the token against beside the name ([`urd_auth::Target::Known`]).
 //!
 //! **A call that gave an old name** is answered with the header [`MOVED_TO`], the name the
-//! repository has now, whatever the answer: a client tells its user where the repository
-//! moved, once.
+//! repository has now, if the guard let the call through ([`urd_rpc::Passed`]): its token
+//! reads the repository, or the repository is public and the call reads it. A client tells
+//! its user where the repository moved, once. Every other caller gets the answer to a name
+//! the server does not hold, headers and all: the name a repository has now is told only to
+//! those who may read it.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -84,11 +87,19 @@ where
     }
 
     fn call(&mut self, mut request: Request<Body>) -> Self::Future {
-        let moved = find(&self.registry, &mut request);
+        // The guard marks a call it lets through: only one that gave an old name asks.
+        let moved = find(&self.registry, &mut request).map(|now| {
+            let passed = urd_rpc::Passed::default();
+            request.extensions_mut().insert(passed.clone());
+            (now, passed)
+        });
         let inner = self.inner.clone();
         Box::pin(async move {
             let Ok(mut response) = inner.oneshot(request).await;
-            if let Some(value) = moved.and_then(|now| HeaderValue::from_str(&now).ok()) {
+            if let Some((now, passed)) = moved
+                && passed.is_set()
+                && let Ok(value) = HeaderValue::from_str(&now)
+            {
                 response.headers_mut().insert(MOVED_TO, value);
             }
             Ok(response)

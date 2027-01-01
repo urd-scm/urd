@@ -1,11 +1,11 @@
 //! The life of a repository after its making, through a real server: a deleted repository
 //! answers every call as a name the server does not hold, word for word, but its restoring
 //! and its purge, which reach it for those who manage it alone; a restore gives it back
-//! whole; an old name reaches the repository and says where it moved, until another
-//! repository takes it, and a token minted by id never follows the name to that one; a
-//! rename is refused a name any repository holds, in the trash included; the manage right
-//! on what its user made renames and purges that alone; a purge removes the repository, its
-//! group and its grants, and frees its names.
+//! whole; an old name reaches the repository and says where it moved, to those who may
+//! read it alone, until another repository takes it, and a token minted by id never
+//! follows the name to that one; a rename is refused a name any repository holds, in the
+//! trash included; the manage right on what its user made renames and purges that alone; a
+//! purge removes the repository, its group and its grants, and frees its names.
 
 #![allow(
     clippy::unwrap_used,
@@ -314,6 +314,155 @@ fn an_old_name_reaches_the_repository_and_says_where_it_moved() {
         let web = listed.iter().find(|repo| repo.name == "web").unwrap();
         assert_eq!(web.old_names, ["team/site", "site"]);
     });
+}
+
+/// The whole answer of `running` to a call at `path` with the JSON `body`, and the token
+/// `token` if given: its status line, its headers and its body, but its `date` header, the
+/// time of the answer, which no two answers share.
+async fn whole_answer(running: &Running, path: &str, body: &str, token: Option<&str>) -> String {
+    let authorization = token.map_or_else(String::new, |token| {
+        format!("Authorization: Bearer {token}\r\n")
+    });
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{authorization}\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let answer = common::raw(running.port, request.as_bytes(), Duration::from_secs(5)).await;
+    answer
+        .split("\r\n")
+        .filter(|line| !line.to_ascii_lowercase().starts_with("date:"))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+/// The answers of `running` to the calls, by the name `old`, of each caller `tokens` holds
+/// (`None`: no token): calls of the repository's own services, and of the service of
+/// repositories, which names repositories by their old names too.
+async fn answers_by(running: &Running, old: &str, tokens: &[Option<&str>]) -> Vec<String> {
+    let calls = [
+        (format!("/{old}/urd.repo.v1.Repo/Refs"), "{}".to_owned()),
+        (
+            format!("/{old}/urd.repo.v1.Repo/PutContents"),
+            "{}".to_owned(),
+        ),
+        (
+            format!("/{old}/urd.repo.v1.Repo/SetRefRules"),
+            "{}".to_owned(),
+        ),
+        (
+            format!("/{old}/urd.watch.v1.Watch/WatchWorkspaces"),
+            "{}".to_owned(),
+        ),
+        ("/urd.repos.v1.Repos/List".to_owned(), "{}".to_owned()),
+        (
+            "/urd.repos.v1.Repos/Rename".to_owned(),
+            format!(r#"{{"name":"{old}","newName":"other"}}"#),
+        ),
+        (
+            "/urd.repos.v1.Repos/Delete".to_owned(),
+            format!(r#"{{"name":"{old}"}}"#),
+        ),
+        (
+            "/urd.repos.v1.Repos/Restore".to_owned(),
+            format!(r#"{{"name":"{old}"}}"#),
+        ),
+        (
+            "/urd.repos.v1.Repos/Purge".to_owned(),
+            format!(r#"{{"name":"{old}","confirm":"{old}"}}"#),
+        ),
+        (
+            "/urd.repos.v1.Repos/SetPublic".to_owned(),
+            format!(r#"{{"name":"{old}","public":true}}"#),
+        ),
+    ];
+    let mut answers = Vec::new();
+    for token in tokens {
+        for (path, body) in &calls {
+            answers.push(whole_answer(running, path, body, *token).await);
+        }
+    }
+    answers
+}
+
+#[test]
+fn an_old_name_says_where_the_repository_moved_to_those_who_read_it_alone() {
+    run(async {
+        let (_scratch, dir, running) = served().await;
+        let admin = running.client("mono");
+        create_repo(&admin, "old", false, &[]).await.unwrap();
+        let listed = list_repos(&admin, false).await.unwrap();
+        let id = listed
+            .iter()
+            .find(|repo| repo.name == "old")
+            .unwrap()
+            .id
+            .clone();
+        rename_repo(&admin, "old", "new").await.unwrap();
+        let stranger = token(&dir, "bob", |rights| {
+            rights.grants = vec![(Repos::One("mono".to_owned()), Op::Admin)];
+        })
+        .await;
+        let reader = token(&dir, "ada", |rights| {
+            rights.grants = vec![(Repos::of_id(&id, "new"), Op::Read)];
+        })
+        .await;
+        let refs = "/old/urd.repo.v1.Repo/Refs";
+
+        // Those who may not read it: no token, another user's, one that is not good. Each
+        // answer, headers and all, is the answer to a name no repository holds.
+        let callers = [None, Some(stranger.as_str()), Some("nonsense")];
+        let before = answers_by(&running, "old", &callers).await;
+        for answer in &before {
+            assert!(!answer.contains("urd-moved-to"), "{answer}");
+        }
+        // Those who read it hear where it moved.
+        for token in [reader.as_str(), admin_token(&dir).await.as_str()] {
+            let answer = whole_answer(&running, refs, r#"{"limit":10}"#, Some(token)).await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            assert!(answer.contains("urd-moved-to: new\r\n"), "{answer}");
+        }
+        // Anyone, once it is public, by a read; and no one by a write.
+        set_public(&admin, "new", true).await.unwrap();
+        let read = whole_answer(&running, refs, r#"{"limit":10}"#, None).await;
+        assert!(read.contains("urd-moved-to: new\r\n"), "{read}");
+        let write = whole_answer(&running, "/old/urd.repo.v1.Repo/PutContents", "{}", None).await;
+        assert!(!write.starts_with("HTTP/1.1 200"), "{write}");
+        assert!(!write.contains("urd-moved-to"), "{write}");
+        set_public(&admin, "new", false).await.unwrap();
+
+        // A manager of another repository renaming it to the name is told the name is
+        // taken, as a making would be, and nothing of the repository that holds it.
+        let forge = token(&dir, "forge", |rights| {
+            rights.create = true;
+            rights.manage = vec![Repos::Created];
+        })
+        .await;
+        let as_forge = with(&running, "mono", &forge);
+        create_repo(&as_forge, "f/one", false, &[]).await.unwrap();
+        let (code, words) = refused(rename_repo(&as_forge, "f/one", "new").await);
+        assert_eq!(code, ErrorCode::AlreadyExists);
+        assert!(
+            !words.contains(&id) && !words.contains("\"old\""),
+            "{words}"
+        );
+
+        // No repository holds the name any more.
+        purge_repo(&admin, "new", "new").await.unwrap();
+        let after = answers_by(&running, "old", &callers).await;
+        for (before, after) in before.iter().zip(&after) {
+            assert_eq!(before, after);
+        }
+    });
+}
+
+/// The token of the server's admin, which administers every repository of the folder
+/// `dir`.
+async fn admin_token(dir: &Path) -> Token {
+    token(dir, "urdd", |rights| {
+        rights.grants = vec![(Repos::All, Op::Admin)];
+    })
+    .await
 }
 
 #[test]

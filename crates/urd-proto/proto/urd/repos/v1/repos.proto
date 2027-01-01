@@ -7,9 +7,11 @@
 // the users its grants name, or public, read by anyone, with a token or without one: a
 // call with no token reads a public repository, and never writes one.
 //
-// A renamed repository keeps its old names: a call that gives one still reaches it, and
-// its answer carries the header `urd-moved-to: <name>`, the name it has now, until another
-// repository takes that old name, by a making or a renaming. A token made since
+// A renamed repository keeps its old names: a call that gives one still reaches it, until
+// another repository takes that old name, by a making or a renaming. The answer to a
+// caller who may read it (its token reads it, or the repository is public and the call
+// reads it) carries the header `urd-moved-to: <name>`, the name it has now; every other
+// caller gets the answer to a name the server does not hold. A token made since
 // repositories had ids names them by id, and reaches the repository by any of its names,
 // never another one that takes a name it had.
 //
