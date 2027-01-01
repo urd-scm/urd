@@ -156,7 +156,7 @@ impl<E: Env> RaftStateMachine<GroupTypes> for StateMachine<E> {
         Ok((applied, membership))
     }
 
-    /// Applies the entries in batches of at most [`MAX_BATCH`], each in one commit with its
+    /// Applies the entries in batches of at most `MAX_BATCH` (256), each in one commit with its
     /// record, and answers each entry once its batch is applied.
     async fn apply<Strm>(&mut self, mut entries: Strm) -> io::Result<()>
     where

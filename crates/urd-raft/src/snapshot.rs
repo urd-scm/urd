@@ -8,8 +8,8 @@
 //!            ‖ blake3 of every byte before (32)
 //! ```
 //!
-//! (The encodings are those of [`crate::codec`].) The keys come in strictly increasing
-//! order.
+//! (The encodings are those of the log, in the crate's module `codec`.) The keys come in
+//! strictly increasing order.
 //!
 //! A snapshot is written under another name, `raft/snapshot.new`, synced, renamed into
 //! place, and the directory synced: the file in place is always whole. Its hash is checked
