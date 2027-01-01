@@ -67,3 +67,56 @@ fn the_same_seed_runs_a_group_the_same_way_twice() {
     assert_eq!(first.1, second.1, "the traces differ");
     assert_ne!(run(18).1, first.1, "another seed should run otherwise");
 }
+
+/// Runs a group in a simulation of `seed` with writers and readers at once, so that reads
+/// wait for entries committed but not yet applied, many at a time: returns the order in
+/// which the reads were answered, and the digest of the trace.
+fn readers(seed: u64) -> (Vec<u64>, [u8; 32]) {
+    let mut sim = SimBuilder::new(seed)
+        .duration(Duration::from_secs(3600))
+        .build();
+    let order: Rc<RefCell<Vec<u64>>> = Rc::default();
+    let record = order.clone();
+    sim.client("test", move |env| async move {
+        let group = RaftMeta::open(env, &dir(), GroupOptions::new(1))
+            .await
+            .map_err(io::Error::other)?;
+        let mut tasks = Vec::new();
+        for writer in 0..4_u64 {
+            let group = group.clone();
+            tasks.push(tokio::task::spawn_local(async move {
+                for n in 0..30_u64 {
+                    group.txn(txn(writer * 100 + n)).await.unwrap();
+                }
+            }));
+        }
+        for reader in 0..16_u64 {
+            let (group, record) = (group.clone(), record.clone());
+            tasks.push(tokio::task::spawn_local(async move {
+                for _ in 0..30 {
+                    group.get(b"counter").await.unwrap();
+                    record.borrow_mut().push(reader);
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        group.close().await.map_err(io::Error::other)?;
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
+    let digest = sim.trace().digest();
+    (order.take(), digest)
+}
+
+#[test]
+fn reads_waiting_together_are_answered_in_the_same_order_twice() {
+    let first = readers(5);
+    for _ in 0..3 {
+        let again = readers(5);
+        assert_eq!(first.0, again.0, "the reads were answered in another order");
+        assert_eq!(first.1, again.1, "the traces differ");
+    }
+}
