@@ -34,6 +34,7 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 openraft = { version = "0.10.2", default-features = false, features = ["tokio-rt"] }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 proptest = "1.12.0"
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "zeroize"] }
 protox = "0.10.0"
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
@@ -46,6 +47,7 @@ serde_json = "1.0.157"
 sha1-checked = { version = "0.10.0", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
 sysctl = "0.7.1"
+time = { version = "0.3.55", default-features = false }
 tokio = { version = "1.54.1", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 toml = { version = "1.1.2", default-features = false, features = ["std", "parse"] }
@@ -117,6 +119,7 @@ tree-sitter-xml = "0.7.0"
 tree-sitter-yaml = "0.7.2"
 tree-sitter-zig = "1.1.2"
 turmoil = "0.7.2"
+urd-ca = { path = "crates/urd-ca" }
 urd-env = { path = "crates/urd-env" }
 urd-meta = { path = "crates/urd-meta" }
 urd-proto = { path = "crates/urd-proto" }
@@ -127,6 +130,7 @@ urd-types = { path = "crates/urd-types" }
 urd-view = { path = "crates/urd-view" }
 winapi-util = "0.1.11"
 winreg = "0.56.0"
+zeroize = "1.9.2"
 zstd = { version = "0.14.5", default-features = false }
 
 [workspace.lints.rust]

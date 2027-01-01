@@ -1,0 +1,50 @@
+[package]
+name = "urd-ca"
+description = "The cluster's own authority: its certificates, the one-time tokens nodes join with, and the links of mutual TLS between nodes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+# The integration tests are one program, `it`: a test file is a module of tests/it/main.rs,
+# as a file directly under tests/ would not be built.
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+# The text of a join token: URL-safe base64, and the armor of PEM files.
+base64.workspace = true
+# The check that a public key a node sends is a point of the curve, and not a weak one.
+ed25519-dalek.workspace = true
+# The certificates: the authority's, signed by itself, and the nodes', signed by it.
+rcgen.workspace = true
+# TLS 1.3 on every link, both sides checked; the certificates, keys and PEM of pki-types.
+rustls.workspace = true
+# The checks of a certificate: its chain to the authority, its time, its names.
+rustls-webpki.workspace = true
+# The fingerprint of the authority's certificate, and the hash a token's secret is kept as.
+sha2.workspace = true
+# The dates of a certificate, as the certificate generator takes them.
+time.workspace = true
+# The wait for a link's handshake, and its byte that says the link is ready.
+tokio = { workspace = true, features = ["io-util", "time"] }
+tokio-rustls.workspace = true
+# The files of a node and of the authority.
+toml.workspace = true
+# The clock every check of time reads, the randomness of every key, and the disk.
+urd-env.workspace = true
+# Keys and secrets wiped from memory once dropped.
+zeroize.workspace = true
+
+[dev-dependencies]
+# Certificates of names a node's never holds, to see them refused.
+rcgen.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+urd-env = { workspace = true, features = ["sim"] }
+
+[lints]
+workspace = true
