@@ -46,12 +46,20 @@ pub(crate) async fn host(env: SimEnv, record: Shared, rng: Arc<Mutex<SimRng>>) -
     }
 }
 
-/// Opens the repository, deferring durability, or makes it the first time: `None` if the
-/// disk failed.
+/// Opens the repository, deferring durability, its metadata a group if the run says so,
+/// or makes it the first time: `None` if the disk failed.
 async fn open_or_make(env: &SimEnv, record: &Shared) -> Option<Local<SimEnv>> {
+    let (first, group) = {
+        let record = lock(record);
+        (record.phase == Phase::Setup, record.config().group)
+    };
     let options = Options::default().with_defer(true);
+    let options = if group {
+        options.with_group(1)
+    } else {
+        options
+    };
     let dir = Path::new("/repo");
-    let first = lock(record).phase == Phase::Setup;
     let opened = match Local::open(env.clone(), dir, options.clone()).await {
         Err(OpenError::NotARepository { .. }) if first => {
             Local::init(env.clone(), dir, options).await
