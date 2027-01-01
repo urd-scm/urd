@@ -302,23 +302,24 @@ impl<E: Env> RaftMeta<E> {
         #[cfg(not(feature = "bugs"))]
         let trust_all = false;
         let inner = &self.inner;
+        let install = |path, header: crate::snapshot::Header| async move {
+            let snapshot = openraft::Snapshot {
+                meta: header.meta(),
+                snapshot: SnapshotFile::new(path),
+            };
+            match inner.raft.install_full_snapshot(vote, snapshot).await {
+                Ok(response) => Ok(response.vote),
+                Err(error) => Err(error.to_string()),
+            }
+        };
         let received = inner
             .receiver
-            .receive(&inner.env, &inner.dir, chunk, trust_all)
+            .receive(&inner.env, &inner.dir, chunk, trust_all, install)
             .await;
         match received {
             Ok(Received::Have(have)) => Reply::Have(have),
-            Ok(Received::Whole(path, header)) => {
-                let snapshot = openraft::Snapshot {
-                    meta: header.meta(),
-                    snapshot: SnapshotFile::new(path),
-                };
-                match inner.raft.install_full_snapshot(vote, snapshot).await {
-                    Ok(response) => Reply::Installed(response.vote),
-                    Err(error) => Reply::Failed(error.to_string()),
-                }
-            }
-            Err(error) => Reply::Failed(format!("receiving a snapshot: {error}")),
+            Ok(Received::Installed(vote)) => Reply::Installed(vote),
+            Err(why) => Reply::Failed(why),
         }
     }
 }

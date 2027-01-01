@@ -403,8 +403,9 @@ impl Chaos {
             if due > now {
                 return;
             }
-            if let Scripted::PowerCutReceiving(node) = action {
-                if !self.cut_while_receiving(sim, shared, node, due) {
+            if let Scripted::PowerCutReceiving(node) | Scripted::PowerCutInstalling(node) = action {
+                let installing = matches!(action, Scripted::PowerCutInstalling(_));
+                if !self.cut_while_receiving(sim, shared, (node, installing), due) {
                     return;
                 }
             } else {
@@ -416,11 +417,12 @@ impl Chaos {
 
     /// Whether the cut of `node` while it receives a snapshot, due at `due`, is done or
     /// given up.
+    /// Cuts the power of `node` while it takes in a chunk, or the last one if `installing`.
     fn cut_while_receiving(
         &mut self,
         sim: &mut Sim<'_>,
         shared: &SharedRef,
-        node: u64,
+        (node, installing): (u64, bool),
         due: Duration,
     ) -> bool {
         let now = sim.elapsed();
@@ -432,12 +434,17 @@ impl Chaos {
             self.receiving = None;
             return false;
         }
-        let taking = self.network.chunk_data_taken_by(node) > 0;
+        let taking = if installing {
+            self.network.last_chunk_taken_by(node)
+        } else {
+            self.network.chunk_data_taken_by(node) > 0
+        };
         let (since, after) = match self.receiving {
             Some(armed) => armed,
             None if taking => {
+                let (least, most) = if installing { (0, 20) } else { (4, 400) };
                 let after =
-                    (self.rng).duration(Duration::from_millis(4), Duration::from_millis(400));
+                    (self.rng).duration(Duration::from_millis(least), Duration::from_millis(most));
                 *self.receiving.insert((now, after))
             }
             None => return false,
@@ -446,6 +453,11 @@ impl Chaos {
             return false;
         }
         self.receiving = None;
+        let last = self.network.last_chunk_taken_by(node);
+        let mut borrowed = shared.borrow_mut();
+        borrowed.cuts_receiving.0 += 1;
+        borrowed.cuts_receiving.1 += u64::from(last);
+        drop(borrowed);
         self.power_cut(sim, shared, node);
         self.undo
             .push((now + Duration::from_millis(150), Undo::Restart(node)));
@@ -471,7 +483,9 @@ impl Chaos {
                 shared.borrow_mut().reports.remove(&node);
                 sim.restart(&host(node)).unwrap();
             }
-            Scripted::PowerCut(node) | Scripted::PowerCutReceiving(node) => {
+            Scripted::PowerCut(node)
+            | Scripted::PowerCutReceiving(node)
+            | Scripted::PowerCutInstalling(node) => {
                 self.power_cut(sim, shared, node);
             }
             Scripted::PowerCutLeader(group) => {

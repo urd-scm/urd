@@ -85,6 +85,10 @@ pub(crate) enum Scripted {
     /// of one), and it starts again 150 ms later; given up if no chunk comes within 10 s.
     /// The actions after it wait.
     PowerCutReceiving(u64),
+    /// Cuts the power of the node once it takes in the last chunk of a snapshot, which it
+    /// installs before it answers, 0 to 20 ms after; it starts again 150 ms later. Given
+    /// up as [`Self::PowerCutReceiving`] is.
+    PowerCutInstalling(u64),
 }
 
 impl Setup {
@@ -192,6 +196,9 @@ pub(crate) struct Shared {
     pub(crate) clients_left: u64,
     /// Whether the admin is at work on a question.
     pub(crate) admin_busy: bool,
+    /// The power cuts that fell while a node took in a chunk, and those of them while it
+    /// took in a last chunk.
+    pub(crate) cuts_receiving: (u64, u64),
 }
 
 pub(crate) type SharedRef = Rc<RefCell<Shared>>;
@@ -210,6 +217,8 @@ pub(crate) struct Run {
     /// Each node's audit at the end.
     pub(crate) audits: BTreeMap<u64, Vec<Audited>>,
     pub(crate) end: BTreeMap<u64, NodeReport>,
+    /// As [`Shared::cuts_receiving`].
+    pub(crate) cuts_receiving: (u64, u64),
 }
 
 impl PartialEq for NodeReport {
@@ -420,6 +429,7 @@ impl World {
             messages: self.network.counts(),
             violations: borrowed.violations.clone(),
             audits,
+            cuts_receiving: borrowed.cuts_receiving,
             end: borrowed.reports.clone(),
         }
     }
