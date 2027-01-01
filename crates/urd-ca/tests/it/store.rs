@@ -1,8 +1,6 @@
 //! The files of the cluster: written, read back, private where they hold a key.
 
-use std::time::Duration;
-
-use urd_ca::store::{AUTHORITY_CERT, AUTHORITY_DIR, AUTHORITY_KEY, NODE_FILE, REVOKED_FILE};
+use urd_ca::store::REVOKED_FILE;
 use urd_ca::{Authority, Files, NodeFile, Roles, Serial, StoreError};
 use urd_env::{Env, RealEnv};
 
@@ -73,6 +71,10 @@ fn the_node_file_reads_back_as_it_was_written() {
 #[test]
 fn the_files_of_keys_are_private() {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+
+    use urd_ca::store::{AUTHORITY_CERT, AUTHORITY_DIR, AUTHORITY_KEY, NODE_FILE};
+
     let scratch = Scratch::new();
     let env = RealEnv::new();
     let files = Files::new(env.clone(), &scratch.dir);
