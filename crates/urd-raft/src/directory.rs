@@ -1,0 +1,553 @@
+//! The directory: the group 0 of a cluster, which every meta node replicates. It holds the
+//! cluster map and the list of the groups.
+//!
+//! # What it holds
+//!
+//! Its state is a store as a repository's is, whose keys are:
+//!
+//! ```text
+//! c/epoch          the epoch (u64): each change of the directory raises it
+//! c/m/<id>         a member (id as 8 bytes, big-endian): node ‖ failure domain (bytes)
+//!                  ‖ joined (u64: the epoch it joined at) ‖ leaving (1)
+//! c/next           the next group id (u64)
+//! g/<group>        a group: repository (bytes) ‖ first voters (u32 ‖ { id (u64) ‖ node })
+//!                  ‖ voters (u32 ‖ { id (u64) }) ‖ learners (u32 ‖ { id (u64) })
+//! r/<repository>   the group of a repository (u64)
+//! x/<group>        a group removed (kept for ever, so that a replica is deleted only
+//!                  once the directory says so)
+//! ```
+//!
+//! where `node := address (bytes) ‖ roles (1)` as in the log.
+//!
+//! Every change is one transaction, conditional on the epoch it read and raising it: the
+//! directory changes one step at a time, each made from the state it read, and a step made
+//! from a stale state fails and is made again from the new one.
+//!
+//! # The voters
+//!
+//! Every group, the directory included, has as voters the first [`MAX_VOTERS`] active meta
+//! nodes: the first node of each failure domain, by the order they joined in, then the
+//! second of each, and so on; the other active meta nodes are its learners. A group keeps
+//! its data on at most five voters, spread over as many failure domains as there are.
+//!
+//! # Why a crash at any point is safe
+//!
+//! - A change is a transaction of the directory's log: applied whole or not at all.
+//! - A group is made in the directory before any replica of it exists: its first voters are
+//!   written there, fixed, and every replica that starts as one of them writes the same
+//!   first entry. A crash before the directory's entry is durable leaves no group; after,
+//!   each meta node makes its replica when it applies the entry (see
+//!   [`crate::cluster`]).
+//! - A group is removed by writing its tombstone `x/<group>`: replicas are deleted only
+//!   once a node applied it. A node whose directory went back to an older state after a
+//!   power cut sees no tombstone it did not have then, and deletes nothing it should keep.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+use urd_meta::{Cond, Entry, Key, Txn, Write};
+
+use crate::codec::{self, Reader};
+use crate::links::GroupId;
+use crate::node::{NodeInfo, Roles};
+
+/// The id of the directory's own group.
+pub const DIRECTORY: GroupId = 0;
+
+/// The most voters of a group.
+pub const MAX_VOTERS: usize = 5;
+
+const EPOCH: &[u8] = b"c/epoch";
+const MEMBER: &[u8] = b"c/m/";
+const NEXT: &[u8] = b"c/next";
+const GROUP: &[u8] = b"g/";
+const REPO: &[u8] = b"r/";
+const REMOVED: &[u8] = b"x/";
+
+/// A member of a cluster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// Its address and roles.
+    pub info: NodeInfo,
+    /// Its failure domain: nodes that may fail together, as the machines of a rack.
+    pub domain: String,
+    /// The epoch it joined at: the order of the members.
+    pub joined: u64,
+    /// Whether it is leaving: removed from every group, then from the directory, then
+    /// forgotten.
+    pub leaving: bool,
+}
+
+impl Member {
+    /// A member that joins, with `info`, in the failure domain `domain`.
+    pub fn new(info: NodeInfo, domain: impl Into<String>) -> Self {
+        Self {
+            info,
+            domain: domain.into(),
+            joined: 0,
+            leaving: false,
+        }
+    }
+
+    fn is_active_meta(&self) -> bool {
+        !self.leaving && self.info.roles.contains(Roles::META)
+    }
+}
+
+/// A group, as the directory records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupRecord {
+    /// The repository whose metadata it holds.
+    pub repo: Vec<u8>,
+    /// Its first voters: fixed, the membership every first replica writes.
+    pub first: BTreeMap<u64, NodeInfo>,
+    /// Its voters, as its leader last reported them.
+    pub voters: BTreeSet<u64>,
+    /// Its learners, as its leader last reported them.
+    pub learners: BTreeSet<u64>,
+}
+
+impl GroupRecord {
+    /// Whether the group holds `node`, as a voter or a learner.
+    pub fn holds(&self, node: u64) -> bool {
+        self.voters.contains(&node) || self.learners.contains(&node)
+    }
+}
+
+/// The directory's state, as read from a replica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClusterMap {
+    /// The epoch; 0 before the first change.
+    pub epoch: u64,
+    /// The version of the epoch's key, for the condition of the next change.
+    pub(crate) epoch_version: Option<u64>,
+    /// The members, by node id.
+    pub members: BTreeMap<u64, Member>,
+    /// The groups, by id.
+    pub groups: BTreeMap<GroupId, GroupRecord>,
+    /// The group of each repository.
+    pub repos: BTreeMap<Vec<u8>, GroupId>,
+    /// The groups removed.
+    pub removed: BTreeSet<GroupId>,
+    /// The next group id.
+    pub next_group: GroupId,
+    /// The revision of the replica the map was read from.
+    pub revision: u64,
+}
+
+impl Default for ClusterMap {
+    /// The directory before its first change: no member, no group.
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            epoch_version: None,
+            members: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            repos: BTreeMap::new(),
+            removed: BTreeSet::new(),
+            next_group: DIRECTORY + 1,
+            revision: 0,
+        }
+    }
+}
+
+impl ClusterMap {
+    /// Reads the map from the entries of a directory's store, at `revision`.
+    ///
+    /// # Errors
+    ///
+    /// If an entry is not as the directory writes it.
+    pub fn decode(revision: u64, entries: &[(Key, Entry)]) -> io::Result<Self> {
+        let mut map = Self {
+            revision,
+            ..Self::default()
+        };
+        for (key, entry) in entries {
+            map.decode_entry(key, entry)?;
+        }
+        Ok(map)
+    }
+
+    fn decode_entry(&mut self, key: &[u8], entry: &Entry) -> io::Result<()> {
+        let value = &entry.value;
+        if key == EPOCH {
+            self.epoch = u64_of(value)?;
+            self.epoch_version = Some(entry.version);
+        } else if key == NEXT {
+            self.next_group = u64_of(value)?;
+        } else if let Some(id) = key.strip_prefix(MEMBER) {
+            self.members.insert(id_of(id)?, decode_member(value)?);
+        } else if let Some(id) = key.strip_prefix(GROUP) {
+            self.groups.insert(id_of(id)?, decode_group(value)?);
+        } else if let Some(repo) = key.strip_prefix(REPO) {
+            self.repos.insert(repo.to_vec(), u64_of(value)?);
+        } else if let Some(id) = key.strip_prefix(REMOVED) {
+            self.removed.insert(id_of(id)?);
+        } else {
+            return Err(codec::corrupt("a key the directory does not write"));
+        }
+        Ok(())
+    }
+
+    /// The active meta members, in the order that ranks them for the votes: the first of
+    /// each failure domain by the order they joined in, then the second of each, and so on.
+    pub fn ranked(&self) -> Vec<u64> {
+        let mut by_domain: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
+        for (&id, member) in &self.members {
+            if member.is_active_meta() {
+                let domain = by_domain.entry(member.domain.as_str()).or_default();
+                domain.push((member.joined, id));
+            }
+        }
+        let mut ranked: Vec<(usize, u64, u64)> = Vec::new();
+        for members in by_domain.values_mut() {
+            members.sort_unstable();
+            let ranks = members.iter().enumerate();
+            ranked.extend(ranks.map(|(rank, &(joined, id))| (rank, joined, id)));
+        }
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// The voters every group should have: the first [`MAX_VOTERS`] of
+    /// [`ClusterMap::ranked`].
+    pub fn voters(&self) -> BTreeSet<u64> {
+        self.ranked().into_iter().take(MAX_VOTERS).collect()
+    }
+
+    /// The learners every group should have: the other active meta members.
+    pub fn learners(&self) -> BTreeSet<u64> {
+        self.ranked().into_iter().skip(MAX_VOTERS).collect()
+    }
+
+    /// The address and roles of `node`, if a member.
+    pub fn info(&self, node: u64) -> Option<&NodeInfo> {
+        self.members.get(&node).map(|member| &member.info)
+    }
+
+    /// The condition of a change made from this state, and the write that raises the
+    /// epoch.
+    fn step(&self) -> (Cond, Write) {
+        let condition = match self.epoch_version {
+            Some(version) => Cond::VersionEq(EPOCH.to_vec(), version),
+            None => Cond::Absent(EPOCH.to_vec()),
+        };
+        let raise = Write::Put(EPOCH.to_vec(), (self.epoch + 1).to_le_bytes().to_vec());
+        (condition, raise)
+    }
+
+    /// The change that adds `member` as `node`, joining at the next epoch: `None` if it is
+    /// a member already, with the same address and roles, or if the cluster has no member
+    /// yet (its founders come first).
+    pub fn join(&self, node: u64, member: &Member) -> Option<Txn> {
+        if self.members.is_empty() {
+            return None;
+        }
+        if let Some(known) = self.members.get(&node)
+            && (known.info == member.info || known.leaving)
+        {
+            return None;
+        }
+        let joined = self
+            .members
+            .get(&node)
+            .map_or(self.epoch + 1, |known| known.joined);
+        let member = Member {
+            joined,
+            leaving: false,
+            ..member.clone()
+        };
+        let (condition, raise) = self.step();
+        let put = Write::Put(member_key(node), encode_member(&member));
+        Some(Txn::new(vec![condition], vec![raise, put]))
+    }
+
+    /// The change that marks `node` as leaving: `None` if it is not a member, or leaving
+    /// already.
+    pub fn leave(&self, node: u64) -> Option<Txn> {
+        let member = self.members.get(&node).filter(|member| !member.leaving)?;
+        let leaving = Member {
+            leaving: true,
+            ..member.clone()
+        };
+        let (condition, raise) = self.step();
+        let put = Write::Put(member_key(node), encode_member(&leaving));
+        Some(Txn::new(vec![condition], vec![raise, put]))
+    }
+
+    /// The change that forgets `node`, a member that left every group and the directory.
+    pub fn forget(&self, node: u64) -> Option<Txn> {
+        self.members.get(&node).filter(|member| member.leaving)?;
+        let (condition, raise) = self.step();
+        Some(Txn::new(
+            vec![condition],
+            vec![raise, Write::Delete(member_key(node))],
+        ))
+    }
+
+    /// The group of `repo`, and the change that makes it if it has none, with the voters
+    /// of [`ClusterMap::voters`] as its first voters: `None` while the cluster has no
+    /// voter, before its founders are written.
+    pub fn make_group(&self, repo: &[u8]) -> Option<(GroupId, Option<Txn>)> {
+        if let Some(&group) = self.repos.get(repo) {
+            return Some((group, None));
+        }
+        if self.voters().is_empty() {
+            return None;
+        }
+        let group = self.next_group;
+        let first: BTreeMap<u64, NodeInfo> = self
+            .voters()
+            .into_iter()
+            .filter_map(|id| Some((id, self.info(id)?.clone())))
+            .collect();
+        let record = GroupRecord {
+            repo: repo.to_vec(),
+            voters: first.keys().copied().collect(),
+            learners: BTreeSet::new(),
+            first,
+        };
+        let (condition, raise) = self.step();
+        let writes = vec![
+            raise,
+            Write::Put(NEXT.to_vec(), (group + 1).to_le_bytes().to_vec()),
+            Write::Put(group_key(group), encode_group(&record)),
+            Write::Put(repo_key(repo), group.to_le_bytes().to_vec()),
+        ];
+        Some((group, Some(Txn::new(vec![condition], writes))))
+    }
+
+    /// The change that removes the group of `repo`: `None` if it has none.
+    pub fn remove_group(&self, repo: &[u8]) -> Option<Txn> {
+        let &group = self.repos.get(repo)?;
+        let (condition, raise) = self.step();
+        let writes = vec![
+            raise,
+            Write::Delete(repo_key(repo)),
+            Write::Delete(group_key(group)),
+            Write::Put(removed_key(group), vec![1]),
+        ];
+        Some(Txn::new(vec![condition], writes))
+    }
+
+    /// The change that records the voters and learners of `group`, as its leader reports
+    /// them: `None` if the directory has them already, or no longer lists the group.
+    pub fn report(
+        &self,
+        group: GroupId,
+        voters: &BTreeSet<u64>,
+        learners: &BTreeSet<u64>,
+    ) -> Option<Txn> {
+        let record = self.groups.get(&group)?;
+        if &record.voters == voters && &record.learners == learners {
+            return None;
+        }
+        let record = GroupRecord {
+            voters: voters.clone(),
+            learners: learners.clone(),
+            ..record.clone()
+        };
+        let (condition, raise) = self.step();
+        let put = Write::Put(group_key(group), encode_group(&record));
+        Some(Txn::new(vec![condition], vec![raise, put]))
+    }
+
+    /// The change that writes the founders of a new cluster, each joining in the order of
+    /// its id: `None` once the directory has a member.
+    pub fn found(&self, founders: &BTreeMap<u64, Member>) -> Option<Txn> {
+        if !self.members.is_empty() || founders.is_empty() {
+            return None;
+        }
+        let (condition, raise) = self.step();
+        let mut writes = vec![raise];
+        for (joined, (&id, member)) in (1..).zip(founders) {
+            let member = Member {
+                joined,
+                leaving: false,
+                ..member.clone()
+            };
+            writes.push(Write::Put(member_key(id), encode_member(&member)));
+        }
+        Some(Txn::new(vec![condition], writes))
+    }
+}
+
+fn member_key(node: u64) -> Key {
+    [MEMBER, &node.to_be_bytes()].concat()
+}
+
+fn group_key(group: GroupId) -> Key {
+    [GROUP, &group.to_be_bytes()].concat()
+}
+
+fn repo_key(repo: &[u8]) -> Key {
+    [REPO, repo].concat()
+}
+
+fn removed_key(group: GroupId) -> Key {
+    [REMOVED, &group.to_be_bytes()].concat()
+}
+
+fn id_of(bytes: &[u8]) -> io::Result<u64> {
+    let bytes: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| codec::corrupt("an id that is not 8 bytes"))?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
+fn u64_of(bytes: &[u8]) -> io::Result<u64> {
+    let bytes: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| codec::corrupt("a number that is not 8 bytes"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn encode_member(member: &Member) -> Vec<u8> {
+    let mut out = Vec::new();
+    codec::put_node(&mut out, &member.info);
+    codec::put_bytes(&mut out, member.domain.as_bytes());
+    out.extend_from_slice(&member.joined.to_le_bytes());
+    out.push(u8::from(member.leaving));
+    out
+}
+
+fn decode_member(bytes: &[u8]) -> io::Result<Member> {
+    let mut reader = Reader::new(bytes);
+    let info = codec::node(&mut reader)?;
+    let domain = String::from_utf8(reader.bytes()?)
+        .map_err(|_| codec::corrupt("a failure domain that is not UTF-8"))?;
+    let joined = reader.u64()?;
+    let leaving = match reader.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(codec::corrupt("a member's state")),
+    };
+    reader.end()?;
+    Ok(Member {
+        info,
+        domain,
+        joined,
+        leaving,
+    })
+}
+
+fn put_ids(out: &mut Vec<u8>, ids: &BTreeSet<u64>) {
+    codec::put_count(out, ids.len());
+    for id in ids {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+}
+
+fn ids(reader: &mut Reader<'_>) -> io::Result<BTreeSet<u64>> {
+    let count = reader.u32()?;
+    (0..count).map(|_| reader.u64()).collect()
+}
+
+fn encode_group(record: &GroupRecord) -> Vec<u8> {
+    let mut out = Vec::new();
+    codec::put_bytes(&mut out, &record.repo);
+    codec::put_count(&mut out, record.first.len());
+    for (id, info) in &record.first {
+        out.extend_from_slice(&id.to_le_bytes());
+        codec::put_node(&mut out, info);
+    }
+    put_ids(&mut out, &record.voters);
+    put_ids(&mut out, &record.learners);
+    out
+}
+
+fn decode_group(bytes: &[u8]) -> io::Result<GroupRecord> {
+    let mut reader = Reader::new(bytes);
+    let repo = reader.bytes()?;
+    let count = reader.u32()?;
+    let mut first = BTreeMap::new();
+    for _ in 0..count {
+        let id = reader.u64()?;
+        first.insert(id, codec::node(&mut reader)?);
+    }
+    let voters = ids(&mut reader)?;
+    let learners = ids(&mut reader)?;
+    reader.end()?;
+    Ok(GroupRecord {
+        repo,
+        first,
+        voters,
+        learners,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(domain: &str) -> Member {
+        Member::new(NodeInfo::new("n", Roles::META), domain)
+    }
+
+    fn map_of(members: &[(u64, &str, u64)]) -> ClusterMap {
+        let mut map = ClusterMap::default();
+        for &(id, domain, joined) in members {
+            let member = Member {
+                joined,
+                ..member(domain)
+            };
+            map.members.insert(id, member);
+        }
+        map
+    }
+
+    #[test]
+    fn voters_are_spread_over_failure_domains_then_by_joining_order() {
+        let map = map_of(&[
+            (1, "a", 1),
+            (2, "a", 2),
+            (3, "a", 3),
+            (4, "b", 4),
+            (5, "c", 5),
+            (6, "a", 6),
+            (7, "b", 7),
+        ]);
+        assert_eq!(map.ranked(), vec![1, 4, 5, 2, 7, 3, 6]);
+        assert_eq!(map.voters(), BTreeSet::from([1, 2, 4, 5, 7]));
+        assert_eq!(map.learners(), BTreeSet::from([3, 6]));
+    }
+
+    #[test]
+    fn leaving_members_and_nodes_without_the_meta_role_have_no_vote() {
+        let mut map = map_of(&[(1, "a", 1), (2, "a", 2), (3, "b", 3)]);
+        map.members.get_mut(&2).unwrap().leaving = true;
+        map.members.get_mut(&3).unwrap().info.roles = Roles::STORE;
+        assert_eq!(map.ranked(), vec![1]);
+    }
+
+    #[test]
+    fn nothing_but_the_founders_is_written_before_the_cluster_has_a_member() {
+        let empty = ClusterMap::default();
+        assert!(empty.make_group(b"repo").is_none());
+        assert!(empty.join(7, &member("a")).is_none());
+        let founders = BTreeMap::from([(1, member("a")), (2, member("b"))]);
+        assert!(empty.found(&founders).is_some());
+        let founded = map_of(&[(1, "a", 1), (2, "b", 2)]);
+        assert!(founded.found(&founders).is_none());
+        let (group, txn) = founded.make_group(b"repo").unwrap();
+        assert_eq!(group, founded.next_group);
+        assert!(txn.is_some());
+    }
+
+    #[test]
+    fn members_and_groups_read_back_as_written() {
+        let original = Member {
+            joined: 9,
+            leaving: true,
+            ..Member::new(NodeInfo::new("10.0.0.1:7700", Roles::ALL), "rack 2")
+        };
+        assert_eq!(decode_member(&encode_member(&original)).unwrap(), original);
+        let record = GroupRecord {
+            repo: b"repo".to_vec(),
+            first: BTreeMap::from([(1, NodeInfo::new("a", Roles::META))]),
+            voters: BTreeSet::from([1, 2]),
+            learners: BTreeSet::from([3]),
+        };
+        assert_eq!(decode_group(&encode_group(&record)).unwrap(), record);
+    }
+}

@@ -1,0 +1,64 @@
+name: Cluster
+
+# The simulation of a cluster of meta nodes under every fault, on demand and every week: a
+# sweep of seeds in release builds, split across runners. Each seed runs three or five
+# founders and two nodes that may join, clients that move refs and update workspaces, and
+# crashes, partitions, an isolated leader, skewed clocks, slow disks, lossy links and
+# membership changes; then the checks (a linearizable history, one leader per leader id, no
+# removed voter counted, replicas that agree, memberships that are the directory's). A
+# failing seed prints how to run it alone.
+on:
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seeds of the sweep, split across the shards
+        type: number
+        default: 2000
+      first_seed:
+        description: The first seed
+        type: number
+        default: 0
+  schedule:
+    - cron: "17 3 * * 0"
+  pull_request:
+    paths:
+      - .github/workflows/cluster.yml
+      - crates/urd-raft/tests/it/cluster/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sweep:
+    name: sweep (shard ${{ matrix.shard }} of 20)
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cluster-sweep
+      - name: Sweep
+        env:
+          SEEDS: ${{ inputs.seeds || (github.event_name == 'pull_request' && 40) || 2000 }}
+          FIRST: ${{ inputs.first_seed || 0 }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          per_shard=$(( (SEEDS + 19) / 20 ))
+          export URD_CLUSTER_SEEDS=$per_shard
+          export URD_CLUSTER_FIRST_SEED=$(( FIRST + SHARD * per_shard ))
+          echo "seeds $URD_CLUSTER_FIRST_SEED to $(( URD_CLUSTER_FIRST_SEED + per_shard - 1 ))"
+          cargo test --release -p urd-raft --test it -- --include-ignored --nocapture \
+            --test-threads=4 cluster::sweep::

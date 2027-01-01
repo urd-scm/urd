@@ -15,6 +15,14 @@ autotests = false
 name = "it"
 path = "tests/it/main.rs"
 
+[features]
+# The simulated links between nodes, on the simulation of `urd-env`, and the checker of
+# linearizability: for tests. Off by default, so that they never enter a production build.
+sim = ["urd-env/sim"]
+# Deliberate bugs, for the tests that check that the simulation catches them. Only the tests
+# switch them on.
+bugs = []
+
 [dependencies]
 blake3.workspace = true
 futures-util.workspace = true
@@ -28,6 +36,9 @@ urd-meta.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+# The tests can always switch on the deliberate bugs and the simulation, whatever features the
+# build asks for.
+urd-raft = { path = ".", features = ["bugs", "sim"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 urd-env = { workspace = true, features = ["sim"] }
 

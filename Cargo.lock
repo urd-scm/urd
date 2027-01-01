@@ -3713,6 +3713,7 @@ dependencies = [
  "tokio",
  "urd-env",
  "urd-meta",
+ "urd-raft",
 ]
 
 [[package]]

@@ -50,6 +50,12 @@ pub struct StateMachine<E: Env> {
     dir: PathBuf,
     /// The last membership applied: the record of each batch carries it.
     membership: StoredMembership,
+    /// The first membership the store recorded, or the one of the last snapshot
+    /// installed: what the planted bug records.
+    #[cfg(feature = "bugs")]
+    opened: StoredMembership,
+    #[cfg(feature = "bugs")]
+    bug: crate::Bug,
 }
 
 impl<E: Env> Clone for StateMachine<E> {
@@ -59,6 +65,10 @@ impl<E: Env> Clone for StateMachine<E> {
             meta: self.meta.clone(),
             dir: self.dir.clone(),
             membership: self.membership.clone(),
+            #[cfg(feature = "bugs")]
+            opened: self.opened.clone(),
+            #[cfg(feature = "bugs")]
+            bug: self.bug,
         }
     }
 }
@@ -85,15 +95,45 @@ impl<E: Env> StateMachine<E> {
             env,
             meta,
             dir,
+            #[cfg(feature = "bugs")]
+            opened: membership.clone(),
             membership,
+            #[cfg(feature = "bugs")]
+            bug: crate::Bug::None,
         })
     }
 
-    /// Applies `batch` in one commit with its record, and answers its entries.
+    /// The same, with the deliberate bug `bug`.
+    #[cfg(feature = "bugs")]
+    #[must_use]
+    pub fn with_bug(mut self, bug: crate::Bug) -> Self {
+        self.bug = bug;
+        self
+    }
+
+    /// Whether the deliberate bug `bug` is planted.
+    #[cfg(feature = "bugs")]
+    fn planted(&self, bug: crate::Bug) -> bool {
+        self.bug == bug
+    }
+
+    /// Applies `batch` in one commit with its record, and answers its entries. The record
+    /// holds the last membership applied.
     async fn apply_batch(&mut self, batch: Batch) -> io::Result<()> {
+        #[cfg(feature = "bugs")]
+        let recorded = if self.planted(crate::Bug::CountsRemovedVoter) {
+            if self.opened.log_id().is_none() {
+                self.opened = self.membership.clone();
+            }
+            &self.opened
+        } else {
+            &self.membership
+        };
+        #[cfg(not(feature = "bugs"))]
+        let recorded = &self.membership;
         let state = GroupState {
             applied: batch.last.as_ref().map(codec::encode_log_id),
-            membership: Some(codec::encode_stored_membership(&self.membership)),
+            membership: Some(codec::encode_stored_membership(recorded)),
         };
         let answers = self
             .meta
@@ -192,10 +232,18 @@ impl<E: Env> RaftStateMachine<GroupTypes> for StateMachine<E> {
             file.path().to_path_buf(),
             self.dir.clone(),
         );
+        #[cfg(feature = "bugs")]
+        let unchecked = self.planted(crate::Bug::InstallBeforeWhole);
+        #[cfg(not(feature = "bugs"))]
+        let unchecked = false;
         let header = self
             .env
             .blocking(move || -> io::Result<_> {
-                let header = snapshot::verify(&fs, &from)?;
+                let header = if unchecked {
+                    snapshot::read_header(&fs, &from)?
+                } else {
+                    snapshot::verify(&fs, &from)?
+                };
                 let path = dir.join(SNAPSHOT_FILE);
                 if from != path {
                     fs.rename(&from, &path)?;
@@ -216,6 +264,10 @@ impl<E: Env> RaftStateMachine<GroupTypes> for StateMachine<E> {
             .install(header.revision, state, feed)
             .await
             .map_err(meta_io)?;
+        #[cfg(feature = "bugs")]
+        {
+            self.opened = header.membership.clone();
+        }
         self.membership = header.membership;
         Ok(())
     }

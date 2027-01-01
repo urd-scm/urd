@@ -6,23 +6,46 @@
 //! ```text
 //! log id     := term (u64) ‖ node (u64) ‖ index (u64)
 //! vote       := term (u64) ‖ node (u64) ‖ committed (1)
-//! membership := configs (u32) ‖ { voters (u32) ‖ { node (u64) } } ‖ nodes (u32) ‖ { node (u64) }
-//! stored     := optional log id ‖ membership
+//! node       := address (bytes) ‖ roles (1)
+//! membership := configs (u32) ‖ { voters (u32) ‖ { node id (u64) } }
+//!               ‖ nodes (u32) ‖ { node id (u64) ‖ node }
+//! stored     := 2 ‖ optional log id ‖ membership
 //! entry      := log id ‖ kind (1) ‖ payload
-//!               kind 0: blank, no payload; 1: a transaction; 2: a membership
+//!               kind 0: blank, no payload; 1: a transaction; 3: a membership
 //! txn        := conditions (u32) ‖ { cond } ‖ writes (u32) ‖ { write }
 //! cond       := 0 ‖ key                 the key is absent
 //!             | 1 ‖ key ‖ version (u64)  the key has this version
 //! write      := 0 ‖ key ‖ value | 1 ‖ key | 2 ‖ prefix ‖ value     put, delete, append
 //! ```
+//!
+//! # The layout before nodes had addresses
+//!
+//! A membership used to name its nodes by id alone:
+//!
+//! ```text
+//! membership₁ := configs (u32) ‖ { voters (u32) ‖ { node id (u64) } } ‖ nodes (u32) ‖ { node id (u64) }
+//! stored₁     := optional log id ‖ membership₁           (its first byte is 0 or 1)
+//! entry kind 2: a membership₁
+//! ```
+//!
+//! The logs, stores and snapshots of groups made then still hold it, and it still reads:
+//! each node then has the unknown [`NodeInfo`] (see [`NodeInfo::is_unknown`]). What is
+//! written now is always the layout above. So a store made then opens as it is, moving no
+//! data, and its first opening by a server writes its voter's address as a new membership
+//! (see [`RaftMeta::open`](crate::RaftMeta::open)).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use openraft::EntryPayload;
 use urd_meta::{Cond, Txn, Write};
 
+use crate::node::{NodeInfo, Roles};
 use crate::types::{Entry, LeaderId, LogId, Membership, Request, StoredMembership, Vote};
+
+/// The first byte of a stored membership of the layout with nodes: a stored membership of
+/// the layout before starts with an optional log id, 0 or 1.
+const STORED_WITH_NODES: u8 = 2;
 
 /// What reads the bytes, in order.
 pub(crate) struct Reader<'a> {
@@ -66,6 +89,11 @@ impl<'a> Reader<'a> {
         Ok(self.take(len)?.to_vec())
     }
 
+    /// The next byte, not read, if there is one.
+    pub(crate) fn peek(&self) -> Option<u8> {
+        self.bytes.first().copied()
+    }
+
     /// The bytes not read yet.
     pub(crate) fn remaining(&self) -> usize {
         self.bytes.len()
@@ -92,7 +120,7 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn put_count(out: &mut Vec<u8>, count: usize) {
+pub(crate) fn put_count(out: &mut Vec<u8>, count: usize) {
     out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
 }
 
@@ -166,7 +194,18 @@ pub(crate) fn decode_vote(bytes: &[u8]) -> io::Result<Vote> {
     })
 }
 
-fn put_membership(out: &mut Vec<u8>, membership: &Membership) {
+pub(crate) fn put_node(out: &mut Vec<u8>, node: &NodeInfo) {
+    put_bytes(out, node.addr.as_bytes());
+    out.push(node.roles.bits());
+}
+
+pub(crate) fn node(reader: &mut Reader<'_>) -> io::Result<NodeInfo> {
+    let addr = String::from_utf8(reader.bytes()?).map_err(|_| corrupt("an address"))?;
+    let roles = Roles::from_bits(reader.u8()?);
+    Ok(NodeInfo { addr, roles })
+}
+
+fn put_configs(out: &mut Vec<u8>, membership: &Membership) {
     let configs = membership.get_joint_config();
     put_count(out, configs.len());
     for voters in configs {
@@ -175,14 +214,9 @@ fn put_membership(out: &mut Vec<u8>, membership: &Membership) {
             out.extend_from_slice(&node.to_le_bytes());
         }
     }
-    let nodes: Vec<u64> = membership.nodes().map(|(node, _)| *node).collect();
-    put_count(out, nodes.len());
-    for node in nodes {
-        out.extend_from_slice(&node.to_le_bytes());
-    }
 }
 
-fn membership(reader: &mut Reader<'_>) -> io::Result<Membership> {
+fn configs(reader: &mut Reader<'_>) -> io::Result<Vec<BTreeSet<u64>>> {
     let mut configs = Vec::new();
     for _ in 0..reader.u32()? {
         let mut voters = BTreeSet::new();
@@ -191,24 +225,55 @@ fn membership(reader: &mut Reader<'_>) -> io::Result<Membership> {
         }
         configs.push(voters);
     }
+    Ok(configs)
+}
+
+pub(crate) fn put_membership(out: &mut Vec<u8>, membership: &Membership) {
+    put_configs(out, membership);
+    let nodes: Vec<(&u64, &NodeInfo)> = membership.nodes().collect();
+    put_count(out, nodes.len());
+    for (id, node) in nodes {
+        out.extend_from_slice(&id.to_le_bytes());
+        put_node(out, node);
+    }
+}
+
+pub(crate) fn membership(reader: &mut Reader<'_>) -> io::Result<Membership> {
+    let configs = configs(reader)?;
+    let mut nodes = BTreeMap::new();
+    for _ in 0..reader.u32()? {
+        let id = reader.u64()?;
+        nodes.insert(id, node(reader)?);
+    }
+    Membership::new(configs, nodes).map_err(|_| corrupt("a voter with no node"))
+}
+
+/// A membership of the layout before nodes had addresses: each node unknown.
+fn membership_by_ids(reader: &mut Reader<'_>) -> io::Result<Membership> {
+    let configs = configs(reader)?;
     let mut nodes = Vec::new();
     for _ in 0..reader.u32()? {
         nodes.push(reader.u64()?);
     }
-    let membership = Membership::new_with_defaults(configs, nodes);
-    Ok(membership)
+    Ok(Membership::new_with_defaults(configs, nodes))
 }
 
 pub(crate) fn encode_stored_membership(stored: &StoredMembership) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = vec![STORED_WITH_NODES];
     put_optional_log_id(&mut out, stored.log_id().as_ref());
     put_membership(&mut out, stored.membership());
     out
 }
 
+/// A stored membership, of either layout.
 pub(crate) fn stored_membership(reader: &mut Reader<'_>) -> io::Result<StoredMembership> {
+    if reader.peek() == Some(STORED_WITH_NODES) {
+        reader.u8()?;
+        let id = optional_log_id(reader)?;
+        return Ok(StoredMembership::new(id, membership(reader)?));
+    }
     let id = optional_log_id(reader)?;
-    let membership = membership(reader)?;
+    let membership = membership_by_ids(reader)?;
     Ok(StoredMembership::new(id, membership))
 }
 
@@ -229,7 +294,7 @@ pub(crate) fn encode_entry(entry: &Entry) -> Vec<u8> {
             put_txn(&mut out, txn);
         }
         EntryPayload::Membership(membership) => {
-            out.push(2);
+            out.push(3);
             put_membership(&mut out, membership);
         }
     }
@@ -242,14 +307,15 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> io::Result<Entry> {
     let payload = match reader.u8()? {
         0 => EntryPayload::Blank,
         1 => EntryPayload::Normal(Request(txn(&mut reader)?)),
-        2 => EntryPayload::Membership(membership(&mut reader)?),
+        2 => EntryPayload::Membership(membership_by_ids(&mut reader)?),
+        3 => EntryPayload::Membership(membership(&mut reader)?),
         _ => return Err(corrupt("the kind of an entry")),
     };
     reader.end()?;
     Ok(Entry { log_id, payload })
 }
 
-fn put_txn(out: &mut Vec<u8>, txn: &Txn) {
+pub(crate) fn put_txn(out: &mut Vec<u8>, txn: &Txn) {
     put_count(out, txn.conditions.len());
     for cond in &txn.conditions {
         match cond {
@@ -285,7 +351,7 @@ fn put_txn(out: &mut Vec<u8>, txn: &Txn) {
     }
 }
 
-fn txn(reader: &mut Reader<'_>) -> io::Result<Txn> {
+pub(crate) fn txn(reader: &mut Reader<'_>) -> io::Result<Txn> {
     let mut conditions = Vec::new();
     for _ in 0..reader.u32()? {
         conditions.push(match reader.u8()? {
@@ -338,7 +404,15 @@ mod tests {
                 },
             ],
         );
-        let membership = Membership::new_with_defaults(vec![BTreeSet::from([9, 4])], [9, 4, 5]);
+        let membership = Membership::new(
+            vec![BTreeSet::from([9, 4])],
+            BTreeMap::from([
+                (9, NodeInfo::new("10.0.0.9:7702", Roles::ALL)),
+                (4, NodeInfo::new("10.0.0.4:7702", Roles::META)),
+                (5, NodeInfo::default()),
+            ]),
+        )
+        .unwrap();
         for payload in [
             EntryPayload::Blank,
             EntryPayload::Normal(Request(txn)),
@@ -358,5 +432,55 @@ mod tests {
             payload: EntryPayload::Blank,
         };
         assert!(decode_entry(&encode_entry(&blank)[..20]).is_err());
+    }
+
+    /// The bytes of a membership as the layout before nodes had addresses wrote it.
+    fn by_ids(configs: &[&[u64]], nodes: &[u64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_count(&mut out, configs.len());
+        for voters in configs {
+            put_count(&mut out, voters.len());
+            for node in *voters {
+                out.extend_from_slice(&node.to_le_bytes());
+            }
+        }
+        put_count(&mut out, nodes.len());
+        for node in nodes {
+            out.extend_from_slice(&node.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn a_membership_of_the_layout_before_nodes_had_addresses_still_reads() {
+        let id = LogId::new(
+            LeaderId {
+                term: 1,
+                node_id: 7,
+            },
+            0,
+        );
+        // An entry of kind 2.
+        let mut entry = Vec::new();
+        put_log_id(&mut entry, &id);
+        entry.push(2);
+        entry.extend(by_ids(&[&[7]], &[7]));
+        let decoded = decode_entry(&entry).unwrap();
+        let EntryPayload::Membership(membership) = decoded.payload else {
+            panic!("not a membership: {decoded:?}");
+        };
+        assert_eq!(membership.voter_ids().collect::<Vec<_>>(), vec![7]);
+        assert!(membership.get_node(&7).unwrap().is_unknown());
+        // A stored membership, as the record of a store or a snapshot's header holds it.
+        let mut stored = Vec::new();
+        put_optional_log_id(&mut stored, Some(&id));
+        stored.extend(by_ids(&[&[7, 8]], &[7, 8, 9]));
+        let decoded = decode_stored_membership(&stored).unwrap();
+        assert_eq!(decoded.log_id(), &Some(id));
+        assert_eq!(decoded.membership().nodes().count(), 3);
+        // Written again, it takes the layout with nodes, and reads back the same.
+        let again = decode_stored_membership(&encode_stored_membership(&decoded)).unwrap();
+        assert_eq!(again, decoded);
+        assert_eq!(encode_stored_membership(&decoded)[0], STORED_WITH_NODES);
     }
 }

@@ -6,9 +6,12 @@
 mod support;
 
 mod agreement;
+mod checker;
+mod cluster;
 mod conversion;
 mod crash;
 mod determinism;
+mod reads;
 mod sizes;
 mod speed;
 mod suite;
