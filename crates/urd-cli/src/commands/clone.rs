@@ -177,7 +177,7 @@ pub async fn run<E: Env>(
     let remote = Remote::new(
         env.clone(),
         location.clone(),
-        url.to_string(),
+        (ORIGIN, url.to_string()),
         clients,
         local.clone(),
         Checkout::new(follows.clone()),

@@ -383,7 +383,7 @@ pub async fn connect<E: Env>(
     let remote = Remote::new(
         env.clone(),
         location.clone(),
-        url.to_string(),
+        (server, url.to_string()),
         clients,
         cache,
         checkout,

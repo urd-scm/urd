@@ -495,6 +495,9 @@ async fn dispatch_remote<E: Env>(
                 reply(commands::remote::add(&name, &url, context).await)
             }
             RemoteCommand::Remove { name } => reply(commands::remote::remove(&name, context).await),
+            RemoteCommand::SetUrl { name, url } => {
+                reply(commands::remote::set_url(&name, &url, context).await)
+            }
             RemoteCommand::List => reply(commands::remote::list(context).await),
         },
         Command::Login {
