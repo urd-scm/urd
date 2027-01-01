@@ -1,5 +1,17 @@
 //! The accounting of a write to several nodes: the calls under way, the durable copies made,
 //! and where a write an owner could not take goes next.
+//!
+//! A write starts with one call to each owner. A copy counts once its node answered it
+//! durable, and only then: an answer that never came counts nothing, even if the node did
+//! the write. When a call fails (the node is out of reach, fails, or does not answer in
+//! time), the owner it was for gets a call to the next fallback not tried yet, with a hint
+//! naming that owner; if that one fails too, the next, and so on while fallbacks are left.
+//! So the copies counted are on distinct nodes: the owners are distinct, the fallbacks are
+//! distinct and none is an owner, and each fallback is called at most once. `W` copies
+//! counted are `W` nodes that each hold the write durably.
+//!
+//! A refusal (a bubble in the trash) is not sent elsewhere: every node would refuse it. A
+//! write with fewer than `W` copies once no call is under way has failed.
 
 use std::collections::VecDeque;
 use std::future::Future;

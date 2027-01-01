@@ -81,12 +81,11 @@ impl Placement {
         let nodes = map
             .stores()
             .map(|member| {
-                let domain = match domains.iter().position(|d| *d == member.domain) {
-                    Some(at) => at,
-                    None => {
-                        domains.push(&member.domain);
-                        domains.len() - 1
-                    }
+                let domain = if let Some(at) = domains.iter().position(|d| *d == member.domain) {
+                    at
+                } else {
+                    domains.push(&member.domain);
+                    domains.len() - 1
                 };
                 Candidate {
                     id: member.node,

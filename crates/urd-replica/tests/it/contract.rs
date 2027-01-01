@@ -16,10 +16,10 @@ const STEPS: usize = 300;
 /// for each seed. Returns the coverage of the comparisons.
 async fn contract_over(env: SimEnv, nodes: u64, domains: u64) -> Coverage {
     let cluster = Cluster::start(&env, nodes, domains).await;
-    let made = Cell::new(0u8);
+    let count = Cell::new(0u8);
     let make = async || {
-        made.set(made.get() + 1);
-        cluster.store_of(RepoKey::from_bytes([made.get(); 16]), Config::default())
+        count.set(count.get() + 1);
+        cluster.store_of(RepoKey::from_bytes([count.get(); 16]), Config::default())
     };
     contract::check(make).await.unwrap();
     contract::check_regions(make).await.unwrap();

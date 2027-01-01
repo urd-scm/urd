@@ -2,7 +2,6 @@
 //! a cluster of store nodes in that host, reached through a switchboard.
 
 #![allow(dead_code, reason = "each test uses a part of the support")]
-#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -176,7 +175,6 @@ impl Cluster {
 
     /// The owners and fallbacks of the object `id` of the tests' repository.
     pub(crate) fn placed(
-        &self,
         store: &ReplicatedObjects<BoardTransport, FixedMap>,
         id: Hash,
     ) -> urd_replica::Placed {

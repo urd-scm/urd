@@ -69,7 +69,7 @@ impl<E: Env> StoreService<E> {
     /// Answers the requests about whole namespaces: regions and bubbles.
     async fn namespaces(&self, request: Request) -> Result<Response, urd_store::StoreError> {
         let node = &self.node;
-        let done = |_| Response::Done;
+        let done = |()| Response::Done;
         match request {
             Request::DropRegion { repo, region } => {
                 node.drop_region(&repo, &region).await.map(done)

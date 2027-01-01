@@ -219,7 +219,7 @@ struct ForOwner {
 impl<E: Env> StoreNode<E> {
     /// Gives back what its hints name to their owners that answer, through `transport`, and
     /// deletes each hint once its owner answered it durable: one pass over every repository
-    /// on the node's disk, at most [`HINT_SCAN`] hints of each at a time.
+    /// on the node's disk, at most 1,024 hints of each at a time.
     ///
     /// # Errors
     ///
@@ -388,11 +388,11 @@ impl<E: Env> StoreNode<E> {
         let mut done = Handoff::default();
         let keys: Vec<Vec<u8>> = records.iter().map(|(_, key)| key.clone()).collect();
         let values = self.records(repo, &keys).await?;
-        let (mut sent, mut gone, mut set) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut sent, mut gone, mut held) = (Vec::new(), Vec::new(), Vec::new());
         for ((hint, key), value) in records.into_iter().zip(values) {
             match value {
                 Some(value) => {
-                    set.push((key, value));
+                    held.push((key, value));
                     sent.push(hint);
                 }
                 None => gone.push(hint),
@@ -408,7 +408,7 @@ impl<E: Env> StoreNode<E> {
             self.delete_keys(local, sent).await?;
             let request = Request::SetRecords {
                 repo: *repo,
-                records: set,
+                records: held,
                 hint: None,
             };
             let _ = call_within(transport, owner, request).await;
@@ -416,7 +416,7 @@ impl<E: Env> StoreNode<E> {
         }
         let request = Request::SetRecords {
             repo: *repo,
-            records: set,
+            records: held,
             hint: None,
         };
         match call_within(transport, owner, request).await {

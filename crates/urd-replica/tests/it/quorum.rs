@@ -14,7 +14,7 @@ fn an_acknowledged_write_with_one_owner_down_is_on_w_nodes() {
         let store = cluster.store(Config::default());
         for n in 0..12 {
             let object = Object::numbered(n, 100);
-            let placed = cluster.placed(&store, object.id);
+            let placed = Cluster::placed(&store, object.id);
             let down = placed.owners[usize::try_from(n % 3).unwrap()];
             cluster.down(down);
             let put = store.put(object.ty, object.id, object.bytes.clone()).await;
@@ -36,7 +36,7 @@ fn a_write_with_two_owners_down_and_no_other_node_fails() {
         let cluster = Cluster::start(&env, 3, 3).await;
         let store = cluster.store(Config::default());
         let object = Object::numbered(1, 100);
-        let placed = cluster.placed(&store, object.id);
+        let placed = Cluster::placed(&store, object.id);
         // The first owner up, the two others down: one copy is not enough.
         cluster.down(placed.owners[1]);
         cluster.down(placed.owners[2]);
@@ -53,7 +53,7 @@ fn a_write_an_owner_cannot_take_goes_to_a_fallback_and_is_handed_back() {
         let cluster = Cluster::start(&env, 5, 5).await;
         let store = cluster.store(Config::default());
         let object = Object::numbered(3, 100);
-        let placed = cluster.placed(&store, object.id);
+        let placed = Cluster::placed(&store, object.id);
         let (down, fallback) = (placed.owners[1], placed.fallbacks[0]);
         cluster.down(down);
         let written = store
@@ -149,7 +149,7 @@ fn a_write_answers_once_w_copies_are_durable_without_waiting_for_a_silent_owner(
         };
         let store = cluster.store(config);
         let object = Object::numbered(5, 100);
-        let placed = cluster.placed(&store, object.id);
+        let placed = Cluster::placed(&store, object.id);
         cluster.silence(placed.owners[2]);
         let start = tokio::time::Instant::now();
         let put = store.put(object.ty, object.id, object.bytes.clone()).await;

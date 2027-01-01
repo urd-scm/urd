@@ -55,9 +55,10 @@ pub enum Request {
         ids: Vec<Hash>,
     },
     /// Sets each record once, in the order given, as
-    /// [`set_records`](urd_store::ObjectBackend::set_records) does: in one transaction for
-    /// many, so that a record is durable only with every record before it. With `hint`, for
-    /// that node, as [`Request::Put`] says. Answered with [`Response::Set`].
+    /// [`set_records`](urd_store::ObjectBackend::set_records) does: many in each transaction,
+    /// each transaction committed durably after the one before, so that a record is durable
+    /// only with every record before it. With `hint`, for that node, as [`Request::Put`]
+    /// says. Answered with [`Response::Set`], once durable.
     SetRecords {
         /// The repository.
         repo: RepoKey,

@@ -179,6 +179,11 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 .inner
                 .latencies
                 .hedge_delay(last, config.hedge_low, config.hedge_high);
+            // Not even a timer's tick, a millisecond, for a node known to be slow.
+            if delay.is_zero() {
+                self.ask(reading, request, id);
+                continue;
+            }
             tokio::select! {
                 biased;
                 answer = reading.calls.next() => match answer {

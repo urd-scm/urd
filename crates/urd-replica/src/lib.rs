@@ -28,7 +28,7 @@
 //! | Write | Durable once | Why nothing acknowledged is lost |
 //! |---|---|---|
 //! | an object, on a node ([`StoreNode::put`]) | its segment is synced | the node answers after the sync |
-//! | records, on a node ([`StoreNode::set_records`]) | their transaction is committed durably | one transaction for many, in order |
+//! | records, on a node ([`StoreNode::set_records`]) | their transactions are committed durably | in order, each after the one before |
 //! | a hint, on a node | the object or records, then the hint, durable | the hint is written after what it names |
 //! | an object, through [`ReplicatedObjects`] | `W` nodes answered it durable | each copy survives any crash; `W − 1` nodes may be lost |
 //! | records, through [`ReplicatedObjects`] | each run durable on `W` nodes, in order | a run starts once the one before is durable |
@@ -87,8 +87,9 @@ pub use transport::{BoardTransport, Cut, Line, Switchboard, Transport, Unreachab
 pub enum Bug {
     /// A write of an object answers once one copy is durable, not `W`.
     AckAtOne,
-    /// A write of an object answers once its calls are sent, before any copy is durable: a
-    /// record set after it may be durable before its object is on `W` nodes.
+    /// A write of an object answers once its first owner has it durably, and goes to the
+    /// other owners only later, as to slow owners: a record set after it may be durable on
+    /// `W` nodes before its object is.
     PutAnswersEarly,
     /// A handoff deletes its hints before the owner answered, and whatever it answered.
     HintDroppedEarly,

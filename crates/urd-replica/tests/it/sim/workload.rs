@@ -47,7 +47,7 @@ pub(super) fn writer(world: World, board: Switchboard, map: FixedMap) -> impl Fn
                 };
                 match write {
                     Write::Object(id, len) => {
-                        put(&world, &store, n, Object::numbered(id, len)).await
+                        put(&world, &store, n, Object::numbered(id, len)).await;
                     }
                     Write::Records(len) => set(&world, &store, n, len).await,
                     Write::Conflict => conflict(&world, &store, n).await,
