@@ -34,6 +34,12 @@
 //! its names, and a token that names a repository by its name reaches the one the call
 //! finds by that name. Without it, the call is checked by its name alone.
 //!
+//! **A call let through** is marked so, if its server left a [`Passed`] in its extensions:
+//! its token reads the repository, or it is a read of a public repository by anyone. What
+//! only a caller who may read the repository may learn from an answer, such as the name it
+//! moved to, the server adds once the mark is set; to every other caller the repository
+//! answers as one that is not there, headers and all.
+//!
 //! A workspace is written by its owner, or with a token that administers the repository;
 //! a workspace with no owner, as the one a repository starts with, by any token that
 //! writes. For the methods that write a workspace, [`OWNED`], the guard checks the token for
@@ -51,6 +57,7 @@
 //! token that administers the repository.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use connectrpc::{ConnectError, Interceptor, RequestHead};
 use http::header::AUTHORIZATION;
@@ -242,6 +249,28 @@ enum Scope {
 /// ([`Found`]).
 pub type Public = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// A mark a server leaves in the extensions of a call before its interceptors, which the
+/// [`Guard`] sets as it lets the call through: its token reads the repository (each
+/// operation allows reading), or it is a read of a public repository by anyone. A call the
+/// guard refuses leaves it unset.
+#[derive(Clone, Debug, Default)]
+pub struct Passed(Arc<AtomicBool>);
+
+impl Passed {
+    /// Whether the guard let the call through.
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Marks the call of `head` as let through, if its server left a mark to set.
+    fn set_in(head: &RequestHead<'_>) {
+        if let Some(passed) = head.extensions().get::<Self>() {
+            passed.0.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// The interceptor that checks the token of each call, before its body is read.
 pub struct Guard<E: Env> {
     env: E,
@@ -426,6 +455,7 @@ impl<E: Env> Interceptor for Guard<E> {
                 // As no one: a read, of a method that needs to know nothing more.
                 _ if self.public_read(&asked) => {
                     head.extensions_mut().insert(no_one());
+                    Passed::set_in(head);
                     return Ok(());
                 }
                 Some((token, Err(Refusal::Denied(why)))) => {
@@ -448,6 +478,7 @@ impl<E: Env> Interceptor for Guard<E> {
             head.extensions_mut().insert(administers);
         }
         head.extensions_mut().insert(caller);
+        Passed::set_in(head);
         Ok(())
     }
 }
