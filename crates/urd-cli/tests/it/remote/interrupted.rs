@@ -111,6 +111,9 @@ async fn publish_until_done(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     done.set(true);
+    // A fault may have cut the server off after its last answer, and last a while yet: once
+    // it answers again, it holds every object.
+    assert_eq!(lacking(&env, &token, &ids).await, 0);
     assert_eq!(ok(&env, &a, &vars, &["log", "--json"]).await, log);
     assert_eq!(
         ok(&env, &a, &vars, &["ls", "--recursive", "--json"]).await,
