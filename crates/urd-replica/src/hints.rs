@@ -23,6 +23,12 @@ pub const HINT_PREFIX: &[u8] = b"hints/";
 pub(crate) const HINT_SCAN: usize = 1024;
 
 /// What a hint names: an object of a namespace, or a record.
+/// How long a handoff waits for the owner's answer to one call.
+pub(crate) const HANDOFF_WAIT: Duration = Duration::from_secs(10);
+
+/// The bytes of frames a handoff sends in one call, about: it stops adding frames past it.
+const HANDOFF_BYTES: usize = 8 << 20;
+
 const OBJECT: u8 = b'o';
 const RECORD: u8 = b'r';
 
@@ -290,21 +296,54 @@ impl<E: Env> StoreNode<E> {
         objects: Vec<(Vec<u8>, Hash)>,
     ) -> Result<Handoff, StoreError> {
         let mut done = Handoff::default();
-        let (mut sent, mut gone) = (Vec::new(), Vec::new());
-        let mut frames: Vec<Arc<[u8]>> = Vec::new();
-        for (key, id) in objects {
-            match local.frame_in(ns, id).await {
-                Ok(Some(frame)) => {
-                    frames.push(frame.into());
-                    sent.push(key);
+        let mut objects = objects.into_iter().peekable();
+        while objects.peek().is_some() {
+            let (mut sent, mut gone) = (Vec::new(), Vec::new());
+            let (mut frames, mut bytes): (Vec<Arc<[u8]>>, usize) = (Vec::new(), 0);
+            while bytes < HANDOFF_BYTES
+                && let Some((key, id)) = objects.next()
+            {
+                match local.frame_in(ns, id).await {
+                    Ok(Some(frame)) => {
+                        bytes += frame.len();
+                        frames.push(frame.into());
+                        sent.push(key);
+                    }
+                    Ok(None) => gone.push(key),
+                    // In the trash, or unreadable now: kept for a later pass.
+                    Err(_) => done.kept += 1,
                 }
-                Ok(None) => gone.push(key),
-                // In the trash, or unreadable now: kept for a later pass.
-                Err(_) => done.kept += 1,
+            }
+            done.gone += gone.len() as u64;
+            self.delete_keys(local, gone).await?;
+            let given = self
+                .give_frames(transport, repo, local, owner, ns, sent, frames)
+                .await?;
+            let refused = given.kept > 0 && given.handed == 0;
+            done += given;
+            if refused {
+                // The owner takes nothing now: the rest waits for a later pass.
+                done.kept += objects.count() as u64;
+                break;
             }
         }
-        done.gone += gone.len() as u64;
-        self.delete_keys(local, gone).await?;
+        Ok(done)
+    }
+
+    /// Sends `frames`, whose hints' keys are `sent`, to `owner`, and deletes the hints of
+    /// those it answered durable.
+    #[allow(clippy::too_many_arguments, reason = "the parts of one handoff")]
+    async fn give_frames<T: Transport>(
+        &self,
+        transport: &T,
+        repo: &RepoKey,
+        local: &Local<E>,
+        owner: NodeId,
+        ns: &Namespace,
+        sent: Vec<Vec<u8>>,
+        frames: Vec<Arc<[u8]>>,
+    ) -> Result<Handoff, StoreError> {
+        let mut done = Handoff::default();
         if sent.is_empty() {
             return Ok(done);
         }
@@ -319,8 +358,8 @@ impl<E: Env> StoreNode<E> {
             frames,
             hint: None,
         };
-        let answered = match transport.call(owner, request).await {
-            Ok(Response::Put(answers)) if answers.len() == sent.len() => answers,
+        let answered = match call_within(transport, owner, request).await {
+            Some(Response::Put(answers)) if answers.len() == sent.len() => answers,
             _ => Vec::new(),
         };
         if early {
@@ -372,7 +411,7 @@ impl<E: Env> StoreNode<E> {
                 records: set,
                 hint: None,
             };
-            let _ = transport.call(owner, request).await;
+            let _ = call_within(transport, owner, request).await;
             return Ok(done);
         }
         let request = Request::SetRecords {
@@ -380,14 +419,26 @@ impl<E: Env> StoreNode<E> {
             records: set,
             hint: None,
         };
-        match transport.call(owner, request).await {
-            Ok(Response::Set(Ok(_))) => {
+        match call_within(transport, owner, request).await {
+            Some(Response::Set(Ok(_))) => {
                 done.handed += sent.len() as u64;
                 self.delete_keys(local, sent).await?;
             }
             _ => done.kept += sent.len() as u64,
         }
         Ok(done)
+    }
+}
+
+/// The answer of `owner` to `request`, if it answers within [`HANDOFF_WAIT`].
+async fn call_within<T: Transport>(
+    transport: &T,
+    owner: NodeId,
+    request: Request,
+) -> Option<Response> {
+    match tokio::time::timeout(HANDOFF_WAIT, transport.call(owner, request)).await {
+        Ok(Ok(response)) => Some(response),
+        Ok(Err(_)) | Err(_) => None,
     }
 }
 

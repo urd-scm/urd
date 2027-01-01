@@ -41,6 +41,8 @@ enum Answer {
     Damaged,
     /// No answer: the node failed, or is out of reach.
     Unanswered,
+    /// A refusal, which every node would give: a bubble in the trash.
+    Refused(StoreError),
 }
 
 type Asked = Pin<Box<dyn Future<Output = (NodeId, Instant, Answer)> + Send>>;
@@ -112,6 +114,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                     }
                 }
                 Answer::Unanswered => reading.unanswered += 1,
+                Answer::Refused(error) => return Err(error),
             }
             self.ask(&mut reading, &request, id);
         }
@@ -145,11 +148,13 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                             None => Answer::Damaged,
                         },
                         Some(Ok(None)) => Answer::Absent,
+                        Some(Err(error)) if error.is_refusal() => Answer::Refused(error),
                         // The node could not read its copy: damaged, as far as we know.
                         Some(Err(_)) => Answer::Damaged,
                         None => Answer::Unanswered,
                     }
                 }
+                Ok(Ok(Response::Failed(error))) if error.is_refusal() => Answer::Refused(error),
                 _ => Answer::Unanswered,
             };
             (node, asked, copy)
@@ -232,8 +237,8 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
     ///
     /// # Errors
     ///
-    /// [`StoreError::Failed`] if, for one of them, no node said it holds it and `W` or more
-    /// of its nodes did not answer.
+    /// A node's refusal; [`StoreError::Failed`] if, for one of them, no node said it holds
+    /// it and `W` or more of its nodes did not answer.
     pub(crate) async fn holds(
         &self,
         ns: &Namespace,
@@ -249,43 +254,46 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 placed.owners.into_iter().chain(placed.fallbacks).collect()
             })
             .collect();
-        let mut held = vec![false; ids.len()];
-        let mut unanswered = vec![0usize; ids.len()];
+        let mut tally = Tally {
+            held: vec![false; ids.len()],
+            unanswered: vec![0; ids.len()],
+            refused: None,
+        };
         // First each id's first node; then, for the ids not found, every other node at once.
         let first: Vec<(usize, NodeId)> = candidates
             .iter()
             .enumerate()
             .map(|(at, c)| (at, c[0]))
             .collect();
-        self.ask_held(ns, ids, &first, &mut held, &mut unanswered)
-            .await;
+        self.ask_held(ns, ids, &first, &mut tally).await;
         let rest: Vec<(usize, NodeId)> = candidates
             .iter()
             .enumerate()
-            .filter(|(at, _)| !held[*at])
+            .filter(|(at, _)| !tally.held[*at])
             .flat_map(|(at, c)| c[1..].iter().map(move |&node| (at, node)))
             .collect();
-        self.ask_held(ns, ids, &rest, &mut held, &mut unanswered)
-            .await;
-        if let Some(at) = (0..ids.len()).find(|&at| !held[at] && unanswered[at] >= writes) {
+        self.ask_held(ns, ids, &rest, &mut tally).await;
+        if let Some(refused) = tally.refused {
+            return Err(refused);
+        }
+        let held = &tally.held;
+        if let Some(at) = (0..ids.len()).find(|&at| !held[at] && tally.unanswered[at] >= writes) {
             return Err(StoreError::failed(format!(
                 "{} of the nodes of {} did not answer",
-                unanswered[at], ids[at]
+                tally.unanswered[at], ids[at]
             )));
         }
-        Ok(held)
+        Ok(tally.held)
     }
 
     /// Asks each node of `asks`, as (index in `ids`, node), whether it holds those ids, one
-    /// call for each node, all at once; sets `held` for each found, and counts in
-    /// `unanswered` the nodes that did not answer.
+    /// call for each node, all at once, and notes in `tally` what they said.
     async fn ask_held(
         &self,
         ns: &Namespace,
         ids: &[Hash],
         asks: &[(usize, NodeId)],
-        held: &mut [bool],
-        unanswered: &mut [usize],
+        tally: &mut Tally,
     ) {
         let mut by_node: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
         for &(at, node) in asks {
@@ -298,30 +306,41 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 ns: ns.clone(),
                 ids: ats.iter().map(|&at| ids[at]).collect(),
             };
-            let call = self.inner.transport.call(node, request);
+            let transport = self.inner.transport.clone();
             async move {
-                let answer = match tokio::time::timeout(timeout, call).await {
-                    Ok(Ok(Response::Held(found))) if found.len() == ats.len() => Some(found),
-                    _ => None,
-                };
+                let answer =
+                    match tokio::time::timeout(timeout, transport.call(node, request)).await {
+                        Ok(Ok(Response::Held(found))) if found.len() == ats.len() => Ok(found),
+                        Ok(Ok(Response::Failed(error))) if error.is_refusal() => Err(Some(error)),
+                        _ => Err(None),
+                    };
                 (ats, answer)
             }
         });
         for (ats, answer) in futures_util::future::join_all(calls).await {
             match answer {
-                Some(found) => {
+                Ok(found) => {
                     for (at, yes) in ats.into_iter().zip(found) {
-                        held[at] |= yes;
+                        tally.held[at] |= yes;
                     }
                 }
-                None => {
+                Err(Some(error)) => tally.refused = Some(error),
+                Err(None) => {
                     for at in ats {
-                        unanswered[at] += 1;
+                        tally.unanswered[at] += 1;
                     }
                 }
             }
         }
     }
+}
+
+/// What the nodes asked said about whether they hold some ids: for each id, whether one
+/// holds it, and how many did not answer; and a refusal, if one refused.
+struct Tally {
+    held: Vec<bool>,
+    unanswered: Vec<usize>,
+    refused: Option<StoreError>,
 }
 
 /// The object of `frame` if it is one whole frame of the object `id`, of a known type,

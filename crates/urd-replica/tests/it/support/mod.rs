@@ -140,8 +140,17 @@ impl Cluster {
 
     /// The store of the repository of the tests over the cluster, with `config`.
     pub(crate) fn store(&self, config: Config) -> ReplicatedObjects<BoardTransport, FixedMap> {
+        self.store_of(repo(), config)
+    }
+
+    /// The store of the repository `repo` over the cluster, with `config`.
+    pub(crate) fn store_of(
+        &self,
+        repo: RepoKey,
+        config: Config,
+    ) -> ReplicatedObjects<BoardTransport, FixedMap> {
         ReplicatedObjects::new(
-            repo(),
+            repo,
             self.board.transport(caller()),
             self.map.clone(),
             config,
