@@ -25,15 +25,19 @@ use urd_meta::{Entry, Key, KeyRange, MetaBackend};
 use urd_types::id::{ChangesetId, ContentId};
 use urdd::{Config, folder};
 
-/// Runs `future` on a runtime of one thread, every event it logs written to `log`.
-fn run_logged<T>(log: &Written, future: impl Future<Output = T>) -> T {
+/// A subscriber that writes every event of level info or above to `log`.
+pub(crate) fn logging_to(log: &Written) -> impl tracing::Subscriber + Send + Sync + 'static {
     let sink = log.clone();
-    let subscriber = tracing_subscriber::fmt()
+    tracing_subscriber::fmt()
         .with_writer(move || sink.clone())
         .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
-        .finish();
-    let _logging = tracing::subscriber::set_default(subscriber);
+        .finish()
+}
+
+/// Runs `future` on a runtime of one thread, every event it logs written to `log`.
+fn run_logged<T>(log: &Written, future: impl Future<Output = T>) -> T {
+    let _logging = tracing::subscriber::set_default(logging_to(log));
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -43,7 +47,7 @@ fn run_logged<T>(log: &Written, future: impl Future<Output = T>) -> T {
 
 /// What a log wrote.
 #[derive(Clone, Default)]
-struct Written(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Written(Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Written {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -61,7 +65,7 @@ impl io::Write for Written {
 
 impl Written {
     /// The lines written so far that hold `part`.
-    fn lines_with(&self, part: &str) -> Vec<String> {
+    pub(crate) fn lines_with(&self, part: &str) -> Vec<String> {
         let bytes = self
             .0
             .lock()
