@@ -1,0 +1,81 @@
+// The service the nodes of a cluster speak to each other: the join of a new node, the
+// renewal of a node's certificate, and a greeting.
+//
+// It is served on a node's cluster address (`cluster.listen`), over TLS 1.3 alone:
+//
+// - a join comes on a connection that offers `urd-join/1` by ALPN, with no certificate,
+//   to the node that holds the cluster's authority, which answers with the authority's
+//   own certificate: the node that joins checks it against the fingerprint its token
+//   carries before it sends the token. Such a connection serves `Join` alone.
+// - every other call comes on a link: HTTP/2 over TLS, each side presenting its node's
+//   certificate, which the other checks against the authority, at every handshake.
+//
+// A node's number is 16 lowercase hexadecimal digits; roles are names among `api`,
+// `store`, `meta`, `cache` and `derive`, separated by commas; times are seconds since
+// 1970, in UTC; certificates are in DER.
+
+syntax = "proto3";
+
+package urd.cluster.v1;
+
+// The cluster's own calls.
+service Cluster {
+  // Joins a node with a join token: gives it a certificate of the authority, for the key
+  // it made, with the roles it asked, or those of the token if it asked none. The token
+  // is used once. Fails with `permission_denied` if the token is not good, was used, has
+  // expired, or gives fewer roles than asked; `already_exists` if the node holds a
+  // certificate already; `resource_exhausted` past the joins the node answers a second.
+  rpc Join(JoinRequest) returns (JoinResponse);
+  // Gives the calling node a new certificate, for a new key it made, with the roles and
+  // the node of the certificate it called with: on a link to the authority's node.
+  rpc Renew(RenewRequest) returns (RenewResponse);
+  // Says which node answers, and which node it sees calling: on a link.
+  rpc Hello(HelloRequest) returns (HelloResponse);
+}
+
+message JoinRequest {
+  // The join token, as `urdd cluster join-token` printed it.
+  string token = 1;
+  // The number of the node that joins.
+  string node = 2;
+  // Its public key: Ed25519, 32 bytes.
+  bytes public_key = 3;
+  // The roles it asks; none: those of the token.
+  string roles = 4;
+}
+
+message JoinResponse {
+  // The node's certificate.
+  bytes cert = 1;
+  // The first second it holds.
+  int64 not_before = 2;
+  // The last second it holds.
+  int64 not_after = 3;
+}
+
+message RenewRequest {
+  // The node's new public key: Ed25519, 32 bytes.
+  bytes public_key = 1;
+}
+
+message RenewResponse {
+  // The node's new certificate.
+  bytes cert = 1;
+  // The first second it holds.
+  int64 not_before = 2;
+  // The last second it holds.
+  int64 not_after = 3;
+}
+
+message HelloRequest {}
+
+message HelloResponse {
+  // The node that answers, and its roles.
+  string node = 1;
+  string roles = 2;
+  // The node calling, its roles and the serial of its certificate, as the answering node
+  // read them from that certificate.
+  string caller = 3;
+  string caller_roles = 4;
+  string caller_serial = 5;
+}

@@ -500,10 +500,26 @@ pub async fn write_serving<E: Env>(
     listen: &str,
     admin: &str,
 ) -> Result<(), FolderError> {
+    write_serving_all(env, dir, (listen, admin), None).await
+}
+
+/// Writes in the data folder `dir` that a server serves it, as [`write_serving`] does, and
+/// its cluster at `cluster` if it serves one.
+///
+/// # Errors
+///
+/// [`FolderError::Io`] if the disk fails.
+pub async fn write_serving_all<E: Env>(
+    env: &E,
+    dir: &Path,
+    (listen, admin): (&str, &str),
+    cluster: Option<&str>,
+) -> Result<(), FolderError> {
     let (fs, file) = (env.fs().clone(), dir.join(SERVING_FILE));
+    let cluster = cluster.map_or_else(String::new, |at| format!("cluster = \"{at}\"\n"));
     let text = format!(
         "# The server that holds this folder: written at its start, removed at its stop.\n\
-         listen = \"{listen}\"\nadmin = \"{admin}\"\n"
+         listen = \"{listen}\"\nadmin = \"{admin}\"\n{cluster}"
     );
     env.blocking(move || write_file(&fs, &file, text.as_bytes()))
         .await

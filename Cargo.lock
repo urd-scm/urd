@@ -3933,6 +3933,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "urd-auth",
+ "urd-ca",
  "urd-cli",
  "urd-engine",
  "urd-env",
@@ -3943,6 +3944,7 @@ dependencies = [
  "urd-store",
  "urd-syntax",
  "urd-types",
+ "zeroize",
 ]
 
 [[package]]

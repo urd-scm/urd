@@ -25,6 +25,8 @@
 //! | `bubbles.trash_days` | integer | 7 | how many days a workspace deleted, or past the expiry someone set, keeps its objects in the trash, where an undeletion brings it back, before the server removes them; from 1 to 3,650 |
 //! | `bubbles.open_stores` | integer | 256 | the most stores of workspaces' bubbles a repository keeps open, each with its files: past it, the least used are closed, once durable, and opened again when needed; from 1 to 1,048,576 |
 //! | `repos.trash_days` | integer | 30 | how many days a deleted repository stays in the trash, restorable, before the server purges it, at most 3,650 (see [`crate::lifecycle`]) |
+//! | `cluster.listen` | string | none | the address the node serves its cluster on: links with the other nodes, and joins on the node of the authority (see [`crate::cluster`]). None: no cluster served |
+//! | `cluster.cert_ttl` | string | `7d` | how long the certificates of nodes that this node's authority makes last, from `1h` to `30d`: each node renews its own at two thirds of its life |
 //!
 //! `tls` gives both keys or neither. Without it the server speaks plain HTTP, which it does
 //! only on a loopback address unless told otherwise at its start (see
@@ -86,6 +88,79 @@ pub struct Config {
     pub bubbles: Bubbles,
     /// How long a deleted repository stays in the trash.
     pub trash: Trash,
+    /// The cluster this node serves.
+    pub cluster: Cluster,
+}
+
+/// The cluster: where this node serves it, and how long the certificates of its authority
+/// last (see [`crate::cluster`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cluster {
+    /// The address of the cluster's listener: links, in TLS both ways with the
+    /// certificates of the cluster, and joins on the node of the authority. None: the
+    /// server serves no cluster.
+    pub listen: Option<SocketAddr>,
+    /// How long the certificates of nodes that this node's authority makes last: from
+    /// [`MIN_CERT_TTL`] to [`MAX_CERT_TTL`].
+    pub cert_ttl: Duration,
+}
+
+/// The shortest life of a node's certificate: an hour.
+pub const MIN_CERT_TTL: Duration = Duration::from_hours(1);
+
+/// The longest life of a node's certificate: 30 days.
+pub const MAX_CERT_TTL: Duration = Duration::from_hours(24 * 30);
+
+impl Default for Cluster {
+    fn default() -> Self {
+        Self {
+            listen: None,
+            cert_ttl: urd_ca::NODE_LIFETIME,
+        }
+    }
+}
+
+impl Cluster {
+    /// The table `cluster` as TOML, with a comment for each key: see [`Config::to_toml`].
+    fn to_toml(self) -> String {
+        let listen = match self.listen {
+            Some(listen) => format!("listen = \"{listen}\"\n"),
+            None => "# listen = \"0.0.0.0:7702\"\n".to_owned(),
+        };
+        format!(
+            "[cluster]\n\
+             # The address this node serves its cluster on: links with the other nodes, in TLS\n\
+             # both ways with the certificates of the cluster, and the joins of new nodes on\n\
+             # the node of the authority. None: no cluster served.\n\
+             {listen}\
+             # How long the certificates of nodes that this node's authority makes last, from\n\
+             # 1h to 30d: each node renews its own at two thirds of its life.\n\
+             cert_ttl = \"{ttl}s\"\n",
+            ttl = self.cert_ttl.as_secs(),
+        )
+    }
+}
+
+/// The section `[cluster]`, `table`.
+fn cluster(table: &DeTable<'_>) -> Result<Cluster, ConfigError> {
+    let mut cluster = Cluster::default();
+    for (name, value) in table {
+        let full = format!("cluster.{}", name.get_ref());
+        match name.get_ref().as_ref() {
+            "listen" => cluster.listen = Some(address(&full, value.get_ref())?),
+            "cert_ttl" => {
+                let text = string(&full, value.get_ref())?;
+                let ttl = crate::tokens::parse_ttl(text)
+                    .map_err(|error| bad(&full, error.to_string()))?;
+                if !(MIN_CERT_TTL..=MAX_CERT_TTL).contains(&ttl) {
+                    return Err(bad(&full, "must be from 1h to 30d"));
+                }
+                cluster.cert_ttl = ttl;
+            }
+            _ => return Err(bad(&full, "unknown key")),
+        }
+    }
+    Ok(cluster)
 }
 
 /// The bubbles of workspaces: how many stores of them a repository keeps open, what a
@@ -246,6 +321,7 @@ impl Default for Config {
             login: Login::default(),
             bubbles: Bubbles::default(),
             trash: Trash::default(),
+            cluster: Cluster::default(),
         }
     }
 }
@@ -362,6 +438,7 @@ impl Config {
                 "login" => config.login = login(table_of(name, value.get_ref())?)?,
                 "bubbles" => config.bubbles = bubbles(table_of(name, value.get_ref())?)?,
                 "repos" => config.trash = trash(table_of(name, value.get_ref())?)?,
+                "cluster" => config.cluster = cluster(table_of(name, value.get_ref())?)?,
                 _ => return Err(bad(name, "unknown key")),
             }
         }
@@ -451,7 +528,9 @@ impl Config {
              \n\
              {bubbles}\
              \n\
-             {trash}",
+             {trash}\
+             \n\
+             {cluster}",
             listen = self.listen,
             admin = self.admin,
             connections = limits.connections,
@@ -471,16 +550,11 @@ impl Config {
             merge_ms = self.land.merge_time.as_millis(),
             spares = self.land.spares,
             ttl = self.login.ttl.as_secs(),
-            addresses = self
-                .login
-                .addresses
-                .iter()
-                .map(|address| quoted(address))
-                .collect::<Vec<_>>()
-                .join(", "),
+            addresses = quoted_list(&self.login.addresses),
             per_second = self.login.per_second,
             bubbles = self.bubbles.to_toml(),
             trash = self.trash.to_toml(),
+            cluster = self.cluster.to_toml(),
         )
     }
 }
@@ -647,6 +721,15 @@ fn spares(key: &str, value: &DeValue<'_>) -> Result<u32, ConfigError> {
         Ok(n) if n <= MAX => Ok(n),
         _ => Err(bad(key, format!("must be an integer from 0 to {MAX}"))),
     }
+}
+
+/// `items` as the items of a TOML array of basic strings, separated by commas.
+fn quoted_list(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| quoted(item))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `text` as a TOML basic string.
