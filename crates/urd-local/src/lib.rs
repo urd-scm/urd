@@ -296,6 +296,10 @@
 //! - A transaction is answered once its entry is durable, committed and applied: in a
 //!   repository that defers durability, a barrier is left only the objects answered since
 //!   the last write of the log to sync, and a power cut keeps every transaction answered.
+//!   It then asks the group, which writes nothing but fails once the group stopped, as a
+//!   plain store's barrier fails once a commit failed: after a write of the log failed, or
+//!   the consensus stopped, no answer held back for a barrier is given until the
+//!   repository is opened again.
 //! - The store applies the entries held back, without a sync, with the group's record of
 //!   what it applied in the same commit; after a crash, the group applies again what the
 //!   log holds after that record (see the crate `urd-raft`).
@@ -598,8 +602,12 @@ impl<E: Env> Stores<E> {
         self.counts.barrier(BarrierDoing::Objects);
         if self.meta.is_group() {
             // Each transaction answered is durable in the group's log already, after the
-            // objects written before it: only the objects answered since are left.
-            return self.sync_segments().await;
+            // objects written before it: only the objects answered since are left. Then the
+            // group's barrier, which writes nothing, fails once the group stopped: after a
+            // write of its log failed, no later answer may take the log for durable.
+            self.sync_segments().await?;
+            self.counts.barrier(BarrierDoing::Meta);
+            return self.meta.barrier().await.map_err(meta_failed);
         }
         if planted!(self.options, MetaBeforeObjects) {
             self.meta.barrier().await.map_err(meta_failed)?;

@@ -15,6 +15,7 @@ use crate::support;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use support::{Machine, Object, in_sim, repo};
 use urd_env::sim::{CrashMode, DiskFaults};
@@ -304,4 +305,60 @@ fn an_opening_for_reading_after_a_crash_sees_every_transaction_answered() {
         });
         assert_eq!(found, 20, "defer {defer}");
     }
+}
+
+/// Gives the disk of `machine` the faults `faults`.
+fn set_faults(machine: &mut Machine, faults: DiskFaults) {
+    machine.sim.set_disk_faults(support::HOST, faults).unwrap();
+}
+
+/// A group whose log could not sync an entry stops, as a plain repository stops once a
+/// sync failed: its barrier fails from then on, though the disk is well again and no object
+/// waits for a sync, until the repository is opened again. The objects were synced first, so
+/// the only sync that fails is the log's.
+#[test]
+fn a_failed_sync_of_the_log_fails_every_later_barrier_until_the_repository_opens_again() {
+    let (first, second) = (Object::numbered(1, 400), Object::numbered(2, 400));
+    let mut machine = Machine::new(17);
+    let (one, two) = (first.clone(), second.clone());
+    let local = machine.run(move |env| async move {
+        let local = Local::init(env, &repo(), grouped(1, true)).await.unwrap();
+        for object in [&one, &two] {
+            local
+                .put(object.ty, object.id, object.bytes.clone())
+                .await
+                .unwrap();
+        }
+        local.meta().txn(put_ref("first", &one)).await.unwrap();
+        local.barrier().await.unwrap();
+        local
+    });
+    let failing = DiskFaults {
+        sync_error: 1.0,
+        ..DiskFaults::default()
+    };
+    set_faults(&mut machine, failing);
+    let (writer, two) = (local.clone(), second.clone());
+    let written = machine
+        .run(move |_env| async move { writer.meta().txn(put_ref("second", &two)).await.map(drop) });
+    assert!(written.is_err(), "the log synced nothing, yet {written:?}");
+    set_faults(&mut machine, DiskFaults::default());
+    for _ in 0..3 {
+        let barrier = local.clone();
+        let made = machine.run(move |_env| async move { barrier.barrier().await });
+        assert!(made.is_err(), "a barrier after the failed sync: {made:?}");
+        machine.idle(Duration::from_millis(50));
+    }
+    drop(local);
+    machine.crash();
+    let (one, two) = (first.clone(), second.clone());
+    machine.run(move |env| async move {
+        let local = Local::open(env, &repo(), Options::default()).await.unwrap();
+        assert!(local.is_group());
+        let read = local.meta().get(b"first").await.unwrap();
+        assert_eq!(read.value.unwrap().value, one.id.as_bytes().to_vec());
+        local.meta().txn(put_ref("third", &two)).await.unwrap();
+        local.barrier().await.unwrap();
+        local.close().await.unwrap();
+    });
 }
