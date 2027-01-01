@@ -331,6 +331,21 @@ impl<E: Env> Bubbles<E> {
     /// store closed since synced as it closed. After a failure, the stores are noted again,
     /// for the next sync to try.
     pub(crate) async fn sync(&self) -> Result<(), StoreError> {
+        self.sync_written(false).await
+    }
+
+    /// As [`Bubbles::sync`], without waiting for the indexes to take the entries
+    /// ([`SegStore::sync_segments`]): what a group's log runs before each durable write of
+    /// its entries, whose indexes' transactions go through that very log, and what a
+    /// barrier over a group syncs. A store closed meanwhile, by the repository's close, has
+    /// nothing more to sync: its close synced what it wrote.
+    pub(crate) async fn sync_segments(&self) -> Result<(), StoreError> {
+        self.sync_written(true).await
+    }
+
+    /// Syncs the stores put in since the last sync, their segments alone if `segments`:
+    /// see [`Bubbles::sync`].
+    async fn sync_written(&self, segments: bool) -> Result<(), StoreError> {
         let written =
             std::mem::take(&mut *self.written.lock().unwrap_or_else(PoisonError::into_inner));
         let syncs = written
@@ -338,7 +353,14 @@ impl<E: Env> Bubbles<E> {
             .filter_map(|space| {
                 let (bubble, store) = (space.0, self.opened(space)?);
                 Some(async move {
-                    let synced = store.sync().await;
+                    let synced = if segments {
+                        match store.sync_segments().await {
+                            Err(urd_segstore::StoreError::Closed) => Ok(()),
+                            synced => synced,
+                        }
+                    } else {
+                        store.sync().await
+                    };
                     synced.map_err(|error| bubble_failed(&bubble, error))
                 })
             })
