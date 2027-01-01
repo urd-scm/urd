@@ -10,4 +10,5 @@ mod conversion;
 mod crash;
 mod determinism;
 mod sizes;
+mod speed;
 mod suite;
