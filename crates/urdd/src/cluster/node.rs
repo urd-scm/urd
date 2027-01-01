@@ -62,6 +62,8 @@ pub struct Node<E: Env> {
     pub(super) authority: Option<Arc<Authority>>,
     /// Where the authority's node is, to renew: empty on that node.
     address: String,
+    /// The authority's node, which the link of a renewal must reach: none on that node.
+    renews_with: Option<NodeId>,
     /// How long the certificates this node's authority makes last.
     pub(super) cert_ttl: Duration,
     pub(super) joins: Joins,
@@ -96,6 +98,7 @@ impl<E: Env> Node<E> {
         let NodeFile {
             identity,
             authority,
+            authority_node,
         } = files.node().await?.ok_or_else(|| ClusterError::NoCluster {
             dir: dir.to_path_buf(),
         })?;
@@ -127,6 +130,7 @@ impl<E: Env> Node<E> {
             revocations,
             authority: held,
             address: authority,
+            renews_with: authority_node,
             cert_ttl,
             joins: Joins::new(),
             renewing: tokio::sync::Mutex::new(()),
@@ -136,6 +140,11 @@ impl<E: Env> Node<E> {
     /// The node's links: what opens one to another node, and learns who it is.
     pub fn links(&self) -> &Links<E> {
         &self.links
+    }
+
+    /// The node's list of revoked certificates, as its handshakes and calls read it now.
+    pub fn revocations(&self) -> &Revocations {
+        &self.revocations
     }
 
     /// Whether this node holds the cluster's authority.
@@ -182,9 +191,12 @@ impl<E: Env> Node<E> {
     /// drops every connection: links from the nodes of the cluster, each checked both
     /// ways, and, on the node of the authority, joins.
     pub async fn serve<L: Listener>(self: Arc<Self>, listener: L) {
-        let router = super::router(Service {
-            node: Arc::clone(&self),
-        });
+        let router = super::router(
+            Service {
+                node: Arc::clone(&self),
+            },
+            self.revocations.clone(),
+        );
         let joining = match &self.authority {
             Some(authority) => match join::server_config(self.env.clone(), authority) {
                 Ok(config) => Some(config),
@@ -287,6 +299,7 @@ impl<E: Env> Node<E> {
         let file = NodeFile {
             identity: Identity::new(cert, key, validity).map_err(ClusterError::Link)?,
             authority: self.address.clone(),
+            authority_node: self.renews_with,
         };
         self.files.write_node(&file).await?;
         self.links
@@ -300,7 +313,8 @@ impl<E: Env> Node<E> {
         &self,
         key: &SecretKey,
     ) -> Result<(CertificateDer<'static>, Validity), ClusterError> {
-        let client = self.client(&self.address, None)?;
+        // Pinned: the link must reach the authority's node, whoever else serves there.
+        let client = self.client(&self.address, self.renews_with)?;
         let answer = client
             .renew(pb::RenewRequest {
                 public_key: key.public().to_bytes().to_vec(),
@@ -351,8 +365,9 @@ impl<E: Env> Node<E> {
         }
     }
 
-    /// Reads the list of revoked certificates again: refused from the next handshake on.
-    /// Gives how many it holds.
+    /// Reads the list of revoked certificates again: refused from the next handshake on,
+    /// and at the next call of a link open; the links whose certificate it refuses now are
+    /// closed. Gives how many serials it holds.
     ///
     /// # Errors
     ///
@@ -360,11 +375,34 @@ impl<E: Env> Node<E> {
     pub async fn look_at_revoked(&self) -> Result<usize, ClusterError> {
         let revoked = self.files.revoked().await?;
         let len = revoked.len();
-        if len != self.revocations.len() {
-            tracing::info!(target: "urdd::cluster", revoked = len, "read the revoked certificates of the cluster again");
+        if revoked != self.revocations.get() {
+            tracing::info!(
+                target: "urdd::cluster",
+                revoked = len,
+                removed = revoked.nodes().count(),
+                "read the revoked certificates of the cluster again"
+            );
+            self.revocations.replace(revoked);
         }
-        self.revocations.replace(revoked);
         Ok(len)
+    }
+
+    /// Removes the node `node` from the cluster, on the authority's node, at once: written
+    /// in the list of revoked certificates as [`super::remove_node`] does on a folder that
+    /// no server holds, then the list read again, so that the node's handshakes, its calls on the links it
+    /// holds, and its renewals are refused from now on, and those links closed. No join or
+    /// renewal is answered meanwhile. Gives how many certificates it revoked.
+    ///
+    /// # Errors
+    ///
+    /// [`ClusterError::NotAuthority`] if the folder holds no authority;
+    /// [`ClusterError::Invalid`] if `node` is this node, or the authority made it no
+    /// certificate; [`ClusterError::Store`] if the disk fails.
+    pub async fn remove(&self, node: NodeId) -> Result<usize, ClusterError> {
+        let _one = self.joins.one.lock().await;
+        let revoked = super::commands::remove_on_folder(&self.env, &self.dir, node).await?;
+        self.look_at_revoked().await?;
+        Ok(revoked)
     }
 
     /// Reads the list of revoked certificates again every [`LOOK_EVERY`], until the task
@@ -409,6 +447,7 @@ async fn connection<E: Env, S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut info = ConnectionInfo::new().with_peer_addr(peer);
+    let mut caller = None;
     let handshake = async {
         let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
             .await
@@ -421,8 +460,9 @@ async fn connection<E: Env, S>(
             info.extensions_mut().insert(Joining);
             return Ok(TlsStream::Server(tls));
         }
-        let (tls, caller) = node.links.accept_started(start).await?.into_parts();
-        info.extensions_mut().insert(caller);
+        let (tls, peer) = node.links.accept_started(start).await?.into_parts();
+        caller = Some(peer.clone());
+        info.extensions_mut().insert(peer);
         Ok::<_, LinkError>(tls)
     };
     let tls = match tokio::time::timeout(HANDSHAKE, handshake).await {
@@ -436,12 +476,41 @@ async fn connection<E: Env, S>(
             return;
         }
     };
-    serve_connection(
+    let serving = serve_connection(
         tls,
         info,
         router,
         ConnectionConfig::new(),
         std::future::pending(),
-    )
-    .await;
+    );
+    let Some(caller) = caller else {
+        serving.await;
+        return;
+    };
+    tokio::select! {
+        _ = serving => {}
+        () = refused(&node.revocations, &caller) => tracing::info!(
+            target: "urdd::cluster",
+            %peer,
+            node = %caller.node,
+            serial = %caller.serial,
+            "closed a link of the cluster: its certificate is revoked, or its node removed"
+        ),
+    }
+}
+
+/// Waits until the list `revocations` refuses the certificate `caller` read from: at
+/// once if it does already.
+async fn refused(revocations: &Revocations, caller: &urd_ca::Peer) {
+    loop {
+        // Told of every change from here, so that none is missed between the look and the
+        // wait.
+        let changed = revocations.changed();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if revocations.refuses(caller) {
+            return;
+        }
+        changed.await;
+    }
 }

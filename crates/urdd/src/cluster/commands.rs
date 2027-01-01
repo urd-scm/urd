@@ -16,6 +16,7 @@ use urd_env::Env;
 
 use super::node::validity_of;
 use super::{ClusterError, Node, pb, split_address};
+use crate::admin::{self, Done};
 use crate::folder;
 
 /// How long a join may take, its handshake included.
@@ -74,6 +75,7 @@ pub async fn init<E: Env>(env: &E, dir: &Path, roles: Roles) -> Result<Member, C
     let file = NodeFile {
         identity: Identity::new(issued.cert, key, issued.validity).map_err(ClusterError::Link)?,
         authority: String::new(),
+        authority_node: None,
     };
     files.write_node(&file).await?;
     tracing::info!(target: "urdd::cluster", node = %node, %roles, fingerprint = %authority.fingerprint(), "made a cluster");
@@ -157,6 +159,9 @@ pub async fn join<E: Env>(
         .map_err(ClusterError::from)?
         .into_owned();
     let validity = validity_of(answer.not_before, answer.not_after)?;
+    let authority_node: NodeId = answer.authority_node.parse().map_err(|_| {
+        ClusterError::Invalid("the authority's node did not say which node it is".to_owned())
+    })?;
     let cert = rustls::pki_types::CertificateDer::from(answer.cert);
     let peer = join::check_issued(env, &authority_cert, &cert, (node, &key.public()), validity)
         .map_err(ClusterError::Link)?;
@@ -170,6 +175,7 @@ pub async fn join<E: Env>(
     let file = NodeFile {
         identity: Identity::new(cert, key, validity).map_err(ClusterError::Link)?,
         authority: address.to_owned(),
+        authority_node: Some(authority_node),
     };
     files.write_node(&file).await?;
     Ok(member(&file, token.fingerprint(), false))
@@ -204,16 +210,62 @@ where
 }
 
 /// Removes the node `node` from the cluster whose authority the data folder `dir` holds:
-/// revokes every certificate its authority made for it, refused from the next handshake
-/// of this node on, which reads its list again within seconds. Gives how many it revoked.
-/// The node can join again, with a new token.
+/// through the server that holds the folder, which takes the removal at once
+/// ([`Node::remove`]), or on the folder if none does: the node is added to the list of
+/// revoked certificates, refused whatever certificate it shows, with every certificate
+/// its authority made for it, and a server reads the list again within seconds. Gives how
+/// many certificates it revoked, and who did. The node can join again, with a new token.
+///
+/// # Errors
+///
+/// [`ClusterError::Command`] if the server can't be reached; [`ClusterError::Refused`] if
+/// it refuses; on the folder, [`ClusterError::NotAuthority`] if it holds no authority,
+/// [`ClusterError::Invalid`] if `node` is this node, or the authority made it no
+/// certificate, and [`ClusterError::Store`] if the disk fails.
+pub async fn remove_node<E: Env>(
+    env: &E,
+    dir: &Path,
+    node: NodeId,
+) -> Result<(usize, Done), ClusterError> {
+    match admin::server_or_lock(env, dir)
+        .await
+        .map_err(ClusterError::Command)?
+    {
+        Ok(client) => {
+            let revoked =
+                client
+                    .remove_node(node)
+                    .await
+                    .map_err(|error| ClusterError::Refused {
+                        code: error.code,
+                        message: error.message,
+                    })?;
+            Ok((revoked, Done::ByServer))
+        }
+        Err(lock) => {
+            let removed = remove_on_folder(env, dir, node).await;
+            drop(lock);
+            Ok((removed?, Done::OnFolder))
+        }
+    }
+}
+
+/// Removes the node `node` from the cluster whose authority the data folder `dir` holds,
+/// in its files: the node is added to the list of revoked certificates, refused whatever
+/// certificate it shows, with every certificate its authority made for it. A server reads
+/// the list again within seconds; one that holds the folder removes a node itself,
+/// at once ([`Node::remove`]). Gives how many certificates it revoked.
 ///
 /// # Errors
 ///
 /// [`ClusterError::NotAuthority`] if the folder holds no authority;
 /// [`ClusterError::Invalid`] if `node` is this node, or the authority made it no
 /// certificate; [`ClusterError::Store`] if the disk fails.
-pub async fn remove_node<E: Env>(env: &E, dir: &Path, node: NodeId) -> Result<usize, ClusterError> {
+pub(crate) async fn remove_on_folder<E: Env>(
+    env: &E,
+    dir: &Path,
+    node: NodeId,
+) -> Result<usize, ClusterError> {
     let files = Files::new(env.clone(), dir);
     if files.authority().await?.is_none() {
         return Err(ClusterError::NotAuthority {
@@ -237,9 +289,37 @@ pub async fn remove_node<E: Env>(env: &E, dir: &Path, node: NodeId) -> Result<us
             "the authority made no certificate for the node {node}"
         )));
     }
-    let revoked = files.revoke(serials).await?;
+    let revoked = files.remove_node(node, serials).await?;
     tracing::info!(target: "urdd::cluster", node = %node, revoked, "removed a node from the cluster");
     Ok(revoked)
+}
+
+/// Who removes a node in a server: its node of the cluster, which takes the removal at
+/// once, or the data folder's files if it serves no cluster.
+pub(crate) struct Removals<E: Env> {
+    env: E,
+    dir: std::path::PathBuf,
+    node: Option<Arc<Node<E>>>,
+}
+
+impl<E: Env> Removals<E> {
+    /// The removals of the server of the data folder `dir`, whose node of the cluster is
+    /// `node` if it serves one.
+    pub(crate) fn new(env: E, dir: &Path, node: Option<Arc<Node<E>>>) -> Self {
+        Self {
+            env,
+            dir: dir.to_path_buf(),
+            node,
+        }
+    }
+
+    /// Removes the node `node`: see [`Node::remove`] and [`remove_on_folder`].
+    pub(crate) async fn remove(&self, node: NodeId) -> Result<usize, ClusterError> {
+        match &self.node {
+            Some(serving) => serving.remove(node).await,
+            None => remove_on_folder(&self.env, &self.dir, node).await,
+        }
+    }
 }
 
 /// What a node answered a greeting.

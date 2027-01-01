@@ -1,5 +1,5 @@
 // The administration of a server: the repositories it serves, made, listed, renamed,
-// deleted to the trash, restored and purged.
+// deleted to the trash, restored and purged; and the nodes of its cluster, removed.
 //
 // It is served on a loopback address of its own, apart from the repositories, so that only
 // the server's own machine reaches it: `POST http://127.0.0.1:<port>/urd.admin.v1.Admin/<Method>`.
@@ -33,6 +33,12 @@ service Admin {
   // Purges a repository, live or in the trash, for good, with its grants. Answered once
   // the purge began, which the server finishes, even after a crash.
   rpc PurgeRepository(PurgeRepositoryRequest) returns (PurgeRepositoryResponse);
+  // Removes a node from the cluster whose authority the server's data folder holds: every
+  // certificate the authority made for it revoked, and the node refused whatever
+  // certificate it shows, at once: its links are closed and serve no call. Fails with
+  // `failed_precondition` if the folder holds no authority, and `invalid_argument` if the
+  // node is the server's own, or one the authority made no certificate for.
+  rpc RemoveNode(RemoveNodeRequest) returns (RemoveNodeResponse);
 }
 
 message CreateRepositoryRequest {
@@ -105,3 +111,13 @@ message PurgeRepositoryRequest {
 }
 
 message PurgeRepositoryResponse {}
+
+message RemoveNodeRequest {
+  // The node, as 1 to 16 hexadecimal digits.
+  string node = 1;
+}
+
+message RemoveNodeResponse {
+  // How many certificates were revoked that were not before.
+  uint32 revoked = 1;
+}

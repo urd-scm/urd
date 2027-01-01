@@ -184,8 +184,9 @@ enum ClusterCommand {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
     },
-    /// Remove a node from the cluster: revoke its certificates, on the node of the
-    /// authority.
+    /// Remove a node from the cluster, on the node of the authority: refuse it, whatever
+    /// certificate it shows. Through the server that holds the folder, which takes it at
+    /// once, or on the folder if none does.
     RemoveNode {
         /// The node's number, in hexadecimal.
         node: urd_ca::NodeId,
@@ -741,10 +742,14 @@ async fn cluster(env: &RealEnv, command: ClusterCommand, cwd: &Path) -> Result<(
             );
         }
         ClusterCommand::RemoveNode { node, dir } => {
-            let revoked = cluster::remove_node(env, &cwd.join(dir), node)
+            let (revoked, done) = cluster::remove_node(env, &cwd.join(dir), node)
                 .await
                 .map_err(said)?;
-            println!("removed the node {node}: revoked {revoked} certificates");
+            let by = match done {
+                Done::ByServer => "by the server, at once",
+                Done::OnFolder => "on the folder: a server reads it within seconds",
+            };
+            println!("removed the node {node} ({by}): revoked {revoked} certificates");
         }
         ClusterCommand::Hello { address, dir } => {
             let greeting = cluster::hello(env, &cwd.join(dir), &address)

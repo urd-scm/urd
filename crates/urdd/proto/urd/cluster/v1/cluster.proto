@@ -51,6 +51,9 @@ message JoinResponse {
   int64 not_before = 2;
   // The last second it holds.
   int64 not_after = 3;
+  // The node that holds the authority, whose certificate a renewal's link must show: 16
+  // hexadecimal digits.
+  string authority_node = 4;
 }
 
 message RenewRequest {

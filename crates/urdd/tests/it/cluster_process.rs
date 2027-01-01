@@ -21,7 +21,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{Scratch, read_file, run, write_file};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -242,21 +242,16 @@ fn two_programs_join_talk_over_links_and_refuse_the_rest() {
     let other = said.urdd(&["cluster", "hello", &at_a, "--dir", c_arg]);
     assert!(!other.status.success(), "{other:?}");
 
-    // Removed: refused once the server read its list again, within seconds.
+    // Removed through the running server: refused at once, no wait for it to read its list.
     let removed = said.urdd(&["cluster", "remove-node", &node_b, "--dir", a_arg]);
     assert!(removed.status.success(), "{removed:?}");
-    let start = Instant::now();
-    loop {
-        let hello = said.urdd(&["cluster", "hello", &at_a, "--dir", b_arg]);
-        if !hello.status.success() {
-            break;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "the removed node still links"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let told = String::from_utf8_lossy(&removed.stdout).into_owned();
+    assert!(told.contains("by the server, at once"), "{told}");
+    let hello = said.urdd(&["cluster", "hello", &at_a, "--dir", b_arg]);
+    assert!(
+        !hello.status.success(),
+        "the removed node still links: {hello:?}"
+    );
 
     let logs = [stopped(server_a), stopped(server_b), said.0];
     let joined_log = &logs[1];

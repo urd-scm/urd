@@ -1,6 +1,6 @@
-//! The admin service, `urd.admin.v1.Admin`: make a repository, list them. And its client,
-//! with the commands that use it or, when no server holds the folder, work on the folder
-//! themselves.
+//! The admin service, `urd.admin.v1.Admin`: make a repository, list them, and the rest of
+//! their life; remove a node of the cluster. And its client, with the commands that use it
+//! or, when no server holds the folder, work on the folder themselves.
 //!
 //! A call needs an admin token of every repository. The server also serves the service on a
 //! listener of its own, bound to a loopback address (the configuration refuses any other),
@@ -57,17 +57,23 @@ const COMMAND_TTL: Duration = Duration::from_mins(5);
 pub(crate) struct Service<E: Env, A> {
     repos: Arc<Repos<E, A>>,
     trash_days: u32,
+    /// Who removes a node from the server's cluster.
+    removals: crate::cluster::Removals<E>,
 }
 
 /// The router of the admin service: the service, with `interceptors` after the check of the
 /// peer, each call cut at `time_limit`; the repositories kept in the trash `trash_days`
-/// days.
+/// days; the nodes of the cluster removed by `removals`.
 pub(crate) fn router<E: Env, A: RepoApi + 'static>(
-    repos: Arc<Repos<E, A>>,
+    (repos, removals): (Arc<Repos<E, A>>, crate::cluster::Removals<E>),
     interceptors: &[Arc<dyn Interceptor>],
     (time_limit, trash_days): (Duration, u32),
 ) -> axum::Router {
-    let service = Service { repos, trash_days };
+    let service = Service {
+        repos,
+        trash_days,
+        removals,
+    };
     let mut service = ConnectRpcService::new(pb::AdminServer::new(service))
         .with_deadline_policy(
             DeadlinePolicy::new()
@@ -229,6 +235,40 @@ impl<E: Env, A: RepoApi + 'static> pb::Admin for Service<E, A> {
                 .await
                 .map_err(|error| life_refused(name, error))?;
             Response::ok(pb::PurgeRepositoryResponse::default())
+        }
+    }
+
+    fn remove_node(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, pb::RemoveNodeRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::RemoveNodeResponse>> + Send {
+        let request = request.to_owned_message();
+        async move {
+            let node: urd_ca::NodeId = request
+                .node
+                .parse()
+                .map_err(|error| ConnectError::invalid_argument(format!("the node: {error}")))?;
+            let revoked = self.removals.remove(node).await.map_err(removal_refused)?;
+            Response::ok(pb::RemoveNodeResponse {
+                revoked: u32::try_from(revoked).unwrap_or(u32::MAX),
+                ..Default::default()
+            })
+        }
+    }
+}
+
+/// The refusal of a removal of a node, as the admin service answers it.
+fn removal_refused(error: crate::cluster::ClusterError) -> ConnectError {
+    use crate::cluster::ClusterError as E;
+    match error {
+        E::NotAuthority { .. } | E::NoCluster { .. } => {
+            ConnectError::failed_precondition(error.to_string())
+        }
+        E::Invalid(why) => ConnectError::invalid_argument(why),
+        error => {
+            tracing::warn!(target: "urdd::cluster", "a removal of a node failed: {error}");
+            ConnectError::unavailable(error.to_string())
         }
     }
 }
@@ -524,6 +564,26 @@ impl AdminClient {
             .await?;
         Ok(())
     }
+
+    /// Removes the node `node` from the server's cluster, at once; gives how many
+    /// certificates were revoked.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError`] with the server's code: `failed_precondition` if its folder holds no
+    /// authority, `invalid_argument` if the node is its own or one it made no certificate
+    /// for, `unavailable` if its disk failed; or that of a failure of the network.
+    pub async fn remove_node(&self, node: urd_ca::NodeId) -> Result<usize, AdminError> {
+        let answer = self
+            .client
+            .remove_node(pb::RemoveNodeRequest {
+                node: node.to_string(),
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        Ok(usize::try_from(answer.revoked).unwrap_or(usize::MAX))
+    }
 }
 
 /// Who did what a command asked.
@@ -593,7 +653,7 @@ const SERVING_POLL: Duration = Duration::from_millis(20);
 ///
 /// A server that holds the lock but has not written its address yet is waited for, up to
 /// [`SERVING_WAIT`]; the lock is tried again meanwhile, in case the server stops.
-async fn server_or_lock<E: Env>(
+pub(crate) async fn server_or_lock<E: Env>(
     env: &E,
     dir: &Path,
 ) -> Result<Result<AdminClient, urd_env::LockOf<E>>, CommandError> {
