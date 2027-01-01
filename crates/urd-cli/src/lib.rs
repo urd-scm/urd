@@ -420,7 +420,8 @@ pub async fn run<E: Env>(
         .with_terminals(call.stdout_is_terminal, call.stderr_is_terminal)
         .with_stdin(call.stdin);
     let outcome = match parsed {
-        Ok(line) => dispatch(line, &mut context, out, err).await,
+        // Boxed: it holds the largest future of every command, which `run` would hold too.
+        Ok(line) => Box::pin(dispatch(line, &mut context, out, err)).await,
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
             let path = cli::command_path(&call.args);
             reply(commands::help::run(&path, &mut context).await)
