@@ -518,7 +518,8 @@ impl<E: Env> Bubbles<E> {
     }
 
     /// The first step of a drop: writes the key of the trash of each of `bubbles` that is
-    /// not in the trash yet, as [`DROPPED`], in transactions of at most [`DELETES`] keys.
+    /// not in the trash yet, as [`DROPPED`], in transactions of at most [`WRITES_AT_ONCE`]
+    /// keys.
     /// From then on, none of their stores opens. The caller makes the keys durable before
     /// the second step, [`move_to_trash`](Self::move_to_trash).
     pub(crate) async fn mark(
@@ -749,11 +750,14 @@ impl<E: Env> Bubbles<E> {
         }
     }
 
-    /// Commits `writes`, in transactions of at most [`DELETES`] of them.
+    /// Commits `writes`, in transactions of at most [`WRITES_AT_ONCE`] of them, the task
+    /// yielding between two: a read waits behind no long commit of a drop or a removal of
+    /// thousands of keys.
     async fn commit(&self, writes: Vec<Write>) -> Result<(), StoreError> {
-        for part in writes.chunks(DELETES) {
+        for part in writes.chunks(WRITES_AT_ONCE) {
             let txn = Txn::new(Vec::new(), part.to_vec());
             self.meta.txn(txn).await.map_err(meta_failed)?;
+            tokio::task::yield_now().await;
         }
         Ok(())
     }
@@ -809,6 +813,10 @@ pub(crate) const DROPPED: &[u8] = b"dropped";
 
 /// The value of the key of the trash of a bubble whose removal began: it is never restored.
 pub(crate) const REMOVING: &[u8] = b"removing";
+
+/// The most keys a transaction of a drop or a removal of bubbles writes: small enough that
+/// a read that comes meanwhile waits for a short commit alone.
+const WRITES_AT_ONCE: usize = 100;
 
 /// How many stores of bubbles open, sync or close at once, each on a task of its own: enough
 /// for the metadata store to take the entries of their indexes in few commits, and for the
