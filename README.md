@@ -232,7 +232,7 @@ flowchart LR
   privileged helper, a small root service, makes the mounts a user can't make alone and
   lets the kernel read large files straight from the disk; without it, everything still
   works, a little slower.
-- [Cubikel](https://github.com/urd-scm/cubikel), the forge: a web interface to browse repositories, is
+- [Cubikel](https://github.com/urd-vcs/cubikel), the forge: a web interface to browse repositories, is
   a separate project that uses only the server's public interface.
 
 ### Inside: the crates, in layers

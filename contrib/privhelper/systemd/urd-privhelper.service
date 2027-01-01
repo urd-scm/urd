@@ -19,7 +19,7 @@
 
 [Unit]
 Description=Urd's privileged helper
-Documentation=https://github.com/urd-scm/urd/tree/main/contrib/privhelper
+Documentation=https://github.com/urd-vcs/urd/tree/main/contrib/privhelper
 Requires=urd-privhelper.socket
 After=urd-privhelper.socket
 
