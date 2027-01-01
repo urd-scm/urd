@@ -4,8 +4,8 @@
 # import of a stream by `urd-import`, the parser of FUSE requests in `urd-fuse`, the parser
 # of calls of NFS in `urd-nfs`, the parser of the privileged helper's requests in
 # `urd-privhelper`, the frames between a pool of syntax workers and its workers in
-# `urd-syntax`, and the reader of SSH keys and signatures in `urd-auth`, run with
-# `cargo fuzz` (libFuzzer). See README.md.
+# `urd-syntax`, the reader of SSH keys and signatures in `urd-auth`, and what a node of a
+# cluster reads from others in `urd-ca`, run with `cargo fuzz` (libFuzzer). See README.md.
 #
 # This crate builds only with a nightly toolchain, so it is a workspace of its own (the empty
 # `[workspace]` table below): it never joins the stable build, the lints or `cargo deny` of
@@ -28,11 +28,16 @@ crc32c = "0.6.9"
 # bundles, and is not on the allow-list of the main workspace. That is fine here: this is
 # test tooling, and it is never shipped.
 libfuzzer-sys = "0.4.13"
+# The bytes of a certificate, and their reader, as a node of a cluster reads a peer's: the
+# versions `urd-ca` uses.
+rustls-pki-types = "1.16.0"
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["alloc"] }
 # A runtime of one thread for the import of a stream, which spawns its stages.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }
 # The parser, to check that a clean merge parses: the version `urd-syntax` uses.
 tree-sitter = { version = "0.27.3", default-features = false, features = ["std"] }
 urd-auth = { path = "../crates/urd-auth" }
+urd-ca = { path = "../crates/urd-ca" }
 urd-derive = { path = "../crates/urd-derive" }
 urd-engine = { path = "../crates/urd-engine" }
 urd-env = { path = "../crates/urd-env" }
@@ -71,6 +76,13 @@ urd-types = { path = "../crates/urd-types", features = ["zstd"] }
 [[bin]]
 name = "cbor_decode"
 path = "fuzz_targets/cbor_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cluster_parse"
+path = "fuzz_targets/cluster_parse.rs"
 test = false
 doc = false
 bench = false

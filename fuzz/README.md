@@ -43,6 +43,13 @@ line of a public key. What it takes has one form, and reads back to itself once 
 again; a check refuses a namespace not the signature's. Its seeds are the vectors of the
 tests of `urd-auth`, as blobs, armored and as lines.
 
+`cluster_parse` fuzzes what a node of a cluster reads from others, in `urd-ca`: the text of
+a join token and the public key of the node that joins, which the authority's node reads
+from anyone who joins; the list of revoked certificates; and the names of a certificate a
+handshake presents, once webpki has read it. A token it takes writes back to the text it
+read; a serial, a node and roles read back to themselves. Its seeds are a token, a list
+and a node's certificate.
+
 This directory is a cargo workspace of its own, because it builds only with a nightly
 toolchain. The CI job in `.github/workflows/fuzz.yml` pins the nightly it uses.
 

@@ -1,0 +1,3 @@
+# Revoked certificates of the cluster.
+154e7a23e29bc66e430d46de9ae6983c
+0102030405060708090a0b0c0d0e0f10 # a comment
