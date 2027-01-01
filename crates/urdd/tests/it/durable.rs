@@ -55,8 +55,10 @@ use urdd::{
 /// The seeds the trial with power cuts tries by default.
 const DEFAULT_SEEDS: u64 = 6;
 
-/// The simulated time the nemesis runs for, each seed.
-const TRIAL: Duration = Duration::from_secs(3);
+/// The simulated time the nemesis runs for, each seed: long enough that every seed lands,
+/// though each boot opens the repository's group twice (the check, then the first call),
+/// each opening electing its one voter, durably, before it answers.
+const TRIAL: Duration = Duration::from_secs(5);
 
 const SERVER: &str = "server";
 const PORT: u16 = 7700;

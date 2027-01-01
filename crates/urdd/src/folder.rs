@@ -5,6 +5,7 @@
 //! | `urdd.toml` | the configuration (see [`crate::config`]); a folder without it is none |
 //! | `root.key` | the server's private key, which signs its tokens: readable by its owner alone |
 //! | `revoked` | the ids of revoked tokens, one per line: read at the start, and again on SIGHUP |
+//! | `node` | the server's node in the group of each of its repositories: a number not zero, in hexadecimal, drawn at random at the first start or making, never changed |
 //! | `lock` | the folder's lock: a server holds it alone for as long as it serves the folder, and a command that makes a repository without a server holds it while it does |
 //! | `serving` | the addresses of the server that holds the folder, for the commands that ask it to make or list repositories |
 //! | `tmp/` | repositories being made, moved into `repos/` once whole, and being removed |
@@ -18,6 +19,12 @@
 //! `store/` keeps a local command and a server from holding it at once. A server that
 //! holds it open also holds the lock of the empty file `served`, which a local command
 //! refused by the lock looks at to say why.
+//!
+//! **The metadata of a repository is the state of a group of one voter**, the server's
+//! node: each transaction of it is an entry of the group's log, durable before it is
+//! applied (see the crates `urd-raft` and `urd-local`). A repository is made as a group; one
+//! made before groups is converted in place at its first opening, durably, which the log
+//! says once; a later opening finds the group there and converts nothing.
 //!
 //! Its id never changes, and its name is a line of its record: a name is no directory, so
 //! one name may be the start of another (`ada` and `ada/web`). A folder made before
@@ -66,6 +73,9 @@ pub const KEY_FILE: &str = "root.key";
 /// The file of the ids of revoked tokens.
 pub const REVOKED_FILE: &str = "revoked";
 
+/// The most bytes read of the file of the node.
+const MAX_NODE_LEN: u64 = 64;
+
 /// The most bytes read of the key's file, or of the list of revoked tokens.
 const MAX_LIST_LEN: u64 = 1 << 20;
 
@@ -74,6 +84,9 @@ const REVOKED_HEADER: &str = "# Revoked tokens: the id of a token per line, in h
                               mint` prints it.\n\
                               # A server reads this file at its start, and again on SIGHUP. \
                               The id of a token revokes every token narrowed from it.\n";
+
+/// The file of the server's node in the groups of its repositories.
+pub const NODE_FILE: &str = "node";
 
 /// The file in which a server writes its addresses.
 pub const SERVING_FILE: &str = "serving";
@@ -384,6 +397,47 @@ pub(crate) fn read_file<F: Fs>(fs: &F, path: &Path, max: u64) -> io::Result<Opti
     Ok(Some(bytes))
 }
 
+/// The server's node in the groups of the repositories of the data folder `dir`: the number
+/// its file `node` holds, in hexadecimal; if it has none, a number not zero drawn at random,
+/// written first, durably, whole. The caller holds the folder's lock, so that two never
+/// draw one each.
+///
+/// # Errors
+///
+/// [`FolderError::Invalid`] if the file holds no such number, [`FolderError::Io`] if the
+/// disk fails.
+pub async fn node<E: Env>(env: &E, dir: &Path) -> Result<u64, FolderError> {
+    let (fs, file) = (env.fs().clone(), dir.join(NODE_FILE));
+    let drawn = draw_node(env).map_err(io_at("draw the node of", &file))?;
+    env.blocking(move || {
+        let bytes = read_file(&fs, &file, MAX_NODE_LEN).map_err(io_at("read", &file))?;
+        let Some(bytes) = bytes else {
+            write_file(&fs, &file, format!("{drawn:x}\n").as_bytes())?;
+            return Ok(drawn);
+        };
+        let invalid = || FolderError::Invalid {
+            file: file.clone(),
+            why: "not the number of a node, in hexadecimal".to_owned(),
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        match u64::from_str_radix(text.trim_end(), 16) {
+            Ok(node) if node != 0 => Ok(node),
+            _ => Err(invalid()),
+        }
+    })
+    .await
+}
+
+/// A number not zero drawn at random, for a node.
+fn draw_node<E: Env>(env: &E) -> io::Result<u64> {
+    loop {
+        let node = env.random_u64()?;
+        if node != 0 {
+            return Ok(node);
+        }
+    }
+}
+
 /// The configuration of the data folder `dir`.
 ///
 /// # Errors
@@ -617,8 +671,11 @@ pub(crate) async fn create<E: Env>(
     env.blocking(move || make_dirs(&fs, &at))
         .await
         .map_err(|error| failed(error.to_string()))?;
+    let node = node(env, dir)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
     let store = tmp.join(STORE_DIR);
-    let local = Local::init(env.clone(), &store, Options::default())
+    let local = Local::init(env.clone(), &store, Options::default().with_group(node))
         .await
         .map_err(|error| failed(error.to_string()))?;
     let meta = local.meta().clone();
