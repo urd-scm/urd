@@ -14,41 +14,65 @@
 //! - for a changeset that lands as it is, the changeset itself, with its nodes of file
 //!   changes and the records of its tree and its graph.
 //!
-//! The walk reads; the writes come after it, in three steps, each joined over all it
-//! writes so that a store that groups its writes syncs once a step, and each started once
-//! the step before is done: the objects (nodes of trees and of file changes, and
-//! contents), then the records (of the contents, of the trees and the graphs of the
-//! changesets), then the aliases of the contents' git ids and the changesets. A store that
-//! answers each write once durable has each step durable before the next; one that defers
-//! durability to a barrier makes durable, at each barrier, the objects written before it
-//! first and the records with them, so a record is never durable before the objects
-//! written before it. So a crash part way leaves objects that nobody names yet, and no
-//! record that names what is missing.
+//! The walk reads; the writes come after it, in two steps, the second started once the
+//! first is done:
 //!
-//! An object alone proves nothing, though: in a store that defers, a frame written after
-//! the last barrier may outlive a power cut while the records written with it do not. So
-//! the walk takes a changeset in the permanent store as promoted whole only with the
-//! records of its tree and its graph there too, and then skips it; else it goes down the
-//! whole difference again, and writes the changeset again with its records. A content is
-//! taken as there by its info, which is written once the content is durable, and the
-//! alias of its git id is written again if it lacks it. A walk that holds more than
-//! [`BATCH_BYTES`] writes what it holds, the three steps, before it goes on.
+//! 1. **the objects**: the nodes of trees and of file changes, the contents, and the
+//!    changesets, joined, so that a store that groups its writes syncs once for all;
+//! 2. **the records**, in one call of [`ObjectBackend::set_records`], which makes them
+//!    durable in their order: the infos of the contents, then the aliases of their git ids,
+//!    each after its content's info, then the records of the trees and the graphs of the
+//!    changesets, then, in a round, the records of what it made.
+//!
+//! Each record is durable only once every object of the first step is. A store that
+//! answers each write once durable has the first step durable before the second starts. A
+//! store that defers durability to a barrier syncs, at each barrier, the objects written
+//! before it, then commits the records with the rest of its metadata. Over a group, each
+//! transaction of records is an entry of the log, and the log syncs the objects written
+//! before each durable write of its entries. So after a power cut at any point:
+//!
+//! - **during or after the objects**: any of them may be there, or none. Nothing names them
+//!   yet, and no reader without a workspace's context knows a changeset by its object
+//!   alone, which takes its records. A land sent again walks it all again.
+//! - **during the records**: a part of them is there, each record before it in the call with
+//!   it (a store may set them in several transactions, in order), and every object. A
+//!   changeset with the records of its tree and its graph is known to a reader without a
+//!   workspace's context once no index entry names its bubble, and then may be named by a
+//!   ref ([`for_ref`]): its object, its tree and its contents are there, with their records.
+//!   A content's alias is never there without its info, nor an info without its content.
+//! - **after the records, before the ref's transaction**: all is there, and nothing names it
+//!   but the records. The transaction writes the index entries and moves the ref.
+//!
+//! So a power cut leaves objects that nobody names, or records of what is there, never a
+//! record that names, or makes known, what is missing; and no index entry says a changeset
+//! is in the permanent store before its transaction, after all of it.
+//!
+//! An object alone proves nothing: it may be there without its records. So the walk takes
+//! a changeset in the permanent store as promoted whole only with the records of its tree
+//! and its graph there too, and then skips it; else it goes down the whole difference
+//! again, and writes the changeset again with its records. A content is taken as there by
+//! its info, and the alias of its git id is written again if it lacks it. A walk that holds
+//! more than [`BATCH_BYTES`] writes what it holds, the two steps, before it goes on.
 //!
 //! A round walks the promotion of all its members first ([`Walk`]), then writes it in the
-//! same three steps as what it made: the objects of both, the records of both, then the
-//! promoted aliases and changesets. So the lands of a round wait for the store three
-//! times, however many land, and a land alone no more than before for what it made.
+//! same two steps as what it made: the objects of both, then the records of both in one
+//! call ([`records`]). So the lands of a round wait for the store twice, however many land:
+//! over a group, the objects are synced once, by the log, before one entry of the log for
+//! the records of the whole round, the promotion's and the round's, where a land alone with
+//! nothing to promote writes its own records, if any.
 //!
 //! A changeset the round made, rebased, squashed or merged, the round writes to the
-//! permanent store itself, after the promotion: its tree names only what the ref's tree,
-//! the promoted trees and the round's own merges hold. But the round reads the bubbles of
-//! its members, and takes what it finds as there: what it makes that a bubble holds
-//! already, the result of a merge a workspace made too, or a node of a tree a sync made the
-//! same, it does not write. So once it wrote, and before its transaction, the round checks
-//! the changesets it made as the promotion walks a stack's, and copies from the bubbles
-//! what the permanent store lacks ([`made`]). It takes as there, without a look, what the
-//! round and the promotion wrote to the public namespace, and the contents the promotion
-//! found there with their records.
+//! permanent store itself, with the promotion's objects: its tree names only what the
+//! ref's tree, the promoted trees and the round's own merges hold. But the round reads the
+//! bubbles of its members, and takes what it finds as there: what it makes that a bubble
+//! holds already, the result of a merge a workspace made too, or a node of a tree a sync
+//! made the same, it does not write. So once the objects are written, before any record,
+//! the round checks the changesets it made as the promotion walks a stack's, their trees
+//! read in the records it is to set, and copies from the bubbles what the permanent store
+//! lacks ([`made`]): the objects then, the records with the others. It takes as there,
+//! without a look, what the round and the promotion wrote to the public namespace, and the
+//! contents the promotion found there with their records. Rarely does the check find
+//! anything, and only then does the round wait for the store a third time.
 //!
 //! A walk in a round reads the bytes of the objects it walks first in what the round holds
 //! in memory ([`Held`]), the objects it read and wrote, and the nodes of a level of two
@@ -114,7 +138,7 @@ pub(crate) struct Member {
 }
 
 /// Promotes what each of `members` lands, its contents each to the namespace `regions`
-/// put its path in, in three steps of its own: see the [module documentation](self).
+/// put its path in, in two steps of its own: see the [module documentation](self).
 pub(crate) async fn promote<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
@@ -128,7 +152,7 @@ pub(crate) async fn promote<E: Env, O: ObjectBackend, M: MetaBackend>(
 }
 
 /// The walk of the promotion of the members of a round of lands, one after the other, into
-/// one set of writes, which the round makes in the same three steps as its own: so the
+/// one set of writes, which the round makes in the same two steps as its own: so the
 /// lands of a round share their waits for the store, however many land. See the
 /// [module documentation](self).
 pub(crate) struct Walk<'a, E, O, M>(Promotion<'a, E, O, M>);
@@ -190,24 +214,26 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Walk<'a, E, O, M> {
     }
 }
 
-/// Copies to the permanent store what it lacks of each of `made`, in order, changesets a
-/// round of lands made and wrote, from the bubbles `bubbles` it read: each changeset's tree
-/// where it differs from its parent's, with its contents each in the namespace `regions`
-/// put its path in, then the changeset itself, its nodes of file changes and its records.
-/// See the [module documentation](self). The objects of `written`, which the round wrote
-/// to the permanent store's public namespace, are taken as there without a look.
+/// What the permanent store lacks of each of `made`, in order, changesets a round of lands
+/// made and wrote, from the bubbles `bubbles` it read: each changeset's tree where it
+/// differs from its parent's, with its contents each in the namespace `regions` put its
+/// path in, then the changeset itself, its nodes of file changes and its records. The
+/// round writes them in the same two steps as its own, its objects before any record: see
+/// the [module documentation](self). The objects of `written`, which the round wrote to the
+/// permanent store's public namespace, are taken as there without a look.
 ///
 /// Each parent is in the permanent store whole: the ref's head, or the changeset of `made`
-/// before it, checked just before. A round whose members have no bubble reads none, and
-/// wrote all it made: nothing is checked.
+/// before it, checked just before. The trees of `made` are read in `set`, the records the
+/// round is to set, which hold them, not yet in the store. A round whose members have no
+/// bubble reads none, and wrote all it made: nothing is checked.
 pub(crate) async fn made<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
     (bubbles, written, held): (Vec<BubbleId>, BTreeSet<Hash>, Held<'_>),
-    made: &[ChangesetId],
-) -> Result<(), Error> {
+    (made, set): (&[ChangesetId], &[(Vec<u8>, Vec<u8>)]),
+) -> Result<Writes, Error> {
     if bubbles.is_empty() || made.is_empty() {
-        return Ok(());
+        return Ok(Writes::default());
     }
     let mut promotion = Promotion {
         store: engine.objects.inner().clone(),
@@ -223,12 +249,12 @@ pub(crate) async fn made<E: Env, O: ObjectBackend, M: MetaBackend>(
         current: None,
         writes: Writes::default(),
     };
-    promotion.trees_ahead(made).await?;
+    promotion.trees_ahead(made, set).await?;
     for &id in made {
         Box::pin(promotion.stacked(id)).await?;
         Box::pin(promotion.changeset(id)).await?;
     }
-    Box::pin(promotion.writes.write(engine)).await
+    Ok(promotion.writes)
 }
 
 /// Whether the permanent store knows the changeset `id`, which a ref or a tag is to name,
@@ -322,9 +348,9 @@ struct Promotion<'a, E, O, M> {
     writes: Writes,
 }
 
-/// What a promotion writes to the permanent store, once its walk found it, in three steps,
-/// each started once the one before is done: [`Writes::objects`], [`Writes::records`],
-/// [`Writes::last`]. See the [module documentation](self).
+/// What a promotion writes to the permanent store, once its walk found it, in two steps,
+/// the second started once the first is done: [`Writes::objects`], then
+/// [`Writes::records`]. See the [module documentation](self).
 #[derive(Default)]
 pub(crate) struct Writes {
     /// The nodes of trees and of file changes, by id, with their types and bytes.
@@ -365,27 +391,36 @@ impl Writes {
         self.bytes > BATCH_BYTES
     }
 
-    /// Writes what it holds to the permanent store of `engine`, in three steps, each
-    /// joined and started once the one before is done: the objects, the records, the
-    /// aliases and the changesets.
+    /// Writes what it holds to the permanent store of `engine`, in two steps, the second
+    /// started once the first is done: the objects, then the records.
     async fn write<E: Env, O: ObjectBackend, M: MetaBackend>(
         mut self,
         engine: &Engine<E, O, M>,
     ) -> Result<(), Error> {
         self.objects(engine).await?;
-        self.records(engine).await?;
-        self.last(engine).await
+        self.records(engine, Vec::new()).await
     }
 
-    /// The first step: the nodes of trees and of file changes, and the contents' objects,
-    /// to the permanent store of `engine`, joined.
+    /// The first step: the nodes of trees and of file changes, the contents' objects and
+    /// the changesets, to the permanent store of `engine`, joined.
     pub(crate) async fn objects<E: Env, O: ObjectBackend, M: MetaBackend>(
         &mut self,
         engine: &Engine<E, O, M>,
     ) -> Result<(), Error> {
+        if planted!(engine, PromotedRecordsFirst) {
+            return Ok(());
+        }
         let store = engine.objects.inner();
         let mut objects: Vec<Step<'_>> = Vec::new();
-        for (id, (ty, bytes)) in std::mem::take(&mut self.nodes) {
+        let nodes = std::mem::take(&mut self.nodes)
+            .into_iter()
+            .map(|(id, (ty, bytes))| (id, ty, bytes));
+        let changesets = if planted!(engine, PromotedChangesetsLast) {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.changesets)
+        };
+        for (id, ty, bytes) in nodes.chain(changesets) {
             objects.push(Box::pin(async move {
                 store
                     .put(ty, id, bytes)
@@ -402,70 +437,98 @@ impl Writes {
         first(join_all(objects).await)
     }
 
-    /// The second step, once the first is done: the contents' records, and those of the
-    /// trees and the graphs of the changesets, joined.
+    /// The second step, once the first is done: its records, then `also`, in one call
+    /// ([`records`]).
     pub(crate) async fn records<E: Env, O: ObjectBackend, M: MetaBackend>(
         &mut self,
         engine: &Engine<E, O, M>,
+        also: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), Error> {
-        let store = engine.objects.inner();
-        let mut records: Vec<Step<'_>> = Vec::new();
-        for put in &self.contents {
-            records.push(Box::pin(async move {
-                put.put_info(store).await.map_err(Error::content)
-            }));
-        }
-        let set = std::mem::take(&mut self.records);
-        if !set.is_empty() {
-            records.push(Box::pin(async move {
-                store
-                    .set_records(set)
-                    .await
-                    .map(drop)
-                    .map_err(Error::objects)
-            }));
-        }
-        first(join_all(records).await)
+        records(engine, &mut [self], also).await
     }
+}
 
-    /// The last step, once the second is done: the aliases of the contents' git ids and the
-    /// changesets, joined; then the public copies of the contents, withdrawn before, are
-    /// public again.
-    pub(crate) async fn last<E: Env, O: ObjectBackend, M: MetaBackend>(
-        &mut self,
-        engine: &Engine<E, O, M>,
-    ) -> Result<(), Error> {
-        let store = engine.objects.inner();
-        let mut last: Vec<Step<'_>> = Vec::new();
-        for put in &self.contents {
-            last.push(Box::pin(async move {
-                // As a put of contents does: a git id another content holds is no failure.
-                match put.put_alias(store).await {
-                    Ok(()) | Err(ContentError::GitCollision { .. }) => Ok(()),
-                    Err(error) => Err(Error::content(error)),
-                }
-            }));
-        }
-        for (id, ty, bytes) in std::mem::take(&mut self.changesets) {
-            last.push(Box::pin(async move {
-                store
-                    .put(ty, id, bytes)
-                    .await
-                    .map(drop)
-                    .map_err(Error::objects)
-            }));
-        }
-        first(join_all(last).await)?;
+/// The second step of the writes of `parts`, once the first of each is done: every record,
+/// in one call that makes them durable in their order ([`ObjectBackend::set_records`]):
+/// each content's info then the alias of its git id, then the records of the trees and the
+/// graphs of the changesets, then `also`, the records of what a round made. So a changeset
+/// is known by its records only once each content of its tree has its records too. Then
+/// the public copies of the contents, withdrawn before, are public again.
+pub(crate) async fn records<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    parts: &mut [&mut Writes],
+    also: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<(), Error> {
+    let mut changesets = Vec::new();
+    let mut public = Vec::new();
+    for part in parts.iter_mut() {
+        changesets.append(&mut part.records);
         // Whoever puts the bytes in the public namespace has them, as a put of contents
         // does: a public copy withdrawn is public again.
-        let public: Vec<ContentId> = self
-            .taken
-            .iter()
-            .filter(|(ns, _)| ns.is_public())
-            .map(|&(_, id)| id)
-            .collect();
-        engine.in_bubble(None).restore_public(&public).await
+        let taken = part.taken.iter().filter(|(ns, _)| ns.is_public());
+        public.extend(taken.map(|&(_, id)| id));
     }
+    let contents: Vec<&ContentPut> = parts.iter().flat_map(|part| &part.contents).collect();
+    let infos = contents.iter().filter_map(|put| put.info_record());
+    let aliases = contents.iter().filter_map(|put| put.alias_record());
+    let records: Vec<(Vec<u8>, Vec<u8>)> =
+        infos.chain(aliases).chain(changesets).chain(also).collect();
+    set_in_order(engine.objects.inner(), records, &contents).await?;
+    planted_after_records(engine, parts).await?;
+    engine.in_bubble(None).restore_public(&public).await
+}
+
+/// The objects of `parts` that a deliberate bug left to write after the records: nothing
+/// without one.
+async fn planted_after_records<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    parts: &mut [&mut Writes],
+) -> Result<(), Error> {
+    if planted!(engine, PromotedRecordsFirst) {
+        let mut engine = engine.clone();
+        engine.breaks = crate::bug::Breaks::default();
+        for part in parts.iter_mut() {
+            part.objects(&engine).await?;
+        }
+    } else if planted!(engine, PromotedChangesetsLast) {
+        let store = engine.objects.inner();
+        for part in parts.iter_mut() {
+            for (id, ty, bytes) in std::mem::take(&mut part.changesets) {
+                store.put(ty, id, bytes).await.map_err(Error::objects)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sets `records` in `store`, in their order, in one call while none conflicts: a
+/// conflict on the alias of a content of `contents`, a git id another content holds, is no
+/// failure, as a put of contents says, and the records after it are set in turn; one on
+/// an info is [`ContentError::WrongInfo`], as a put of contents says; on another record,
+/// the store's [`StoreError::RecordConflict`].
+async fn set_in_order<O: ObjectBackend>(
+    store: &O,
+    mut records: Vec<(Vec<u8>, Vec<u8>)>,
+    contents: &[&ContentPut],
+) -> Result<(), Error> {
+    while !records.is_empty() {
+        let (key, existing) = match store.set_records(records.clone()).await {
+            Ok(_) => return Ok(()),
+            Err(StoreError::RecordConflict { key, existing }) => (key, existing),
+            Err(error) => return Err(Error::objects(error)),
+        };
+        let conflict = contents
+            .iter()
+            .find_map(|put| put.conflict(&key, &existing));
+        let at = records.iter().position(|(one, _)| *one == key);
+        match (conflict, at) {
+            // Every record before it is set, and none after: those go on.
+            (Some(ContentError::GitCollision { .. }), Some(at)) => drop(records.drain(..=at)),
+            (Some(error), _) => return Err(Error::content(error)),
+            (None, _) => return Err(Error::objects(StoreError::RecordConflict { key, existing })),
+        }
+    }
+    Ok(())
 }
 
 /// The first error of `answers`, if any.
@@ -508,11 +571,30 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
         Ok(())
     }
 
-    /// Reads the trees of `ids` in one read of the records of the permanent store, for the
-    /// walk to take them from there: those the round made and set. One not found there is
-    /// read as the walk comes to it.
-    async fn trees_ahead(&mut self, ids: &[ChangesetId]) -> Result<(), Error> {
-        for chunk in ids.chunks(urd_store::MAX_RECORDS_READ) {
+    /// Reads the trees of `ids` for the walk to take them from there: those the round made,
+    /// in `set`, the records it is to set, the others in one read of the records of the
+    /// permanent store. One found in neither is read as the walk comes to it.
+    async fn trees_ahead(
+        &mut self,
+        ids: &[ChangesetId],
+        set: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), Error> {
+        let keys: BTreeMap<Vec<u8>, ChangesetId> = ids
+            .iter()
+            .map(|&id| (mapping_key::<RootTree>(id), id))
+            .collect();
+        for (key, value) in set {
+            let tree = RootTree::from_bytes(value).filter(|_| keys.contains_key(key));
+            if let (Some(RootTree(tree)), Some(&id)) = (tree, keys.get(key)) {
+                self.ahead.insert(id, tree);
+            }
+        }
+        let rest: Vec<ChangesetId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.ahead.contains_key(id))
+            .collect();
+        for chunk in rest.chunks(urd_store::MAX_RECORDS_READ) {
             let keys: Vec<Vec<u8>> = chunk
                 .iter()
                 .map(|&id| mapping_key::<RootTree>(id))
@@ -822,10 +904,16 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
                 None => {}
             }
         }
-        // Their bytes at once, from the bubbles.
+        // Their bytes at once, from the bubbles; their infos are known absent.
         let found = join_all(absent.iter().map(|&id| self.content_in_bubbles(ns, id))).await;
-        let bytes = found.into_iter().collect::<Result<Vec<_>, _>>()?;
-        self.take_contents(ns, bytes).await?;
+        for bytes in found {
+            let bytes = bytes?;
+            let writes = &mut self.writes;
+            writes.bytes += bytes.len();
+            let put = ContentPut::absent_in(ns, bytes);
+            writes.taken.insert((ns.clone(), put.id()));
+            writes.contents.push(put);
+        }
         self.stored(ns, stored).await
     }
 

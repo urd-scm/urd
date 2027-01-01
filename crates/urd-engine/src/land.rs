@@ -1133,23 +1133,26 @@ fn bubbles_of(workspaces: &[Result<Option<(WorkspaceRecord, u64)>, Error>]) -> V
         .collect()
 }
 
-/// Stores what the members of `landing` land, before the round's transaction, in three
-/// steps for the whole round, each started once the one before is done, so that the lands
+/// Stores what the members of `landing` land, before the round's transaction, in two
+/// steps for the whole round, the second started once the first is done, so that the lands
 /// of a round share their waits for the store however many land:
 ///
 /// 1. the objects: what lands out of the members' bubbles ([`promoted`]: the nodes of its
-///    trees and of its file changes, and its contents), and those the round made, held in
-///    `overlay` (also those of a member refused, whose changesets stay stored: a tree to
-///    attest is read by its id);
-/// 2. the records: the promoted contents' and changesets', and those the round set;
-/// 3. the aliases of the promoted contents, and the promoted changesets.
+///    trees and of its file changes, its contents and its changesets), and those the round
+///    made, held in `overlay` (also those of a member refused, whose changesets stay
+///    stored: a tree to attest is read by its id);
+/// 2. the records, in one call that makes them durable in their order: the promoted
+///    contents' infos and changesets' records, those the round set, then the promoted
+///    contents' aliases.
 ///
-/// So no record and no promoted changeset is written before what it names; a changeset
-/// the round made is written beside its tree, as before, and only the transaction names
-/// it. Then what the round made is checked whole in the permanent store, as the round did
-/// not write what it found in one of `bubbles`, those it read: from what `overlay` holds
-/// in memory, and taking as there, without a look, what the round and the promotion wrote
-/// and what the promotion found there. Gives the members still landing.
+/// Between the two, what the round made is checked whole in the permanent store, as the
+/// round did not write what it found in one of `bubbles`, those it read: from what
+/// `overlay` holds in memory, and taking as there, without a look, what the round and the
+/// promotion wrote and what the promotion found there; what it lacks is written then, its
+/// objects first, its records with the others. So no record is written before what it
+/// names, nor the records of a changeset, promoted or made, before the changeset and all
+/// its tree; only the transaction names a changeset the round made. Gives the members still
+/// landing.
 async fn stored<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
@@ -1170,28 +1173,25 @@ async fn stored<E: Env, O: ObjectBackend, M: MetaBackend>(
         }),
     ];
     first_failure(join_all(objects).await)?;
-    let records: [Writing<'_>; 2] = [
-        Box::pin(promotion.records(engine)),
-        Box::pin(async move {
-            let written = overlay.write_records(waiting.records).await;
-            written.map_err(Error::objects)
-        }),
-    ];
-    first_failure(join_all(records).await)?;
-    promotion.last(engine).await?;
-    if landing.is_empty() {
-        return Ok(landing);
+    let records = waiting.records;
+    let mut checked = promote::Writes::default();
+    if !landing.is_empty() {
+        let made: Vec<ChangesetId> = landing
+            .iter()
+            .flat_map(|(_, prepared)| prepared.made.iter().copied())
+            .collect();
+        let held = |id| overlay.held_object(id);
+        let mut written = overlay.written();
+        written.extend(promoted);
+        let read = (bubbles, written, &held as promote::Held<'_>);
+        let made = (&made[..], &records[..]);
+        checked = Box::pin(promote::made(engine, regions, read, made)).await?;
+        checked.objects(engine).await?;
     }
-    let made: Vec<ChangesetId> = landing
-        .iter()
-        .flat_map(|(_, prepared)| prepared.made.iter().copied())
-        .collect();
-    let held = |id| overlay.held_object(id);
-    let mut written = overlay.written();
-    written.extend(promoted);
-    let checked = (bubbles, written, &held as promote::Held<'_>);
-    let made = promote::made(engine, regions, checked, &made);
-    Box::pin(made).await?;
+    // The round's records go to the permanent store as its scope sets them: as they are.
+    let parts = &mut [&mut promotion, &mut checked];
+    Box::pin(promote::records(engine, parts, records.clone())).await?;
+    overlay.wrote_records(&records);
     Ok(landing)
 }
 

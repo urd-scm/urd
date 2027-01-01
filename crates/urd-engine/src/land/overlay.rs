@@ -346,8 +346,9 @@ impl<O: ObjectBackend> Overlay<O> {
     }
 
     /// What waits, taken out to be written, in two steps: [`Overlay::write_objects`], then,
-    /// once it is done, [`Overlay::write_records`]. A round joins each step with a step of
-    /// the promotion, so that both share the store's syncs.
+    /// once it is done, the records. A round joins the first step with the promotion's
+    /// objects, and sets the records in one call with the promotion's, so that both share
+    /// the store's syncs, then keeps them ([`Overlay::wrote_records`]).
     pub(crate) fn take(&self) -> Waiting {
         let mut state = self.lock();
         state.waiting_bytes = 0;
@@ -408,12 +409,17 @@ impl<O: ObjectBackend> Overlay<O> {
     ) -> Result<(), StoreError> {
         if !records.is_empty() {
             self.inner.set_records(records.clone()).await?;
-            // The store holds each now, as set: it answered stored or the same.
-            for (key, value) in &records {
-                self.kept.keep(key, value);
-            }
+            self.wrote_records(&records);
         }
         Ok(())
+    }
+
+    /// Keeps `records`, taken out of those waiting, as the store holds them: set, once the
+    /// objects they may name were written, the store answering stored or the same.
+    pub(crate) fn wrote_records(&self, records: &[(Vec<u8>, Vec<u8>)]) {
+        for (key, value) in records {
+            self.kept.keep(key, value);
+        }
     }
 }
 

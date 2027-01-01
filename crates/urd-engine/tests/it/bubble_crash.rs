@@ -6,8 +6,14 @@
 //! permanent store; and it still is once the workspaces are dropped and their bubbles
 //! swept. So too for a round of
 //! lands out of three bubbles, whose promotions and writes share their steps, in a
-//! repository with every write durable and in one that defers durability to a barrier at
-//! the end of each call, as a server's does.
+//! repository with every write durable, in one that defers durability to a barrier at
+//! the end of each call, and in one whose metadata is a group too, as a server's is.
+//!
+//! And whatever the moment, no record of the permanent store names what it lacks: the info
+//! of a content is there only with the content, the alias of its git id only with its info,
+//! and a changeset known by the records of its tree and its graph, which a reader with no
+//! workspace's context may name by a ref once no index entry says otherwise, is there
+//! whole. Two deliberate bugs that break the promotion's order are caught so.
 
 #![allow(
     clippy::unwrap_used,
@@ -26,17 +32,22 @@ use std::time::Duration;
 
 use common::files::walk;
 use common::{path, ws};
-use urd_derive::{GraphRecord, RootTree, blob_content, content_info, derived};
+use urd_derive::{
+    ALIAS_PREFIX, GraphRecord, INFO_PREFIX, RootTree, blob_content, content_info, decode_alias,
+    derived, mapping_key,
+};
 use urd_engine::{
-    CommitFiles, Contents, Edit, Engine, LandMember, LandRequest, RefName, RefRules, RepoApi,
+    Bug, CommitFiles, Contents, Edit, Engine, LandMember, LandRequest, RefName, RefRules, RepoApi,
     WorkspaceName,
 };
 use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv};
 use urd_local::{Local, Options};
-use urd_meta::MetaBackend;
+use urd_meta::{KeyRange, MetaBackend};
 use urd_store::ObjectBackend;
-use urd_types::changeset::FileKind;
-use urd_types::id::ChangesetId;
+use urd_types::Hash;
+use urd_types::changeset::{Changeset, FileKind};
+use urd_types::id::{ChangesetId, ContentId};
+use urd_types::object::Object;
 
 const HOST: &str = "repo";
 
@@ -53,6 +64,28 @@ enum Shape {
 
 /// The workspaces of the stacks of a round, after `w`.
 const OTHERS: [&str; 2] = ["x", "y"];
+
+/// How the repository keeps its writes.
+#[derive(Clone, Copy, Debug)]
+enum Kept {
+    /// Each write durable once answered.
+    Durable,
+    /// Durable at a barrier at the end of each call.
+    Defers,
+    /// Durable at a barrier at the end of each call, the metadata a group of one voter:
+    /// each transaction an entry of its log, durable once answered, as a server keeps it.
+    Group,
+}
+
+impl Kept {
+    fn options(self) -> Options {
+        match self {
+            Self::Durable => Options::default(),
+            Self::Defers => Options::default().with_defer(true),
+            Self::Group => Options::default().with_defer(true).with_group(1),
+        }
+    }
+}
 
 /// What the host and the test share.
 #[derive(Default)]
@@ -193,9 +226,10 @@ async fn prepare<M: MetaBackend>(engine: &SimEngine<M>, shape: Shape) -> Vec<(Wo
     landing
 }
 
-/// The simulation of a land of `shape` in a repository that defers durability if `defer`
-/// says so: then each call ends with a barrier.
-fn simulation(shared: &Arc<Shared>, shape: Shape, defer: bool) -> Sim<'static> {
+/// The simulation of a land of `shape` in a repository that keeps its writes as `kept`
+/// says: each call ends with a barrier if it defers durability. The engine that lands has
+/// the deliberate bug `bug`, if any.
+fn simulation(shared: &Arc<Shared>, shape: Shape, kept: Kept, bug: Option<Bug>) -> Sim<'static> {
     let mut sim = SimBuilder::new(17)
         .duration(Duration::from_hours(1))
         .build();
@@ -204,7 +238,7 @@ fn simulation(shared: &Arc<Shared>, shape: Shape, defer: bool) -> Sim<'static> {
         let shared = Arc::clone(&host);
         async move {
             let dir = Path::new("/repo");
-            let options = Options::default().with_defer(defer);
+            let options = kept.options();
             if shared.boots.fetch_add(1, Ordering::SeqCst) == 0 {
                 let local = Local::init(env.clone(), dir, options).await.unwrap();
                 let meta = local.meta().clone();
@@ -220,6 +254,10 @@ fn simulation(shared: &Arc<Shared>, shape: Shape, defer: bool) -> Sim<'static> {
                 while shared.go.load(Ordering::SeqCst) == 0 {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
+                let engine = match bug {
+                    Some(bug) => engine.with_bug(bug),
+                    None => engine,
+                };
                 land_all(&engine, &landing).await;
                 local.barrier().await.unwrap();
                 shared.phase.store(2, Ordering::SeqCst);
@@ -266,11 +304,12 @@ async fn check_then_sweep<M: MetaBackend>(
         Ok::<_, String>(read.map_err(|e| e.to_string())?.ok_or("no ref")?.head)
     };
     let found = read_head().await?;
-    check_permanent(engine, local, found).await?;
+    check_known(engine, local).await?;
+    check_permanent(engine, local, found, Through::NoContext).await?;
     let head = if found == before {
         land_all(engine, landing).await;
         let head = read_head().await?;
-        check_permanent(engine, local, head)
+        check_permanent(engine, local, head, Through::NoContext)
             .await
             .map_err(|why| format!("once landed again: {why}"))?;
         head
@@ -299,17 +338,27 @@ async fn check_then_sweep<M: MetaBackend>(
     {
         return Err("bubbles left in the trash after a sweep".to_owned());
     }
-    check_permanent(engine, local, head).await?;
+    check_permanent(engine, local, head, Through::NoContext).await?;
     Ok(found != before)
+}
+
+/// How a check reads the changesets of a history.
+#[derive(Clone, Copy, Debug)]
+enum Through {
+    /// As a caller in no workspace does: each must be known so.
+    NoContext,
+    /// From the permanent store as it is: each must be there.
+    Store,
 }
 
 /// Whether every changeset of the history of `head`, its records, its tree and its
 /// contents, each with its info and the alias of its git id, are in the permanent store of
-/// `local`.
+/// `local`; each read `through` the engine or the store.
 async fn check_permanent<M: MetaBackend>(
     engine: &SimEngine<M>,
     local: &Local<SimEnv>,
     head: ChangesetId,
+    through: Through,
 ) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     let mut next = vec![head];
@@ -354,11 +403,77 @@ async fn check_permanent<M: MetaBackend>(
                 }
             }
         }
-        let read = engine.changesets(&[id]).await.map_err(|e| e.to_string())?;
-        let changeset = read.into_iter().next().flatten().ok_or("unreadable")?;
+        let changeset = match through {
+            Through::NoContext => {
+                let read = engine.changesets(&[id]).await.map_err(|e| e.to_string())?;
+                read.into_iter().next().flatten().ok_or("unreadable")?
+            }
+            Through::Store => {
+                let stored = local.get(id.hash()).await.map_err(|e| e.to_string())?;
+                let stored = stored.ok_or("missing")?;
+                Changeset::from_bytes(&stored.bytes).map_err(|e| e.to_string())?
+            }
+        };
         next.extend(changeset.parents);
     }
     Ok(())
+}
+
+/// Whether no record of the permanent store of `local` names what it lacks: each info of a
+/// content with the content, each alias of a git id with the info of its content, and each
+/// changeset with the records of its tree and its graph, which make it known to a caller in
+/// no workspace if no index entry says otherwise, whole, with its history, as
+/// [`check_permanent`] says.
+async fn check_known<M: MetaBackend>(
+    engine: &SimEngine<M>,
+    local: &Local<SimEnv>,
+) -> Result<(), String> {
+    for (key, _) in records_under(local, INFO_PREFIX).await? {
+        let content = content_at_end(&key);
+        if !local.has(content.hash()).await.map_err(|e| e.to_string())? {
+            return Err(format!("the info of {content} is set, but not the content"));
+        }
+    }
+    for (key, value) in records_under(local, ALIAS_PREFIX).await? {
+        let content = decode_alias(&key, &value).map_err(|e| format!("{e:?}"))?;
+        let info = content_info(local, content)
+            .await
+            .map_err(|e| e.to_string())?;
+        if info.is_none() {
+            return Err(format!("a git id names {content}, which has no info"));
+        }
+    }
+    let sample = mapping_key::<RootTree>(ChangesetId::from_hash(Hash::from_bytes([0; 32])));
+    for (key, _) in records_under(local, &sample[..sample.len() - 32]).await? {
+        let id = ChangesetId::from_hash(content_at_end(&key).hash());
+        let graph = derived::<GraphRecord, _>(local, id).await;
+        if graph.map_err(|e| e.to_string())?.is_none() {
+            continue;
+        }
+        check_permanent(engine, local, id, Through::Store)
+            .await
+            .map_err(|why| format!("{id} is known by its records, but {why}"))?;
+    }
+    Ok(())
+}
+
+/// The records of the permanent store of `local` whose keys start with `prefix`, each as
+/// the store keeps it.
+async fn records_under(
+    local: &Local<SimEnv>,
+    prefix: &[u8],
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    let prefix = [urd_local::RECORD_PREFIX, prefix].concat();
+    let found = local.meta().scan(KeyRange::prefix(&prefix), 10_000).await;
+    let found = found.map_err(|e| e.to_string())?.value;
+    let records = found.into_iter().map(|(key, entry)| (key, entry.value));
+    Ok(records.collect())
+}
+
+/// The id whose 32 bytes end `key`.
+fn content_at_end(key: &[u8]) -> ContentId {
+    let id: [u8; 32] = key[key.len() - 32..].try_into().unwrap();
+    ContentId::from_hash(Hash::from_bytes(id))
 }
 
 /// Steps `sim` until the host is at `phase`.
@@ -371,10 +486,11 @@ fn until(sim: &mut Sim<'_>, shared: &Shared, phase: usize) {
     }
 }
 
-/// Cuts the land at moments spread over it, and checks the repository after each.
-fn cut_everywhere(shape: Shape, defer: bool) {
+/// Cuts the land at moments spread over it, and checks the repository after each: the
+/// first violation found, if any.
+fn cut_everywhere(shape: Shape, kept: Kept, bug: Option<Bug>) -> Result<(), String> {
     let shared = Arc::new(Shared::default());
-    let mut sim = simulation(&shared, shape, defer);
+    let mut sim = simulation(&shared, shape, kept, bug);
     until(&mut sim, &shared, 1);
     let start = sim.trace().len();
     shared.go.store(1, Ordering::SeqCst);
@@ -388,7 +504,7 @@ fn cut_everywhere(shape: Shape, defer: bool) {
     for point in 0..=points {
         for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
             let shared = Arc::new(Shared::default());
-            let mut sim = simulation(&shared, shape, defer);
+            let mut sim = simulation(&shared, shape, kept, bug);
             until(&mut sim, &shared, 1);
             shared.go.store(1, Ordering::SeqCst);
             let at = start + length * point / points;
@@ -412,30 +528,62 @@ fn cut_everywhere(shape: Shape, defer: bool) {
                 Ok(false) => before += 1,
                 Ok(true) => after += 1,
                 Err(why) => {
-                    panic!("{shape:?}, defer {defer}, cut at {point}/{points} ({mode:?}): {why}");
+                    return Err(format!(
+                        "{shape:?}, {kept:?}, cut at {point}/{points} ({mode:?}): {why}"
+                    ));
                 }
             }
         }
     }
     assert!(before > 0 && after > 0, "{before} before, {after} after");
+    Ok(())
 }
 
 #[test]
 fn a_land_as_it_is_cut_at_any_moment_leaves_no_ref_naming_what_the_permanent_store_lacks() {
-    cut_everywhere(Shape::AsItIs, false);
+    cut_everywhere(Shape::AsItIs, Kept::Durable, None).unwrap();
 }
 
 #[test]
 fn a_rebased_land_cut_at_any_moment_leaves_no_ref_naming_what_the_permanent_store_lacks() {
-    cut_everywhere(Shape::Rebased, false);
+    cut_everywhere(Shape::Rebased, Kept::Durable, None).unwrap();
 }
 
 #[test]
 fn a_round_of_lands_cut_at_any_moment_leaves_no_ref_naming_what_the_permanent_store_lacks() {
-    cut_everywhere(Shape::Round, false);
+    cut_everywhere(Shape::Round, Kept::Durable, None).unwrap();
 }
 
 #[test]
 fn a_round_of_lands_in_a_repository_that_defers_cut_at_any_moment_leaves_no_ref_lacking() {
-    cut_everywhere(Shape::Round, true);
+    cut_everywhere(Shape::Round, Kept::Defers, None).unwrap();
+}
+
+#[test]
+fn a_land_as_it_is_over_a_group_cut_at_any_moment_leaves_no_ref_lacking() {
+    cut_everywhere(Shape::AsItIs, Kept::Group, None).unwrap();
+}
+
+#[test]
+fn a_rebased_land_over_a_group_cut_at_any_moment_leaves_no_ref_lacking() {
+    cut_everywhere(Shape::Rebased, Kept::Group, None).unwrap();
+}
+
+#[test]
+fn a_round_of_lands_over_a_group_cut_at_any_moment_leaves_no_ref_lacking() {
+    cut_everywhere(Shape::Round, Kept::Group, None).unwrap();
+}
+
+#[test]
+fn promoted_records_written_before_the_objects_are_caught() {
+    let found = cut_everywhere(Shape::Round, Kept::Group, Some(Bug::PromotedRecordsFirst));
+    let why = found.expect_err("the bug went unseen");
+    assert!(why.contains("is set, but not the content"), "{why}");
+}
+
+#[test]
+fn promoted_changesets_written_after_their_records_are_caught() {
+    let found = cut_everywhere(Shape::Round, Kept::Group, Some(Bug::PromotedChangesetsLast));
+    let why = found.expect_err("the bug went unseen");
+    assert!(why.contains("is known by its records"), "{why}");
 }
