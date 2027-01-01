@@ -41,6 +41,8 @@ proptest.workspace = true
 urd-raft = { path = ".", features = ["bugs", "sim"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 urd-env = { workspace = true, features = ["sim"] }
+# The tests call the consensus's clock and runtime through openraft's traits.
+openraft.workspace = true
 
 [lints]
 workspace = true

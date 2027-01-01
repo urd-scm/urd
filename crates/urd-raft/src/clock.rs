@@ -18,6 +18,12 @@
 //! Instants of the consensus are only ever compared within one node, whose tasks all run in
 //! its scope; the tasks this crate spawns itself carry the scope too ([`spawn`]).
 //!
+//! A timer set for an instant of a skewed clock wakes at the real instant the clock reads as
+//! that instant or later, never a nanosecond before: the conversions round towards it. The
+//! consensus waits for a deadline in a loop that waits again while the clock reads the
+//! deadline as not yet reached; a timer that woke early would spin that loop, and in the
+//! simulation, whose time moves only once every task waits, time would never move again.
+//!
 //! A drift bounds what a leader's lease may assume: see [`crate::LEASE_MARGIN`].
 
 use std::fmt;
@@ -75,6 +81,13 @@ impl Skew {
 }
 
 /// A clock: from `origin`, `per_million` parts per million of real time.
+///
+/// A real instant turns into the clock's rounded down, and the clock's instant or duration
+/// into real time rounded up: so a timer set for a deadline of the clock wakes at a real
+/// instant that the clock reads as the deadline or later. Rounded down both ways, it could
+/// wake a nanosecond before the deadline as the clock reads it, find the deadline not
+/// reached, wait for it again, and wake again at once: forever, in the simulation, whose
+/// time moves only once every task waits.
 #[derive(Clone, Copy, Debug)]
 struct Rate {
     origin: tokio::time::Instant,
@@ -82,31 +95,49 @@ struct Rate {
 }
 
 impl Rate {
-    /// The clock's instant at the real instant `real`.
+    /// The clock's instant at the real instant `real`, rounded down.
     fn to_clock(self, real: tokio::time::Instant) -> tokio::time::Instant {
         match real.checked_duration_since(self.origin) {
-            Some(elapsed) => self.origin + Self::scale(elapsed, self.per_million, MILLION),
+            Some(elapsed) => {
+                self.origin + Self::scale(elapsed, self.per_million, MILLION, Round::Down)
+            }
             None => real,
         }
     }
 
-    /// The real instant at the clock's instant `clock`.
+    /// The real instant at the clock's instant `clock`, rounded up.
     fn to_real(self, clock: tokio::time::Instant) -> tokio::time::Instant {
         match clock.checked_duration_since(self.origin) {
-            Some(elapsed) => self.origin + Self::scale(elapsed, MILLION, self.per_million),
+            Some(elapsed) => {
+                self.origin + Self::scale(elapsed, MILLION, self.per_million, Round::Up)
+            }
             None => clock,
         }
     }
 
-    /// The real time in which the clock counts `duration`.
+    /// The real time in which the clock counts `duration`, rounded up.
     fn real(self, duration: Duration) -> Duration {
-        Self::scale(duration, MILLION, self.per_million)
+        Self::scale(duration, MILLION, self.per_million, Round::Up)
     }
 
-    fn scale(duration: Duration, times: i128, over: i128) -> Duration {
-        let nanos = i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX) * times / over;
-        Duration::from_nanos(u64::try_from(nanos.max(0)).unwrap_or(u64::MAX))
+    /// `duration × times / over`, to the nanosecond, rounded as `round` says.
+    fn scale(duration: Duration, times: i128, over: i128, round: Round) -> Duration {
+        let nanos = i128::try_from(duration.as_nanos())
+            .unwrap_or(i128::MAX)
+            .saturating_mul(times);
+        let scaled = match round {
+            Round::Down => nanos / over,
+            Round::Up => nanos.saturating_add(over - 1) / over,
+        };
+        Duration::from_nanos(u64::try_from(scaled.max(0)).unwrap_or(u64::MAX))
     }
+}
+
+/// Which way [`Rate::scale`] rounds.
+#[derive(Clone, Copy, Debug)]
+enum Round {
+    Down,
+    Up,
 }
 
 /// The clock of the current task, if it runs in a [`Skew::scope`].
