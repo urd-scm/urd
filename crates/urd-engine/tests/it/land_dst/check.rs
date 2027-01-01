@@ -16,7 +16,7 @@ use urd_env::sim::SimEnv;
 use urd_local::Local;
 use urd_meta::{APPEND_SUFFIX_LEN, KeyRange, MetaBackend, append_key};
 use urd_store::ObjectBackendExt;
-use urd_text::{Attributes, Known, Ladder, Sides, Step};
+use urd_text::{Attributes, Known, Ladder, Resolution, Sides, Step};
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges};
 use urd_types::id::{ChangeId, ChangesetId, ContentId, TreeId};
@@ -68,9 +68,18 @@ pub(crate) struct Model {
     history: BTreeMap<RepoPath, Vec<(u64, ContentId)>>,
     tools: Vec<(u64, Vec<u8>)>,
     /// The resolutions the ref may have learned, by their hashes: what the model learns
-    /// again from each file a workspace landed after it was refused for it.
-    derivable: BTreeMap<Hash, BTreeSet<Vec<u8>>>,
+    /// again from each file a workspace landed after it was refused for it. An entry's
+    /// lessons are added once it is checked whole: while an entry is checked, these are what
+    /// the ref's history taught before it.
+    derivable: Taught,
 }
+
+/// Resolutions by their hashes, each hash with every resolution the ref's history taught
+/// for it.
+type Taught = BTreeMap<Hash, BTreeSet<Vec<u8>>>;
+
+/// The most ways to settle the clashes of one file that a replay tries.
+const WAYS: usize = 4_096;
 
 /// The resolutions the ref keeps, by their hashes.
 pub(crate) type Kept = BTreeMap<Hash, Vec<u8>>;
@@ -305,7 +314,7 @@ async fn step_now<M: MetaBackend>(
     let mut record = lock(record);
     record.stats.steps += 1;
     for read in &reads {
-        apply(&mut record, read, &kept);
+        apply(&mut record, read);
     }
     check_kept(&mut record, &kept);
     check_ref(&mut record, now);
@@ -431,7 +440,7 @@ async fn recover_now<M: MetaBackend>(
     }
     let tree = record.model.tree;
     for read in &reads {
-        apply(&mut record, read, &resolutions);
+        apply(&mut record, read);
     }
     check_kept(&mut record, &resolutions);
     if reads.is_empty()
@@ -812,7 +821,7 @@ fn attributes() -> Attributes {
     clippy::too_many_lines,
     reason = "one entry checked whole: its place, each land, each changeset, each merge"
 )]
-fn apply(record: &mut Record, read: &Read, kept: &Kept) {
+fn apply(record: &mut Record, read: &Read) {
     let mut problems = Vec::new();
     let revision = read.revision;
     let Some(RefLogEntry::Land(land)) = &read.entry else {
@@ -840,7 +849,6 @@ fn apply(record: &mut Record, read: &Read, kept: &Kept) {
         problems.push(format!("the entry of revision {revision} lands nothing"));
     }
     let ladder_rules = attributes();
-    let known = KeptResolutions(kept);
     let mut lessons: Vec<Lesson> = Vec::new();
     let tools_path = RepoPath::new(TOOLS).unwrap();
     let mut model = std::mem::take(&mut record.model);
@@ -1021,8 +1029,9 @@ fn apply(record: &mut Record, read: &Read, kept: &Kept) {
                     let theirs = model.shared.get(path).cloned().unwrap_or_default();
                     match record.made[original].shared.get(path) {
                         Some(shared) => {
+                            let taught = &model.derivable;
                             if let Err(why) =
-                                replay(&ladder_rules, &known, path, shared, &theirs, &bytes, file)
+                                replay(&ladder_rules, taught, path, shared, &theirs, &bytes, file)
                             {
                                 problems.push(format!("revision {revision}: {why}"));
                             }
@@ -1154,44 +1163,21 @@ fn apply(record: &mut Record, read: &Read, kept: &Kept) {
     }
 }
 
-/// Replays the merge of `path`: the ladder, with the rules of the base, on the version the
-/// agent read at its base, the one it wrote, and `theirs` on the ref, must give `bytes` by
-/// the step `file` records. And the model's own merge must agree: the manifest holds every
-/// line each side changed, the changelog each side's entries, each once.
+/// Replays the merge of `path`: the ladder, with the rules of the base and a resolution the
+/// ref's history `taught` before the land for each clash left, on the version the agent read
+/// at its base, the one it wrote, and `theirs` on the ref, must give `bytes` by the step
+/// `file` records. And the model's own merge must agree: the manifest holds every line each
+/// side changed, the changelog each side's entries, each once.
 fn replay(
     rules: &Attributes,
-    known: &dyn Known,
+    taught: &Taught,
     path: &RepoPath,
     shared: &super::SharedFile,
     theirs: &[u8],
     bytes: &[u8],
     file: &LandMergedFile,
 ) -> Result<(), String> {
-    let ladder = Ladder {
-        attributes: Some(rules),
-        commands: None,
-        syntax: None,
-        known: Some(known),
-    };
-    let resolution = ladder
-        .resolve(path.as_str(), &shared.base, &shared.ours, theirs)
-        .map_err(|error| format!("{path} merged, and its replay fails: {error}"))?;
-    let step = resolution
-        .settled()
-        .iter()
-        .map(|settled| settled.step)
-        .max();
-    match resolution.content() {
-        Some(content) if content == bytes && step == file.step => {}
-        content => {
-            return Err(format!(
-                "{path} merged by {:?} into {} bytes; its replay gives {:?} bytes by {step:?}",
-                file.step,
-                bytes.len(),
-                content.map(|content| content.len())
-            ));
-        }
-    }
+    replay_ladder(rules, taught, path, shared, theirs, bytes, file)?;
     match path.as_str() {
         MANIFEST => {
             let line = shared.line.ok_or("a change of the manifest with no line")?;
@@ -1257,6 +1243,105 @@ fn replay(
         _ => return Err(format!("{path} merged, which can't merge")),
     }
     Ok(())
+}
+
+/// Replays the ladder on the merge of `path`: with some resolution the ref's history `taught`
+/// for each clash the steps before step 5 leave, if any, it must give `bytes` by the step
+/// `file` records.
+///
+/// Not with the resolutions the ref keeps when the land is checked: it keeps the last it
+/// learned of a clash, and a land after this one, or one before it the server had not learned
+/// from yet when this one merged, may have taught the same clash settled another way since.
+/// So each way the history offers is tried, of those whose lines are in the file landed.
+fn replay_ladder(
+    rules: &Attributes,
+    taught: &Taught,
+    path: &RepoPath,
+    shared: &super::SharedFile,
+    theirs: &[u8],
+    bytes: &[u8],
+    file: &LandMergedFile,
+) -> Result<(), String> {
+    let ladder = Ladder {
+        attributes: Some(rules),
+        commands: None,
+        syntax: None,
+        known: None,
+    };
+    let failed = |error| format!("{path} merged, and its replay fails: {error}");
+    let left = ladder
+        .resolve(path.as_str(), &shared.base, &shared.ours, theirs)
+        .map_err(failed)?;
+    let ways = ways(path, &left, taught, bytes)
+        .ok_or_else(|| format!("{path} merged, with more than {WAYS} ways to settle it"))?;
+    let mut first = None;
+    for way in &ways {
+        let known = KeptResolutions(way);
+        let resolution = Ladder {
+            known: Some(&known),
+            ..ladder
+        }
+        .resolve(path.as_str(), &shared.base, &shared.ours, theirs)
+        .map_err(failed)?;
+        let step = resolution
+            .settled()
+            .iter()
+            .map(|settled| settled.step)
+            .max();
+        let content = resolution.content();
+        if content.as_deref() == Some(bytes) && step == file.step {
+            return Ok(());
+        }
+        first.get_or_insert((content.map(|content| content.len()), step));
+    }
+    let (len, step) = first.unwrap_or_default();
+    Err(format!(
+        "{path} merged by {:?} into {} bytes; its replay gives {len:?} bytes by {step:?} (of {} \
+         ways to settle it with what the ref's history taught before it)",
+        file.step,
+        bytes.len(),
+        ways.len()
+    ))
+}
+
+/// Each way to settle the clashes `left` leaves in the file at `path` with what `taught`
+/// holds for their sides, as they come or swapped: for each clash, one of those resolutions
+/// whose lines are in `bytes`, or none if there is none; none past [`WAYS`].
+fn ways(path: &RepoPath, left: &Resolution, taught: &Taught, bytes: &[u8]) -> Option<Vec<Kept>> {
+    let found =
+        |lines: &[u8]| lines.is_empty() || bytes.windows(lines.len()).any(|window| window == lines);
+    let mut ways = vec![Kept::new()];
+    let mut seen = BTreeSet::new();
+    for sides in left.hunks() {
+        let hash = known_hash(path.as_str(), sides);
+        if !seen.insert(hash) {
+            continue;
+        }
+        let swapped = known_hash(path.as_str(), sides.swapped());
+        let each: BTreeSet<&Vec<u8>> = [hash, swapped]
+            .iter()
+            .filter_map(|hash| taught.get(hash))
+            .flatten()
+            .filter(|lines| found(lines))
+            .collect();
+        if each.is_empty() {
+            continue;
+        }
+        if ways.len() * each.len() > WAYS {
+            return None;
+        }
+        ways = ways
+            .iter()
+            .flat_map(|way| {
+                each.iter().map(move |lines| {
+                    let mut way = way.clone();
+                    way.insert(hash, (*lines).clone());
+                    way
+                })
+            })
+            .collect();
+    }
+    Some(ways)
 }
 
 /// The last check, once the run is over and the repository opened after a last power cut:

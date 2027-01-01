@@ -55,7 +55,10 @@
 //!    keeps is what took a clash's place in a file a workspace landed after it was refused
 //!    for that file, as the model learns it again from the sides it knows (read before the
 //!    log at each step, so that the land it came from is checked by then); and a land
-//!    settled by one (step `known`) replays with those the ref keeps;
+//!    settled by one (step `known`) replays with resolutions the lands before it taught, as
+//!    the model learns them again: not with those the ref keeps when the land is checked,
+//!    since the ref keeps the last it learned of a clash, and a land may have taught the
+//!    same clash settled another way meanwhile;
 //! 9. the copies of one land get the first one's answer: two copies on their way at once get
 //!    one answer, whatever it is, and a copy sent once another landed gets what it got, unless
 //!    its own fate is unknown;
@@ -746,6 +749,11 @@ const FOUND: &[(u64, usize, usize, Build)] = &[
     // The tools changed and changed back since a stack's base: the land rightly took the
     // stack's side with nothing to merge, and the model called it a lost update.
     (108, 200, 2_000, Build::Release),
+    // One round landed a settling land whose file taught a clash settled one way, then a
+    // land whose same clash, its sides swapped, the resolution learned before settled the
+    // other way; the server learned the new one before the round was checked, and the model
+    // replayed the land with it.
+    (116, 200, 2_000, Build::Release),
 ];
 
 #[test]
