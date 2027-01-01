@@ -108,6 +108,7 @@ fn a_node_file_that_does_not_read_never_shows_its_key() {
             .write_node(&NodeFile {
                 identity,
                 authority: String::new(),
+                authority_node: None,
             })
             .await
             .unwrap();

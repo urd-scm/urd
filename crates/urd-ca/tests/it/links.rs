@@ -412,6 +412,66 @@ fn a_revoked_certificate_is_refused_by_the_node_that_opens() {
 }
 
 #[test]
+fn a_certificate_of_a_removed_node_is_refused_whatever_its_serial() {
+    let env = RealEnv::new();
+    let authority = Authority::generate(&env).unwrap();
+    // The list names the nodes, never the serials of their certificates.
+    let mut a_list = Revoked::none();
+    a_list.insert_node(node(2));
+    let mut b_list = Revoked::none();
+    b_list.insert_node(node(1));
+    let a = links(
+        &env,
+        &authority,
+        identity(&env, &authority, 1, roles("meta")),
+        &Revocations::new(a_list),
+    );
+    let b = links(
+        &env,
+        &authority,
+        identity(&env, &authority, 2, roles("meta")),
+        &Revocations::default(),
+    );
+    let b_refusing = links(
+        &env,
+        &authority,
+        identity(&env, &authority, 2, roles("meta")),
+        &Revocations::new(b_list),
+    );
+    let a_open = links(
+        &env,
+        &authority,
+        identity(&env, &authority, 1, roles("meta")),
+        &Revocations::default(),
+    );
+    run(async {
+        let (port, accepting) = accept_one(a).await;
+        let _ = b.connect("127.0.0.1", port, None).await;
+        let refused = accepting.await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                tls_error(&refused),
+                Some(rustls::Error::InvalidCertificate(CertificateError::Revoked))
+            ),
+            "{refused}"
+        );
+        let (port, accepting) = accept_one(a_open).await;
+        let refused = b_refusing
+            .connect("127.0.0.1", port, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                tls_error(&refused),
+                Some(rustls::Error::InvalidCertificate(CertificateError::Revoked))
+            ),
+            "{refused}"
+        );
+        assert!(accepting.await.unwrap().is_err());
+    });
+}
+
+#[test]
 fn a_link_to_another_node_than_the_one_expected_is_refused() {
     let env = RealEnv::new();
     let authority = Authority::generate(&env).unwrap();

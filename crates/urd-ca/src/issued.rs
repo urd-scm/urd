@@ -129,6 +129,9 @@ impl<E: Env> Files<E> {
     /// [`StoreError`] if the records or the list of revoked serials can't be read.
     pub async fn node_held(&self, node: NodeId, now: SystemTime) -> Result<bool, StoreError> {
         let revoked = self.revoked().await?;
+        if revoked.contains_node(node) {
+            return Ok(false);
+        }
         Ok(self.issued().await?.iter().any(|record| {
             record.node == node
                 && record.validity.not_after > now
