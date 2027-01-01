@@ -3,9 +3,10 @@
 //! a client on a server of a second engine, from the same start. Every answer, and every
 //! error, must be the same, naming the same changeset, path and rule.
 //!
-//! Over a real socket of the loopback, then in the simulation of the network. The clocks of
-//! both engines stand still at the same time, so that a land rebased on each makes the same
-//! changesets.
+//! Over a real socket of the loopback, then in the simulation of the network; and over the
+//! loopback between two repositories on disk, the server's metadata a group of one voter.
+//! The clocks of both engines stand still at the same time, so that a land rebased on each
+//! makes the same changesets.
 
 #![allow(
     clippy::unwrap_used,
@@ -21,16 +22,17 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Frozen, Repo, Server, changeset, content, encoded, path, run, write};
+use common::{Frozen, Repo, Scratch, Server, changeset, content, encoded, path, run, write};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use urd_engine::{
-    Annotation, LandRequest, Moves, RefName, RefRules, RepoApi, SourceId, SourceIdPrefix,
+    Annotation, Engine, LandRequest, Moves, RefName, RefRules, RepoApi, SourceId, SourceIdPrefix,
     SourceName, Tag, Tagger, WorkspaceName,
 };
 use urd_env::sim::Sim;
 use urd_env::{Env, Net, RealEnv};
 use urd_git::oid::{Kind, oid};
+use urd_local::{Local, Options as LocalOptions};
 use urd_rpc::RemoteClient;
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
@@ -801,6 +803,57 @@ fn over_the_loopback_a_remote_repository_answers_as_one_in_process() {
                 let remote = server.client(&env, "team/mono");
                 let outcome = compare(&*local.engine, &remote, &ops).await;
                 server.stop().await;
+                outcome
+            });
+            prop_assert!(outcome.is_ok(), "{}", outcome.unwrap_err());
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// An engine over a repository of `urd-local` in `dir`, deferring durability as a
+/// server's do, its metadata a group of one voter if `group`; and the repository, to
+/// close.
+async fn on_disk(
+    env: Frozen<RealEnv>,
+    dir: &std::path::Path,
+    group: bool,
+) -> (Arc<impl RepoApi + 'static>, Local<Frozen<RealEnv>>) {
+    let options = LocalOptions::default().with_defer(true);
+    let options = if group {
+        options.with_group(1)
+    } else {
+        options
+    };
+    let local = Local::init(env.clone(), dir, options).await.unwrap();
+    assert_eq!(local.is_group(), group);
+    let (engine, _) = Engine::init(env, local.clone(), local.meta().clone())
+        .await
+        .unwrap();
+    (Arc::new(engine), local)
+}
+
+#[test]
+fn a_remote_repository_whose_metadata_is_a_group_answers_as_one_in_process() {
+    let mut runner = TestRunner::new(Config {
+        cases: 12,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(&ops(), |ops| {
+            let outcome = run(async {
+                let env = RealEnv::new();
+                let (here, there) = (Scratch::new(), Scratch::new());
+                let (local, plain) = on_disk(Frozen(env.clone()), &here.dir, false).await;
+                let (behind, group) = on_disk(Frozen(env.clone()), &there.dir, true).await;
+                let server = Server::start(&env, vec![("team/mono", behind)]).await;
+                let remote = server.client(&env, "team/mono");
+                let outcome = compare(&*local, &remote, &ops).await;
+                server.stop().await;
+                drop(local);
+                plain.close().await.unwrap();
+                group.close().await.unwrap();
                 outcome
             });
             prop_assert!(outcome.is_ok(), "{}", outcome.unwrap_err());
