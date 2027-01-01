@@ -71,6 +71,8 @@ fn a_join_and_a_call_on_a_link() {
         let listener = env.net().bind(0).await.unwrap();
         let address = format!("127.0.0.1:{}", listener.local_port().unwrap());
         tokio::spawn(Arc::clone(&node).serve(listener));
+        // The node lets so many joins a second through, and no more: each waits its turn.
+        let pace = Duration::from_secs(1) / cluster::JOINS_PER_SECOND;
         let mut joins = Vec::new();
         let mut last = None;
         for n in 0..JOINS {
@@ -82,12 +84,24 @@ fn a_join_and_a_call_on_a_link() {
             cluster::join(&env, &dir, &address, &token, Roles::NONE)
                 .await
                 .unwrap();
-            joins.push(start.elapsed());
+            let took = start.elapsed();
+            joins.push(took);
             last = Some(dir);
+            tokio::time::sleep(pace.saturating_sub(took)).await;
         }
         let joined = Node::open(env.clone(), &last.unwrap(), urd_ca::NODE_LIFETIME)
             .await
             .unwrap();
+        // Each link alone: its TCP connection, its handshake checked both ways, the byte
+        // that says it is ready.
+        let (host, port) = cluster::split_address(&address).unwrap();
+        let mut opened = Vec::new();
+        for _ in 0..50 {
+            let start = Instant::now();
+            let link = joined.links().connect(&host, port, None).await.unwrap();
+            opened.push(start.elapsed());
+            drop(link);
+        }
         // Each call on a new link: a handshake each.
         let mut fresh = Vec::new();
         for _ in 0..50 {
@@ -108,10 +122,12 @@ fn a_join_and_a_call_on_a_link() {
         let (join, fresh, reused) = (median(joins), median(fresh), median(reused));
         eprintln!(
             "a join: median {:.2} ms of {JOINS} (budget 100 ms)\n\
+             a link opened: median {:.3} ms\n\
              a call on a new link, its handshake included: median {:.3} ms\n\
              a call on a link open: median {:.3} ms of {CALLS}, so a handshake costs {:.3} ms, \
              paid once per link",
             join.as_secs_f64() * 1e3,
+            median(opened).as_secs_f64() * 1e3,
             fresh.as_secs_f64() * 1e3,
             reused.as_secs_f64() * 1e3,
             fresh.saturating_sub(reused).as_secs_f64() * 1e3,
