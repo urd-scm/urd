@@ -53,7 +53,7 @@ Commands:
   attachments   List the attachments of the working copy's workspace, a change or the repository; or the log of attachments
   import        Import a history from another system, or check an import again
   export        Write refs and tags, and their history, as a stream that `git fast-import` reads, or to a repository of git as its own objects
-  remote        Name the servers the repository is on: add, remove or list its remotes
+  remote        Name the servers the repository is on: add, remove, change or list its remotes
   login         Sign in to a server with an SSH key, or keep a token read on standard input
   logout        Forget the token kept for a server
   key           Add, list or remove the SSH keys a user signs in with, on a server
@@ -293,7 +293,7 @@ const EXPORT_NODE: &str = concat!(
     r#""arguments":[{"name":"PATH","required":true,"repeats":false,"help":"The repository of git: the top of its working directory, or a bare repository, made bare if nothing is there"}],"commands":[]}]}"#,
 );
 
-const REMOTE_NODE: &str = r#"{"name":"remote","about":"Name the servers the repository is on: add, remove or list its remotes","options":[],"arguments":[],"commands":[{"name":"add","about":"Name a repository on a server: its base URL, as in `https://host/name`","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The remote's name: letters, digits, `-` and `_`"},{"name":"URL","required":true,"repeats":false,"help":"The repository's URL"}],"commands":[]},{"name":"remove","about":"Forget a remote","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The remote's name"}],"commands":[]},{"name":"list","about":"List the remotes, and which is the repository's server","options":[],"arguments":[],"commands":[]}]}"#;
+const REMOTE_NODE: &str = r#"{"name":"remote","about":"Name the servers the repository is on: add, remove, change or list its remotes","options":[],"arguments":[],"commands":[{"name":"add","about":"Name a repository on a server: its base URL, as in `https://host/name`","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The remote's name: letters, digits, `-` and `_`"},{"name":"URL","required":true,"repeats":false,"help":"The repository's URL"}],"commands":[]},{"name":"remove","about":"Forget a remote","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The remote's name"}],"commands":[]},{"name":"set-url","about":"Give a remote a new URL, as when its repository moved to a new name on its server","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The remote's name"},{"name":"URL","required":true,"repeats":false,"help":"The repository's new URL"}],"commands":[]},{"name":"list","about":"List the remotes, and which is the repository's server","options":[],"arguments":[],"commands":[]}]}"#;
 
 const LOGIN_NODE: &str = concat!(
     r#"{"name":"login","about":"Sign in to a server with an SSH key, or keep a token read on standard input","options":["#,

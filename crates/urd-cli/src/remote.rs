@@ -99,6 +99,8 @@ impl<E: Env> std::fmt::Debug for Remote<E> {
 struct Inner<E: Env> {
     env: E,
     location: Location,
+    /// The name of the remote it is, as the configuration names it.
+    remote: String,
     url: String,
     client: RemoteClient,
     objects: ObjectsClient,
@@ -154,6 +156,18 @@ impl Fetched {
     }
 }
 
+/// What says that the repository at `url`, the remote `remote`, moved to the name `now` on
+/// its server, which still answers it by the name it had until another repository takes
+/// that name.
+pub fn moved_note(remote: &str, url: &crate::url::RepoUrl, now: &str) -> String {
+    format!(
+        "the repository moved to {now}: `urd remote set-url {remote} {}/{now}` follows it, \
+         before another repository takes the name {}",
+        url.origin(),
+        url.name()
+    )
+}
+
 /// Locks `mutex`, whatever a panic left in it: what it holds stays whole between calls.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -162,13 +176,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<E: Env> Remote<E> {
-    /// The repository at `url` through `client`, for the working copy at `location`, whose
-    /// checkout is `checkout` and whose cache is `cache`; its reads and fetches through the
-    /// daemon of the machine first, if `node` is the way to it ([`crate::node`]).
+    /// The repository at `url`, the remote `remote` of the configuration, through `client`,
+    /// for the working copy at `location`, whose checkout is `checkout` and whose cache is
+    /// `cache`; its reads and fetches through the daemon of the machine first, if `node` is
+    /// the way to it ([`crate::node`]).
     pub fn new(
         env: E,
         location: Location,
-        url: String,
+        (remote, url): (&str, String),
         (client, node): (RemoteClient, Option<Route>),
         cache: Local<E>,
         checkout: Checkout,
@@ -178,6 +193,7 @@ impl<E: Env> Remote<E> {
             inner: Arc::new(Inner {
                 env,
                 location,
+                remote: remote.to_owned(),
                 url,
                 client,
                 objects,
@@ -362,7 +378,7 @@ impl<E: Env> Remote<E> {
         let remote = Self::new(
             inner.env.clone(),
             inner.location.clone(),
-            inner.url.clone(),
+            (inner.remote.as_str(), inner.url.clone()),
             clients,
             inner.cache.clone(),
             self.checkout(),
@@ -393,9 +409,21 @@ impl<E: Env> Remote<E> {
         std::mem::take(&mut *lock(&self.inner.fetched))
     }
 
-    /// The warnings of its calls, taken: what a command tells besides its answer.
+    /// The warnings of its calls, taken: what a command tells besides its answer. Once a
+    /// call was answered from a new name of the repository, the server having renamed it,
+    /// the last says where it moved, and how to follow it.
     pub fn take_notes(&self) -> Vec<String> {
-        std::mem::take(&mut *lock(&self.inner.notes))
+        let mut notes = std::mem::take(&mut *lock(&self.inner.notes));
+        notes.extend(self.moved_note());
+        notes
+    }
+
+    /// What says that the repository moved, if the server answered a call from its new name:
+    /// the name it gave, and the command that follows it.
+    fn moved_note(&self) -> Option<String> {
+        let now = self.inner.client.moved_to()?;
+        let url = crate::url::RepoUrl::parse(&self.inner.url).ok()?;
+        Some(moved_note(&self.inner.remote, &url, &now))
     }
 
     /// Notes a warning.

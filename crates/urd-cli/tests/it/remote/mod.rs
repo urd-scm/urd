@@ -26,6 +26,7 @@ mod mount_conflicts;
 mod mount_writes;
 #[cfg(target_os = "linux")]
 mod mounts;
+mod moved;
 mod node;
 mod node_speed;
 mod onto;

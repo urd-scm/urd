@@ -1,13 +1,16 @@
-//! `urd remote add|remove|list`: the remotes of a repository, the repositories on servers
-//! it names, each by a name of its own, in its own configuration (`remote.<name>.url`).
+//! `urd remote add|remove|set-url|list`: the remotes of a repository, the repositories on
+//! servers it names, each by a name of its own, in its own configuration
+//! (`remote.<name>.url`).
 //!
 //! A remote is only a name until `urd publish` sends the repository to it, or `urd clone`
 //! makes a working copy of it: then it is the repository's server (`server.remote`), which
-//! every command works through, and it can't be removed.
+//! every command works through, and it can't be removed. Its URL may change: a server that
+//! renamed a repository answers it by the name it had, and says where it moved, until
+//! another repository takes that name; `urd remote set-url` follows it.
 //!
-//! The answers are the documents `urd.remote.v1` (`add` and `remove`: the remote's name and
-//! URL) and `urd.remotes.v1` (`list`: each remote, in the order of names, with whether it is
-//! the server).
+//! The answers are the documents `urd.remote.v1` (`add`, `remove` and `set-url`: the
+//! remote's name and URL) and `urd.remotes.v1` (`list`: each remote, in the order of names,
+//! with whether it is the server).
 
 use std::io;
 
@@ -21,10 +24,10 @@ use crate::output::{Answer, Document};
 use crate::repository::Location;
 use crate::url::RepoUrl;
 
-/// The answer of `urd remote add` and `urd remote remove`.
+/// The answer of `urd remote add`, `urd remote remove` and `urd remote set-url`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RemoteChanged {
-    /// What was done: `added` or `removed`.
+    /// What was done: `added`, `removed` or `changed`.
     pub action: &'static str,
     /// The remote's name.
     pub name: String,
@@ -171,6 +174,33 @@ pub async fn remove<E: Env>(
         action: "removed",
         name: name.to_owned(),
         url,
+    })
+}
+
+/// Runs `urd remote set-url`: gives the remote `name` the URL `url`.
+///
+/// # Errors
+///
+/// `invalid-url` if `url` can't name a repository; `unknown-remote` if there is no remote
+/// of that name; the failures of reading and writing the configuration.
+pub async fn set_url<E: Env>(
+    name: &str,
+    url: &str,
+    context: &mut Context<E>,
+) -> Result<RemoteChanged, Failure> {
+    let url = RepoUrl::parse(url)?;
+    let location = context.repository().await?;
+    let env = context.env().clone();
+    let mut remotes = remotes_of(&env, &location).await?;
+    if !remotes.remotes.contains_key(name) {
+        return Err(unknown_remote(Some(name), &remotes));
+    }
+    remotes.remotes.insert(name.to_owned(), url.to_string());
+    write_remotes(&env, &location, remotes).await?;
+    Ok(RemoteChanged {
+        action: "changed",
+        name: name.to_owned(),
+        url: url.to_string(),
     })
 }
 

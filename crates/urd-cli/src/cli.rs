@@ -137,7 +137,7 @@ pub enum Command {
     /// to a repository of git as its own objects
     #[command(after_help = EXPORT_HELP, args_conflicts_with_subcommands = true)]
     Export(ExportArgs),
-    /// Name the servers the repository is on: add, remove or list its remotes
+    /// Name the servers the repository is on: add, remove, change or list its remotes
     Remote(RemoteArgs),
     /// Sign in to a server with an SSH key, or keep a token read on standard input
     Login {
@@ -627,6 +627,15 @@ pub enum RemoteCommand {
         /// The remote's name
         #[arg(value_name = "NAME")]
         name: String,
+    },
+    /// Give a remote a new URL, as when its repository moved to a new name on its server
+    SetUrl {
+        /// The remote's name
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// The repository's new URL
+        #[arg(value_name = "URL")]
+        url: String,
     },
     /// List the remotes, and which is the repository's server
     List,
