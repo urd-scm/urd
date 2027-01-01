@@ -66,6 +66,7 @@
 //! drawn from a seed that the environment gives ([`Runtime`]): in the simulation, the same
 //! seed runs a group the same way.
 
+mod applied;
 mod codec;
 mod group;
 mod log;

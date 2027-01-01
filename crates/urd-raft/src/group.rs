@@ -19,6 +19,7 @@ use urd_meta::{
     Txn,
 };
 
+use crate::applied::{self, Applied};
 use crate::log::{BeforeFlush, LogStore};
 use crate::machine::StateMachine;
 use crate::network::NoPeers;
@@ -94,6 +95,8 @@ struct Inner<E: Env> {
     log: LogStore<E>,
     limits: Limits,
     converted: bool,
+    /// What the group applied, for the reads that wait for it.
+    applied: Arc<Applied>,
     /// The queue of the task that hands transactions to the consensus, in order: `None`
     /// once closed.
     queue: Mutex<Option<mpsc::UnboundedSender<Submission>>>,
@@ -171,6 +174,9 @@ impl<E: Env> RaftMeta<E> {
         }
         let (queue, submissions) = mpsc::unbounded_channel();
         let submitter = tokio::spawn(submit_in_order(raft.clone(), submissions));
+        // Once the group is ready, so that nothing else waits on the metrics with it.
+        let applied = Arc::new(Applied::default());
+        tokio::spawn(applied::relay(raft.metrics(), applied.clone()));
         Ok(Self {
             inner: Arc::new(Inner {
                 raft,
@@ -178,6 +184,7 @@ impl<E: Env> RaftMeta<E> {
                 meta,
                 log,
                 converted: made && existed,
+                applied,
                 queue: Mutex::new(Some(queue)),
                 submitter: tokio::sync::Mutex::new(Some(submitter)),
                 closed: tokio::sync::Mutex::new(None),
@@ -323,15 +330,29 @@ impl<E: Env> RaftMeta<E> {
     }
 
     /// Waits until a read sees every transaction answered before it was asked: the group
-    /// confirms its leadership and applies what it committed.
+    /// confirms its leadership, says which entry it last committed, and the read waits
+    /// until that entry is applied.
     async fn linearize(&self) -> Result<(), MetaError> {
+        let stopped = || {
+            if lock(&self.inner.queue).is_none() {
+                MetaError::Closed
+            } else {
+                MetaError::Internal("the group stopped".to_owned())
+            }
+        };
         // On the heap: the consensus's future is large, and every read would carry it.
-        let linearized = Box::pin(self.inner.raft.ensure_linearizable(ReadPolicy::ReadIndex));
-        match linearized.await {
-            Ok(_) => Ok(()),
-            Err(_) if lock(&self.inner.queue).is_none() => Err(MetaError::Closed),
-            Err(error) => Err(internal(error)),
-        }
+        let asked = Box::pin(self.inner.raft.get_read_linearizer(ReadPolicy::ReadIndex));
+        let linearizer = match asked.await {
+            Ok(linearizer) => linearizer,
+            Err(_) if lock(&self.inner.queue).is_none() => return Err(MetaError::Closed),
+            Err(error) => return Err(internal(error)),
+        };
+        let wanted = linearizer.read_log_id().log_id().clone();
+        self.inner
+            .applied
+            .wait_for(&wanted)
+            .await
+            .map_err(|applied::Stopped| stopped())
     }
 }
 
