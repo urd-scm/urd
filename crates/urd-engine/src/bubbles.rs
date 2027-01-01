@@ -13,7 +13,7 @@ use urd_store::{BubbleId, Namespace, ObjectBackend, StoreError};
 use urd_types::id::ChangesetId;
 
 use crate::engine::Engine;
-use crate::scope::Scope;
+use crate::scope::{InRound, Scope};
 use crate::state::{
     Cause, DropCause, DroppedWorkspace, EXPIRY_PREFIX, INDEX_VALUE, Move, TRASH_PREFIX,
     decode_dropped, decode_expiry_key, decode_trash_key, decode_workspace, dropped_key,
@@ -103,12 +103,12 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// it reads the permanent store, then each bubble, and writes the permanent store, as
     /// what a land writes is what lands (see [`promote`]).
     pub(crate) fn in_round(&self, bubbles: impl IntoIterator<Item = BubbleId>) -> Self {
-        let bubbles: Arc<[BubbleId]> = bubbles.into_iter().collect();
+        let bubbles: Vec<BubbleId> = bubbles.into_iter().collect();
         let mut engine = self.clone();
         engine.objects = self.objects.with_scope(if bubbles.is_empty() {
             Scope::Permanent
         } else {
-            Scope::Round(bubbles)
+            Scope::Round(Arc::new(InRound::new(bubbles)))
         });
         engine
     }

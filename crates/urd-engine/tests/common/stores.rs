@@ -20,6 +20,8 @@ pub struct Log {
     pub gets: Vec<(Hash, Option<ObjectType>)>,
     /// Of them, those read in a region's namespace, with the region.
     pub region_gets: Vec<(Namespace, Hash)>,
+    /// Of them, those read in a namespace of a bubble, found or not.
+    pub bubble_gets: usize,
     /// The objects written, in order.
     pub puts: Vec<(ObjectType, Hash)>,
     /// The calls to `has`.
@@ -117,6 +119,9 @@ impl<B: ObjectBackend> ObjectBackend for Counting<B> {
         log.gets.push((id, ty));
         if !ns.is_public() {
             log.region_gets.push((ns.clone(), id));
+        }
+        if ns.bubble().is_some() {
+            log.bubble_gets += 1;
         }
         got
     }

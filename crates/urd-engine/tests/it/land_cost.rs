@@ -72,6 +72,9 @@ struct Calls {
     txns: usize,
     /// Graph records read, together or not: what the questions of ancestry read.
     graph_records: usize,
+    /// Objects read in the bubbles of the workspaces, found there or not: a round of lands
+    /// looks in the bubbles of all its members.
+    bubble_gets: usize,
 }
 
 impl Calls {
@@ -89,11 +92,13 @@ impl Calls {
             scans: meta.scans,
             txns: meta.txns,
             graph_records: log.records_of(b"derived/graph/"),
+            bubble_gets: log.bubble_gets,
         }
     }
 
-    /// Each kind, by name, in order; the graph records last, which are not calls.
-    fn kinds(&self) -> [(&'static str, usize); 12] {
+    /// Each kind, by name, in order; the graph records and the reads in bubbles last, which
+    /// are not calls of their own.
+    fn kinds(&self) -> [(&'static str, usize); 13] {
         [
             ("object reads", self.gets),
             ("object writes", self.puts),
@@ -107,6 +112,7 @@ impl Calls {
             ("metadata scans", self.scans),
             ("metadata transactions", self.txns),
             ("graph records read", self.graph_records),
+            ("object reads in bubbles", self.bubble_gets),
         ]
     }
 
