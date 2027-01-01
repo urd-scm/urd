@@ -399,6 +399,11 @@ fn bubbles_cost_little_to_commit_land_drop_and_sweep_on_a_server() {
     runtime.block_on(async {
         let env = RealEnv::new();
         let options = Options::default().with_defer(true);
+        let options = if std::env::var_os("URD_BUBBLE_PLAIN").is_some() {
+            options
+        } else {
+            options.with_group(1)
+        };
         let local = Local::init(env.clone(), &dir, options).await.unwrap();
         let meta = local.meta().clone();
         let (engine, _) = Engine::init(env, local.clone(), meta.clone())
@@ -430,7 +435,9 @@ fn bubbles_cost_little_to_commit_land_drop_and_sweep_on_a_server() {
                 with.as_secs_f64() - without.as_secs_f64()
             );
         }
-        drops_and_sweeps(&server, content).await;
+        if std::env::var_os("URD_BUBBLE_NO_DROPS").is_none() {
+            drops_and_sweeps(&server, content).await;
+        }
         local.close().await.unwrap();
     });
     std::fs::remove_dir_all(&dir).unwrap();

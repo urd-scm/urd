@@ -17,6 +17,7 @@ mod attestations;
 mod bubble_crash;
 mod bubble_races;
 mod bubble_speed;
+mod bubble_syncs;
 mod bubbles;
 mod changes;
 mod conflicted;
