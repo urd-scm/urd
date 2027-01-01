@@ -7,6 +7,7 @@ mod support;
 
 mod agreement;
 mod checker;
+mod clock;
 mod cluster;
 mod conversion;
 mod crash;
