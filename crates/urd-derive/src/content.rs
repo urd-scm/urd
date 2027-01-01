@@ -469,6 +469,24 @@ impl ContentPut {
         Ok(put)
     }
 
+    /// As [`read_in`](Self::read_in), for a content whose caller read that `ns` holds no
+    /// info of it, in one read for many: nothing is read again, and the next steps write
+    /// the content, its info and the alias of its git id. A record another writer set
+    /// meanwhile is found the same when set again.
+    pub fn absent_in(ns: &Namespace, bytes: Vec<u8>) -> Self {
+        let (id, info) = ContentInfo::of(&bytes);
+        Self {
+            ns: ns.clone(),
+            id,
+            info,
+            bytes: Some(bytes),
+            frame: None,
+            info_missing: true,
+            alias_missing: info.git.is_some(),
+            holder: None,
+        }
+    }
+
     /// The id of the content.
     pub fn id(&self) -> ContentId {
         self.id
@@ -536,6 +554,51 @@ impl ContentPut {
             write_alias(store, &self.ns, blob, self.id).await?;
         }
         Ok(())
+    }
+
+    /// The record of its info, `(key, value)`, if it had none: what
+    /// [`put_info`](Self::put_info) sets, for a caller that sets the records of many
+    /// contents, and others, in one call of [`ObjectBackend::set_records`], once the
+    /// contents are durable.
+    pub fn info_record(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.info_missing
+            .then(|| (info_key_in(&self.ns, self.id), self.info.to_bytes()))
+    }
+
+    /// The record of the alias of its git id, `(key, value)`, if it had none and no other
+    /// content holds it: what [`put_alias`](Self::put_alias) sets, for a caller that sets
+    /// it in one call of [`ObjectBackend::set_records`] with others, after its info in the
+    /// same call, which makes them durable in their order.
+    pub fn alias_record(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let blob = self.info.git?;
+        (self.alias_missing && self.holder.is_none())
+            .then(|| (alias_key_in(&self.ns, blob), encode_alias(self.id)))
+    }
+
+    /// What a conflict on the record `key`, which holds `existing`, means for this
+    /// content, as [`put_info`](Self::put_info) and [`put_alias`](Self::put_alias) say it:
+    /// [`ContentError::WrongInfo`] on its info's key, [`ContentError::GitCollision`] on
+    /// its alias's; `None` on a key of neither.
+    pub fn conflict(&self, key: &[u8], existing: &[u8]) -> Option<ContentError> {
+        if key == info_key_in(&self.ns, self.id) {
+            return Some(match ContentInfo::decode(key, existing) {
+                Ok(stored) => ContentError::WrongInfo {
+                    content: self.id,
+                    stored,
+                    actual: self.info,
+                },
+                Err(error) => ContentError::Record(error),
+            });
+        }
+        let blob = self.info.git?;
+        (key == alias_key_in(&self.ns, blob)).then(|| match decode_alias(key, existing) {
+            Ok(holder) => ContentError::GitCollision {
+                blob,
+                holder,
+                content: self.id,
+            },
+            Err(error) => ContentError::Record(error),
+        })
     }
 }
 

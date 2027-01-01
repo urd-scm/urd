@@ -323,8 +323,9 @@
 //!   stack, what its tree holds and its parent's does not, the contents each to the
 //!   namespace of its path; then a changeset that lands as it is, its lists of changes and
 //!   its records. A round walks the promotions of all its members first, then writes them
-//!   with what it made, in three steps for the whole round: objects, then records, then the
-//!   promoted changesets. Its transaction writes the index entries of those anew, empty. A
+//!   with what it made, in two steps for the whole round: the objects, the changesets with
+//!   them, then the records, in one call that makes them durable in their order. Its
+//!   transaction writes the index entries of the promoted changesets anew, empty. A
 //!   ref or a tag made or moved by an engine in a workspace promotes its work the same way
 //!   first.
 //!   A snapshot, and a changeset whose tree holds a conflict, are refused: neither leaves

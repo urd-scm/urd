@@ -31,6 +31,14 @@ pub enum Bug {
     TagOverwritten,
     /// An entry of a map is written whether its changeset is known or not.
     EntryBeforeChangeset,
+    /// A land writes the records of what it promotes before the objects: a crash between
+    /// the two leaves records that name what the permanent store lacks.
+    PromotedRecordsFirst,
+    /// A land writes the changesets it promotes after the records, theirs included, as it
+    /// did: a crash between the two leaves a changeset known by its records, which a caller
+    /// in no workspace may name once its index entry is gone, though the permanent store
+    /// lacks it.
+    PromotedChangesetsLast,
 }
 
 /// The rule an engine breaks: none, unless a test made it with a deliberate bug.
