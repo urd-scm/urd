@@ -38,7 +38,8 @@
 //!   listed as the caller reads them; set public or private;
 //! - **the life of a repository** ([`lifecycle`]), for its admins and the holders of the
 //!   manage right: renamed, the name it had still reaching it and the answer saying where
-//!   it moved ([`found`]), until another repository takes that name; deleted to the trash,
+//!   it moved to those who may read it ([`found`]), until another repository takes that
+//!   name; deleted to the trash,
 //!   where no call reaches it, restored as it was, or purged with its grants, by a call or
 //!   once it stayed in the trash the configured days; each change durable before a call
 //!   sees it, and whole after a crash;
