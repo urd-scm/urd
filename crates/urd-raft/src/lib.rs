@@ -64,7 +64,9 @@
 //! openraft runs on tokio's tasks, timers and channels, which the environment of `urd-env`
 //! uses as they are and its simulation drives, with its randomness (the election timeouts)
 //! drawn from a seed that the environment gives ([`Runtime`]): in the simulation, the same
-//! seed runs a group the same way.
+//! seed runs a group the same way. A read that waits for an entry to be applied does not
+//! wait on openraft's metrics, a watch channel of tokio that wakes its waiters in an order
+//! no seed fixes: one task waits there, and wakes the reads in the order they came.
 
 mod applied;
 mod codec;
