@@ -17,7 +17,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>io.github.urd-scm.privhelper</string>
+  <string>io.github.urd-vcs.privhelper</string>
   <key>ProgramArguments</key>
   <array>
     <string>/usr/local/bin/urd-privhelper</string>

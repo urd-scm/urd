@@ -116,7 +116,7 @@ services.urd-privhelper = {
 
 ## macOS
 
-`launchd/io.github.urd-scm.privhelper.plist` is the shape of the daemon on macOS, but the
+`launchd/io.github.urd-vcs.privhelper.plist` is the shape of the daemon on macOS, but the
 helper doesn't run there yet (the program says so and exits): installing it brings
 nothing for now. macOS has no FUSE in its kernel, and no way to mount on a folder by
 descriptor rather than by path, which the helper's checks rely on. Urd works without the

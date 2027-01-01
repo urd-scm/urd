@@ -4,7 +4,7 @@
 #
 # Another project generates from this directory of the repository:
 #
-#   buf generate https://github.com/urd-scm/urd.git#subdir=crates/urd-proto --template buf.gen.yaml
+#   buf generate https://github.com/urd-vcs/urd.git#subdir=crates/urd-proto --template buf.gen.yaml
 version: v2
 modules:
   - path: proto

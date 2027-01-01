@@ -5,7 +5,7 @@
 
 [Unit]
 Description=Urd's privileged helper (socket)
-Documentation=https://github.com/urd-scm/urd/tree/main/contrib/privhelper
+Documentation=https://github.com/urd-vcs/urd/tree/main/contrib/privhelper
 
 [Socket]
 ListenStream=/run/urd-privhelper.sock
