@@ -7,6 +7,7 @@
 //! ```text
 //! <dir>/directory/        the directory's replica: a store with its group (raft/)
 //! <dir>/groups/<group>/   each group's replica (group id in 16 hex digits)
+//! <dir>/left/<group>      an empty file for each group whose replica this node deleted
 //! ```
 //!
 //! # Applying the directory
@@ -14,9 +15,9 @@
 //! Every [`NodeOptions::tick`], the node reads the directory as its replica applied it, and:
 //!
 //! 1. **opens the replica of each group listed** that it does not run yet, if it is an
-//!    active meta member or the group holds it: as one of its first voters if the
-//!    directory names it so (it then writes the group's first entry, the same on every
-//!    first voter), else empty, for the leader to fill;
+//!    active meta member or the group holds it, and it never deleted its replica: as one
+//!    of its first voters if the directory names it so (it then writes the group's first
+//!    entry, the same on every first voter), else empty, for the leader to fill;
 //! 2. **deletes the replica of each group removed** (its tombstone applied), and of each
 //!    group that no longer holds it once it is leaving;
 //! 3. **for each group it leads**, the directory included, makes one step of its
@@ -58,7 +59,18 @@
 //! - A replica is opened only for a group listed, and deleted only once the directory
 //!   says it is removed, or once it no longer holds this leaving node: a directory replica
 //!   that went back to an older state after a power cut says neither of a group it should
-//!   keep. A crash in the middle of a deletion leaves a part, which the next pass deletes.
+//!   keep.
+//! - A replica deleted never comes back. Before it deletes one, the node marks the group
+//!   in `left/`, durably (the file, then its folder synced), and it never opens a replica
+//!   of a group marked: a directory replica that went back after a power cut may list the
+//!   group as holding the node again, and a replica opened anew would be empty, a voter of
+//!   the group's first membership, or of the stale one of a candidate whose log misses the
+//!   change that removed the node: it would grant that candidate its vote, which its old
+//!   log would have refused, and the candidate could win without entries committed.
+//!   A crash before the mark leaves the replica whole, and the next pass marks it; a crash
+//!   after it, in the middle of the deletion, leaves a part, which the next pass deletes,
+//!   as it deletes what is left of every group marked. A node that left a group cannot
+//!   join it again with the same folder.
 //! - A replica's folder, and each folder above it up to the node's, is made durable in its
 //!   parent before the replica opens: a power cut cannot take away a replica that voted,
 //!   which would come back empty and vote again in a term it voted in.
@@ -72,7 +84,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use openraft::{ChangeMembers, Precondition};
-use urd_env::{EntryKind, Env, Fs as _};
+use urd_env::{EntryKind, Env, Fs as _, OpenOptions};
 use urd_meta::{KeyRange, MetaBackend as _, MetaError, Outcome, Txn};
 
 use crate::clock;
@@ -89,6 +101,9 @@ const CHANGE_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a change of the directory asked by a caller may take.
 const DIRECTORY_WAIT: Duration = Duration::from_secs(60);
+
+/// The folder of the marks of the groups a node left, in its folder.
+const LEFT_DIR: &str = "left";
 
 /// How a meta node runs.
 #[derive(Clone)]
@@ -428,8 +443,9 @@ impl<E: Env> MetaNode<E> {
         {
             let _ = self.inner.directory.write(txn).await;
         }
-        self.open_listed(&map).await?;
-        self.delete_removed(&map).await?;
+        let left = self.left().await?;
+        self.open_listed(&map, &left).await?;
+        self.delete_removed(&map, &left).await?;
         if directory.leading {
             self.lead_directory(&map, &directory).await;
         }
@@ -442,8 +458,13 @@ impl<E: Env> MetaNode<E> {
         Ok(())
     }
 
-    /// Opens the replica of each group listed that this node should run and does not.
-    async fn open_listed(&self, map: &ClusterMap) -> Result<(), MetaError> {
+    /// Opens the replica of each group listed that this node should run and does not, and
+    /// never one of a group it `left`.
+    async fn open_listed(
+        &self,
+        map: &ClusterMap,
+        left: &BTreeSet<GroupId>,
+    ) -> Result<(), MetaError> {
         let me = self.node();
         let Some(member) = map.members.get(&me) else {
             return Ok(());
@@ -451,7 +472,7 @@ impl<E: Env> MetaNode<E> {
         for (&id, record) in &map.groups {
             let running = lock(&self.inner.groups).contains_key(&id);
             let wanted = !member.leaving || record.holds(me);
-            if running || !wanted || map.removed.contains(&id) {
+            if running || !wanted || map.removed.contains(&id) || left.contains(&id) {
                 continue;
             }
             let start = if record.first.contains_key(&me) {
@@ -469,20 +490,44 @@ impl<E: Env> MetaNode<E> {
     }
 
     /// Deletes the replica of each group removed, and, on a leaving node, of each group
-    /// that no longer holds it.
-    async fn delete_removed(&self, map: &ClusterMap) -> Result<(), MetaError> {
+    /// that no longer holds it, each marked first as `left`; and what is left of the
+    /// replica of each group marked, whose deletion a crash cut short.
+    async fn delete_removed(
+        &self,
+        map: &ClusterMap,
+        left: &BTreeSet<GroupId>,
+    ) -> Result<(), MetaError> {
         let me = self.node();
         let leaving = map.members.get(&me).is_some_and(|member| member.leaving);
         let mut doomed: BTreeSet<GroupId> = map.removed.clone();
         if leaving {
-            let left = map.groups.iter().filter(|(_, record)| !record.holds(me));
-            doomed.extend(left.map(|(&id, _)| id));
+            let gone = map.groups.iter().filter(|(_, record)| !record.holds(me));
+            doomed.extend(gone.map(|(&id, _)| id));
         }
+        doomed.extend(left);
         for id in doomed {
             let dir = self.group_dir(id);
             let closing = lock(&self.inner.groups).remove(&id);
             if let Some(group) = closing {
                 let _ = group.close().await;
+            }
+            // A replica this node never had, or whose deletion is done: nothing to mark.
+            let fs = self.inner.env.fs().clone();
+            let at = dir.clone();
+            let present = self
+                .inner
+                .env
+                .blocking(move || match fs.metadata(&at) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                    found => found.map(|_| true),
+                })
+                .await
+                .map_err(disk)?;
+            if !present {
+                continue;
+            }
+            if !left.contains(&id) {
+                self.mark_left(id).await?;
             }
             let fs = self.inner.env.fs().clone();
             self.inner
@@ -492,6 +537,45 @@ impl<E: Env> MetaNode<E> {
                 .map_err(disk)?;
         }
         Ok(())
+    }
+
+    /// The folder of the marks of the groups this node left.
+    fn left_dir(&self) -> PathBuf {
+        self.inner.options.dir.join(LEFT_DIR)
+    }
+
+    /// The groups this node left, as its marks say.
+    async fn left(&self) -> Result<BTreeSet<GroupId>, MetaError> {
+        let (fs, dir) = (self.inner.env.fs().clone(), self.left_dir());
+        let entries = self
+            .inner
+            .env
+            .blocking(move || match fs.read_dir(&dir) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                listed => listed,
+            })
+            .await
+            .map_err(disk)?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| u64::from_str_radix(entry.name.to_str()?, 16).ok())
+            .collect())
+    }
+
+    /// Marks `group` as left, durably, before its replica is deleted: see the
+    /// [module documentation](self).
+    async fn mark_left(&self, group: GroupId) -> Result<(), MetaError> {
+        let dir = self.left_dir();
+        make_dir_durably(&self.inner.env, &self.inner.options.dir, &dir).await?;
+        let fs = self.inner.env.fs().clone();
+        self.inner
+            .env
+            .blocking(move || {
+                drop(fs.open(&dir.join(format!("{group:016x}")), &OpenOptions::create())?);
+                fs.sync_dir(&dir)
+            })
+            .await
+            .map_err(disk)
     }
 
     fn group_dir(&self, group: GroupId) -> PathBuf {

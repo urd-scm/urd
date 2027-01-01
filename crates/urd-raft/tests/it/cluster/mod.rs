@@ -165,6 +165,10 @@ impl Faults {
 /// What a node last told of itself.
 #[derive(Clone, Debug)]
 pub(crate) struct NodeReport {
+    /// The report's number in this boot of the node: 0 at each boot.
+    pub(crate) round: u64,
+    /// The number of the report of this boot that read the directory, `map`.
+    pub(crate) map_round: u64,
     /// Its replicas' status, the directory's (group 0) included.
     pub(crate) groups: BTreeMap<u64, GroupStatus>,
     /// The directory, as its replica applied it.
@@ -221,6 +225,8 @@ pub(crate) struct Run {
     pub(crate) cuts_receiving: (u64, u64),
     /// The fewest voters each group had in a membership committed during the run.
     pub(crate) fewest_voters: BTreeMap<u64, usize>,
+    /// As [`checks::Memory::relisted`].
+    pub(crate) relisted: u64,
 }
 
 impl PartialEq for NodeReport {
@@ -299,7 +305,7 @@ fn add_node(sim: &mut Sim<'_>, setup: &Setup, network: &SimNetwork, shared: &Sha
 /// Writes the node's report into `shared` every 5 ms, for the checks.
 async fn report_forever(node: &MetaNode<SimEnv>, shared: &SharedRef) {
     let mut map = None;
-    let mut round = 0_u64;
+    let (mut round, mut map_round) = (0_u64, 0_u64);
     loop {
         let mut groups = BTreeMap::from([(0, node.directory().status())]);
         for (id, group) in node.groups() {
@@ -308,8 +314,11 @@ async fn report_forever(node: &MetaNode<SimEnv>, shared: &SharedRef) {
         // The directory is read less often: only the end's checks look at it.
         if round % 20 == 0 {
             map = node.map().await.ok();
+            map_round = round;
         }
         let report = NodeReport {
+            round,
+            map_round,
             groups,
             map: map.clone(),
         };
@@ -434,6 +443,7 @@ impl World {
             cuts_receiving: borrowed.cuts_receiving,
             end: borrowed.reports.clone(),
             fewest_voters: borrowed.memory.fewest_voters.clone(),
+            relisted: borrowed.memory.relisted,
         }
     }
 }

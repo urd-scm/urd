@@ -28,7 +28,11 @@ fn sweep_lane(lane: u64) {
         let run = run(&setup);
         let problems = checks::problems(&setup, &run);
         if problems.is_empty() {
-            eprintln!("seed {seed}: ok, {} calls", run.history.len());
+            eprintln!(
+                "seed {seed}: ok, {} calls, {} relisted",
+                run.history.len(),
+                run.relisted
+            );
         } else {
             eprintln!(
                 "seed {seed} FAILED (run it alone: URD_CLUSTER_FIRST_SEED={seed} \
