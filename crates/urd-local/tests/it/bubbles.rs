@@ -174,10 +174,11 @@ fn a_bubble_made_ready_holds_nothing_and_its_first_put_finds_its_store() {
     machine.run(|env| async move {
         let local = init(&env).await.unwrap();
         local.make_bubble(&bubble()).await.unwrap();
-        assert!(is_dir(&env, &folder().join("objects")));
         let put = objects(1);
         let (_, first) = &put[0];
+        // A call in the bubble waits for its making, aside.
         assert!(!local.has_in(&part(), first.id).await.unwrap());
+        assert!(is_dir(&env, &folder().join("objects")));
         put_all(&local, &put).await;
         assert!(holds_all(&local, &put).await);
         // In the trash, it is not made again.
@@ -203,6 +204,9 @@ fn a_bubble_made_ready_has_its_first_segment_durably() {
             let options = Options::default().with_defer(defer);
             let local = Local::init(env.clone(), &repo(), options).await.unwrap();
             local.make_bubble(&bubble()).await.unwrap();
+            // Made aside: a call in the bubble waits for it.
+            let (_, first) = &objects(1)[0];
+            assert!(!local.has_in(&part(), first.id).await.unwrap());
             // Held open when the power goes.
             std::mem::forget(local);
         });
@@ -368,6 +372,43 @@ fn bubbles_opened_ahead_at_once_are_those_made_out_of_the_trash_within_the_bound
 /// The bubble numbered `n`.
 fn bubble_of(n: u8) -> BubbleId {
     BubbleId::from_bytes([n; 16])
+}
+
+/// Makes ready the public part of the bubble numbered `n`, and waits for it as a call in
+/// the bubble does: how long it took.
+async fn made_ready(local: &Local<SimEnv>, n: u8) -> Duration {
+    let start = tokio::time::Instant::now();
+    local.make_bubble(&bubble_of(n)).await.unwrap();
+    let (_, first) = &objects(1)[0];
+    assert!(!local.has_in(&part_of(n), first.id).await.unwrap());
+    start.elapsed()
+}
+
+/// The store of a bubble made while another's is made waits behind no other opening: an
+/// opening takes the right to open shared, and the guard of its own store alone. On a disk
+/// whose syncs take 10 ms, two made at once are ready about as soon as one made alone.
+#[test]
+fn a_bubble_made_beside_another_waits_behind_no_other_opening() {
+    let faults = DiskFaults {
+        min_sync_latency: Duration::from_millis(10),
+        max_sync_latency: Duration::from_millis(10),
+        ..DiskFaults::default()
+    };
+    let mut machine = Machine::with_faults(7, faults);
+    machine.run(|env| async move {
+        let local = Local::init(env.clone(), &repo(), options_of(true, 8))
+            .await
+            .unwrap();
+        // The folder of every bubble made first.
+        made_ready(&local, 4).await;
+        let alone = made_ready(&local, 1).await;
+        let (one, other) = tokio::join!(made_ready(&local, 2), made_ready(&local, 3));
+        assert!(
+            one.max(other) < alone * 3 / 2,
+            "alone {alone:?}, beside another {one:?} and {other:?}"
+        );
+        local.close().await.unwrap();
+    });
 }
 
 /// The options of the tests: deferring or not, with at most `open` stores of bubbles open.

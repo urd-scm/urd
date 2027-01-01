@@ -14,6 +14,13 @@
 //! ([`Arc`]), and only a store nobody shares is closed. So a server with thousands of
 //! workspaces keeps open the files of those in use, not of all.
 //!
+//! Stores open side by side: an opening takes the right to open shared, and the guard of
+//! its own store alone, so that a call that opens one store waits for none other, only for
+//! another opening of the same store, which it then finds open. A store closed to stay
+//! within the bound holds its guard until it is closed, so none opens it again meanwhile.
+//! A drop, a restore, a removal and the close take the right alone ([`Moving`]): no store
+//! opens while a bubble moves.
+//!
 //! A bubble dropped goes to the trash whole: its folder is renamed `trash/<id>/`, and the
 //! key `bubbletrash/<id>` of the metadata store says it is there. The key is the truth. It
 //! is written, and made durable, before the folder moves, and taken away only once the
@@ -35,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLockWriteGuard};
 use urd_env::{EntryKind, Env, Fs};
 use urd_meta::{KeyRange, MetaBackend, Txn, Write};
 use urd_segstore::SegStore;
@@ -70,9 +77,13 @@ pub(crate) struct Bubbles<E: Env> {
     /// The namespaces put in since the last sync: the next syncs their stores alone, as a
     /// repository may hold thousands of bubbles, each written now and then.
     written: std::sync::Mutex<BTreeSet<Space>>,
-    /// Held while a store opens, and while bubbles go to the trash, come back or are
-    /// removed ([`Moving`]); and by the close. It holds whether the repository is closed.
-    moving: Mutex<bool>,
+    /// Held shared while stores open ([`Opening`]), and alone while bubbles go to the
+    /// trash, come back or are removed ([`Moving`]), and by the close. It holds whether the
+    /// repository is closed.
+    moving: Arc<tokio::sync::RwLock<bool>>,
+    /// The guard of each store that opens or closes now, held alone meanwhile: two calls
+    /// that open one store open it once.
+    guards: std::sync::Mutex<BTreeMap<Space, Arc<Mutex<()>>>>,
 }
 
 /// A store of a bubble open: shared with the calls that took it, and when one last did.
@@ -85,8 +96,21 @@ struct Open<E: Env> {
 /// The right to move bubbles: no store of a bubble opens while it is held, and no other
 /// bubble moves.
 pub(crate) struct Moving<'a>(
-    #[expect(dead_code, reason = "held for its lock")] MutexGuard<'a, bool>,
+    #[expect(dead_code, reason = "held for its lock")] RwLockWriteGuard<'a, bool>,
 );
+
+/// The right to open stores of bubbles, shared with other openings: no bubble moves while
+/// it is held. Owned, so that a task of its own may hold it.
+struct Opens(#[expect(dead_code, reason = "held for its lock")] OwnedRwLockReadGuard<bool>);
+
+/// A store of a bubble taken out of those open, to be closed with its guard held.
+type Closing<E> = (BubbleId, Arc<SegStore<E>>, Guard);
+
+/// The guard of the store of a namespace, held alone.
+pub(crate) struct Guard {
+    space: Space,
+    held: OwnedMutexGuard<()>,
+}
 
 impl<E: Env> Bubbles<E> {
     /// None opened yet, for the repository in `dir`, whose metadata store is `meta`.
@@ -100,7 +124,8 @@ impl<E: Env> Bubbles<E> {
             open: RwLock::default(),
             uses: AtomicU64::new(0),
             written: std::sync::Mutex::default(),
-            moving: Mutex::new(false),
+            moving: Arc::default(),
+            guards: std::sync::Mutex::default(),
         }
     }
 
@@ -110,11 +135,61 @@ impl<E: Env> Bubbles<E> {
     ///
     /// A failure if the repository is closed.
     pub(crate) async fn moving(&self) -> Result<Moving<'_>, StoreError> {
-        let closed = self.moving.lock().await;
+        let closed = self.moving.write().await;
         if *closed {
             return Err(StoreError::failed(CallError::Closed));
         }
         Ok(Moving(closed))
+    }
+
+    /// The right to open stores, shared, once no bubble moves.
+    ///
+    /// # Errors
+    ///
+    /// A failure if the repository is closed.
+    async fn opens(&self) -> Result<Opens, StoreError> {
+        let closed = Arc::clone(&self.moving).read_owned().await;
+        if *closed {
+            return Err(StoreError::failed(CallError::Closed));
+        }
+        Ok(Opens(closed))
+    }
+
+    /// The guard of the store of `space`, once no other call holds it.
+    async fn guard(&self, space: &Space) -> Guard {
+        let shared = self.shared_guard(space);
+        let held = shared.lock_owned().await;
+        Guard {
+            space: space.clone(),
+            held,
+        }
+    }
+
+    /// The guard of the store of `space` if no other call holds it.
+    fn try_guard(&self, space: &Space) -> Option<Guard> {
+        let held = self.shared_guard(space).try_lock_owned().ok()?;
+        Some(Guard {
+            space: space.clone(),
+            held,
+        })
+    }
+
+    /// The lock of the guard of `space`, made if none is.
+    fn shared_guard(&self, space: &Space) -> Arc<Mutex<()>> {
+        let mut guards = self.guards.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(guards.entry(space.clone()).or_default())
+    }
+
+    /// Lets `guard` go, and forgets its lock if no other call waits for it.
+    fn release(&self, guard: Guard) {
+        let Guard { space, held } = guard;
+        let lock = Arc::clone(OwnedMutexGuard::mutex(&held));
+        drop(held);
+        let mut guards = self.guards.lock().unwrap_or_else(PoisonError::into_inner);
+        // The map's share, and this one: nobody else waits.
+        if Arc::strong_count(&lock) == 2 {
+            guards.remove(&space);
+        }
     }
 
     /// The folder of `bubble`, out of the trash.
@@ -152,7 +227,26 @@ impl<E: Env> Bubbles<E> {
         if let Some(store) = self.opened(space) {
             return Ok(Some(store));
         }
-        let moving = self.moving().await?;
+        let opens = self.opens().await?;
+        let guard = self.guard(space).await;
+        let found = self.open_guarded(space, make, |_| async { Ok(()) }).await;
+        self.release(guard);
+        drop(opens);
+        found
+    }
+
+    /// [`Bubbles::store`], for a caller that holds the right to open and the guard of
+    /// `space`: `ready` runs on a store just opened before any other call takes it.
+    async fn open_guarded<F, Fut>(
+        &self,
+        space: &Space,
+        make: bool,
+        ready: F,
+    ) -> Result<Option<Arc<SegStore<E>>>, StoreError>
+    where
+        F: FnOnce(Arc<SegStore<E>>) -> Fut,
+        Fut: Future<Output = Result<(), StoreError>>,
+    {
         // Another call may have opened it meanwhile.
         if let Some(store) = self.opened(space) {
             return Ok(Some(store));
@@ -165,12 +259,46 @@ impl<E: Env> Bubbles<E> {
             return Ok(None);
         };
         let store = Arc::new(store);
+        let readied = ready(Arc::clone(&store)).await;
         let unused = self.keep_open(vec![(space.clone(), Arc::clone(&store))]);
-        // Closed before another call may open one of them again: it waits for `moving`.
-        let closed = self.close_synced(unused).await;
-        drop(moving);
-        closed?;
+        // Each closed with its guard held: no call opens it again meanwhile.
+        self.close_synced(unused).await?;
+        readied?;
         Ok(Some(store))
+    }
+
+    /// Makes the store of `space`, in a task of its own, and `ready` it before any other
+    /// call takes it: the right to open and the guard are taken before this returns, so a
+    /// call that needs the store after waits for it, and finds it open. `false` if the
+    /// store is open already, or another call opens it now.
+    ///
+    /// # Errors
+    ///
+    /// A failure if the repository is closed.
+    pub(crate) async fn make_aside<F, Fut>(
+        self: &Arc<Self>,
+        space: Space,
+        ready: F,
+    ) -> Result<bool, StoreError>
+    where
+        F: FnOnce(Arc<SegStore<E>>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), StoreError>> + Send,
+    {
+        if self.opened(&space).is_some() {
+            return Ok(false);
+        }
+        let opens = self.opens().await?;
+        let Some(guard) = self.try_guard(&space) else {
+            return Ok(false);
+        };
+        let bubbles = Arc::clone(self);
+        tokio::spawn(async move {
+            // A failure leaves the making to the first call that needs the store.
+            let _ = bubbles.open_guarded(&space, true, ready).await;
+            bubbles.release(guard);
+            drop(opens);
+        });
+        Ok(true)
     }
 
     /// Opens the stores of those of `spaces` that are not open, out of the trash, and were
@@ -193,11 +321,23 @@ impl<E: Env> Bubbles<E> {
         if closed(spaces.clone()).is_empty() {
             return Ok(());
         }
-        let moving = self.moving().await?;
+        let right = self.opens().await?;
+        // Those another call opens now, it opens: each guard is held until it is done.
+        let guards: Vec<Guard> = spaces
+            .iter()
+            .filter_map(|space| self.try_guard(space))
+            .collect();
         // Others may have opened some meanwhile.
-        let spaces = closed(spaces);
+        let spaces = closed(guards.iter().map(|guard| guard.space.clone()).collect());
         let bubbles: Vec<BubbleId> = spaces.iter().map(|(bubble, _)| *bubble).collect();
-        let marked = self.marked(&bubbles).await?;
+        let marked = self.marked(&bubbles).await;
+        let marked = match marked {
+            Ok(marked) => marked,
+            Err(error) => {
+                guards.into_iter().for_each(|guard| self.release(guard));
+                return Err(error);
+            }
+        };
         let opened = Arc::new(std::sync::Mutex::new(Vec::with_capacity(spaces.len())));
         let opens = spaces
             .into_iter()
@@ -217,8 +357,9 @@ impl<E: Env> Bubbles<E> {
         let first = at_once(opens).await;
         let opened = std::mem::take(&mut *opened.lock().unwrap_or_else(PoisonError::into_inner));
         let unused = self.keep_open(opened);
+        guards.into_iter().for_each(|guard| self.release(guard));
         let closed = self.close_synced(unused).await;
-        drop(moving);
+        drop(right);
         first.and(closed)
     }
 
@@ -237,12 +378,9 @@ impl<E: Env> Bubbles<E> {
     }
 
     /// Notes `opened`, stores just opened, among those open; takes out, past
-    /// [`Options::open_bubbles`], those no call took for the longest time, for the caller
-    /// to close ([`Bubbles::close_synced`]), never one of `opened`.
-    fn keep_open(
-        &self,
-        opened: Vec<(Space, Arc<SegStore<E>>)>,
-    ) -> Vec<(BubbleId, Arc<SegStore<E>>)> {
+    /// [`Options::open_bubbles`], those no call took for the longest time, each with its
+    /// guard, for the caller to close ([`Bubbles::close_synced`]), never one of `opened`.
+    fn keep_open(&self, opened: Vec<(Space, Arc<SegStore<E>>)>) -> Vec<Closing<E>> {
         let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
         let kept: BTreeSet<Space> = opened.iter().map(|(space, _)| space.clone()).collect();
         for (space, store) in opened {
@@ -271,12 +409,13 @@ impl<E: Env> Bubbles<E> {
     }
 
     /// Takes out of `open`, past [`Options::open_bubbles`] stores, those no call shares,
-    /// those taken longest ago first, never the stores of `kept`, just opened.
+    /// those taken longest ago first, never the stores of `kept`, just opened, nor one whose
+    /// guard another call holds: each with its guard.
     fn unused_beyond(
         &self,
         open: &mut BTreeMap<Space, Open<E>>,
         kept: &BTreeSet<Space>,
-    ) -> Vec<(BubbleId, Arc<SegStore<E>>)> {
+    ) -> Vec<Closing<E>> {
         let past = open.len().saturating_sub(self.options.open_bubbles());
         if past == 0 {
             return Vec::new();
@@ -290,8 +429,11 @@ impl<E: Env> Bubbles<E> {
         unused.sort_unstable();
         unused
             .into_iter()
+            .filter_map(|(_, space)| {
+                let guard = self.try_guard(&space)?;
+                Some((space.0, open.remove(&space)?.store, guard))
+            })
             .take(past)
-            .filter_map(|(_, space)| Some((space.0, open.remove(&space)?.store)))
             .collect()
     }
 
@@ -454,16 +596,20 @@ impl<E: Env> Bubbles<E> {
     /// Takes the stores open of `bubbles` out of those open, and closes each, synced first
     /// ([`Bubbles::close_synced`]).
     async fn close_stores_of(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
-        let closing: Vec<(BubbleId, Arc<SegStore<E>>)> = {
+        let closing: Vec<Closing<E>> = {
             let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
             let spaces: Vec<Space> = open
                 .keys()
                 .filter(|(bubble, _)| bubbles.contains(bubble))
                 .cloned()
                 .collect();
+            // No store opens while bubbles move: every guard is free.
             spaces
                 .into_iter()
-                .filter_map(|space| Some((space.0, open.remove(&space)?.store)))
+                .filter_map(|space| {
+                    let guard = self.try_guard(&space)?;
+                    Some((space.0, open.remove(&space)?.store, guard))
+                })
                 .collect()
         };
         self.close_synced(closing).await
@@ -474,19 +620,21 @@ impl<E: Env> Bubbles<E> {
     /// [`AT_ONCE`] at a time. The first failure, once each was closed: the metadata store is
     /// abandoned then, as after a failed barrier, since the entries a store wrote to its
     /// index as it closed may name what is not durable.
-    async fn close_synced(
-        &self,
-        closing: Vec<(BubbleId, Arc<SegStore<E>>)>,
-    ) -> Result<(), StoreError> {
+    async fn close_synced(&self, closing: Vec<Closing<E>>) -> Result<(), StoreError> {
+        let mut guards = Vec::with_capacity(closing.len());
         let closes = closing
             .into_iter()
-            .map(|(bubble, store)| async move {
-                let synced = store.sync().await;
-                store.close().await;
-                synced.map_err(|error| bubble_failed(&bubble, error))
+            .map(|(bubble, store, guard)| {
+                guards.push(guard);
+                async move {
+                    let synced = store.sync().await;
+                    store.close().await;
+                    synced.map_err(|error| bubble_failed(&bubble, error))
+                }
             })
             .collect();
         let first = at_once(closes).await;
+        guards.into_iter().for_each(|guard| self.release(guard));
         if first.is_err() {
             self.meta.abandon();
         }
@@ -646,7 +794,7 @@ impl<E: Env> Bubbles<E> {
     /// Closes every store open, and opens none after: each writes the entries of its index
     /// as it closes, so they close before the metadata store.
     pub(crate) async fn close(&self) {
-        let mut closed = self.moving.lock().await;
+        let mut closed = self.moving.write().await;
         *closed = true;
         let all = std::mem::take(&mut *self.open.write().unwrap_or_else(PoisonError::into_inner));
         drop(closed);
@@ -715,7 +863,8 @@ struct Opening<E: Env> {
 impl<E: Env> Opening<E> {
     /// Opens the store: `None` if it was never made, unless `make` asks to make it. Each
     /// folder above the store's is made durable in its parent before the store makes its
-    /// own in it. The caller holds [`Moving`], and found the bubble out of the trash.
+    /// own in it. The caller holds the right to open and the store's guard, and found the
+    /// bubble out of the trash.
     async fn open(self) -> Result<Option<SegStore<E>>, StoreError> {
         let Self {
             env,
