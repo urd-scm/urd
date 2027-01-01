@@ -15,7 +15,10 @@
 //! What it keeps of what it reads: the records found, which are set once and never change
 //! (but those of a region, which a drop removes), and the objects, within a bound. A record
 //! not found is not kept: another writer may set it. A region's namespace is the store's,
-//! untouched.
+//! untouched. A record found in a bubble, under its prefix, is kept apart, for the round
+//! alone: it says nothing of what the permanent store holds, so a record set under its key
+//! is written. A read of what a member lands looks, past the permanent store, in its
+//! workspace's bubble alone ([`Overlay::expecting`]).
 //!
 //! What waits is bounded too: past [`HELD_BYTES`] of objects, a put writes everything
 //! waiting first, as a round would before its transaction.
@@ -38,6 +41,7 @@ use urd_types::id::ChangesetId;
 use urd_types::object::ObjectType;
 
 use crate::join::join_all;
+use crate::scope::{FindsRecords, FoundRecord};
 
 /// The most bytes of objects that wait before a put writes them all.
 const HELD_BYTES: usize = 64 << 20;
@@ -152,6 +156,8 @@ pub(crate) struct Overlay<O> {
     inner: O,
     state: Arc<Mutex<State>>,
     kept: Kept,
+    /// The bubble its reads look in first, if any ([`Overlay::expecting`]).
+    expected: Option<BubbleId>,
 }
 
 impl<O: Clone> Clone for Overlay<O> {
@@ -160,6 +166,7 @@ impl<O: Clone> Clone for Overlay<O> {
             inner: self.inner.clone(),
             state: Arc::clone(&self.state),
             kept: self.kept.clone(),
+            expected: self.expected,
         }
     }
 }
@@ -181,8 +188,13 @@ struct State {
     waiting_bytes: usize,
     /// The records set and not written yet, in the order they were set.
     unwritten: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The value of each record set, written or not, and of each found in the store below.
+    /// The value of each record set, written or not, and of each found in the store below,
+    /// in its permanent namespace: a record set again is the same or a conflict.
     values: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The value of each record found in a bubble, under its prefix: read again from here,
+    /// never taken as one the permanent namespace holds, so a record set under its key is
+    /// written.
+    in_bubbles: BTreeMap<Vec<u8>, Vec<u8>>,
     /// The keys of records taken as absent from the store below, unread: those of the
     /// derived values of changesets the round makes.
     absent: BTreeSet<Vec<u8>>,
@@ -260,17 +272,33 @@ impl<O: ObjectBackend> Overlay<O> {
             inner,
             state: Arc::default(),
             kept,
+            expected: None,
+        }
+    }
+
+    /// The same overlay, holding the same, whose reads of objects look first in the public
+    /// part of `bubble`, if any, where the caller expects them, and whose reads of records
+    /// look, past the permanent store, under its prefix alone (see [`FindsRecords`]): the
+    /// store below, a round's, would look in each of its bubbles in turn. A round reads
+    /// each member's stack at once, each in its workspace's bubble. An object is the same
+    /// wherever it is found; a bubble in the trash holds nothing.
+    pub(crate) fn expecting(&self, bubble: Option<BubbleId>) -> Self {
+        Self {
+            expected: bubble,
+            ..self.clone()
         }
     }
 
     /// What is known here of the record `key`: its value held for the round or kept
-    /// across rounds, or that it is taken as absent; or that the store below has to say.
+    /// across rounds, or found in a bubble, or that it is taken as absent; or that the
+    /// store below has to say.
     fn held(&self, state: &State, key: &[u8]) -> Held {
         match state
             .values
             .get(key)
             .cloned()
             .or_else(|| self.kept.get(key))
+            .or_else(|| state.in_bubbles.get(key).cloned())
         {
             Some(value) => Held::Known(Some(value)),
             None if state.absent.contains(key) => Held::Known(None),
@@ -348,9 +376,24 @@ impl<O: ObjectBackend> Overlay<O> {
             for put in puts {
                 put?;
             }
-            self.lock().written.extend(turn.iter().map(|(id, _)| *id));
+            // Held as read now: the store below holds them, and the round's checks read
+            // them again.
+            let mut state = self.lock();
+            for (id, (ty, bytes)) in turn {
+                let stored = Stored {
+                    ty: *ty,
+                    bytes: bytes.clone(),
+                };
+                state.keep_read(*id, &stored);
+                state.written.insert(*id);
+            }
         }
         Ok(())
+    }
+
+    /// The object `id`, if it holds it: waiting to be written, written, or read.
+    pub(crate) fn held_object(&self, id: Hash) -> Option<Stored> {
+        self.lock().object(id)
     }
 
     /// Writes `records`, taken out of those waiting, in one call, in the order they were
@@ -374,6 +417,83 @@ impl<O: ObjectBackend> Overlay<O> {
     }
 }
 
+impl<O: FindsRecords> Overlay<O> {
+    /// The records of `keys`, as [`ObjectBackend::records`] reads them: those it holds from
+    /// memory, the others in one read of the store below, each looked for, past its
+    /// permanent namespace, in the bubble `expected` gives it (one for each key, or none:
+    /// see [`FindsRecords`]). A round reads ahead the records of its members' stacks so,
+    /// each in its workspace's bubble.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub(crate) async fn records_expecting(
+        &self,
+        keys: &[Vec<u8>],
+        expected: &[Option<BubbleId>],
+    ) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        check_keys(keys)?;
+        let held: Vec<Held> = {
+            let state = self.lock();
+            keys.iter().map(|key| self.held(&state, key)).collect()
+        };
+        let (missing, expecting): (Vec<Vec<u8>>, Vec<Option<BubbleId>>) = keys
+            .iter()
+            .enumerate()
+            .zip(&held)
+            .filter(|(_, held)| matches!(held, Held::Below))
+            .map(|((place, key), _)| (key.clone(), expected.get(place).copied().flatten()))
+            .unzip();
+        let mut found = if missing.is_empty() {
+            Vec::new()
+        } else {
+            self.read_below(&missing, &expecting).await?
+        }
+        .into_iter();
+        let values = held
+            .into_iter()
+            .map(|held| match held {
+                Held::Known(value) => value,
+                Held::Below => found.next().flatten(),
+            })
+            .collect();
+        Ok(values)
+    }
+
+    /// The records of `keys` in the store below, each looked for as `expected` says (see
+    /// [`FindsRecords`]), and kept as found: one of its permanent namespace for the round
+    /// and, a graph record, across rounds ([`Kept`]); one of a bubble for the round alone,
+    /// apart, as it does not say what the permanent namespace holds. A record of a region
+    /// is not kept: a drop removes it.
+    async fn read_below(
+        &self,
+        keys: &[Vec<u8>],
+        expected: &[Option<BubbleId>],
+    ) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        let found = self.inner.records_found(keys, expected).await?;
+        let mut state = self.lock();
+        let values = keys
+            .iter()
+            .zip(found)
+            .map(|(key, found)| {
+                let FoundRecord { value, permanent } = found?;
+                match (keeps(key), permanent) {
+                    (false, _) => {}
+                    (true, true) => {
+                        self.kept.keep(key, &value);
+                        state.values.insert(key.clone(), value.clone());
+                    }
+                    (true, false) => {
+                        state.in_bubbles.insert(key.clone(), value.clone());
+                    }
+                }
+                Some(value)
+            })
+            .collect();
+        Ok(values)
+    }
+}
+
 /// What an overlay held to write, taken out of it ([`Overlay::take`]).
 pub(crate) struct Waiting {
     /// The objects, by id, with their types and bytes.
@@ -382,7 +502,7 @@ pub(crate) struct Waiting {
     pub(crate) records: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
-impl<O: ObjectBackend> ObjectBackend for Overlay<O> {
+impl<O: FindsRecords> ObjectBackend for Overlay<O> {
     /// Checks the object as a store does (promise 2), and holds it.
     async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
         check_object(ty, id, &bytes)?;
@@ -403,7 +523,20 @@ impl<O: ObjectBackend> ObjectBackend for Overlay<O> {
         if let Some(stored) = self.lock().object(id) {
             return Ok(Some(stored));
         }
-        let got = self.inner.get(id).await?;
+        let expected = match self.expected {
+            Some(bubble) => {
+                let ns = Namespace::PUBLIC.in_bubble(bubble);
+                match self.inner.get_in(&ns, id).await {
+                    Err(StoreError::InTrash { .. }) => None,
+                    found => found?,
+                }
+            }
+            None => None,
+        };
+        let got = match expected {
+            Some(found) => Some(found),
+            None => self.inner.get(id).await?,
+        };
         if let Some(stored) = &got {
             self.lock().keep_read(id, stored);
         }
@@ -454,53 +587,14 @@ impl<O: ObjectBackend> ObjectBackend for Overlay<O> {
         if let Held::Known(value) = self.held(&self.lock(), key) {
             return Ok(value);
         }
-        let found = self.inner.record(key).await?;
-        if let Some(value) = &found
-            && keeps(key)
-        {
-            self.kept.keep(key, value);
-            self.lock().values.insert(key.to_vec(), value.clone());
-        }
-        Ok(found)
+        let mut found = self.read_below(&[key.to_vec()], &[self.expected]).await?;
+        Ok(found.pop().flatten())
     }
 
     /// Those it holds from memory, the others in one read of the store below.
     async fn records(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
-        check_keys(keys)?;
-        let held: Vec<Held> = {
-            let state = self.lock();
-            keys.iter().map(|key| self.held(&state, key)).collect()
-        };
-        let missing: Vec<Vec<u8>> = keys
-            .iter()
-            .zip(&held)
-            .filter(|(_, held)| matches!(held, Held::Below))
-            .map(|(key, _)| key.clone())
-            .collect();
-        let mut found = if missing.is_empty() {
-            Vec::new()
-        } else {
-            self.inner.records(&missing).await?
-        }
-        .into_iter();
-        let mut state = self.lock();
-        let mut values = Vec::with_capacity(keys.len());
-        for (key, held) in keys.iter().zip(held) {
-            let value = if let Held::Known(value) = held {
-                value
-            } else {
-                let value = found.next().flatten();
-                if let Some(value) = &value
-                    && keeps(key)
-                {
-                    self.kept.keep(key, value);
-                    state.values.insert(key.clone(), value.clone());
-                }
-                value
-            };
-            values.push(value);
-        }
-        Ok(values)
+        self.records_expecting(keys, &vec![self.expected; keys.len()])
+            .await
     }
 
     fn put_in(
@@ -636,6 +730,13 @@ impl<O: ObjectBackend> ObjectBackend for Overlay<O> {
         self.inner.make_bubble(bubble)
     }
 
+    fn open_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.inner.open_bubbles(bubbles)
+    }
+
     fn drop_bubbles(
         &self,
         bubbles: &[BubbleId],
@@ -671,9 +772,14 @@ impl<O: ObjectBackend> ObjectBackend for Overlay<O> {
 
 #[cfg(test)]
 mod tests {
-    use urd_store::{MemObjects, ObjectBackend, SetOnce, StoreError};
+    use std::sync::Arc;
+
+    use urd_store::{
+        BubbleId, MemObjects, ObjectBackend, SetOnce, StoreError, bubble_records_prefix,
+    };
 
     use super::{KEPT_BYTES, Kept, Overlay};
+    use crate::scope::{InRound, Scope, Scoped};
 
     fn run<T>(future: impl Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
@@ -720,7 +826,7 @@ mod tests {
             let kept = Kept::default();
             let key = graph_key(&kept, 1);
             let store = MemObjects::new();
-            let round = Overlay::new(store.clone(), kept.clone());
+            let round = Overlay::new(Scoped::permanent(store.clone()), kept.clone());
             assert_eq!(
                 round.set_record(key.clone(), b"r".to_vec()).await.unwrap(),
                 SetOnce::Stored
@@ -736,7 +842,7 @@ mod tests {
             // The next round, over a store that holds nothing, answers from what was kept,
             // as the store it was written to would; and writes nothing it holds.
             let empty = MemObjects::new();
-            let next = Overlay::new(empty.clone(), kept);
+            let next = Overlay::new(Scoped::permanent(empty.clone()), kept);
             assert_eq!(next.record(&key).await.unwrap(), Some(b"r".to_vec()));
             assert_eq!(
                 next.set_record(key.clone(), b"r".to_vec()).await.unwrap(),
@@ -759,7 +865,7 @@ mod tests {
                 .set_record(b"d/1".to_vec(), b"v".to_vec())
                 .await
                 .unwrap();
-            let round = Overlay::new(store.clone(), Kept::default());
+            let round = Overlay::new(Scoped::permanent(store.clone()), Kept::default());
             round.absent([b"d/1".to_vec(), b"d/2".to_vec()]);
             assert_eq!(round.record(b"d/1").await.unwrap(), None);
             let keys = [b"d/2".to_vec(), b"d/1".to_vec()];
@@ -775,6 +881,81 @@ mod tests {
             assert_eq!(round.record(b"d/1").await.unwrap(), Some(b"v".to_vec()));
             round.flush().await.unwrap();
             assert_eq!(store.record(b"d/1").await.unwrap(), Some(b"v".to_vec()));
+        });
+    }
+
+    /// A round's overlay over `store`, through the scope of a round of lands of workspaces
+    /// whose bubbles are `bubbles`.
+    fn in_round(
+        store: &MemObjects,
+        bubbles: &[BubbleId],
+        kept: Kept,
+    ) -> Overlay<Scoped<MemObjects>> {
+        let scope = Scope::Round(Arc::new(InRound::new(bubbles.to_vec())));
+        Overlay::new(Scoped::permanent(store.clone()).with_scope(scope), kept)
+    }
+
+    #[test]
+    fn a_record_found_in_a_bubble_is_never_taken_as_the_permanent_stores() {
+        run(async {
+            let kept = Kept::default();
+            let key = graph_key(&kept, 1);
+            let bubble = BubbleId::from_bytes([1; 16]);
+            let store = MemObjects::new();
+            let under = [&bubble_records_prefix(&bubble)[..], &key].concat();
+            store.set_record(under, b"r".to_vec()).await.unwrap();
+
+            // Read, then read again from memory; but not kept for the next round.
+            let round = in_round(&store, &[bubble], kept.clone());
+            assert_eq!(round.record(&key).await.unwrap(), Some(b"r".to_vec()));
+            let keys = [key.clone()];
+            assert_eq!(round.records(&keys).await.unwrap(), [Some(b"r".to_vec())]);
+            let next = in_round(&MemObjects::new(), &[], kept.clone());
+            assert_eq!(next.record(&key).await.unwrap(), None, "kept from a bubble");
+
+            // Set under its key, it is written to the permanent store.
+            assert_eq!(
+                round.set_record(key.clone(), b"r".to_vec()).await.unwrap(),
+                SetOnce::Stored
+            );
+            round.flush().await.unwrap();
+            assert_eq!(store.record(&key).await.unwrap(), Some(b"r".to_vec()));
+            let next = in_round(&MemObjects::new(), &[], kept);
+            assert_eq!(next.record(&key).await.unwrap(), Some(b"r".to_vec()));
+        });
+    }
+
+    #[test]
+    fn a_record_the_permanent_store_lacks_is_read_in_the_bubble_expected_alone() {
+        run(async {
+            let key = b"d/1".to_vec();
+            let (one, two) = (BubbleId::from_bytes([1; 16]), BubbleId::from_bytes([2; 16]));
+            let store = MemObjects::new();
+            let under = [&bubble_records_prefix(&two)[..], &key].concat();
+            store.set_record(under, b"v".to_vec()).await.unwrap();
+
+            let round = in_round(&store, &[one, two], Kept::default());
+            let keys = [key.clone()];
+            assert_eq!(round.expecting(Some(one)).record(&key).await.unwrap(), None);
+            assert_eq!(
+                round.expecting(Some(one)).records(&keys).await.unwrap(),
+                [None]
+            );
+            let expected = [Some(one)];
+            let read = round.records_expecting(&keys, &expected).await.unwrap();
+            assert_eq!(read, [None]);
+            // Nothing expected: every bubble of the round.
+            let read = round.records_expecting(&keys, &[None]).await.unwrap();
+            assert_eq!(read, [Some(b"v".to_vec())]);
+            let round = in_round(&store, &[one, two], Kept::default());
+            let expected = [Some(two)];
+            let read = round.records_expecting(&keys, &expected).await.unwrap();
+            assert_eq!(read, [Some(b"v".to_vec())]);
+            assert_eq!(
+                round.expecting(Some(one)).record(&key).await.unwrap(),
+                Some(b"v".to_vec()),
+                "read again from memory, wherever it was found"
+            );
         });
     }
 }

@@ -46,7 +46,15 @@
 //! already, the result of a merge a workspace made too, or a node of a tree a sync made the
 //! same, it does not write. So once it wrote, and before its transaction, the round checks
 //! the changesets it made as the promotion walks a stack's, and copies from the bubbles
-//! what the permanent store lacks ([`made`]).
+//! what the permanent store lacks ([`made`]). It takes as there, without a look, what the
+//! round and the promotion wrote to the public namespace, and the contents the promotion
+//! found there with their records.
+//!
+//! A walk in a round reads the bytes of the objects it walks first in what the round holds
+//! in memory ([`Held`]), the objects it read and wrote, and the nodes of a level of two
+//! trees at once; the check reads the trees of the changesets the round made in one read.
+//! Whether the permanent store holds an object, a walk always asks the store, or knows it
+//! written.
 //!
 //! A content is copied to the namespace its path falls in, as the round's regions say: a
 //! region's content stays in its region. Contents are copied whole, as the store keeps no
@@ -56,13 +64,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use urd_derive::{
-    ContentInfo, GraphRecord, RecordError, RootTree, alias_key_in, derived, info_key_in,
+    ContentInfo, Derived, GraphRecord, RecordError, RootTree, alias_key_in, derived, info_key_in,
     mapping_key,
 };
 use urd_env::Env;
 use urd_git::oid::Oid;
 use urd_meta::{MetaBackend, Txn, Write};
-use urd_store::{BubbleId, Namespace, ObjectBackend, StoreError};
+use urd_store::{BubbleId, Namespace, ObjectBackend, StoreError, Stored};
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChangeList, FileChanges};
 use urd_types::id::{ChangesetId, ContentId, TreeId};
@@ -90,6 +98,11 @@ const BATCH_BYTES: usize = 64 << 20;
 /// A write of a step, boxed, so that writes of several kinds join.
 type Step<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 
+/// What a round of lands holds in memory of the objects it read or wrote: the bytes of an
+/// object, if it holds them. An object is the same wherever it is found, so a walk reads
+/// there first; whether the permanent store holds an object, it always asks the store.
+pub(crate) type Held<'a> = &'a (dyn Fn(Hash) -> Option<Stored> + Send + Sync);
+
 /// A member of a round that lands, and keeps its work in a bubble.
 pub(crate) struct Member {
     /// Its workspace's bubble.
@@ -107,7 +120,7 @@ pub(crate) async fn promote<E: Env, O: ObjectBackend, M: MetaBackend>(
     regions: &RegionMap,
     members: &[Member],
 ) -> Result<(), Error> {
-    let mut walk = Walk::new(engine, regions);
+    let mut walk = Walk::new(engine, regions, None);
     for member in members {
         Box::pin(walk.member(member)).await?;
     }
@@ -121,17 +134,24 @@ pub(crate) async fn promote<E: Env, O: ObjectBackend, M: MetaBackend>(
 pub(crate) struct Walk<'a, E, O, M>(Promotion<'a, E, O, M>);
 
 impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Walk<'a, E, O, M> {
-    /// Nothing walked yet, for a round of `engine` whose regions are `regions`.
-    pub(crate) fn new(engine: &Engine<E, O, M>, regions: &'a RegionMap) -> Self {
+    /// Nothing walked yet, for a round of `engine` whose regions are `regions`, which holds
+    /// what `held` says of the objects it read.
+    pub(crate) fn new(
+        engine: &Engine<E, O, M>,
+        regions: &'a RegionMap,
+        held: Option<Held<'a>>,
+    ) -> Self {
         let to = engine.in_bubble(None);
         Self(Promotion {
             store: engine.objects.inner().clone(),
             from: to.clone(),
             to,
+            held,
             regions,
             bubbles: Vec::new(),
             written: BTreeSet::new(),
             trees: BTreeMap::new(),
+            ahead: BTreeMap::new(),
             done: BTreeSet::new(),
             current: None,
             writes: Writes::default(),
@@ -157,7 +177,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Walk<'a, E, O, M> {
                 // Made before, out of this round, and kept in the bubble: whole.
                 let tree = promotion.from.tree_of(landed).await?;
                 promotion.current = Some(landed);
-                Box::pin(promotion.dir(tree, None, None)).await?;
+                Box::pin(promotion.dir(tree, None)).await?;
                 Box::pin(promotion.changeset(landed)).await?;
             }
         }
@@ -183,7 +203,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Walk<'a, E, O, M> {
 pub(crate) async fn made<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
-    (bubbles, written): (Vec<BubbleId>, BTreeSet<Hash>),
+    (bubbles, written, held): (Vec<BubbleId>, BTreeSet<Hash>, Held<'_>),
     made: &[ChangesetId],
 ) -> Result<(), Error> {
     if bubbles.is_empty() || made.is_empty() {
@@ -193,14 +213,17 @@ pub(crate) async fn made<E: Env, O: ObjectBackend, M: MetaBackend>(
         store: engine.objects.inner().clone(),
         from: engine.in_round(bubbles.iter().copied()),
         to: engine.in_bubble(None),
+        held: Some(held),
         regions,
         bubbles,
         written,
         trees: BTreeMap::new(),
+        ahead: BTreeMap::new(),
         done: BTreeSet::new(),
         current: None,
         writes: Writes::default(),
     };
+    promotion.trees_ahead(made).await?;
     for &id in made {
         Box::pin(promotion.stacked(id)).await?;
         Box::pin(promotion.changeset(id)).await?;
@@ -280,6 +303,8 @@ struct Promotion<'a, E, O, M> {
     from: Engine<E, O, M>,
     /// The engine in the permanent store.
     to: Engine<E, O, M>,
+    /// What the round holds of the objects it read or wrote, read first.
+    held: Option<Held<'a>>,
     regions: &'a RegionMap,
     /// The bubbles it copies contents from, in the order it looks in them.
     bubbles: Vec<BubbleId>,
@@ -287,6 +312,8 @@ struct Promotion<'a, E, O, M> {
     written: BTreeSet<Hash>,
     /// The tree of each changeset of the stack promoted.
     trees: BTreeMap<ChangesetId, TreeId>,
+    /// The trees of changesets to walk, read ahead ([`Promotion::trees_ahead`]).
+    ahead: BTreeMap<ChangesetId, TreeId>,
     /// The directories promoted whole.
     done: BTreeSet<TreeId>,
     /// The changeset whose tree it walks, which a conflict found names.
@@ -306,6 +333,9 @@ pub(crate) struct Writes {
     contents: Vec<ContentPut>,
     /// The contents and the namespaces they go to, once each.
     taken: BTreeSet<(Namespace, ContentId)>,
+    /// The contents of the public namespace the walk found there with their records, which
+    /// it does not write.
+    present: BTreeSet<ContentId>,
     /// The records of the trees and the graphs of the changesets.
     records: Vec<(Vec<u8>, Vec<u8>)>,
     /// The changesets, with their types and bytes.
@@ -315,6 +345,21 @@ pub(crate) struct Writes {
 }
 
 impl Writes {
+    /// The objects the public namespace of the permanent store holds once it is written:
+    /// the nodes, contents and changesets it writes there, and the contents the walk found
+    /// there with their records.
+    pub(crate) fn public(&self) -> impl Iterator<Item = Hash> + '_ {
+        let contents = self
+            .taken
+            .iter()
+            .filter(|(ns, _)| ns.is_public())
+            .map(|(_, id)| id)
+            .chain(&self.present)
+            .map(ContentId::hash);
+        let changesets = self.changesets.iter().map(|(id, ..)| *id);
+        self.nodes.keys().copied().chain(contents).chain(changesets)
+    }
+
     /// Whether it holds enough to be written before the walk goes on.
     fn full(&self) -> bool {
         self.bytes > BATCH_BYTES
@@ -428,6 +473,10 @@ fn first(answers: Vec<Result<(), Error>>) -> Result<(), Error> {
     answers.into_iter().collect()
 }
 
+/// A directory of a tree walked, its counterpart in the parent's tree if any, and its path
+/// (`None` for the root).
+type Dir = (TreeId, Option<TreeId>, Option<RepoPath>);
+
 /// The nodes of a directory that another does not share, and the entries they hold: see
 /// [`Promotion::split`].
 #[derive(Default)]
@@ -445,14 +494,36 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
     /// Promotes the tree of the changeset of the stack `id`, against its parent's.
     async fn stacked(&mut self, id: ChangesetId) -> Result<(), Error> {
         let changeset = self.read_changeset(id).await?;
-        let tree = self.from.tree_of(id).await?;
+        let tree = match self.ahead.get(&id) {
+            Some(tree) => *tree,
+            None => self.from.tree_of(id).await?,
+        };
         let parent = match changeset.parents.first() {
             Some(parent) => self.tree_of_parent(*parent).await?,
             None => None,
         };
         self.current = Some(id);
-        self.dir(tree, parent, None).await?;
+        self.dir(tree, parent).await?;
         self.trees.insert(id, tree);
+        Ok(())
+    }
+
+    /// Reads the trees of `ids` in one read of the records of the permanent store, for the
+    /// walk to take them from there: those the round made and set. One not found there is
+    /// read as the walk comes to it.
+    async fn trees_ahead(&mut self, ids: &[ChangesetId]) -> Result<(), Error> {
+        for chunk in ids.chunks(urd_store::MAX_RECORDS_READ) {
+            let keys: Vec<Vec<u8>> = chunk
+                .iter()
+                .map(|&id| mapping_key::<RootTree>(id))
+                .collect();
+            let values = self.store.records(&keys).await.map_err(Error::objects)?;
+            for (&id, value) in chunk.iter().zip(values) {
+                if let Some(RootTree(tree)) = value.as_deref().and_then(RootTree::from_bytes) {
+                    self.ahead.insert(id, tree);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -545,6 +616,9 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
     /// The type and bytes of the object `id`, in the bubble's public part or the permanent
     /// store: damage if neither holds it, as a changeset landing names it.
     async fn read(&self, id: Hash) -> Result<(ObjectType, Vec<u8>), Error> {
+        if let Some(found) = self.held.and_then(|held| held(id)) {
+            return Ok((found.ty, found.bytes));
+        }
         match self.from.objects.get(id).await {
             Ok(Some(found)) => Ok((found.ty, found.bytes)),
             Ok(None) => Err(missing(id)),
@@ -552,31 +626,58 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
         }
     }
 
-    /// Promotes the directory `tree` at `at` (the root for `None`), whose counterpart in
-    /// the parent's tree, which the permanent store holds whole, is `theirs`: what differs
-    /// below it, then its own nodes that the permanent store lacks.
-    async fn dir(
-        &mut self,
-        tree: TreeId,
-        theirs: Option<TreeId>,
-        at: Option<RepoPath>,
-    ) -> Result<(), Error> {
-        if Some(tree) == theirs || self.done.contains(&tree) {
-            return Ok(());
+    /// Promotes the tree `tree`, whose counterpart in the parent's tree, which the
+    /// permanent store holds whole, is `theirs`: what differs between them, a level of
+    /// directories at a time, each directory of a level read at once; at each level, its
+    /// nodes and the contents of its files that the permanent store lacks, in as few looks
+    /// as they fit in.
+    async fn dir(&mut self, tree: TreeId, theirs: Option<TreeId>) -> Result<(), Error> {
+        let mut level: Vec<Dir> = vec![(tree, theirs, None)];
+        let mut walked = Vec::new();
+        while !level.is_empty() {
+            level.retain(|(tree, theirs, _)| Some(*tree) != *theirs && !self.done.contains(tree));
+            let splits = level
+                .iter()
+                .map(|(tree, theirs, _)| self.split(tree.hash(), theirs.map(|tree| tree.hash())));
+            let splits = join_all(splits).await;
+            let (mut next, mut contents, mut nodes) = (Vec::new(), Vec::new(), Vec::new());
+            for ((tree, _, at), split) in level.into_iter().zip(splits) {
+                let split = split?;
+                self.differing(tree, at.as_ref(), &split, (&mut next, &mut contents))?;
+                nodes.extend(split.nodes);
+                walked.push(tree);
+            }
+            self.contents(contents).await?;
+            for chunk in nodes.chunks(crate::MAX_ITEMS) {
+                self.put_missing(chunk.to_vec()).await?;
+            }
+            self.write_if_full().await?;
+            level = next;
         }
-        let split = self
-            .split(tree.hash(), theirs.map(|tree| tree.hash()))
-            .await?;
-        let mut contents = Vec::new();
-        for (name, entry) in split.ours {
-            let other = split.theirs.get(&name);
-            if other == Some(&entry) {
+        // Whole once all below it is taken to write.
+        self.done.extend(walked);
+        Ok(())
+    }
+
+    /// Takes in `next` each directory of ours in `split`, the directory `tree` at `at` (the
+    /// root for `None`), that differs from theirs, with theirs and its path, and in
+    /// `contents` each file that does, with its path: refused if one is a conflict.
+    fn differing(
+        &self,
+        tree: TreeId,
+        at: Option<&RepoPath>,
+        split: &Split,
+        (next, contents): (&mut Vec<Dir>, &mut Vec<(ContentId, RepoPath)>),
+    ) -> Result<(), Error> {
+        for (name, entry) in &split.ours {
+            let other = split.theirs.get(name);
+            if other == Some(entry) {
                 continue;
             }
-            let path = match &at {
-                None => RepoPath::from(name),
+            let path = match at {
+                None => RepoPath::from(name.clone()),
                 // A path in a tree is never too long: its changeset was checked.
-                Some(at) => at.join(&name).map_err(|_| missing(tree.hash()))?,
+                Some(at) => at.join(name).map_err(|_| missing(tree.hash()))?,
             };
             match entry {
                 Entry::Dir { tree: inner, .. } => {
@@ -584,9 +685,9 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
                         Some(Entry::Dir { tree, .. }) => Some(*tree),
                         _ => None,
                     };
-                    Box::pin(self.dir(inner, other, Some(path))).await?;
+                    next.push((*inner, other, Some(path)));
                 }
-                Entry::File { content, .. } => contents.push((content, path)),
+                Entry::File { content, .. } => contents.push((*content, path)),
                 Entry::Conflict { .. } => {
                     return Err(Error::Refused(Refusal::Conflicted {
                         changeset: self
@@ -597,9 +698,12 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
                 }
             }
         }
-        self.contents(contents).await?;
-        self.put_missing(split.nodes).await?;
-        self.done.insert(tree);
+        Ok(())
+    }
+
+    /// Writes what the walk took to write, if it holds enough to be written before the
+    /// walk goes on ([`Writes::full`]).
+    async fn write_if_full(&mut self) -> Result<(), Error> {
         if self.writes.full() {
             let engine = self.to.clone();
             Box::pin(std::mem::take(&mut self.writes).write(&engine)).await?;
@@ -623,15 +727,20 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
                 .collect();
             ours_next.retain(|id| !shared.contains(id));
             theirs_next.retain(|id| !shared.contains(id));
+            // A level of both sides at once.
+            let ours = std::mem::take(&mut ours_next);
+            let theirs = std::mem::take(&mut theirs_next);
+            let reads = join_all(ours.iter().chain(&theirs).map(|&id| self.read(id))).await;
+            let mut reads = ours.iter().chain(&theirs).zip(reads);
             let mut ours_below = Vec::new();
-            for id in std::mem::take(&mut ours_next) {
-                let (ty, bytes) = self.read(id).await?;
+            for (&id, read) in reads.by_ref().take(ours.len()) {
+                let (ty, bytes) = read?;
                 ours_below.extend(entries_of(id, ty, &bytes, &mut split.ours)?);
                 split.nodes.push((id, ty, bytes));
             }
             let mut theirs_below = Vec::new();
-            for id in std::mem::take(&mut theirs_next) {
-                let (ty, bytes) = self.read(id).await?;
+            for (&id, read) in reads {
+                let (ty, bytes) = read?;
                 theirs_below.extend(entries_of(id, ty, &bytes, &mut split.theirs)?);
             }
             ours_next = ours_below;
@@ -677,6 +786,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
             let ids: Vec<ContentId> = ids.into_iter().collect();
             for chunk in ids.chunks(CONTENTS_PER_PUT) {
                 self.contents_in(&ns, chunk).await?;
+                self.write_if_full().await?;
             }
         }
         Ok(())
@@ -697,16 +807,25 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
         }
         let keys: Vec<Vec<u8>> = fresh.iter().map(|&id| info_key_in(ns, id)).collect();
         let infos = self.store.records(&keys).await.map_err(Error::objects)?;
-        let mut stored = Vec::new();
+        let (mut stored, mut absent) = (Vec::new(), Vec::new());
         for ((id, key), info) in fresh.into_iter().zip(keys).zip(infos) {
-            if let Some(info) = info {
-                let info = ContentInfo::decode(&key, &info).map_err(content_record)?;
-                stored.extend(info.git.map(|blob| (id, blob)));
+            let Some(info) = info else {
+                absent.push(id);
                 continue;
+            };
+            let info = ContentInfo::decode(&key, &info).map_err(content_record)?;
+            match info.git {
+                Some(blob) => stored.push((id, blob)),
+                None if ns.is_public() => {
+                    self.writes.present.insert(id);
+                }
+                None => {}
             }
-            let bytes = self.content_in_bubbles(ns, id).await?;
-            self.take_content(ns, bytes).await?;
         }
+        // Their bytes at once, from the bubbles.
+        let found = join_all(absent.iter().map(|&id| self.content_in_bubbles(ns, id))).await;
+        let bytes = found.into_iter().collect::<Result<Vec<_>, _>>()?;
+        self.take_contents(ns, bytes).await?;
         self.stored(ns, stored).await
     }
 
@@ -725,6 +844,9 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
         for ((id, _), alias) in stored.into_iter().zip(aliases) {
             if alias.is_some() {
                 // Its own or another content's, which keeps it, as a put leaves it.
+                if ns.is_public() {
+                    self.writes.present.insert(id);
+                }
                 continue;
             }
             let found = self.store.get_in(ns, id.hash()).await;
@@ -738,11 +860,23 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Promotion<'_, E, O, M> {
 
     /// Takes to write the content `bytes` in `ns`, with what its records there lack.
     async fn take_content(&mut self, ns: &Namespace, bytes: Vec<u8>) -> Result<(), Error> {
-        self.writes.bytes += bytes.len();
-        let put = ContentPut::read_in(&self.store, ns, bytes, None).await;
-        let put = put.map_err(Error::content)?;
-        self.writes.taken.insert((ns.clone(), put.id()));
-        self.writes.contents.push(put);
+        self.take_contents(ns, vec![bytes]).await
+    }
+
+    /// Takes to write each content of `all` in `ns`, with what its records there lack, read
+    /// for all at once.
+    async fn take_contents(&mut self, ns: &Namespace, all: Vec<Vec<u8>>) -> Result<(), Error> {
+        let bytes: usize = all.iter().map(Vec::len).sum();
+        let puts = all
+            .into_iter()
+            .map(|bytes| ContentPut::read_in(&self.store, ns, bytes, None));
+        let puts = join_all(puts).await;
+        self.writes.bytes += bytes;
+        for put in puts {
+            let put = put.map_err(Error::content)?;
+            self.writes.taken.insert((ns.clone(), put.id()));
+            self.writes.contents.push(put);
+        }
         Ok(())
     }
 }

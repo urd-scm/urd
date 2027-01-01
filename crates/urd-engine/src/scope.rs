@@ -9,7 +9,7 @@
 //! |---|---|---|---|
 //! | [`Scope::Permanent`] | as asked | as asked | as asked |
 //! | [`Scope::Bubble`] | in the bubble's namespace of it | in the bubble's, then as asked | set under the bubble's prefix; read there, then as asked |
-//! | [`Scope::Round`] | as asked | as asked, then in each bubble's | set as asked; read as asked, then under each bubble's prefix |
+//! | [`Scope::Round`] | as asked | as asked, then in each bubble's | set as asked; read as asked, then under each bubble's prefix, or the one expected ([`FindsRecords`]) |
 //!
 //! A call that names a bubble's namespace itself is handed on as it is, and so is every
 //! call on regions and bubbles whole: only what a workspace writes moves. A read in a
@@ -27,6 +27,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use urd_store::{
@@ -52,9 +53,9 @@ pub(crate) enum Scope {
     Permanent,
     /// A workspace's, whose bubble is this.
     Bubble(BubbleId),
-    /// A round of lands': reads in the permanent store, then in each of these bubbles,
-    /// those of the workspaces landing; writes in the permanent store.
-    Round(Arc<[BubbleId]>),
+    /// A round of lands': reads in the permanent store, then in each of the bubbles of the
+    /// workspaces landing; writes in the permanent store.
+    Round(Arc<InRound>),
     /// A workspace's, by its name: its bubble is read from its record when first needed.
     Named(Arc<Named>),
     /// A store over another that reads through this scope already, as the overlay of a
@@ -68,9 +69,58 @@ impl fmt::Debug for Scope {
         match self {
             Self::Permanent => f.write_str("Permanent"),
             Self::Bubble(bubble) => write!(f, "Bubble({bubble})"),
-            Self::Round(bubbles) => write!(f, "Round({} bubbles)", bubbles.len()),
+            Self::Round(round) => write!(f, "Round({} bubbles)", round.bubbles.len()),
             Self::Named(named) => write!(f, "Named({})", named.name),
             Self::Over(seen) => write!(f, "Over({seen:?})"),
+        }
+    }
+}
+
+/// The bubbles a round of lands reads, and which of them held what it read last. A round
+/// reads what its members land one member after the other, and each member's in its
+/// workspace's bubble: so a read looks first in the bubble that held the last object
+/// found, then in the others, in their order from it. Where an object is found changes
+/// nothing of what is read: an object is the same wherever it is.
+pub(crate) struct InRound {
+    bubbles: Vec<BubbleId>,
+    /// The prefix of the records of each of `bubbles`, in their order.
+    prefixes: Vec<Vec<u8>>,
+    /// The place in `bubbles` of the bubble that last held an object read.
+    last: AtomicUsize,
+}
+
+impl InRound {
+    /// For a round of lands of workspaces whose bubbles are `bubbles`.
+    pub(crate) fn new(bubbles: Vec<BubbleId>) -> Self {
+        Self {
+            prefixes: bubbles.iter().map(bubble_records_prefix).collect(),
+            bubbles,
+            last: AtomicUsize::new(0),
+        }
+    }
+
+    /// The prefix of the records of `bubble`, if it is one of its bubbles.
+    fn prefix_of(&self, bubble: &BubbleId) -> Option<&[u8]> {
+        let at = self.bubbles.iter().position(|one| one == bubble)?;
+        self.prefixes.get(at).map(Vec::as_slice)
+    }
+
+    /// Its bubbles, the one that held the last object found first, then the others from
+    /// there.
+    fn in_order(&self) -> impl Iterator<Item = &BubbleId> {
+        let at = self.last.load(Ordering::Relaxed).min(self.bubbles.len());
+        let (before, from) = self.bubbles.split_at(at);
+        from.iter().chain(before)
+    }
+
+    /// Notes that an object read was found in `ns`: if it is one of its bubbles', the next
+    /// read looks there first.
+    fn found_in(&self, ns: &Namespace) {
+        let Some(bubble) = ns.bubble() else {
+            return;
+        };
+        if let Some(at) = self.bubbles.iter().position(|one| one == bubble) {
+            self.last.store(at, Ordering::Relaxed);
         }
     }
 }
@@ -113,7 +163,7 @@ impl Scope {
         Ok(match self {
             Self::Permanent | Self::Over(_) => Settled::Permanent,
             Self::Bubble(bubble) => Settled::Bubble(*bubble),
-            Self::Round(bubbles) => Settled::Round(bubbles.clone()),
+            Self::Round(round) => Settled::Round(round.clone()),
             Self::Named(named) => {
                 let found = if let Some(found) = named.found.get() {
                     *found
@@ -132,7 +182,7 @@ impl Scope {
 enum Settled {
     Permanent,
     Bubble(BubbleId),
-    Round(Arc<[BubbleId]>),
+    Round(Arc<InRound>),
 }
 
 impl Settled {
@@ -152,9 +202,17 @@ impl Settled {
         match self {
             Self::Permanent => vec![ns.clone()],
             Self::Bubble(bubble) => vec![ns.in_bubble(*bubble), ns.clone()],
-            Self::Round(bubbles) => std::iter::once(ns.clone())
-                .chain(bubbles.iter().map(|bubble| ns.in_bubble(*bubble)))
+            Self::Round(round) => std::iter::once(ns.clone())
+                .chain(round.in_order().map(|bubble| ns.in_bubble(*bubble)))
                 .collect(),
+        }
+    }
+
+    /// Notes that what a read looked for was found in `ns`, one of those
+    /// [`read_in`](Self::read_in) gave.
+    fn found_in(&self, ns: &Namespace) {
+        if let Self::Round(round) = self {
+            round.found_in(ns);
         }
     }
 
@@ -166,17 +224,62 @@ impl Settled {
         }
     }
 
-    /// The keys a read of the record `key` looks at, in order.
-    fn read_keys(&self, key: &[u8]) -> Vec<Vec<u8>> {
-        let under = |bubble: &BubbleId| [&bubble_records_prefix(bubble)[..], key].concat();
+    /// The key a read of the record `key` looks at first.
+    fn first_key(&self, key: &[u8]) -> Vec<u8> {
         match self {
-            Self::Permanent => vec![key.to_vec()],
-            Self::Bubble(bubble) => vec![under(bubble), key.to_vec()],
-            Self::Round(bubbles) => std::iter::once(key.to_vec())
-                .chain(bubbles.iter().map(under))
-                .collect(),
+            Self::Bubble(bubble) => [&bubble_records_prefix(bubble)[..], key].concat(),
+            Self::Permanent | Self::Round(_) => key.to_vec(),
         }
     }
+
+    /// Whether the first look of a read of a record is in the permanent store; the others
+    /// are in it if the first is not.
+    fn first_is_permanent(&self) -> bool {
+        !matches!(self, Self::Bubble(_))
+    }
+
+    /// The keys a read of the record `key` looks at after the first, in order, if the first
+    /// did not find it. In a round, under the prefix of each of its bubbles; under that of
+    /// `expected` alone, if it is one of them: the bubble the caller knows holds the record
+    /// if a bubble does ([`FindsRecords`]).
+    fn later_keys(&self, key: &[u8], expected: Option<BubbleId>) -> Vec<Vec<u8>> {
+        match self {
+            Self::Permanent => Vec::new(),
+            Self::Bubble(_) => vec![key.to_vec()],
+            Self::Round(round) => match expected.and_then(|bubble| round.prefix_of(&bubble)) {
+                Some(prefix) => vec![[prefix, key].concat()],
+                None => round
+                    .prefixes
+                    .iter()
+                    .map(|prefix| [&prefix[..], key].concat())
+                    .collect(),
+            },
+        }
+    }
+}
+
+/// A record found, and whether it is the permanent store's, under the key asked, or a
+/// bubble's, under its prefix.
+pub(crate) struct FoundRecord {
+    pub(crate) value: Vec<u8>,
+    pub(crate) permanent: bool,
+}
+
+/// A store that says where it found each record it reads, and reads, past the permanent
+/// store, in the bubble the caller expects: the round's store, which its overlay reads
+/// through.
+pub(crate) trait FindsRecords: ObjectBackend {
+    /// The value of each of `keys`, as [`ObjectBackend::records`] reads it, with where it
+    /// was found. In a round of lands, past the permanent store, a key with a bubble in
+    /// `expected` (one for each key, or none at all) is looked for under that bubble's
+    /// prefix alone: a round reading what a member lands knows the bubble that holds it, and
+    /// asks no other for what the permanent store lacks, as a member's stack names only
+    /// what its workspace holds.
+    fn records_found(
+        &self,
+        keys: &[Vec<u8>],
+        expected: &[Option<BubbleId>],
+    ) -> impl Future<Output = Result<Vec<Option<FoundRecord>>, StoreError>> + Send;
 }
 
 /// A read that finds nothing in a bubble in the trash: the permanent store may still hold
@@ -216,6 +319,14 @@ impl<O: ObjectBackend> Scoped<O> {
         }
     }
 
+    /// `inner` in place of its store, through the same scope.
+    pub(crate) fn with_inner(&self, inner: O) -> Self {
+        Self {
+            inner,
+            scope: self.scope.clone(),
+        }
+    }
+
     /// The same store, through `scope`.
     pub(crate) fn with_scope(&self, scope: Scope) -> Self {
         Self {
@@ -245,7 +356,7 @@ impl<O: ObjectBackend> Scoped<O> {
         Ok(match seen.settled().await? {
             Settled::Permanent => Vec::new(),
             Settled::Bubble(own) => vec![own],
-            Settled::Round(bubbles) => bubbles.to_vec(),
+            Settled::Round(round) => round.bubbles.clone(),
         })
     }
 
@@ -258,53 +369,65 @@ impl<O: ObjectBackend> Scoped<O> {
         })
     }
 
-    /// The object `id` in the first of `spaces` that holds it.
+    /// The object `id` in the first of the namespaces `settled` reads in `ns` that holds it.
     async fn get_first(
         &self,
-        spaces: &[Namespace],
+        settled: &Settled,
+        ns: &Namespace,
         id: Hash,
     ) -> Result<Option<Stored>, StoreError> {
-        for ns in spaces {
-            if let Some(found) = missing_in_trash(self.inner.get_in(ns, id).await, None)? {
+        for ns in settled.read_in(ns) {
+            if let Some(found) = missing_in_trash(self.inner.get_in(&ns, id).await, None)? {
+                settled.found_in(&ns);
                 return Ok(Some(found));
             }
         }
         Ok(None)
     }
 
-    /// The frame of the object `id` in the first of `spaces` that holds it.
+    /// The frame of the object `id` in the first of the namespaces `settled` reads in `ns`
+    /// that holds it.
     async fn frame_first(
         &self,
-        spaces: &[Namespace],
+        settled: &Settled,
+        ns: &Namespace,
         id: Hash,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        for ns in spaces {
-            if let Some(found) = missing_in_trash(self.inner.frame_in(ns, id).await, None)? {
+        for ns in settled.read_in(ns) {
+            if let Some(found) = missing_in_trash(self.inner.frame_in(&ns, id).await, None)? {
+                settled.found_in(&ns);
                 return Ok(Some(found));
             }
         }
         Ok(None)
     }
 
-    /// Whether any of `spaces` holds `id`.
-    async fn has_any(&self, spaces: &[Namespace], id: Hash) -> Result<bool, StoreError> {
-        for ns in spaces {
-            if missing_in_trash(self.inner.has_in(ns, id).await, false)? {
+    /// Whether any of the namespaces `settled` reads in `ns` holds `id`.
+    async fn has_any(
+        &self,
+        settled: &Settled,
+        ns: &Namespace,
+        id: Hash,
+    ) -> Result<bool, StoreError> {
+        for ns in settled.read_in(ns) {
+            if missing_in_trash(self.inner.has_in(&ns, id).await, false)? {
+                settled.found_in(&ns);
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Whether any of `spaces` holds each of `ids`: each namespace asked only for those the
-    /// ones before it lack.
+    /// Whether any of the namespaces `settled` reads in `ns` holds each of `ids`: each
+    /// namespace asked only for those the ones before it lack.
     async fn has_many_any(
         &self,
-        spaces: &[Namespace],
+        settled: &Settled,
+        ns: &Namespace,
         ids: &[Hash],
     ) -> Result<Vec<bool>, StoreError> {
         let mut held = vec![false; ids.len()];
-        for ns in spaces {
+        for ns in settled.read_in(ns) {
             let missing: Vec<Hash> = ids
                 .iter()
                 .zip(&held)
@@ -315,7 +438,10 @@ impl<O: ObjectBackend> Scoped<O> {
                 break;
             }
             let nothing = vec![false; missing.len()];
-            let found = missing_in_trash(self.inner.has_many_in(ns, &missing).await, nothing)?;
+            let found = missing_in_trash(self.inner.has_many_in(&ns, &missing).await, nothing)?;
+            if found.contains(&true) {
+                settled.found_in(&ns);
+            }
             let mut found = found.into_iter();
             for one in held.iter_mut().filter(|held| !**held) {
                 *one = found.next().unwrap_or(false);
@@ -324,44 +450,73 @@ impl<O: ObjectBackend> Scoped<O> {
         Ok(held)
     }
 
-    /// The value of each of `keys`, read where `settled` says, in order: the first look
-    /// of every key in one read of several records, then all the other looks of those not
-    /// found in another, each key taking the value of its first look that holds one. So a
-    /// round of lands that misses a record asks its bubbles in one call, not one each.
+    /// The value of each of `keys`, read where `settled` says, in order, with where it was
+    /// found: the first look of every key in one read of several records, then all the
+    /// other looks of those not found in another, each key taking the value of its first
+    /// look that holds one. So a round of lands that misses a record asks its bubbles in
+    /// one call, not one each; only the bubble `expected` gives a key, if any
+    /// ([`FindsRecords`]).
     async fn records_first(
         &self,
         settled: &Settled,
         keys: &[Vec<u8>],
-    ) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
-        let looks: Vec<Vec<Vec<u8>>> = keys.iter().map(|key| settled.read_keys(key)).collect();
-        let first: Vec<Vec<u8>> = looks
-            .iter()
-            .map(|look| look.first().cloned().unwrap_or_default())
+        expected: &[Option<BubbleId>],
+    ) -> Result<Vec<Option<FoundRecord>>, StoreError> {
+        let first: Vec<Vec<u8>> = keys.iter().map(|key| settled.first_key(key)).collect();
+        let permanent = settled.first_is_permanent();
+        let found =
+            |value: Option<Vec<u8>>, permanent| value.map(|value| FoundRecord { value, permanent });
+        let mut values: Vec<Option<FoundRecord>> = self
+            .read_records(&first)
+            .await?
+            .into_iter()
+            .map(|value| found(value, permanent))
             .collect();
-        let mut found = self.read_records(&first).await?;
-        let (places, asked): (Vec<usize>, Vec<Vec<u8>>) = looks
+        let (places, asked): (Vec<usize>, Vec<Vec<u8>>) = keys
             .iter()
             .enumerate()
-            .filter(|(place, _)| found[*place].is_none())
-            .flat_map(|(place, look)| look.iter().skip(1).map(move |key| (place, key.clone())))
+            .filter(|(place, _)| values[*place].is_none())
+            .flat_map(|(place, key)| {
+                let expected = expected.get(place).copied().flatten();
+                let later = settled.later_keys(key, expected);
+                later.into_iter().map(move |key| (place, key))
+            })
             .unzip();
-        let values = self.read_records(&asked).await?;
-        for (place, value) in places.into_iter().zip(values) {
-            if found[place].is_none() {
-                found[place] = value;
+        if asked.is_empty() {
+            return Ok(values);
+        }
+        let later = self.read_records(&asked).await?;
+        for (place, value) in places.into_iter().zip(later) {
+            if values[place].is_none() {
+                values[place] = found(value, !permanent);
             }
         }
-        Ok(found)
+        Ok(values)
     }
 
     /// The value of each of `keys` in the store itself, in reads of at most
-    /// [`urd_store::MAX_RECORDS_READ`] records.
+    /// [`urd_store::MAX_RECORDS_READ`] records; one alone in a read of one record.
     async fn read_records(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        if let [only] = keys {
+            return Ok(vec![self.inner.record(only).await?]);
+        }
         let mut values = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(urd_store::MAX_RECORDS_READ) {
             values.extend(self.inner.records(chunk).await?);
         }
         Ok(values)
+    }
+}
+
+impl<O: ObjectBackend> FindsRecords for Scoped<O> {
+    async fn records_found(
+        &self,
+        keys: &[Vec<u8>],
+        expected: &[Option<BubbleId>],
+    ) -> Result<Vec<Option<FoundRecord>>, StoreError> {
+        let settled = self.scope.settled().await?;
+        urd_store::check_keys(keys)?;
+        self.records_first(&settled, keys, expected).await
     }
 }
 
@@ -389,27 +544,21 @@ impl<O: ObjectBackend> ObjectBackend for Scoped<O> {
     async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
         match self.scope.settled().await? {
             Settled::Permanent => self.inner.get(id).await,
-            settled => {
-                self.get_first(&settled.read_in(Namespace::PUBLIC), id)
-                    .await
-            }
+            settled => self.get_first(&settled, Namespace::PUBLIC, id).await,
         }
     }
 
     async fn frame(&self, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
         match self.scope.settled().await? {
             Settled::Permanent => self.inner.frame(id).await,
-            settled => {
-                self.frame_first(&settled.read_in(Namespace::PUBLIC), id)
-                    .await
-            }
+            settled => self.frame_first(&settled, Namespace::PUBLIC, id).await,
         }
     }
 
     async fn has(&self, id: Hash) -> Result<bool, StoreError> {
         match self.scope.settled().await? {
             Settled::Permanent => self.inner.has(id).await,
-            settled => self.has_any(&settled.read_in(Namespace::PUBLIC), id).await,
+            settled => self.has_any(&settled, Namespace::PUBLIC, id).await,
         }
     }
 
@@ -432,14 +581,11 @@ impl<O: ObjectBackend> ObjectBackend for Scoped<O> {
 
     async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let settled = self.scope.settled().await?;
-        let looks = settled.read_keys(key);
-        let Some((first, rest)) = looks.split_first() else {
-            return Ok(None);
-        };
-        if let Some(value) = self.inner.record(first).await? {
+        if let Some(value) = self.inner.record(&settled.first_key(key)).await? {
             return Ok(Some(value));
         }
-        let values = match (&settled, rest) {
+        let rest = settled.later_keys(key, None);
+        let values = match (&settled, &rest[..]) {
             (_, []) => return Ok(None),
             // A round of lands looks in all its bubbles in one read.
             (Settled::Round(_), rest) => self.read_records(rest).await?,
@@ -455,7 +601,11 @@ impl<O: ObjectBackend> ObjectBackend for Scoped<O> {
             Settled::Permanent => self.inner.records(keys).await,
             settled => {
                 urd_store::check_keys(keys)?;
-                self.records_first(&settled, keys).await
+                let found = self.records_first(&settled, keys, &[]).await?;
+                Ok(found
+                    .into_iter()
+                    .map(|found| found.map(|found| found.value))
+                    .collect())
             }
         }
     }
@@ -484,23 +634,23 @@ impl<O: ObjectBackend> ObjectBackend for Scoped<O> {
     }
 
     async fn get_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Stored>, StoreError> {
-        let spaces = self.scope.settled().await?.read_in(ns);
-        self.get_first(&spaces, id).await
+        let settled = self.scope.settled().await?;
+        self.get_first(&settled, ns, id).await
     }
 
     async fn frame_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        let spaces = self.scope.settled().await?.read_in(ns);
-        self.frame_first(&spaces, id).await
+        let settled = self.scope.settled().await?;
+        self.frame_first(&settled, ns, id).await
     }
 
     async fn has_in(&self, ns: &Namespace, id: Hash) -> Result<bool, StoreError> {
-        let spaces = self.scope.settled().await?.read_in(ns);
-        self.has_any(&spaces, id).await
+        let settled = self.scope.settled().await?;
+        self.has_any(&settled, ns, id).await
     }
 
     async fn has_many_in(&self, ns: &Namespace, ids: &[Hash]) -> Result<Vec<bool>, StoreError> {
-        let spaces = self.scope.settled().await?.read_in(ns);
-        self.has_many_any(&spaces, ids).await
+        let settled = self.scope.settled().await?;
+        self.has_many_any(&settled, ns, ids).await
     }
 
     fn regions_held(&self) -> impl Future<Output = Result<Vec<RegionId>, StoreError>> + Send {
@@ -519,6 +669,13 @@ impl<O: ObjectBackend> ObjectBackend for Scoped<O> {
         bubble: &BubbleId,
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.inner.make_bubble(bubble)
+    }
+
+    fn open_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.inner.open_bubbles(bubbles)
     }
 
     fn drop_bubbles(
@@ -563,12 +720,13 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
     use proptest::prelude::*;
     use urd_store::{BubbleId, MemObjects, Namespace, ObjectBackend, RegionId, StoreError};
     use urd_types::object::ObjectType;
 
-    use super::{Scope, Scoped};
+    use super::{InRound, Scope, Scoped};
 
     /// The bubbles of the model.
     const BUBBLES: [BubbleId; 2] = [BubbleId::from_bytes([1; 16]), BubbleId::from_bytes([2; 16])];
@@ -614,7 +772,7 @@ mod tests {
         match n {
             0 => Scope::Permanent,
             1 | 2 => Scope::Bubble(BUBBLES[n - 1]),
-            _ => Scope::Round(BUBBLES.to_vec().into()),
+            _ => Scope::Round(Arc::new(InRound::new(BUBBLES.to_vec()))),
         }
     }
 

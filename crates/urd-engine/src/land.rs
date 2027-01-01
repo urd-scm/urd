@@ -101,11 +101,12 @@ use urd_types::shard::{
 };
 use urd_types::tree::{self, Entry, File};
 
+use crate::bubbles::promote;
 use crate::create::Batch;
 use crate::engine::tree_error;
 use crate::join::join_all;
 use crate::query::is_ancestor;
-use crate::scope::Scoped;
+use crate::scope::{Scope, Scoped};
 use crate::state::{
     Cause, INDEX_VALUE, KNOWN_KEY, LandEntry, Move, REGIONS_KEY, RecordedVersion, RefLand,
     RefLogEntry, RefusedFile, WorkspaceRecord, decode_land_conflicts, decode_landed,
@@ -1018,12 +1019,7 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
         regions_version,
         workspaces,
     } = read;
-    // The round reads the stacks in their workspaces' bubbles, and writes what lands in
-    // the permanent store.
-    let bubbles = bubbles_of(&workspaces);
-    let round_engine = engine.in_round(bubbles.iter().copied());
-    let round = round_engine.objects.scope().clone();
-    let overlay = Overlay::new(round_engine.objects, engine.landing.kept.clone());
+    let (bubbles, round, overlay) = Box::pin(in_bubbles(engine, &workspaces)).await;
     let lands = engine.over(overlay.clone(), round.clone());
     let found = found_all(&lands, members, pending, &head, &regions, workspaces).await?;
     let millis = engine.millis();
@@ -1043,7 +1039,11 @@ async fn round<E: Env, O: ObjectBackend, M: MetaBackend>(
             done.later.push(index);
             continue;
         }
-        let caller = member.engine.over(overlay.clone(), round.clone());
+        // What it lands, in its workspace's bubble.
+        let caller = member
+            .engine
+            .over(overlay.expecting(found.bubble()), round.clone());
+        let lands = expecting(&lands, found.bubble());
         let context = Context {
             engine: &lands,
             caller: &caller,
@@ -1147,8 +1147,9 @@ fn bubbles_of(workspaces: &[Result<Option<(WorkspaceRecord, u64)>, Error>]) -> V
 /// So no record and no promoted changeset is written before what it names; a changeset
 /// the round made is written beside its tree, as before, and only the transaction names
 /// it. Then what the round made is checked whole in the permanent store, as the round did
-/// not write what it found in one of `bubbles`, those it read. Gives the members still
-/// landing.
+/// not write what it found in one of `bubbles`, those it read: from what `overlay` holds
+/// in memory, and taking as there, without a look, what the round and the promotion wrote
+/// and what the promotion found there. Gives the members still landing.
 async fn stored<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
@@ -1156,8 +1157,11 @@ async fn stored<E: Env, O: ObjectBackend, M: MetaBackend>(
     done: &mut Round,
     (overlay, bubbles): (&Overlay<Scoped<O>>, Vec<BubbleId>),
 ) -> Result<Vec<(usize, Prepared)>, Error> {
-    let (landing, mut promotion) = Box::pin(promoted(engine, regions, landing, done)).await?;
+    let walked = promoted(engine, (regions, overlay), landing, done);
+    let (landing, mut promotion) = Box::pin(walked).await?;
     let waiting = overlay.take();
+    // Once written, with what the round wrote, in the permanent store without a look.
+    let promoted: BTreeSet<Hash> = promotion.public().collect();
     let objects: [Writing<'_>; 2] = [
         Box::pin(promotion.objects(engine)),
         Box::pin(async move {
@@ -1182,7 +1186,11 @@ async fn stored<E: Env, O: ObjectBackend, M: MetaBackend>(
         .iter()
         .flat_map(|(_, prepared)| prepared.made.iter().copied())
         .collect();
-    let made = crate::bubbles::promote::made(engine, regions, (bubbles, overlay.written()), &made);
+    let held = |id| overlay.held_object(id);
+    let mut written = overlay.written();
+    written.extend(promoted);
+    let checked = (bubbles, written, &held as promote::Held<'_>);
+    let made = promote::made(engine, regions, checked, &made);
     Box::pin(made).await?;
     Ok(landing)
 }
@@ -1196,16 +1204,18 @@ fn first_failure(answers: Vec<Result<(), Error>>) -> Result<(), Error> {
 }
 
 /// Walks what each member of `landing` lands out of its workspace's bubble, in order, into
-/// the writes of the round's promotion (see [`promote`](crate::bubbles::promote)). A member
-/// whose promotion is refused is answered so, and the members after it, prepared on its
-/// tip, go to the next round. Gives the members still landing, and the writes.
+/// the writes of the round's promotion (see [`promote`]), reading first what `overlay`
+/// holds of what the round read. A member whose promotion is refused is answered so, and
+/// the members after it, prepared on its tip, go to the next round. Gives the members
+/// still landing, and the writes.
 async fn promoted<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
-    regions: &RegionMap,
+    (regions, overlay): (&RegionMap, &Overlay<Scoped<O>>),
     landing: Vec<(usize, Prepared)>,
     done: &mut Round,
-) -> Result<(Vec<(usize, Prepared)>, crate::bubbles::promote::Writes), Error> {
-    let mut walk = crate::bubbles::promote::Walk::new(engine, regions);
+) -> Result<(Vec<(usize, Prepared)>, promote::Writes), Error> {
+    let held = |id| overlay.held_object(id);
+    let mut walk = promote::Walk::new(engine, regions, Some(&held));
     let mut kept = Vec::with_capacity(landing.len());
     let mut rest = landing.into_iter();
     while let Some((index, prepared)) = rest.next() {
@@ -1213,7 +1223,7 @@ async fn promoted<E: Env, O: ObjectBackend, M: MetaBackend>(
             kept.push((index, prepared));
             continue;
         };
-        let member = crate::bubbles::promote::Member {
+        let member = promote::Member {
             bubble,
             pairs: prepared.pairs.clone(),
             made: prepared.made.clone(),
@@ -1306,6 +1316,14 @@ impl Ahead {
     fn answer(answer: Result<Landed, Error>) -> Self {
         Self::Answer(Box::new(answer))
     }
+
+    /// The bubble of its workspace, if it has a stack, and its workspace a bubble.
+    fn bubble(&self) -> Option<BubbleId> {
+        match self {
+            Self::Stack(stack) => stack.record.bubble,
+            Self::Answer(_) => None,
+        }
+    }
 }
 
 /// The stack of a member's workspace, as its round found it.
@@ -1338,19 +1356,12 @@ async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
     regions: &RegionMap,
     workspaces: Vec<Result<Option<(WorkspaceRecord, u64)>, Error>>,
 ) -> Result<Vec<Ahead>, Error> {
-    // The head's and the tops' graph records and trees in one read, and the tops at once:
-    // the questions of ancestry start from them, and the checks read the trees.
-    let tops: Vec<ChangesetId> = workspaces
+    let tops: Vec<(ChangesetId, Option<BubbleId>)> = workspaces
         .iter()
         .filter_map(|read| read.as_ref().ok().and_then(Option::as_ref))
-        .filter_map(|(record, _)| record.head)
+        .filter_map(|(record, _)| Some((record.head?, record.bubble)))
         .collect();
-    let mut ids = vec![head.head];
-    ids.extend(&tops);
-    read_ahead(lands, &ids, true, Vec::new()).await?;
-    for read in join_all(tops.iter().map(|top| lands.objects.get(top.hash()))).await {
-        read.map_err(Error::objects)?;
-    }
+    read_tops(lands, head, &tops).await?;
     let mut found = Vec::with_capacity(pending.len());
     for (&index, read) in pending.iter().zip(workspaces) {
         let Some(member) = members.get(index) else {
@@ -1359,7 +1370,10 @@ async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
             ))));
             continue;
         };
-        found.push(match stack(lands, &member.request, head, read).await {
+        // Its stack, in its workspace's bubble.
+        let bubble = read.as_ref().ok().and_then(Option::as_ref);
+        let lands = expecting(lands, bubble.and_then(|(record, _)| record.bubble));
+        found.push(match stack(&lands, &member.request, head, read).await {
             Ok(found) => found,
             Err(error) => Ahead::answer(Err(error)),
         });
@@ -1370,29 +1384,18 @@ async fn found_all<E: Env, O: ObjectBackend, M: MetaBackend>(
         member_ops(len, len) <= MAX_OPS - BATCH_OPS
     };
     // The bases' trees and the contents' infos in one read, every land record in another.
-    let bases: Vec<ChangesetId> = found
+    let bases: Vec<(ChangesetId, Option<BubbleId>)> = found
         .iter()
         .filter_map(|found| match found {
-            Ahead::Stack(stack) => stack.base,
+            Ahead::Stack(stack) => Some((stack.base?, None)),
             Ahead::Answer(_) => None,
         })
         .collect();
-    let infos: BTreeSet<Vec<u8>> = found
-        .iter()
-        .filter_map(|found| match found {
-            Ahead::Stack(stack) if fits(stack) => Some(stack.stacked.iter()),
-            Ahead::Stack(_) | Ahead::Answer(_) => None,
-        })
-        .flatten()
-        .flat_map(|stacked| &stacked.changes)
-        .filter_map(|(path, change)| match change {
-            FileChange::Change { content, .. } if regions.namespace_of(path).is_public() => {
-                Some(info_key(*content))
-            }
-            _ => None,
-        })
-        .collect();
-    read_ahead(lands, &bases, false, infos.into_iter().collect()).await?;
+    let stacks = found.iter().filter_map(|found| match found {
+        Ahead::Stack(stack) if fits(stack) => Some(&**stack),
+        Ahead::Stack(_) | Ahead::Answer(_) => None,
+    });
+    read_ahead(lands, &bases, false, infos_of(stacks, regions)).await?;
     // With them, the records of each workspace's refused lands: no read more.
     let keys: Vec<Vec<u8>> = found
         .iter()
@@ -1453,6 +1456,8 @@ async fn walk_stack<E: Env, O: ObjectBackend, M: MetaBackend>(
     let Ok((last, sources)) = bounded(&stack.stacked, lands.landing.limits) else {
         return Ok(());
     };
+    // In its workspace's bubble first, as the stacks are walked at once.
+    let lands = expecting(lands, stack.record.bubble);
     let tree = lands.tree_of(stack.top).await?;
     let mut nodes = Nodes::new(&lands.objects);
     for path in last.keys().chain(&sources) {
@@ -1465,20 +1470,103 @@ async fn walk_stack<E: Env, O: ObjectBackend, M: MetaBackend>(
 /// the records of keys `more`, into the round's store, which keeps them for the round.
 async fn read_ahead<E: Env, O: ObjectBackend, M: MetaBackend>(
     lands: &Engine<E, Overlay<Scoped<O>>, M>,
-    ids: &[ChangesetId],
+    ids: &[(ChangesetId, Option<BubbleId>)],
     graph: bool,
-    more: Vec<Vec<u8>>,
+    more: BTreeMap<Vec<u8>, Option<BubbleId>>,
 ) -> Result<(), Error> {
-    let ids: BTreeSet<ChangesetId> = ids.iter().copied().collect();
-    let mut keys: Vec<Vec<u8>> = ids.iter().map(|&id| mapping_key::<RootTree>(id)).collect();
+    let ids: BTreeMap<ChangesetId, Option<BubbleId>> = ids.iter().copied().collect();
+    let mut asks: Vec<(Vec<u8>, Option<BubbleId>)> = ids
+        .iter()
+        .map(|(&id, &bubble)| (mapping_key::<RootTree>(id), bubble))
+        .collect();
     if graph {
-        keys.extend(ids.iter().map(|&id| mapping_key::<GraphRecord>(id)));
+        asks.extend(
+            ids.iter()
+                .map(|(&id, &bubble)| (mapping_key::<GraphRecord>(id), bubble)),
+        );
     }
-    keys.extend(more);
-    for part in keys.chunks(MAX_RECORDS_READ) {
-        lands.objects.records(part).await.map_err(Error::objects)?;
+    asks.extend(more);
+    for part in asks.chunks(MAX_RECORDS_READ) {
+        let (keys, expected): (Vec<Vec<u8>>, Vec<Option<BubbleId>>) = part.iter().cloned().unzip();
+        let read = lands.objects.inner().records_expecting(&keys, &expected);
+        read.await.map_err(Error::objects)?;
     }
     Ok(())
+}
+
+/// The bubbles of `workspaces`, those of a round's members, the scope of the round, which
+/// reads the stacks in those bubbles, and the overlay it writes through, in the permanent
+/// store. Their stores are opened at once first, rather than one after the other as the
+/// reads come; one that does not opens at the read that needs it, which answers its member
+/// alone.
+async fn in_bubbles<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    workspaces: &[Result<Option<(WorkspaceRecord, u64)>, Error>],
+) -> (Vec<BubbleId>, Scope, Overlay<Scoped<O>>) {
+    let bubbles = bubbles_of(workspaces);
+    let _ = engine.objects.inner().open_bubbles(&bubbles).await;
+    let round_engine = engine.in_round(bubbles.iter().copied());
+    let round = round_engine.objects.scope().clone();
+    let overlay = Overlay::new(round_engine.objects, engine.landing.kept.clone());
+    (bubbles, round, overlay)
+}
+
+/// Reads the graph records and the trees of the head and of `tops`, the tops of the round's
+/// stacks, each with its workspace's bubble, in one read, and the tops at once, each in its
+/// workspace's bubble first, where it was made: the questions of ancestry start from them,
+/// and the checks read the trees.
+async fn read_tops<E: Env, O: ObjectBackend, M: MetaBackend>(
+    lands: &Engine<E, Overlay<Scoped<O>>, M>,
+    head: &Ref,
+    tops: &[(ChangesetId, Option<BubbleId>)],
+) -> Result<(), Error> {
+    let mut ids = vec![(head.head, None)];
+    ids.extend(tops);
+    read_ahead(lands, &ids, true, BTreeMap::new()).await?;
+    let in_bubbles: Vec<_> = tops
+        .iter()
+        .map(|&(top, bubble)| (top, lands.objects.inner().expecting(bubble)))
+        .collect();
+    let reads = in_bubbles
+        .iter()
+        .map(|(top, overlay)| overlay.get(top.hash()));
+    for read in join_all(reads).await {
+        read.map_err(Error::objects)?;
+    }
+    Ok(())
+}
+
+/// The keys of the infos of the contents `stacks` change in the public namespace, each
+/// with its stack's workspace's bubble, where it was made.
+fn infos_of<'a>(
+    stacks: impl Iterator<Item = &'a Stack>,
+    regions: &RegionMap,
+) -> BTreeMap<Vec<u8>, Option<BubbleId>> {
+    let mut infos = BTreeMap::new();
+    for stack in stacks {
+        for (path, change) in stack.stacked.iter().flat_map(|one| &one.changes) {
+            if let FileChange::Change { content, .. } = change
+                && regions.namespace_of(path).is_public()
+            {
+                infos.insert(info_key(*content), stack.record.bubble);
+            }
+        }
+    }
+    infos
+}
+
+/// `lands`, whose reads look first, and for records past the permanent store only, in
+/// `bubble`, the bubble of the workspace whose land they read, if any (see
+/// [`Overlay::expecting`]).
+fn expecting<E: Env, O: ObjectBackend, M: MetaBackend>(
+    lands: &Engine<E, Overlay<Scoped<O>>, M>,
+    bubble: Option<BubbleId>,
+) -> Engine<E, Overlay<Scoped<O>>, M> {
+    let mut lands = lands.clone();
+    lands.objects = lands
+        .objects
+        .with_inner(lands.objects.inner().expecting(bubble));
+    lands
 }
 
 /// What the round finds of the member landing `request`, whose workspace was read as
@@ -1649,7 +1737,7 @@ fn transaction<E: Env, O: ObjectBackend, M: MetaBackend>(
 /// The index entries a land of `prepared` writes, all empty, as those of the permanent
 /// store: of each changeset the round made for it; and, for a workspace with a bubble, of
 /// each changeset of its stack that lands as it is, which the promotion copied out of the
-/// bubble (see [`promote`](crate::bubbles::promote)).
+/// bubble (see [`promote`]).
 fn index_writes(prepared: &Prepared) -> Vec<Write> {
     let promoted = prepared
         .pairs
