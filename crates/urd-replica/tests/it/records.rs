@@ -64,6 +64,53 @@ fn another_value_held_by_the_decider_is_a_conflict() {
 }
 
 #[test]
+fn a_record_the_decider_missed_still_refuses_another_value() {
+    in_sim(37, |env| async move {
+        let cluster = Cluster::start(&env, 3, 3).await;
+        let store = cluster.store(Config::default());
+        let key = b"missed".to_vec();
+        let mut owners = owners(&store.placement(), &key);
+        owners.sort();
+        // Set while the decider was down: on the two other owners.
+        cluster.down(owners[0]);
+        let first = store.set_record(key.clone(), b"one".to_vec()).await;
+        assert_eq!(first.unwrap(), SetOnce::Stored);
+        cluster.up(owners[0]);
+        // Another value, while one of the two that hold the first is down.
+        cluster.down(owners[1]);
+        let second = store.set_record(key.clone(), b"two".to_vec()).await;
+        assert!(
+            matches!(&second, Err(StoreError::RecordConflict { key: k, existing }) if *k == key && existing == b"one"),
+            "{second:?}"
+        );
+        cluster.up(owners[1]);
+        settle().await;
+        let holders = cluster.record_holders(&key).await;
+        assert!(
+            holders.iter().all(|(_, value)| value == b"one"),
+            "{holders:?}"
+        );
+        assert_eq!(store.record(&key).await.unwrap(), Some(b"one".to_vec()));
+    });
+}
+
+#[test]
+fn a_record_is_acknowledged_only_on_w_owners() {
+    in_sim(38, |env| async move {
+        let cluster = Cluster::start(&env, 5, 3).await;
+        let store = cluster.store(Config::default());
+        let key = b"sloppy".to_vec();
+        let owners = owners(&store.placement(), &key);
+        // Two owners down: the record could reach only the third and fallbacks, where a
+        // writer of another value, reading the owners, would not see it.
+        cluster.down(owners[0]);
+        cluster.down(owners[2]);
+        let set = store.set_record(key.clone(), b"one".to_vec()).await;
+        assert!(matches!(set, Err(StoreError::Failed(_))), "{set:?}");
+    });
+}
+
+#[test]
 fn two_values_for_one_record_fail_a_read_that_meets_both() {
     in_sim(33, |env| async move {
         let cluster = Cluster::start(&env, 3, 3).await;
@@ -88,15 +135,15 @@ fn two_values_for_one_record_fail_a_read_that_meets_both() {
 }
 
 #[test]
-fn a_record_is_read_from_the_next_node_when_the_first_lacks_it() {
+fn a_record_is_read_from_the_next_owner_when_the_first_lacks_it() {
     in_sim(34, |env| async move {
         let cluster = Cluster::start(&env, 5, 5).await;
         let store = cluster.store(Config::default());
-        let key = b"fallback".to_vec();
+        let key = b"last owner".to_vec();
         let placed = store.placement().place(&repo(), Key::Record(&key), 3, 2);
         let record = vec![(key.clone(), b"v".to_vec())];
-        let fallback = cluster.node(placed.fallbacks[1]);
-        fallback.set_records(&repo(), record, None).await.unwrap();
+        let last = cluster.node(placed.owners[2]);
+        last.set_records(&repo(), record, None).await.unwrap();
         assert_eq!(store.record(&key).await.unwrap(), Some(b"v".to_vec()));
         assert_eq!(
             store
@@ -105,14 +152,18 @@ fn a_record_is_read_from_the_next_node_when_the_first_lacks_it() {
                 .unwrap(),
             [Some(b"v".to_vec()), None]
         );
-        // One node down: a record found on none of the others is nowhere.
         cluster.down(placed.owners[0]);
+        assert_eq!(store.record(&key).await.unwrap(), Some(b"v".to_vec()));
+        cluster.up(placed.owners[0]);
+        // One owner down: a record found on none of the others is nowhere.
+        let nowhere = store
+            .placement()
+            .place(&repo(), Key::Record(b"nowhere"), 3, 2);
+        cluster.down(nowhere.owners[0]);
         assert_eq!(store.record(b"nowhere").await.unwrap(), None);
-        assert_eq!(store.record(&key).await.unwrap(), Some(b"v".to_vec()));
         // Two: a record found nowhere may be on them.
-        cluster.down(placed.owners[1]);
+        cluster.down(nowhere.owners[1]);
         assert!(store.record(b"nowhere").await.is_err());
-        assert_eq!(store.record(&key).await.unwrap(), Some(b"v".to_vec()));
     });
 }
 

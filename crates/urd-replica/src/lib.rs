@@ -31,7 +31,7 @@
 //! | records, on a node ([`StoreNode::set_records`]) | their transactions are committed durably | in order, each after the one before |
 //! | a hint, on a node | the object or records, then the hint, durable | the hint is written after what it names |
 //! | an object, through [`ReplicatedObjects`] | `W` nodes answered it durable | each copy survives any crash; `W − 1` nodes may be lost |
-//! | records, through [`ReplicatedObjects`] | each run durable on `W` nodes, in order | a run starts once the one before is durable |
+//! | records, through [`ReplicatedObjects`] | each run durable on `W` owners, in order | a run starts once the one before is durable; a later writer reads `R − W + 1` owners first |
 //! | a handoff ([`StoreNode::hand_off`]) | the owner answered it durable, then the hint is deleted | a crash between leaves the hint, handed again |
 //!
 //! The module documentation of [`node`] and [`replicated`] gives each step and each crash

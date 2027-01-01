@@ -58,7 +58,9 @@ pub enum Request {
     /// [`set_records`](urd_store::ObjectBackend::set_records) does: many in each transaction,
     /// each transaction committed durably after the one before, so that a record is durable
     /// only with every record before it. With `hint`, for that node, as [`Request::Put`]
-    /// says. Answered with [`Response::Set`], once durable.
+    /// says; [`ReplicatedObjects`](crate::ReplicatedObjects) sends records to their owners
+    /// alone, with no hint (see [Records](crate::replicated#records)). Answered with
+    /// [`Response::Set`], once durable.
     SetRecords {
         /// The repository.
         repo: RepoKey,
