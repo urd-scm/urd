@@ -5,7 +5,9 @@ name: Gate
 # - every fuzz target for a while;
 # - the crash trials with many seeds;
 # - git.git imported, its every commit checked, then exported as a stream and as git's own
-#   objects, beside git's own round trip.
+#   objects, beside git's own round trip;
+# - the simulation of a cluster of meta nodes under every fault, with many seeds
+#   (cluster.yml).
 # Nothing waits on it: what it finds is fixed afterwards. The mutants of some packages alone,
 # or some mutants alone, run with `packages` or `mutants` and the other checks turned off.
 on:
@@ -43,6 +45,14 @@ on:
         description: Seeds of each crash trial
         type: number
         default: 200
+      cluster:
+        description: Sweep the simulation of a cluster of meta nodes
+        type: boolean
+        default: true
+      cluster_seeds:
+        description: Seeds of the sweep of the cluster
+        type: number
+        default: 20000
 
 permissions:
   contents: read
@@ -329,3 +339,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           # In the log too: a summary can't be read back through the API.
           cat "$d/table.md"
+
+  cluster:
+    name: cluster
+    if: inputs.cluster
+    uses: ./.github/workflows/cluster.yml
+    with:
+      seeds: ${{ inputs.cluster_seeds }}
