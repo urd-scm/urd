@@ -30,10 +30,13 @@
 //! time at the 50th and 99th percentiles, the sizes of the batches, every answer that was not
 //! a land, the lands of the manifest that took more than [`BUDGET_SENDS`] sends (budget
 //! none), the calls of the setup sent again (budget none), the limit of open files, and what
-//! the server warned of in its log. It fails if a rule is broken, a land is lost for another
-//! reason than `busy`, or a run lands fewer a second than its budget, once both runs are
-//! printed. `URD_LOAD_CLIENTS` and `URD_LOAD_LANDS` set the clients and the lands of each;
-//! a run of other sizes than the full one is held to no budget.
+//! the server warned of in its log. Each run is measured [`RUNS`] times, and the budget
+//! holds for the median of their rates, so that one slow run on a shared runner does not
+//! fail the job. It fails if a rule is broken in any run, a land is lost for another reason
+//! than `busy`, or the median of a run lands fewer a second than its budget, once every run
+//! is printed. `URD_LOAD_CLIENTS` and `URD_LOAD_LANDS` set the clients and the lands of
+//! each, `URD_LOAD_RUNS` how many times each is measured; a run of other sizes than the
+//! full one is held to no budget.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -112,6 +115,9 @@ const WARNINGS_SHOWN: usize = 10;
 
 /// The budget of the lands of one file each, a second.
 const BUDGET: f64 = 300.0;
+
+/// How many times each run is measured: the budget holds for the median of their rates.
+const RUNS: usize = 3;
 
 /// The size set by the variable `name`, or `default`.
 fn sized(name: &str, default: usize) -> usize {
@@ -1067,9 +1073,19 @@ fn summary(runs: &[Measured]) -> String {
     reason = "the job's summary, a file of the runner outside any environment of the server"
 )]
 fn a_thousand_clients_land_at_once_onto_one_ref_and_every_land_keeps_the_rules() {
-    let runs = [measure(Mix::Disjoint), measure(Mix::Merging)];
-    for run in &runs {
-        println!("{}", run.line());
+    let times = sized("URD_LOAD_RUNS", RUNS).max(1);
+    let runs: Vec<Measured> = [Mix::Disjoint, Mix::Merging]
+        .into_iter()
+        .flat_map(|mix| (0..times).map(move |_| mix))
+        .map(|mix| {
+            let run = measure(mix);
+            println!("{}", run.line());
+            run
+        })
+        .collect();
+    let medians = medians(&runs);
+    for median in &medians {
+        println!("{}", median.line());
     }
     if let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY") {
         use std::io::Write as _;
@@ -1079,6 +1095,9 @@ fn a_thousand_clients_land_at_once_onto_one_ref_and_every_land_keeps_the_rules()
             .open(path)
             .unwrap();
         file.write_all(summary(&runs).as_bytes()).unwrap();
+        let lines: Vec<String> = medians.iter().map(|median| median.line()).collect();
+        file.write_all(format!("- {}\n", lines.join("\n- ")).as_bytes())
+            .unwrap();
     }
     let problems: Vec<&String> = runs.iter().flat_map(|run| &run.problems).collect();
     assert!(
@@ -1088,17 +1107,58 @@ fn a_thousand_clients_land_at_once_onto_one_ref_and_every_land_keeps_the_rules()
     // The budgets hold for the full size, which the job runs.
     let full = sized("URD_LOAD_CLIENTS", CLIENTS) == CLIENTS
         && sized("URD_LOAD_LANDS", LANDS_EACH) == LANDS_EACH;
-    let over: Vec<String> = runs
+    let over: Vec<String> = medians
         .iter()
-        .filter(|run| run.over())
-        .map(|run| {
-            format!(
-                "{:?}: {:.0} lands/s, budget {:.0}",
-                run.mix,
-                run.rate(),
-                run.budget()
-            )
-        })
+        .filter(|median| median.over())
+        .map(Median::line)
         .collect();
     assert!(!full || over.is_empty(), "over budget: {over:#?}");
+}
+
+/// The median of the rates of the runs of one mix, against its budget.
+struct Median {
+    mix: Mix,
+    rates: Vec<f64>,
+    budget: f64,
+}
+
+impl Median {
+    fn rate(&self) -> f64 {
+        self.rates[self.rates.len() / 2]
+    }
+
+    fn over(&self) -> bool {
+        self.rate() < self.budget
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "{:?}: median of {} runs {:.0} lands/s (budget {:.0}: {}), the runs {:.0?}",
+            self.mix,
+            self.rates.len(),
+            self.rate(),
+            self.budget,
+            if self.over() { "OVER" } else { "within" },
+            self.rates
+        )
+    }
+}
+
+/// The median of each mix of `runs`, in the order the mixes first come.
+fn medians(runs: &[Measured]) -> Vec<Median> {
+    let mut medians: Vec<Median> = Vec::new();
+    for run in runs {
+        match medians.iter_mut().find(|median| median.mix == run.mix) {
+            Some(median) => median.rates.push(run.rate()),
+            None => medians.push(Median {
+                mix: run.mix,
+                rates: vec![run.rate()],
+                budget: run.budget(),
+            }),
+        }
+    }
+    for median in &mut medians {
+        median.rates.sort_by(f64::total_cmp);
+    }
+    medians
 }
