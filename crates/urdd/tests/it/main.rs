@@ -16,6 +16,7 @@ mod cluster;
 mod cluster_process;
 mod cluster_speed;
 mod connections;
+mod directory;
 mod durable;
 mod folder;
 mod generated;

@@ -301,7 +301,9 @@ impl<E: Env> Server<E> {
     ///
     /// # Errors
     ///
-    /// [`ServeError::Folder`] if the addresses can't be written in the data folder.
+    /// [`ServeError::Folder`] if the addresses can't be written in the data folder;
+    /// [`ServeError::Directory`] if the server's replica of its cluster's directory can't be
+    /// opened or closed: the server then stops once it opened.
     pub async fn run<L, M, F>(self, listener: L, admin: M, stop: F) -> Result<(), ServeError>
     where
         L: Listener,
@@ -364,15 +366,34 @@ impl<E: Env> Server<E> {
         );
         // The server's replica of its cluster's directory, in `cluster/` beside the
         // cluster's certificates: made at the first start, a cluster of one that names the
-        // server as its one member, at the address it listens on.
+        // server as its one member, at the address it listens on. It opens while the server
+        // starts serving: nothing served reads it, and its first opening syncs the disk
+        // some thirty times, which would hold back the address the commands wait for. If it
+        // fails to open, the server stops as at `stop`, and says why.
         let info = NodeInfo::new(self.config.listen.to_string(), Roles::ALL);
         let directory_at = self.dir.join(urd_ca::store::CLUSTER_DIR);
-        let directory = MetaNode::alone(self.env.clone(), &directory_at, self.node, info)
-            .await
-            .map_err(ServeError::Directory)?;
-        let served = self.serve(repos, (listener, admin, cluster), stop).await;
-        let closed = directory.close().await.map_err(ServeError::Directory);
-        served.and(closed)
+        let failed = Notify::new();
+        let (env, node) = (self.env.clone(), self.node);
+        let opening = async {
+            let opened = MetaNode::alone(env, &directory_at, node, info).await;
+            if opened.is_err() {
+                failed.notify_one();
+            }
+            opened
+        };
+        let stop = async {
+            tokio::select! {
+                () = stop => {}
+                () = failed.notified() => {}
+            }
+        };
+        let (opened, served) =
+            tokio::join!(opening, self.serve(repos, (listener, admin, cluster), stop));
+        let closed = match opened {
+            Ok(directory) => directory.close().await,
+            Err(error) => Err(error),
+        };
+        served.and(closed.map_err(ServeError::Directory))
     }
 
     /// The services of the repositories and of the admin, each with its limits and its
