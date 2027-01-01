@@ -308,7 +308,8 @@ impl<E: Env> Server<E> {
                 acting,
                 in_workspace,
             )
-            .with_open_bubbles(self.config.bubbles.open_stores),
+            .with_open_bubbles(self.config.bubbles.open_stores)
+            .with_stop_time(self.config.limits.stop_time),
         );
         self.serve(repos, listener, admin, stop).await
     }
@@ -341,6 +342,11 @@ impl<E: Env> Server<E> {
             .with_interceptor(Arc::new(Opener(Arc::clone(repos))))
             .with_interceptor(Arc::new(Settle::<E>::new()))
             .with_time_limit(limits.call_time);
+        // Before every interceptor, the repository of each call found once, by its id.
+        let registry = Arc::clone(self.roster.registry());
+        let finding = tower::layer::layer_fn(move |inner| {
+            crate::found::Finding::new(inner, Arc::clone(&registry))
+        });
         let repos_router = Logged::new(Metered::new(
             self.signing(
                 urd_rpc::router_with(Resolver(Arc::clone(repos)), &options),
@@ -348,7 +354,8 @@ impl<E: Env> Server<E> {
                 &admission,
                 addresses,
             )
-            .route("/healthz", health(accepting)),
+            .route("/healthz", health(accepting))
+            .layer(finding),
             budget.clone(),
         ));
         let admin_router = Logged::new(Metered::new(
@@ -362,7 +369,7 @@ impl<E: Env> Server<E> {
                         Op::Admin,
                     )),
                 ],
-                limits.call_time,
+                (limits.call_time, self.config.trash.days),
             )
             .route("/healthz", health(accepting)),
             budget,
@@ -414,11 +421,14 @@ impl<E: Env> Server<E> {
                 Arc::clone(&self.key),
                 Arc::clone(&self.verifier),
             ))));
-        let catalog = urd_proto::repos::v1::ReposServer::new(catalog::Service::new(
-            self.env.clone(),
-            Arc::clone(repos),
-            Arc::clone(&self.verifier),
-        ));
+        let catalog = urd_proto::repos::v1::ReposServer::new(
+            catalog::Service::new(
+                self.env.clone(),
+                Arc::clone(repos),
+                Arc::clone(&self.verifier),
+            )
+            .with_trash_days(self.config.trash.days),
+        );
         router
             .route_service(
                 &format!("/{}/{{*method}}", urd_proto::AUTH_SERVICE),
@@ -484,6 +494,8 @@ impl<E: Env> Server<E> {
         // Changes by hand to the users, seen within seconds, until the stop.
         let looking =
             tokio::spawn(Arc::clone(&self.roster).keep_looking(self.env.clone(), self.dir.clone()));
+        // The trash, swept of what stayed there too long, until the stop.
+        let sweeping = tokio::spawn(Arc::clone(&repos).sweep(self.config.trash.days));
         let mut connections = JoinSet::new();
         let mut accepting_repos = Accepting::new(limits.connections);
         tokio::pin!(stop);
@@ -532,6 +544,7 @@ impl<E: Env> Server<E> {
         }
         accepting.store(false, Ordering::SeqCst);
         looking.abort();
+        sweeping.abort();
         drop((listener, admin));
         // A watch lasts until it is ended: ended now, it holds up no connection.
         repos.end_watches();

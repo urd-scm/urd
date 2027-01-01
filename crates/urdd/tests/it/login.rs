@@ -62,17 +62,37 @@ async fn served_with(
 }
 
 /// A checker of the tokens of the server of `dir`, which reads its users as their files
-/// hold them now.
-async fn verifier(dir: &std::path::Path) -> Verifier {
-    let env = RealEnv::new();
-    let roster = urdd::roster::Roster::load(&env, dir).await.unwrap();
-    Verifier::new(tokens::public_key(&env, dir).await.unwrap()).with_people(roster)
+/// hold them now; and the repositories of the folder, by which it finds those of calls.
+struct Checker {
+    verifier: Verifier,
+    registry: urdd::registry::Registry,
 }
 
-fn allows(verifier: &Verifier, token: &str, target: Target<'_>, op: Op) -> bool {
-    verifier
-        .check(token, &Call { target, op }, RealEnv::new().now())
-        .is_ok()
+impl Checker {
+    /// The check of `token` for `call`, its repository found as the server finds it.
+    fn check(&self, token: &str, call: &Call<'_>) -> Result<urd_auth::Caller, urd_auth::Refusal> {
+        let mut id = String::new();
+        let target = common::found(&self.registry, call.target, &mut id);
+        let call = Call {
+            target,
+            op: call.op,
+        };
+        self.verifier.check(token, &call, RealEnv::new().now())
+    }
+}
+
+/// The checker of the tokens of the server of `dir`.
+async fn verifier(dir: &std::path::Path) -> Checker {
+    let env = RealEnv::new();
+    let roster = urdd::roster::Roster::load(&env, dir).await.unwrap();
+    Checker {
+        verifier: Verifier::new(tokens::public_key(&env, dir).await.unwrap()).with_people(roster),
+        registry: urdd::registry::Registry::load(&env, dir).await.unwrap(),
+    }
+}
+
+fn allows(checker: &Checker, token: &str, target: Target<'_>, op: Op) -> bool {
+    checker.check(token, &Call { target, op }).is_ok()
 }
 
 /// The answer to `Auth/<method>`, its request the JSON `body`, sent over HTTP/1.1 to
@@ -139,7 +159,6 @@ fn a_key_of_the_user_signs_in_and_its_token_carries_the_users_rights() {
                         target: Target::Repo("mono"),
                         op: Op::Write
                     },
-                    RealEnv::new().now()
                 )
                 .unwrap()
                 .user,
@@ -181,8 +200,9 @@ fn a_key_with_a_scope_signs_in_to_its_repositories_alone() {
         assert!(allows(&verifier, token, Target::Repo("mono"), Op::Admin));
         assert!(!allows(&verifier, token, Target::Repo("docs"), Op::Read));
         assert!(!allows(&verifier, token, Target::Server, Op::Admin));
-        let (_, managed) = verifier.users_of(token, env.now()).unwrap();
-        assert_eq!(managed, [Repos::One("mono".to_owned())]);
+        let (_, managed) = verifier.verifier.users_of(token, env.now()).unwrap();
+        let mono = verifier.registry.id_of("mono").unwrap().to_string();
+        assert_eq!(managed, [Repos::of_id(&mono, "mono")]);
     });
 }
 

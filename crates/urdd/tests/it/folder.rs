@@ -282,7 +282,7 @@ fn a_missing_file_or_directory_is_no_failure() {
         assert!(error.source().is_none());
         // No directory of repositories: none.
         let none = Registry::load(&env, &scratch.dir).await.unwrap();
-        assert_eq!(none.list(None, 10, |_| true).0.len(), 0);
+        assert_eq!(none.list((None, 10), false, |_| true).0.len(), 0);
         // No repository there, nor below a file.
         let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
         write_file(&dir.join(folder::REPOS_DIR).join("file"), b"");
@@ -393,7 +393,7 @@ fn the_repositories_are_listed_in_pages() {
             .to_vec();
         let registry = folder::prepare(&env, &dir).await.unwrap();
         let list = |after: Option<&'static str>, limit| {
-            let (page, more) = registry.list(after, limit, |_| true);
+            let (page, more) = registry.list((after, limit), false, |_| true);
             let names: Vec<String> = page
                 .iter()
                 .map(|entry| entry.record.name.as_str().to_owned())

@@ -5,11 +5,16 @@
 //! urdd init <DIR> [--listen ADDR] [--admin ADDR]
 //! urdd serve <DIR> [--insecure-plain]
 //! urdd repo create <NAME> [--dir DIR]
-//! urdd repo list [--dir DIR]
+//! urdd repo list [--trashed] [--dir DIR]
+//! urdd repo rename <NAME> <NEW_NAME> [--dir DIR]
+//! urdd repo delete <NAME> [--dir DIR]
+//! urdd repo restore <NAME> [--dir DIR]
+//! urdd repo purge <NAME> --confirm <NAME> [--dir DIR]
 //! urdd key public [--dir DIR]
 //! urdd token mint --user USER --repo <NAME|*> --op <read|write|admin> --ttl TTL [--dir DIR]
 //! urdd token mint --user USER --repo <NAME|*>... --op mint --ttl TTL [--dir DIR]
-//! urdd token mint --user USER --op create [--op <read|users|mint> --repo +created]... --ttl TTL [--dir DIR]
+//! urdd token mint --user USER --op create [--op <read|users|mint|manage> --repo +created]... --ttl TTL [--dir DIR]
+//! urdd token mint --user USER --repo <NAME|*|+created>... --op manage --ttl TTL [--dir DIR]
 //! urdd user add <NAME> [--dir DIR]
 //! urdd user show <NAME> [--dir DIR]
 //! urdd user list [--dir DIR]
@@ -29,6 +34,15 @@
 //! allows nothing else. `--op create` makes repositories, and allows nothing else either;
 //! `--repo +created` reaches the repositories the token's user made, then and later. `--op`
 //! repeats, for a token of several rights.
+//!
+//! `urdd token mint --repo <NAME>` names the repository by its id, which stays through a
+//! rename: the repository is made first.
+//!
+//! `urdd repo delete` moves a repository to the trash, where no call reaches it; the server
+//! purges it once it stayed there `[repos] trash_days` days (30 by default), unless `urdd
+//! repo restore` gives it back first. `urdd repo purge` removes it for good at once, with
+//! its grants, live or in the trash, and asks for its name twice. `urdd repo rename` gives
+//! it a new name: the name it had still reaches it, until another repository takes it.
 //!
 //! `urdd serve` reads the folder's list of revoked tokens again on SIGHUP.
 //!
@@ -237,6 +251,47 @@ enum RepoCommand {
     },
     /// List the repositories, one name per line.
     List {
+        /// The repositories in the trash, each with its id and when it is purged.
+        #[arg(long)]
+        trashed: bool,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Give a repository a new name: the name it had still reaches it, until another
+    /// repository takes it.
+    Rename {
+        /// Its name, or one of its old names.
+        name: String,
+        /// Its new name.
+        new_name: String,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Delete a repository to the trash, from where it is restored, until it is purged.
+    Delete {
+        /// Its name.
+        name: String,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Restore a repository from the trash, as it was.
+    Restore {
+        /// Its name.
+        name: String,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Purge a repository, live or in the trash, for good, with its grants.
+    Purge {
+        /// Its name.
+        name: String,
+        /// Its name again: what nothing is purged without.
+        #[arg(long, value_name = "NAME")]
+        confirm: String,
         /// The data folder.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
@@ -304,18 +359,10 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
             insecure_plain,
         } => serve(&cwd.join(dir), insecure_plain).await,
         Command::Repo { command } => match command {
-            RepoCommand::Create { name, dir } => {
-                let done = admin::create(&env, &cwd.join(dir), &name)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let by = match done {
-                    Done::ByServer => " (by the server)",
-                    Done::OnFolder => "",
-                };
-                println!("made the repository {name}{by}");
-                Ok(())
-            }
-            RepoCommand::List { dir } => {
+            RepoCommand::List {
+                trashed: false,
+                dir,
+            } => {
                 let (names, _) = admin::list(&env, &cwd.join(dir))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -324,6 +371,7 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
                 }
                 Ok(())
             }
+            command => Box::pin(life(&env, command, cwd)).await,
         },
         Command::Key {
             command: KeyCommand::Public { dir },
@@ -345,6 +393,9 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
                 },
         } => {
             let dir = cwd.join(dir);
+            let repos = Box::pin(tokens::by_id(&env, &dir, &repos))
+                .await
+                .map_err(|error| error.to_string())?;
             let token = match (ops.as_slice(), repos.as_slice()) {
                 ([tokens::Allows::Op(op)], [repo]) if *repo != Repos::Created => {
                     Box::pin(tokens::mint(&env, &dir, &user, repo, *op, ttl)).await
@@ -363,6 +414,77 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
         }
         Command::User { command } => user(&env, command, cwd).await,
     }
+}
+
+/// Runs the command of repositories `command`, with relative paths from `cwd`: a making, a
+/// rename, a delete, a restore, a purge, or the list of the trash.
+async fn life(env: &RealEnv, command: RepoCommand, cwd: &Path) -> Result<(), String> {
+    let said = |error: admin::CommandError| error.to_string();
+    let (done, what) = match command {
+        RepoCommand::Rename {
+            name,
+            new_name,
+            dir,
+        } => (
+            admin::rename(env, &cwd.join(dir), &name, &new_name)
+                .await
+                .map_err(said)?,
+            format!(
+                "renamed the repository {name} {new_name}: {name} reaches it until another repository takes the name"
+            ),
+        ),
+        RepoCommand::Delete { name, dir } => (
+            admin::delete(env, &cwd.join(dir), &name)
+                .await
+                .map_err(said)?,
+            format!(
+                "deleted the repository {name} to the trash: `urdd repo restore {name}` gives it back"
+            ),
+        ),
+        RepoCommand::Restore { name, dir } => (
+            admin::restore(env, &cwd.join(dir), &name)
+                .await
+                .map_err(said)?,
+            format!("restored the repository {name}"),
+        ),
+        RepoCommand::Purge { name, confirm, dir } => {
+            if confirm != name {
+                return Err(format!(
+                    "--confirm {confirm} is not {name}: nothing was purged"
+                ));
+            }
+            (
+                admin::purge(env, &cwd.join(dir), &name)
+                    .await
+                    .map_err(said)?,
+                format!("purged the repository {name}"),
+            )
+        }
+        RepoCommand::List { dir, .. } => {
+            let (trashed, _) = admin::list_trashed(env, &cwd.join(dir))
+                .await
+                .map_err(said)?;
+            for repo in trashed {
+                println!(
+                    "{} {} deleted {} purged {}",
+                    repo.name, repo.id, repo.deleted, repo.purged
+                );
+            }
+            return Ok(());
+        }
+        RepoCommand::Create { name, dir } => (
+            admin::create(env, &cwd.join(dir), &name)
+                .await
+                .map_err(said)?,
+            format!("made the repository {name}"),
+        ),
+    };
+    let by = match done {
+        Done::ByServer => " (by the server)",
+        Done::OnFolder => "",
+    };
+    println!("{what}{by}");
+    Ok(())
 }
 
 /// Runs the command of users `command`, with relative paths from `cwd`.

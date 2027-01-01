@@ -358,3 +358,82 @@ pub async fn set_public(client: &RemoteClient, name: &str, public: bool) -> Resu
     })
     .await
 }
+
+/// `Repos/List` of the repositories in the trash that the token manages: every page.
+pub async fn list_trashed(client: &RemoteClient) -> Result<Vec<pr::Repository>, Refused> {
+    let mut all = Vec::new();
+    let mut after = None;
+    loop {
+        let request = pr::ListRequest {
+            after: after.clone(),
+            limit: 2,
+            trashed: true,
+            ..Default::default()
+        };
+        let page = repos_call(client, |repos, options| async move {
+            repos
+                .list_with_options(request, options)
+                .await
+                .map(connectrpc::client::UnaryResponse::into_owned)
+        })
+        .await?;
+        after = page.repositories.last().map(|repo| repo.name.clone());
+        all.extend(page.repositories);
+        if !page.more {
+            return Ok(all);
+        }
+    }
+}
+
+/// `Repos/Rename` of `name` to `new_name`.
+pub async fn rename_repo(client: &RemoteClient, name: &str, new_name: &str) -> Result<(), Refused> {
+    let request = pr::RenameRequest {
+        name: name.to_owned(),
+        new_name: new_name.to_owned(),
+        ..Default::default()
+    };
+    repos_call(client, |repos, options| async move {
+        repos.rename_with_options(request, options).await.map(drop)
+    })
+    .await
+}
+
+/// `Repos/Delete` of `name`: when the server purges it, in milliseconds.
+pub async fn delete_repo(client: &RemoteClient, name: &str) -> Result<i64, Refused> {
+    let request = pr::DeleteRequest {
+        name: name.to_owned(),
+        ..Default::default()
+    };
+    repos_call(client, |repos, options| async move {
+        repos
+            .delete_with_options(request, options)
+            .await
+            .map(|answer| answer.into_owned().purged)
+    })
+    .await
+}
+
+/// `Repos/Restore` of `name`.
+pub async fn restore_repo(client: &RemoteClient, name: &str) -> Result<(), Refused> {
+    let request = pr::RestoreRequest {
+        name: name.to_owned(),
+        ..Default::default()
+    };
+    repos_call(client, |repos, options| async move {
+        repos.restore_with_options(request, options).await.map(drop)
+    })
+    .await
+}
+
+/// `Repos/Purge` of `name`, confirmed with `confirm`.
+pub async fn purge_repo(client: &RemoteClient, name: &str, confirm: &str) -> Result<(), Refused> {
+    let request = pr::PurgeRequest {
+        name: name.to_owned(),
+        confirm: confirm.to_owned(),
+        ..Default::default()
+    };
+    repos_call(client, |repos, options| async move {
+        repos.purge_with_options(request, options).await.map(drop)
+    })
+    .await
+}

@@ -10,6 +10,7 @@
     reason = "test helpers, each test file uses a part of them, and they may panic on bad fixtures"
 )]
 
+pub mod cut;
 pub mod keys;
 pub mod signin;
 
@@ -386,4 +387,21 @@ pub async fn commit<A: RepoApi>(
         .unwrap();
     assert_eq!(created.head, id);
     (id, created.version)
+}
+
+/// `target` as the server checks a call, having found its repository: a repository that
+/// `registry` holds by its name, by that name and its id, kept in `id`; any other target as
+/// it is.
+pub fn found<'a>(
+    registry: &urdd::registry::Registry,
+    target: urd_auth::Target<'a>,
+    id: &'a mut String,
+) -> urd_auth::Target<'a> {
+    if let urd_auth::Target::Repo(name) = target
+        && let Some(found) = registry.id_of(name)
+    {
+        *id = found.to_string();
+        return urd_auth::Target::Known { name, id };
+    }
+    target
 }

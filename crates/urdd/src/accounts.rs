@@ -81,6 +81,7 @@ impl Caller {
                 managed.scope.iter().any(|reached| match reached {
                     Repos::All => true,
                     Repos::One(name) => name == repo,
+                    // Each by its name, once the caller was read.
                     Repos::Id { .. } | Repos::Created => false,
                 }) || managed
                     .made
@@ -321,11 +322,26 @@ impl<E: Env> Service<E> {
             return Ok(Caller::Admin(caller.user));
         }
         let (caller, scope) = self.verifier.users_of(token, now).map_err(refused)?;
+        let registry = self.roster.registry();
+        // A repository by its id, by its name now; one that is gone, left out.
+        let scope: Vec<Repos> = scope
+            .into_iter()
+            .filter_map(|repo| match repo {
+                Repos::Id { id, .. } => id
+                    .strip_prefix(urd_auth::ID_PREFIX)
+                    .and_then(|id| id.parse().ok())
+                    .and_then(|id| registry.name_of(id))
+                    .map(Repos::One),
+                repo => Some(repo),
+            })
+            .collect();
         if !scope.is_empty() {
             // What its user made, read at each call.
             let made = scope.contains(&Repos::Created).then(|| {
-                let made = self.roster.registry().made_by(&caller.user);
-                made.into_iter().collect()
+                let made = registry.made_by(&caller.user);
+                made.into_iter()
+                    .filter_map(|id| registry.name_of(id))
+                    .collect()
             });
             return Ok(Caller::Users(caller.user, Managed { scope, made }));
         }

@@ -50,6 +50,7 @@ use urd_types::agent::{AgentId, AgentProgram, Model};
 use crate::accounts::bearer;
 use crate::login::millis;
 use crate::names::RepoName;
+use crate::registry::Registry;
 use crate::roster::Roster;
 use crate::users::{User, UserName};
 
@@ -127,6 +128,21 @@ pub fn minted(
         },
         by: Some(by),
         expires,
+    }
+}
+
+/// `person`, each repository it asked for named by its id, with its name, as `registry`
+/// has them: the token reaches the repository by any of its names, its new one after a
+/// rename included, and never another repository that takes one of them.
+fn by_id(registry: &Registry, person: &mut Person) {
+    if let Via::Asked { repos, .. } = &mut person.via {
+        for repo in repos.iter_mut() {
+            if let Repos::One(name) = repo
+                && let Some(id) = registry.id_of(name)
+            {
+                *repo = Repos::of_id(&id.to_string(), name);
+            }
+        }
     }
 }
 
@@ -341,7 +357,8 @@ impl<E: Env> Minter<E> {
             agent: asked.agent.clone(),
         };
         let scope = asked.repos.intersection(&covered).cloned().collect();
-        let person = minted(&asked.user, &scope, asked.op, maker, expires);
+        let mut person = minted(&asked.user, &scope, asked.op, maker, expires);
+        by_id(self.roster.registry(), &mut person);
         let token = self.key.mint_person(&self.env, &person).map_err(|error| {
             tracing::error!(target: "urdd::mint", %error, "can't mint a token");
             ConnectError::unavailable(format!("can't mint a token: {error}"))
@@ -372,10 +389,19 @@ impl<E: Env> Minter<E> {
     ) -> Result<BTreeSet<RepoName>, ConnectError> {
         let mut covered = BTreeSet::new();
         for repo in asked {
-            match self
-                .verifier
-                .check_mint(token, Target::Repo(repo.as_str()), now)
-            {
+            let id = self
+                .roster
+                .registry()
+                .id_of(repo.as_str())
+                .map(|id| id.to_string());
+            let target = match &id {
+                Some(id) => Target::Known {
+                    name: repo.as_str(),
+                    id,
+                },
+                None => Target::Repo(repo.as_str()),
+            };
+            match self.verifier.check_mint(token, target, now) {
                 Ok(_) => {
                     covered.insert(repo.clone());
                 }

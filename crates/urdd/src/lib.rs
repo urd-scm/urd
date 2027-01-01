@@ -36,8 +36,14 @@
 //! - **the service of repositories** ([`catalog`]): made with their first grants in one
 //!   step ([`making`]), by an admin or the holder of the create right, such as a forge;
 //!   listed as the caller reads them; set public or private;
-//! - **an admin service** ([`admin`]) that makes and lists repositories, on a loopback
-//!   address of its own, for admin tokens alone;
+//! - **the life of a repository** ([`lifecycle`]), for its admins and the holders of the
+//!   manage right: renamed, the name it had still reaching it and the answer saying where
+//!   it moved ([`found`]), until another repository takes that name; deleted to the trash,
+//!   where no call reaches it, restored as it was, or purged with its grants, by a call or
+//!   once it stayed in the trash the configured days; each change durable before a call
+//!   sees it, and whole after a crash;
+//! - **an admin service** ([`admin`]) that makes, lists, renames, deletes, restores and
+//!   purges repositories, on a loopback address of its own, for admin tokens alone;
 //! - **TLS**, or plain HTTP on a loopback address only, unless told otherwise at the start;
 //! - **limits**: calls in flight, in all, per connection, and with no token per address,
 //!   bytes of requests being read, and the time of a call; past them a call fails at once,
@@ -63,7 +69,9 @@ pub mod config;
 mod convert;
 mod durable;
 pub mod folder;
+pub mod found;
 mod lander;
+pub mod lifecycle;
 mod limits;
 mod linger;
 mod log;

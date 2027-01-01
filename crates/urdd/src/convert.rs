@@ -71,13 +71,7 @@ fn convert_one<E: Env>(
         record_of(fs, at)?.id
     } else {
         let id = RepoId::draw(env).map_err(io_at("draw an id for", at))?;
-        let record = Record {
-            id,
-            name: name.clone(),
-            public: false,
-            made_by: String::new(),
-            made: 0,
-        };
+        let record = Record::first(id, name.clone(), false, "", 0);
         write_file(fs, &file, record.to_toml().as_bytes())?;
         id
     };

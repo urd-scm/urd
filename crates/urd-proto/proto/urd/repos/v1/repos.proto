@@ -1,10 +1,22 @@
-// The repositories of a server: made, listed, and set public or private, on the address
-// of the repositories: `POST https://host/urd.repos.v1.Repos/Create`.
+// The repositories of a server: made, listed, set public or private, renamed, deleted to
+// the trash, restored and purged, on the address of the repositories: `POST
+// https://host/urd.repos.v1.Repos/Create`.
 //
 // A repository has a permanent id, 32 lowercase hexadecimal digits, which never changes,
 // and a name, which its calls give: `/<name>/urd.repo.v1.Repo/...`. It is private, read by
 // the users its grants name, or public, read by anyone, with a token or without one: a
 // call with no token reads a public repository, and never writes one.
+//
+// A renamed repository keeps its old names: a call that gives one still reaches it, and
+// its answer carries the header `urd-moved-to: <name>`, the name it has now, until another
+// repository takes that old name, by a making or a renaming. A token made since
+// repositories had ids names them by id, and reaches the repository by any of its names,
+// never another one that takes a name it had.
+//
+// A deleted repository is in the trash: every call of it answers as one that is not there,
+// but `Restore` and `Purge`, and it keeps its name, its old names and its grants. The
+// server purges it once it has been in the trash for the days its configuration says (30
+// by default).
 //
 // Who calls what:
 //
@@ -19,6 +31,10 @@
 //   repositories its user made reads (`urdd token mint --user forge --op read --repo
 //   +created`).
 // - `SetPublic`: a token that administers the repository, or holds its users right.
+// - `Rename`, `Delete`, `Restore`, `Purge`: a token that manages the repository: one that
+//   administers it, or holds the manage right of it, of every repository, or of those its
+//   user made (`urdd token mint --user forge --op manage --repo +created`), a repository in
+//   the trash included.
 //
 // A repository the caller may not read is answered as one that is not there: the same
 // `not_found`, word for word, on every call of it.
@@ -30,13 +46,20 @@
 //   repository's, a grant of an operation that is none, more than 64 grants;
 // - with `permission_denied`, saying why: a `Create` by a token without the right, or whose
 //   first grant gives `admin` and that does not administer every repository; a `SetPublic`
-//   on a repository the caller reads but neither administers nor manages the users of;
+//   on a repository the caller reads but neither administers nor manages the users of; a
+//   `Rename`, `Delete` or `Purge` of a live repository the caller reads but does not
+//   manage;
 // - with `already_exists`, for a `Create` of a name that is taken: its detail, `Taken`,
 //   says whether the token's user made that repository, and if so its id, so that a caller
 //   whose answer was lost learns it by asking again; to any other caller it says only that
 //   the name is taken;
+// - with `already_exists`, for a `Rename` to a name a repository holds, in the trash
+//   included;
+// - with `invalid_argument`, for a `Purge` whose `confirm` is not the repository's name;
 // - with `not_found`, for a `Create` whose first grant names a user that is not there, and
-//   a `SetPublic` of a repository that is not there or that the caller may not read.
+//   a call of a repository that is not there or that the caller may not read: a `Restore`
+//   or a `Purge` of one in the trash, to a caller that does not manage it, and every other
+//   call of one in the trash.
 
 syntax = "proto3";
 
@@ -52,6 +75,18 @@ service Repos {
   // Makes a repository public or private: from the next call, a call with no token reads
   // it, or no longer does.
   rpc SetPublic(SetPublicRequest) returns (SetPublicResponse);
+  // Gives a repository a new name; the name it had still reaches it, until another
+  // repository takes it.
+  rpc Rename(RenameRequest) returns (RenameResponse);
+  // Deletes a repository to the trash, where it stays, whole, for the days the server's
+  // configuration says, then is purged.
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  // Restores a repository from the trash, as it was. A live repository is left as it is.
+  rpc Restore(RestoreRequest) returns (RestoreResponse);
+  // Removes a repository, live or in the trash, for good, with its grants: its names are
+  // free once it is gone. Answered once the purge began; the server finishes it, even
+  // after a crash.
+  rpc Purge(PurgeRequest) returns (PurgeResponse);
 }
 
 message CreateRequest {
@@ -92,6 +127,8 @@ message ListRequest {
   uint32 limit = 2;
   // Only the repositories the token's user made.
   bool made = 3;
+  // The repositories in the trash, in place of the live ones: those the caller manages.
+  bool trashed = 4;
 }
 
 // A repository, as a list gives it.
@@ -107,6 +144,11 @@ message Repository {
   int64 created = 4;
   // Whether the token's user made it.
   bool made = 5;
+  // The names it had, the newest first: each still reaches it.
+  repeated string old_names = 6;
+  // When it was deleted, in milliseconds since the Unix epoch, if it is in the trash; 0
+  // otherwise.
+  int64 deleted = 7;
 }
 
 message ListResponse {
@@ -124,3 +166,38 @@ message SetPublicRequest {
 }
 
 message SetPublicResponse {}
+
+message RenameRequest {
+  // The repository's name, or one of its old names.
+  string name = 1;
+  // Its new name.
+  string new_name = 2;
+}
+
+message RenameResponse {}
+
+message DeleteRequest {
+  // The repository's name, or one of its old names.
+  string name = 1;
+}
+
+message DeleteResponse {
+  // When the server purges it unless it is restored, in milliseconds since the Unix epoch.
+  int64 purged = 1;
+}
+
+message RestoreRequest {
+  // The name of the repository in the trash.
+  string name = 1;
+}
+
+message RestoreResponse {}
+
+message PurgeRequest {
+  // The repository's name: of one in the trash, or of a live one, or one of its old names.
+  string name = 1;
+  // The repository's name again, as it is now, so that a purge is never asked by mistake.
+  string confirm = 2;
+}
+
+message PurgeResponse {}
