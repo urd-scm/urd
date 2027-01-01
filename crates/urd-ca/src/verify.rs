@@ -1,7 +1,7 @@
 //! The checks of a certificate at each handshake of a link, on both sides.
 //!
 //! A node checks the certificate of the node at the other end, whether it opened the link
-//! or accepted it ([`Trust::check`]), in this order:
+//! or accepted it (`Trust::check`), in this order:
 //!
 //! 1. it reads as a certificate;
 //! 2. the cluster's authority signed it, directly: the one trust anchor is the authority's

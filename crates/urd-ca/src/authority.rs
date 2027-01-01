@@ -332,6 +332,20 @@ impl From<Serial> for SerialNumber {
 }
 
 /// The time `at` as the certificate generator takes it.
+/// `at`, for people and logs, to the second, in UTC: `2027-01-08 12:00:00 UTC`.
+pub fn utc(at: SystemTime) -> String {
+    let at = date(at);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
 fn date(at: SystemTime) -> time::OffsetDateTime {
     let seconds = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);

@@ -15,7 +15,7 @@
 //! not follow from the secret, so that a caller without the secret learns nothing:
 //!
 //! 1. the secret: its SHA-256 compared with the record's in constant time, each byte read
-//!    whatever the ones before gave ([`same`]);
+//!    whatever the ones before gave (`same`, below);
 //! 2. the expiry, by the clock of the environment: a token is refused from the second it
 //!    expires;
 //! 3. the roles asked: every one must be among those the token gives.

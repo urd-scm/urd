@@ -48,7 +48,16 @@
 //! # The checks of a link
 //!
 //! See [`verify`] for the checks of each handshake, and [`join`] for the check of the
-//! authority by a node that joins.
+//! authority by a node that joins, and of the certificate it gets.
+//!
+//! # What this crate does not read
+//!
+//! No X.509 parser is written here: a certificate is made by `rcgen`, and read by
+//! `rustls-webpki` alone, which checks its chain, its time and its usages, and gives its
+//! URIs, its serial and its public key. Its dates, which webpki does not give, are kept
+//! beside it where they are needed: in the node's file, and in the answers of a join and
+//! of a renewal, checked against the certificate with webpki at both ends
+//! ([`join::check_issued`]).
 //!
 //! # Keys
 //!
@@ -76,6 +85,7 @@ pub mod verify;
 
 pub use authority::{
     AUTHORITY_LIFETIME, Authority, AuthorityError, Fingerprint, Issued, NODE_LIFETIME, Validity,
+    utc,
 };
 pub use key::{KeyError, PublicKey, SecretKey};
 pub use link::{Identity, Link, LinkError, Links};

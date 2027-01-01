@@ -115,43 +115,76 @@ fn a_certificate_a_join_gives_is_checked_in_full() {
     let issued = authority
         .issue(&env, node(4), roles("meta"), &key.public(), now)
         .unwrap();
-    let peer =
-        join::check_issued(&env, authority.cert(), &issued.cert, node(4), &key.public()).unwrap();
+    let check = |cert, n, key: &SecretKey, validity| {
+        join::check_issued(
+            &env,
+            authority.cert(),
+            cert,
+            (node(n), &key.public()),
+            validity,
+        )
+    };
+    let peer = check(&issued.cert, 4, &key, issued.validity).unwrap();
     assert_eq!(peer.roles, roles("meta"));
     assert!(
-        join::check_issued(&env, authority.cert(), &issued.cert, node(5), &key.public()).is_err(),
+        check(&issued.cert, 5, &key, now).is_err(),
         "for another node"
     );
     let another_key = SecretKey::generate(&env).unwrap();
     assert!(
-        join::check_issued(
-            &env,
-            authority.cert(),
-            &issued.cert,
-            node(4),
-            &another_key.public()
-        )
-        .is_err(),
+        check(&issued.cert, 4, &another_key, now).is_err(),
         "of another key"
     );
     let forged = other
         .issue(&env, node(4), roles("meta"), &key.public(), now)
         .unwrap();
     assert!(
-        join::check_issued(&env, authority.cert(), &forged.cert, node(4), &key.public()).is_err(),
+        check(&forged.cert, 4, &key, now).is_err(),
         "signed by another authority"
     );
-    let past = Validity {
-        not_before: env.now() - Duration::from_hours(48),
-        not_after: env.now() - Duration::from_hours(24),
-    };
+    let past = Validity::from_now(
+        env.now() - Duration::from_hours(48),
+        Duration::from_hours(24),
+    );
     let old = authority
         .issue(&env, node(4), roles("meta"), &key.public(), past)
         .unwrap();
-    assert!(
-        join::check_issued(&env, authority.cert(), &old.cert, node(4), &key.public()).is_err(),
-        "expired"
-    );
+    assert!(check(&old.cert, 4, &key, past).is_err(), "expired");
+}
+
+#[test]
+fn a_certificate_said_to_hold_longer_or_shorter_than_it_does_is_refused() {
+    let env = RealEnv::new();
+    let authority = Authority::generate(&env).unwrap();
+    let key = SecretKey::generate(&env).unwrap();
+    let validity = Validity::from_now(env.now(), urd_ca::NODE_LIFETIME);
+    let issued = authority
+        .issue(&env, node(4), roles("meta"), &key.public(), validity)
+        .unwrap();
+    let second = Duration::from_secs(1);
+    let said = [
+        (validity.not_before, validity.not_after + second),
+        (validity.not_before, validity.not_after - second),
+        (validity.not_before + second, validity.not_after),
+        (validity.not_before - second, validity.not_after),
+    ];
+    for (not_before, not_after) in said {
+        let claimed = Validity {
+            not_before,
+            not_after,
+        };
+        assert!(
+            join::check_issued(
+                &env,
+                authority.cert(),
+                &issued.cert,
+                (node(4), &key.public()),
+                claimed
+            )
+            .is_err(),
+            "{claimed:?} taken for {validity:?}"
+        );
+    }
 }
 
 #[test]

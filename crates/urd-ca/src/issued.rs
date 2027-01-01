@@ -161,10 +161,10 @@ fn parse_issued(path: &Path, serial: Serial, bytes: &[u8]) -> Result<IssuedRecor
                 );
             }
             ("not_before", DeValue::Integer(n)) => {
-                not_before = Some(time_of(name, n).map_err(wrong)?)
+                not_before = Some(time_of(name, n).map_err(wrong)?);
             }
             ("not_after", DeValue::Integer(n)) => {
-                not_after = Some(time_of(name, n).map_err(wrong)?)
+                not_after = Some(time_of(name, n).map_err(wrong)?);
             }
             ("how", DeValue::String(text)) => how = Some(text.to_string()),
             _ => return Err(wrong(format!("{name}: unknown key, or not of its kind"))),

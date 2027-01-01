@@ -5,11 +5,13 @@
 //! [`JOIN_ALPN`] alone by ALPN, with no certificate of its own. It takes the handshake only
 //! if the other end presents the authority's own certificate, the one whose fingerprint
 //! the token carries, and signs the handshake with the authority's key
-//! ([`crate::verify::Pinned`]): so the token goes to the holder of that key alone, never to
+//! (`Pinned`, in [`crate::verify`]): so the token goes to the holder of that key alone, never to
 //! another node of the cluster, nor to anyone between. Over that connection it sends the
-//! token, its node's number and its public key, and gets a certificate back, which it
-//! checks in full before it keeps it ([`check_issued`]): signed by that authority, holding
-//! now, naming its node, of its key.
+//! token, its node's number and its public key, and gets a certificate back, with the time
+//! it holds, which it checks in full before it keeps it ([`check_issued`]): signed by that
+//! authority, holding now, naming its node, of its key, and holding over that time exactly,
+//! which the node keeps to know when to renew. A renewal's certificate, which comes over a
+//! link, is checked the same way.
 //!
 //! **The authority's node** tells a join from a link by the greeting's ALPN ([`is_join`]),
 //! and serves it with [`server_config`]: its own certificate and key, no certificate asked
@@ -17,6 +19,7 @@
 //! that joins, as [`crate::token`] and [`crate::store::TokenStore`] say.
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::client::Resumption;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -26,7 +29,7 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use urd_env::{Env, Net as _, StreamOf};
 use webpki::KeyUsage;
 
-use crate::authority::{Authority, Fingerprint};
+use crate::authority::{Authority, Fingerprint, Validity};
 use crate::key::PublicKey;
 use crate::link::{HANDSHAKE, LinkError, certified, provider};
 use crate::node::NodeId;
@@ -117,10 +120,13 @@ pub async fn connect<E: Env>(
         .map_err(|_| LinkError::TimedOut)?
 }
 
-/// Checks the certificate `cert` a join gave the node `node` for its key `key`: signed by
-/// the authority of the certificate `authority`, directly; holding now, by the clock of
-/// `env`; allowing both sides of a link; naming `node`, strictly; of `key`. Gives what it
-/// names.
+/// Checks the certificate `cert` the authority gave the node `node` for its key `key`, at a
+/// join or a renewal, said to hold over `validity`: signed by the authority of the
+/// certificate `authority`, directly; holding now, by the clock of `env`; allowing both
+/// sides of a link; naming `node`, strictly; of `key`; and holding over `validity` exactly,
+/// which the node keeps to know when to renew: the certificate is checked to hold at both
+/// ends of it, and to hold no second before nor after, so that `validity` is the
+/// certificate's own without a parser of its dates. Gives what it names.
 ///
 /// # Errors
 ///
@@ -129,8 +135,8 @@ pub fn check_issued<E: Env>(
     env: &E,
     authority: &CertificateDer<'_>,
     cert: &CertificateDer<'_>,
-    node: NodeId,
-    key: &PublicKey,
+    (node, key): (NodeId, &PublicKey),
+    validity: Validity,
 ) -> Result<Peer, LinkError> {
     let wrong =
         |why: String| LinkError::Identity(format!("the certificate the authority gave: {why}"));
@@ -138,19 +144,38 @@ pub fn check_issued<E: Env>(
         .map_err(|error| wrong(format!("the authority's certificate: {error:?}")))?;
     let parsed =
         webpki::EndEntityCert::try_from(cert).map_err(|error| wrong(format!("{error:?}")))?;
-    let now = unix(env.now()).ok_or_else(|| wrong("a clock before 1970".to_owned()))?;
-    for usage in [KeyUsage::client_auth(), KeyUsage::server_auth()] {
+    let holds_at = |at: SystemTime, usage: KeyUsage| {
+        let at = unix(at).ok_or_else(|| wrong("a time before 1970".to_owned()))?;
         parsed
             .verify_for_usage(
                 ED25519_ONLY.all,
                 std::slice::from_ref(&anchor),
                 &[],
-                now,
+                at,
                 usage,
                 None,
                 None,
             )
-            .map_err(|error| wrong(format!("{error:?}")))?;
+            .map(|_| ())
+            .map_err(|error| wrong(format!("{error:?}")))
+    };
+    for usage in [KeyUsage::client_auth(), KeyUsage::server_auth()] {
+        holds_at(env.now(), usage)?;
+    }
+    let second = Duration::from_secs(1);
+    let Validity {
+        not_before,
+        not_after,
+    } = validity;
+    let before = not_before.checked_sub(second).unwrap_or(UNIX_EPOCH);
+    let bounds_hold = holds_at(not_before, KeyUsage::server_auth()).is_ok()
+        && holds_at(not_after, KeyUsage::server_auth()).is_ok()
+        && (before == not_before || holds_at(before, KeyUsage::server_auth()).is_err())
+        && holds_at(not_after + second, KeyUsage::server_auth()).is_err();
+    if !bounds_hold {
+        return Err(wrong(
+            "it does not hold over the time it was said to".to_owned(),
+        ));
     }
     let peer = Peer::from_cert(&parsed).map_err(|error| wrong(error.to_string()))?;
     if peer.node != node {
