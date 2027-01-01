@@ -331,8 +331,8 @@ pub(crate) struct Receiver {
 #[derive(Debug, Default)]
 struct Slot {
     receiving: Option<Receiving>,
-    /// The last snapshot installed since the node started, and the vote its install
-    /// answered.
+    /// The last snapshot installed since the node started, or found no newer than what
+    /// the node held, under the vote of its sender, which its install answered.
     installed: Option<([u8; 32], Vote)>,
 }
 
@@ -413,7 +413,7 @@ impl Receiver {
         {
             return Ok(Received::Installed(vote));
         }
-        let id = chunk.id;
+        let (id, asked) = (chunk.id, chunk.vote);
         let whole = take(env, dir, &mut slot.receiving, chunk, trust_all)
             .await
             .map_err(|error| format!("receiving a snapshot: {error}"))?;
@@ -427,7 +427,12 @@ impl Receiver {
         let marked = Installing::new(&self.installing, id);
         let vote = install(path, header).await?;
         drop(marked);
-        slot.installed = Some((id, vote));
+        // The consensus answers a higher vote, and installs nothing, to a sender whose vote
+        // it no longer holds: only an install under the sender's vote is remembered, else
+        // a later sender of the same snapshot would be told it is installed.
+        if vote == asked {
+            slot.installed = Some((id, vote));
+        }
         Ok(Received::Installed(vote))
     }
 }
