@@ -741,6 +741,17 @@ impl<E: Env> LocalMeta<E> {
         shared.settled.stop();
     }
 
+    /// Fails as every later call would once the store stopped: closed, or poisoned by an
+    /// error of its disk or by [`LocalMeta::abandon`]. Reads memory only: for a caller that
+    /// must know whether the store still works, as a group over it does, without a commit.
+    ///
+    /// # Errors
+    ///
+    /// [`MetaError::Closed`] or [`MetaError::Poisoned`].
+    pub fn check_running(&self) -> Result<(), MetaError> {
+        self.shared.status.check()
+    }
+
     /// Validates `txn` and queues it for the committer.
     fn submit(&self, txn: Txn) -> Result<oneshot::Receiver<Result<Outcome, MetaError>>, MetaError> {
         let shared = &self.shared;
