@@ -192,6 +192,36 @@ fn a_bubble_made_ready_holds_nothing_and_its_first_put_finds_its_store() {
     });
 }
 
+/// A bubble made ready, in a repository that defers or not, has its first segment
+/// durably, with its folder's entry: a power cut right after leaves it, so the first put
+/// in it starts no segment, and its barrier syncs no folder.
+#[test]
+fn a_bubble_made_ready_has_its_first_segment_durably() {
+    for defer in [false, true] {
+        let mut machine = Machine::new(6);
+        machine.run(move |env| async move {
+            let options = Options::default().with_defer(defer);
+            let local = Local::init(env.clone(), &repo(), options).await.unwrap();
+            local.make_bubble(&bubble()).await.unwrap();
+            // Held open when the power goes.
+            std::mem::forget(local);
+        });
+        machine.crash();
+        let put = objects(2);
+        let segments = machine.run(move |env| async move {
+            let segments = env.fs().read_dir(&folder().join("objects")).unwrap();
+            let options = Options::default().with_defer(defer);
+            let local = Local::open(env.clone(), &repo(), options).await.unwrap();
+            put_all(&local, &put).await;
+            local.barrier().await.unwrap();
+            assert!(holds_all(&local, &put).await);
+            local.close().await.unwrap();
+            segments.len()
+        });
+        assert_eq!(segments, 1, "defer {defer}");
+    }
+}
+
 /// The public part of the bubble numbered `n`.
 fn part_of(n: u8) -> Namespace {
     Namespace::PUBLIC.in_bubble(BubbleId::from_bytes([n; 16]))
@@ -237,6 +267,67 @@ fn past_its_bound_a_repository_closes_the_stores_least_used_and_opens_them_again
             "defer {defer}: a store closed past the bound lost objects"
         );
     }
+}
+
+#[test]
+fn bubbles_opened_ahead_at_once_are_those_made_out_of_the_trash_within_the_bound() {
+    for defer in [false, true] {
+        let mut machine = Machine::new(6);
+        let put: Vec<(Namespace, Object)> = (0..4u8)
+            .map(|n| (part_of(n + 1), Object::numbered(u64::from(n), 900)))
+            .collect();
+        machine.run(move |env| async move {
+            let local = Local::init(env.clone(), &repo(), options_of(defer, 5))
+                .await
+                .unwrap();
+            put_all(&local, &put).await;
+            local.barrier().await.unwrap();
+            local.drop_bubbles(&[bubble_of(4)]).await.unwrap();
+            local.close().await.unwrap();
+
+            // Opened again: none open, until asked. Bubble 5 was never put in, and 4 is in
+            // the trash: both passed over, and neither gets a folder.
+            let local = Local::open(env.clone(), &repo(), options_of(defer, 5))
+                .await
+                .unwrap();
+            assert_eq!(local.open_bubble_stores(), 0);
+            let asked: Vec<BubbleId> = (1..=5).map(bubble_of).collect();
+            local.open_bubbles(&asked).await.unwrap();
+            assert_eq!(local.open_bubble_stores(), 3);
+            for n in [4, 5] {
+                let dir = repo().join(BUBBLES_DIR).join(bubble_of(n).to_string());
+                assert!(!is_dir(&env, &dir), "bubble {n} has a folder");
+            }
+            assert!(holds_all(&local, &put[..3]).await);
+            assert!(
+                !local
+                    .has_in(&part_of(4), put[3].1.id)
+                    .await
+                    .unwrap_or(false)
+            );
+            local.close().await.unwrap();
+
+            // Never past the bound: those no call took for the longest close.
+            let local = Local::open(env.clone(), &repo(), options_of(defer, 2))
+                .await
+                .unwrap();
+            local.open_bubbles(&asked).await.unwrap();
+            assert_eq!(local.open_bubble_stores(), 2);
+            assert!(holds_all(&local, &put[..3]).await);
+            assert!(local.open_bubble_stores() <= 2);
+            local.close().await.unwrap();
+        });
+    }
+}
+
+/// The bubble numbered `n`.
+fn bubble_of(n: u8) -> BubbleId {
+    BubbleId::from_bytes([n; 16])
+}
+
+/// The options of the tests: deferring or not, with at most `open` stores of bubbles open.
+fn options_of(defer: bool, open: usize) -> Options {
+    Options::default().with_defer(defer).with_open_bubbles(open)
 }
 
 #[test]
