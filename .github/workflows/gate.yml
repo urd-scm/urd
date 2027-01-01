@@ -345,4 +345,5 @@ jobs:
     if: inputs.cluster
     uses: ./.github/workflows/cluster.yml
     with:
-      seeds: ${{ inputs.cluster_seeds }}
+      # A number, as the called workflow's input wants: the dispatch gives it as text.
+      seeds: ${{ fromJSON(inputs.cluster_seeds) }}
