@@ -501,7 +501,8 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
     /// Makes ready the store of the public part of `bubble`, which holds nothing yet, so
     /// that the first put in it does not pay for its making: for a workspace just made. It
     /// changes nothing a call sees: the bubble holds nothing, before as after. A bubble in
-    /// the trash is refused with [`StoreError::InTrash`].
+    /// the trash is refused with [`StoreError::InTrash`]. A store may answer once the
+    /// making is under way, and finish it aside: a call in the bubble then waits for it.
     ///
     /// The default does nothing: a store that keeps no bubbles, or makes nothing for one,
     /// has nothing to make ready.

@@ -232,12 +232,14 @@
 //! [`Local`] keeps bubbles ([`urd_store::Namespace::Bubble`] and
 //! [`urd_store::Namespace::BubbleRegion`]), as it keeps regions: each namespace of a bubble
 //! is a store of objects of its own, made by the first put in it or by
-//! [`ObjectBackend::make_bubble`], which starts its first segment too, never by a read,
-//! opened at the first call that needs it or ahead, several at once, by
-//! [`ObjectBackend::open_bubbles`], synced by a barrier if it was put in since the last
-//! one, several at once, and closed by the close. At most
-//! [`Options::open_bubbles`] stores stay open: past that, opening one closes, each synced
-//! first, those no call took for the longest time, never one a call holds. A bubble's stores
+//! [`ObjectBackend::make_bubble`], which starts its first segment too, on a task of its own
+//! that the first call needing the store waits for, never by a read, opened at the first
+//! call that needs it or ahead, several at once, by [`ObjectBackend::open_bubbles`], synced
+//! by a barrier if it was put in since the last one, several at once, and closed by the
+//! close. Stores open side by side: an opening waits for no other, only for another opening
+//! of the same store. At most [`Options::open_bubbles`] stores stay open: past that,
+//! opening one closes, each synced first, those no call took for the longest time, never
+//! one a call holds. A bubble's stores
 //! are in its folder, `bubbles/<id>/`: its public part in `objects/`, a region's namespace
 //! in it in `regions/<region>/`. Their indexes live in the metadata store under the keys
 //! that start with [`BUBBLE_INDEX_PREFIX`], the bubble's id, `/`, then the same names:
@@ -1638,16 +1640,24 @@ impl<E: Env> ObjectBackend for Local<E> {
     /// of it ([`SegStore::start`](urd_segstore::SegStore::start)), so that the first put in
     /// it starts none, and the barrier after it syncs no folder. See
     /// [Bubbles](crate#bubbles).
+    ///
+    /// It answers once the bubble is found out of the trash, and the making is under way on
+    /// a task of its own, which no barrier waits for: a call that needs the store waits for
+    /// it, and the close too. A failure there leaves the making to the first put.
     async fn make_bubble(&self, bubble: &BubbleId) -> Result<(), StoreError> {
         self.check_writable()?;
         let bubbles = &self.inner.stores.bubbles;
-        let store = bubbles.store(&(*bubble, None), true).await?;
-        if let Some(store) = store {
+        if bubbles.marked(&[*bubble]).await?.contains_key(bubble) {
+            return Err(StoreError::InTrash { bubble: *bubble });
+        }
+        let id = *bubble;
+        let start = move |store: Arc<SegStore<E>>| async move {
             store
                 .start()
                 .await
-                .map_err(|error| bubble_failed(bubble, error))?;
-        }
+                .map_err(|error| bubble_failed(&id, error))
+        };
+        bubbles.make_aside((id, None), start).await?;
         Ok(())
     }
 
