@@ -31,7 +31,7 @@ sha2.workspace = true
 # The dates of a certificate, as the certificate generator takes them.
 time.workspace = true
 # The wait for a link's handshake, and its byte that says the link is ready.
-tokio = { workspace = true, features = ["io-util", "time"] }
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 tokio-rustls.workspace = true
 # The files of a node and of the authority.
 toml.workspace = true

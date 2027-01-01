@@ -11,12 +11,15 @@
 //! 4. its extended key usage allows the side it is on: a client's authentication for the
 //!    node that opened the link, a server's for the node that accepted it;
 //! 5. it names a node, strictly ([`Peer::from_cert`]);
-//! 6. its serial is not revoked, in the list as it is at this handshake.
+//! 6. its serial is not revoked, and its node not removed, in the list as it is at this
+//!    handshake ([`crate::revoked`]).
 //!
 //! The signatures are of Ed25519 alone, the certificate's and the handshake's: every key of
 //! a cluster is one. A link is TLS 1.3, with no resumption of sessions: each connection
 //! checks its certificates again, so that a revoked or expired one is refused at its next
-//! connection.
+//! connection. A link open already when the list changes is checked again by the server
+//! that runs it: at every call, and when the list is read again, when it is closed if its
+//! certificate is refused now.
 
 use std::fmt;
 use std::sync::Arc;
@@ -150,7 +153,7 @@ impl<E: Env> Trust<E> {
         )
         .map_err(pki_error)?;
         let peer = Peer::from_cert(&cert).map_err(|error: NotANode| other(error))?;
-        if self.revoked.contains(&peer.serial) {
+        if self.revoked.refuses(&peer) {
             return Err(Error::InvalidCertificate(CertificateError::Revoked));
         }
         Ok(peer)

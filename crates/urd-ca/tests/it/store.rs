@@ -56,11 +56,13 @@ fn the_node_file_reads_back_as_it_was_written() {
             .write_node(&NodeFile {
                 identity,
                 authority: "10.0.0.1:7702".to_owned(),
+                authority_node: Some(node(1)),
             })
             .await
             .unwrap();
         let read = files.node().await.unwrap().unwrap();
         assert_eq!(read.authority, "10.0.0.1:7702");
+        assert_eq!(read.authority_node, Some(node(1)));
         assert_eq!(read.identity.cert(), &cert);
         assert_eq!(read.identity.validity(), validity);
         assert_eq!(read.identity.peer(), &peer);
@@ -86,6 +88,7 @@ fn the_files_of_keys_are_private() {
             .write_node(&NodeFile {
                 identity,
                 authority: String::new(),
+                authority_node: None,
             })
             .await
             .unwrap();
@@ -189,4 +192,60 @@ fn a_node_is_held_while_a_certificate_of_it_holds_and_is_not_revoked() {
             "not once revoked"
         );
     });
+}
+
+#[test]
+fn a_node_removed_is_written_with_its_serials_and_readmitted_with_them_kept() {
+    let scratch = Scratch::new();
+    let env = RealEnv::new();
+    let files = Files::new(env.clone(), &scratch.dir);
+    let authority = Authority::generate(&env).unwrap();
+    let key = urd_ca::SecretKey::generate(&env).unwrap();
+    let validity = urd_ca::Validity::from_now(env.now(), urd_ca::NODE_LIFETIME);
+    let issued = authority
+        .issue(&env, node(9), roles("meta"), &key.public(), validity)
+        .unwrap();
+    let (first, second): (Serial, Serial) = ("0a01".parse().unwrap(), "0a02".parse().unwrap());
+    run(async {
+        files
+            .record_issued(&issued, node(9), roles("meta"), "join")
+            .await
+            .unwrap();
+        files
+            .revoke(vec![(first.clone(), "another".to_owned())])
+            .await
+            .unwrap();
+        let revoked = files
+            .remove_node(node(9), vec![(issued.serial.clone(), "node 9".to_owned())])
+            .await
+            .unwrap();
+        assert_eq!(revoked, 1);
+        let list = files.revoked().await.unwrap();
+        assert!(list.contains_node(node(9)));
+        assert!(list.contains(&issued.serial) && list.contains(&first));
+        assert!(!files.node_held(node(9), env.now()).await.unwrap());
+        // Removed again: nothing new.
+        assert_eq!(files.remove_node(node(9), vec![]).await.unwrap(), 0);
+        // Back with a new join: the node is taken out of the list, every serial of it kept.
+        assert!(
+            files
+                .readmit_node(node(9), vec![(second.clone(), "node 9".to_owned())])
+                .await
+                .unwrap()
+        );
+        let list = files.revoked().await.unwrap();
+        assert!(!list.contains_node(node(9)));
+        assert!(list.contains(&issued.serial) && list.contains(&first) && list.contains(&second));
+        assert!(
+            !files.readmit_node(node(9), vec![]).await.unwrap(),
+            "it was not removed any more"
+        );
+    });
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test reads the list the code wrote"
+    )]
+    let text = std::fs::read_to_string(scratch.dir.join("cluster").join(REVOKED_FILE)).unwrap();
+    assert!(text.starts_with("# Revoked certificates"), "{text}");
+    assert!(!text.contains("node 0000000000000009 "), "{text}");
 }

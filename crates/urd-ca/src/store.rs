@@ -5,7 +5,7 @@
 //! | `cluster/` | what follows | every node | 0700 |
 //! | `authority.pem` | the authority's certificate, which every link is checked against | every node | |
 //! | `node.toml` | the node's certificate and private key, when it holds, and where it renews | every node | 0600 |
-//! | `revoked` | the serials of revoked certificates (see [`crate::revoked`]) | every node | |
+//! | `revoked` | the serials of revoked certificates, and the nodes removed (see [`crate::revoked`]) | every node | |
 //! | `authority/` | what follows | the authority's node | 0700 |
 //! | `authority/key.pem` | the authority's private key | the authority's node | 0600 |
 //! | `authority/tokens/` | a record per join token: `<id>.token` until it is used, then `<id>.used` (see [`TokenStore`]) | the authority's node | 0700, its files 0600 |
@@ -35,8 +35,10 @@ use zeroize::Zeroizing;
 use crate::authority::{Authority, Validity};
 use crate::key::SecretKey;
 use crate::link::Identity;
+use crate::node::NodeId;
+use crate::peer::Serial;
 use crate::pem;
-use crate::revoked::{self, Revoked};
+use crate::revoked::{self, NODE_LINE, Revoked};
 
 pub use crate::issued::IssuedRecord;
 pub use crate::tokens::{Granted, TokenError, TokenStore};
@@ -132,6 +134,8 @@ pub struct NodeFile {
     /// The address of the authority's node, where the node renews its certificate, as
     /// `host:port`; empty on the authority's node, which renews its own.
     pub authority: String,
+    /// The authority's node, which the link of a renewal must reach; none on that node.
+    pub authority_node: Option<NodeId>,
 }
 
 /// The files of the cluster in one data folder, through one environment.
@@ -292,8 +296,73 @@ impl<E: Env> Files<E> {
     /// # Errors
     ///
     /// [`StoreError`] if the list can't be read, or written: then it is as it was.
-    pub async fn revoke(&self, serials: Vec<(crate::Serial, String)>) -> Result<usize, StoreError> {
-        let before = self.revoked().await?;
+    pub async fn revoke(&self, serials: Vec<(Serial, String)>) -> Result<usize, StoreError> {
+        self.change_list(serials, |_, _| {}).await
+    }
+
+    /// Removes the node `node` from the cluster: adds it to the list, with its serials
+    /// `serials`, each with its comment, written whole; gives how many serials were not
+    /// there. Every certificate of the node is refused from then on, whatever its serial.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] if the list can't be read, or written: then it is as it was.
+    pub async fn remove_node(
+        &self,
+        node: NodeId,
+        serials: Vec<(Serial, String)>,
+    ) -> Result<usize, StoreError> {
+        let at = crate::authority::utc(self.env.now());
+        self.change_list(serials, |text, list| {
+            if list.insert_node(node) {
+                // Writing to a string never fails.
+                let _ = writeln!(text, "{NODE_LINE}{node}  # removed {at}");
+            }
+        })
+        .await
+    }
+
+    /// Takes the node `node` out of the list, for a new join of it, and adds its serials
+    /// `serials`, each with its comment, so that no certificate made for it before opens
+    /// anything again; written whole. Gives whether the node was removed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] if the list can't be read, or written: then it is as it was.
+    pub async fn readmit_node(
+        &self,
+        node: NodeId,
+        serials: Vec<(Serial, String)>,
+    ) -> Result<bool, StoreError> {
+        let mut was = false;
+        let gone = format!("{NODE_LINE}{node}");
+        self.change_list(serials, |text, list| {
+            was = list.contains_node(node);
+            if was {
+                let kept: String = text
+                    .split_inclusive('\n')
+                    .filter(|line| {
+                        line.split_once('#')
+                            .map_or(*line, |(before, _)| before)
+                            .trim()
+                            != gone
+                    })
+                    .collect();
+                *text = kept;
+            }
+        })
+        .await?;
+        Ok(was)
+    }
+
+    /// Adds the serials `serials` to the list, each with its comment, after `change` saw
+    /// the text and the list, written whole; gives how many serials were not there.
+    async fn change_list(
+        &self,
+        serials: Vec<(Serial, String)>,
+        change: impl FnOnce(&mut String, &mut Revoked),
+    ) -> Result<usize, StoreError> {
+        let mut seen = self.revoked().await?;
         let file = self.dir.join(REVOKED_FILE);
         let mut text = match self.read(&file).await? {
             Some(bytes) => {
@@ -304,8 +373,8 @@ impl<E: Env> Files<E> {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
+        change(&mut text, &mut seen);
         let mut added = 0;
-        let mut seen = before;
         for (serial, comment) in serials {
             let line = format!("{serial}  # {comment}\n");
             if seen.insert(serial) {
@@ -351,6 +420,7 @@ fn node_text(node: &NodeFile) -> Zeroizing<String> {
          not_before = {not_before}\n\
          not_after = {not_after}\n\
          authority = {authority}\n\
+         {authority_node}\
          cert = \"\"\"\n",
         node = identity.peer().node,
         roles = identity.peer().roles,
@@ -358,6 +428,9 @@ fn node_text(node: &NodeFile) -> Zeroizing<String> {
         not_before = seconds(validity.not_before),
         not_after = seconds(validity.not_after),
         authority = quoted(&node.authority),
+        authority_node = node
+            .authority_node
+            .map_or_else(String::new, |id| format!("authority_node = \"{id}\"\n")),
     );
     text.push_str(&cert);
     text.push_str("\"\"\"\nkey = \"\"\"\n");
@@ -386,6 +459,7 @@ pub(crate) fn quoted(text: &str) -> String {
 fn parse_node(text: &str) -> Result<NodeFile, String> {
     let table = DeTable::parse(text).map_err(|error| format!("not TOML: {}", error.message()))?;
     let (mut not_before, mut not_after, mut authority) = (None, None, None);
+    let mut authority_node = None;
     let (mut cert, mut key) = (None, None);
     for (name, value) in table.get_ref() {
         let name: &str = name.get_ref();
@@ -393,6 +467,12 @@ fn parse_node(text: &str) -> Result<NodeFile, String> {
             ("not_before", DeValue::Integer(n)) => not_before = Some(time_of(name, n)?),
             ("not_after", DeValue::Integer(n)) => not_after = Some(time_of(name, n)?),
             ("authority", DeValue::String(text)) => authority = Some(text.to_string()),
+            ("authority_node", DeValue::String(text)) => {
+                authority_node = Some(
+                    text.parse::<NodeId>()
+                        .map_err(|error| format!("authority_node: {error}"))?,
+                );
+            }
             ("cert", DeValue::String(text)) => {
                 cert = Some(
                     CertificateDer::from_pem_slice(text.as_bytes())
@@ -405,7 +485,7 @@ fn parse_node(text: &str) -> Result<NodeFile, String> {
                         .map_err(|error| format!("key: {error}"))?,
                 );
             }
-            ("not_before" | "not_after" | "authority" | "cert" | "key", _) => {
+            ("not_before" | "not_after" | "authority" | "authority_node" | "cert" | "key", _) => {
                 return Err(format!("{name}: not of its kind"));
             }
             _ => return Err(format!("{name}: unknown key")),
@@ -424,6 +504,7 @@ fn parse_node(text: &str) -> Result<NodeFile, String> {
     Ok(NodeFile {
         identity,
         authority: authority.ok_or("authority: missing")?,
+        authority_node,
     })
 }
 

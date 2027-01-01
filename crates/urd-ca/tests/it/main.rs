@@ -15,6 +15,7 @@ mod authority;
 mod join;
 mod links;
 mod names;
+mod revoked;
 mod secrets;
 mod store;
 mod tokens;
