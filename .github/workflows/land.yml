@@ -2,8 +2,9 @@ name: Land
 
 # Landing under load, every week and on demand, each job on a runner of its own:
 # - a thousand clients landing at once onto one ref of urdd, run as the program it is, over the
-#   loopback; then the rules of landing checked on its store. The numbers go to the job's
-#   summary, and a run that lands fewer a second than its budget fails the job.
+#   loopback; then the rules of landing checked on its store. Each run is measured three
+#   times: the numbers go to the job's summary, and a run whose median lands fewer a second
+#   than its budget fails the job.
 # - the simulation of a thousand agents landing at once under faults, at full size (five
 #   thousand lands asked), then a sweep of seeds at a smaller size, and the seeds that found
 #   bugs in a release build. A failing seed prints how to run it alone.
