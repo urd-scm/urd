@@ -1233,7 +1233,7 @@ fn maker(sim: &mut Sim<'_>, shared: &Arc<Shared>, phase: &Arc<Mutex<Phase>>, out
 #[test]
 fn a_failed_sync_of_the_log_alone_stops_the_repository_as_a_failed_barrier_does() {
     let log = Written::default();
-    let _logging = tracing::subscriber::set_default(logging_to(&log));
+    let _logging = logging_to(&log);
     let outcomes = failed_sync(5, maker, [10, 20, 10]);
     let failing = in_phase(&outcomes, Phase::Failing);
     let first = failing

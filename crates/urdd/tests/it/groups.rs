@@ -25,19 +25,37 @@ use urd_meta::{Entry, Key, KeyRange, MetaBackend};
 use urd_types::id::{ChangesetId, ContentId};
 use urdd::{Config, folder};
 
-/// A subscriber that writes every event of level info or above to `log`.
-pub(crate) fn logging_to(log: &Written) -> impl tracing::Subscriber + Send + Sync + 'static {
+/// Writes every event of level info or above that this thread logs to `log`, until the
+/// guard it returns is dropped.
+///
+/// tracing keeps, for each place that logs, whether any subscriber wants its events. While
+/// only one subscriber exists, it asks only the subscriber of the thread that logs there
+/// first: a test on another thread, which has none, would then mark the place as wanted by
+/// none, and this thread's events from there would be dropped. A second subscriber, which
+/// wants nothing, makes tracing ask every subscriber instead.
+pub(crate) fn logging_to(log: &Written) -> Logging {
+    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let sink = log.clone();
-    tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_writer(move || sink.clone())
         .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
-        .finish()
+        .finish();
+    Logging {
+        _default: tracing::subscriber::set_default(subscriber),
+        _second: second,
+    }
+}
+
+/// What [`logging_to`] holds, until it is dropped.
+pub(crate) struct Logging {
+    _default: tracing::subscriber::DefaultGuard,
+    _second: tracing::Dispatch,
 }
 
 /// Runs `future` on a runtime of one thread, every event it logs written to `log`.
 fn run_logged<T>(log: &Written, future: impl Future<Output = T>) -> T {
-    let _logging = tracing::subscriber::set_default(logging_to(log));
+    let _logging = logging_to(log);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -78,6 +96,24 @@ impl Written {
             .map(str::to_owned)
             .collect()
     }
+}
+
+/// Logs the mark of the test of the capture, always from this one place.
+fn log_the_mark() {
+    tracing::info!("the mark of the capture");
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "another thread of the process, as another test's, is what the capture must bear"
+)]
+fn a_capture_keeps_what_its_thread_logs_where_another_thread_logged_first() {
+    let log = Written::default();
+    let _logging = logging_to(&log);
+    std::thread::spawn(log_the_mark).join().unwrap();
+    log_the_mark();
+    assert_eq!(log.lines_with("the mark of the capture").len(), 1);
 }
 
 /// The node written in the data folder `dir`.
