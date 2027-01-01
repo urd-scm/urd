@@ -104,13 +104,15 @@ fn the_engine_keeps_its_rules_over_a_repository_that_defers_durability() {
     }
     println!("{seeds} seeds, deferred: {total:?}");
     let per_seed = |count: usize, floor: u64| count as u64 >= floor * seeds;
-    // Over the default seeds, measured: 179 creations, 68 barriers, 30 checks, 60
-    // questions, 124 power cuts, 32 creations lost to a crash, as held back.
+    // Over the default seeds, measured: 260 creations, 43 barriers, 22 checks, 35
+    // questions, 124 power cuts, 56 creations lost to a crash, as held back. A check, with
+    // its questions, comes at each opening, and most openings follow a call the disk
+    // failed: stores that sync less as they open meet fewer faults, and open less often.
     assert!(
         per_seed(total.created, 10)
             && per_seed(total.barriers, 3)
-            && per_seed(total.checks, 3)
-            && per_seed(total.questions, 5)
+            && per_seed(total.checks, 2)
+            && per_seed(total.questions, 4)
             && per_seed(total.power_cuts, 5)
             && total.lost_whole + total.lost_absent > 0
             && per_seed(total.ref_moves, 3)
