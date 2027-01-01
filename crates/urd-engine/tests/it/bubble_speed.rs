@@ -21,7 +21,8 @@
 //!
 //! The repository is made under `URD_BUBBLE_DIR` if it is set, else under the build's
 //! folder for tests (`CARGO_TARGET_TMPDIR`), and removed after the run. `URD_BUBBLE_RUNS`
-//! sets the runs of each commit and land (21 by default), of which the median is given.
+//! sets the runs of each commit and land (21 by default), of which the median is given:
+//! each run with bubbles follows one without, so that both meet the disk alike.
 
 #![allow(
     clippy::unwrap_used,
@@ -222,51 +223,50 @@ async fn commit<M: MetaBackend>(
     (took, request)
 }
 
-/// The commits and lands of `runs` workspaces, with bubbles or made before them (`old`):
-/// the median times of a first commit in a workspace, of the next one, of a land at the
-/// ref, and of a land one land behind it.
-async fn commits_and_lands<M: MetaBackend>(server: &Server<M>, old: bool) -> [Duration; 4] {
+/// One run of commits and lands, the `run`th, in workspaces with bubbles or made before
+/// them (`old`), named after `tag`: the times of a first commit in a workspace, of the next
+/// one, of a land at the ref, and of a land one land behind it.
+async fn commits_and_lands<M: MetaBackend>(
+    server: &Server<M>,
+    (tag, run): (&str, usize),
+    old: bool,
+) -> [Duration; 4] {
     let engine = &server.engine;
-    let (mut firsts, mut nexts) = (Vec::new(), Vec::new());
-    let (mut at_ref, mut behind) = (Vec::new(), Vec::new());
-    let tag = format!(
-        "{}{}",
-        if old { "old" } else { "new" },
-        PASS.fetch_add(1, Ordering::Relaxed)
-    );
-    for run in 0..runs() {
-        let (name, version) = workspace(server, &format!("{tag}-c{run}"), old).await;
-        let (took, made) = commit(server, (&name, version), run).await;
-        firsts.push(took);
-        let (took, _) = commit(server, (&name, made.expected), run + 1).await;
-        nexts.push(took);
-        let first = workspace(server, &format!("{tag}-a{run}"), old).await;
-        let second = workspace(server, &format!("{tag}-b{run}"), old).await;
-        let (_, land_first) = commit(server, (&first.0, first.1), run).await;
-        let (_, land_second) = commit(server, (&second.0, second.1), run + 1).await;
-        let start = Instant::now();
-        engine
-            .in_workspace(&first.0)
-            .land(land_first)
-            .await
-            .unwrap();
-        server.settle().await;
-        at_ref.push(start.elapsed());
-        let start = Instant::now();
-        engine
-            .in_workspace(&second.0)
-            .land(land_second)
-            .await
-            .unwrap();
-        server.settle().await;
-        behind.push(start.elapsed());
+    let tag = format!("{tag}{}", if old { "old" } else { "new" });
+    let (name, version) = workspace(server, &format!("{tag}-c{run}"), old).await;
+    let (first_commit, made) = commit(server, (&name, version), run).await;
+    let (next_commit, _) = commit(server, (&name, made.expected), run + 1).await;
+    let first = workspace(server, &format!("{tag}-a{run}"), old).await;
+    let second = workspace(server, &format!("{tag}-b{run}"), old).await;
+    let (_, land_first) = commit(server, (&first.0, first.1), run).await;
+    let (_, land_second) = commit(server, (&second.0, second.1), run + 1).await;
+    let start = Instant::now();
+    let inside = engine.in_workspace(&first.0);
+    inside.land(land_first).await.unwrap();
+    server.settle().await;
+    let at_ref = start.elapsed();
+    let start = Instant::now();
+    let inside = engine.in_workspace(&second.0);
+    inside.land(land_second).await.unwrap();
+    server.settle().await;
+    [first_commit, next_commit, at_ref, start.elapsed()]
+}
+
+/// The runs of commits and lands, `runs` of each kind, one with bubbles after one without
+/// them, so that both meet the disk alike: the times of each kind, without bubbles first,
+/// each of the four measures with its times.
+async fn interleaved<M: MetaBackend>(server: &Server<M>, runs: usize) -> [[Vec<Duration>; 4]; 2] {
+    let tag = format!("p{}", PASS.fetch_add(1, Ordering::Relaxed));
+    let mut times: [[Vec<Duration>; 4]; 2] = Default::default();
+    for run in 0..runs {
+        for (kind, old) in [true, false].into_iter().enumerate() {
+            let measured = commits_and_lands(server, (&tag, run), old).await;
+            for (all, one) in times[kind].iter_mut().zip(measured) {
+                all.push(one);
+            }
+        }
     }
-    [
-        median(firsts),
-        median(nexts),
-        median(at_ref),
-        median(behind),
-    ]
+    times
 }
 
 /// Reads the ref and a content through `engine` until `stop`: the longest read.
@@ -411,23 +411,17 @@ fn bubbles_cost_little_to_commit_land_drop_and_sweep_on_a_server() {
         };
         history(&server).await;
         let content = ContentId::of(&b"file 0\n".repeat(4));
-        // Warm, then each kind after the other, twice, so neither has the disk's best.
-        commits_and_lands(&server, true).await;
-        let mut old = Vec::new();
-        let mut new = Vec::new();
-        for _ in 0..2 {
-            old.push(commits_and_lands(&server, true).await);
-            new.push(commits_and_lands(&server, false).await);
-        }
+        // Warm, then one kind after the other at each run, so neither has the disk's best.
+        interleaved(&server, 3).await;
+        let [old, new] = interleaved(&server, runs()).await;
         let measures = [
-            ("first commit", 0),
-            ("next commit", 1),
-            ("land at the ref", 2),
-            ("land behind", 3),
+            "first commit",
+            "next commit",
+            "land at the ref",
+            "land behind",
         ];
-        for (what, i) in measures {
-            let without = median(old.iter().map(|times| times[i]).collect());
-            let with = median(new.iter().map(|times| times[i]).collect());
+        for ((what, old), new) in measures.into_iter().zip(old).zip(new) {
+            let (without, with) = (median(old), median(new));
             #[allow(clippy::cast_precision_loss, reason = "a ratio shown to a person")]
             let ratio = with.as_secs_f64() / without.as_secs_f64();
             println!(
