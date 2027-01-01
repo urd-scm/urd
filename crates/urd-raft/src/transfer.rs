@@ -110,7 +110,7 @@ impl Sending {
             .links
             .call(self.target, &self.addr, self.group, bytes, timeout)
             .await?;
-        wire::decode_reply(&reply).map_err(|error| LinkError::Refused(error.to_string()))
+        wire::decode_reply(&reply).map_err(|error| LinkError::BadReply(error.to_string()))
     }
 }
 
@@ -315,7 +315,7 @@ fn chunk<E: Env>(
 fn refused(reply: &Reply) -> LinkError {
     match reply {
         Reply::Failed(why) => LinkError::Refused(why.clone()),
-        other => LinkError::Refused(format!("an unexpected reply: {other:?}")),
+        other => LinkError::BadReply(format!("an unexpected reply: {other:?}")),
     }
 }
 

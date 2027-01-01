@@ -47,14 +47,25 @@ pub struct Peer {
 }
 
 /// Why a call over a link failed.
+///
+/// [`Self::Unreachable`] and [`Self::Refused`] say that **nothing was handled**: a caller
+/// takes a write so failed as never made, and tries it again. A [`Links`] implementation
+/// returns them only when the request never reached the peer's group; a call that may have
+/// reached it, whatever became of its reply, fails as [`Self::Timeout`] or
+/// [`Self::BadReply`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkError {
-    /// The peer could not be reached (down, refused, cut off): nothing was handled there.
+    /// The peer could not be reached (down, refused the connection, cut off): the request
+    /// never reached it, and nothing was handled there.
     Unreachable(String),
     /// No reply came in time: the request may or may not have been handled.
     Timeout,
-    /// The peer refused the request: it serves no such group, or not to this node.
+    /// The peer refused the request before handling it: it serves no such group, or not to
+    /// this node. Nothing was handled there.
     Refused(String),
+    /// A reply came and does not decode (a peer of another version, or damage): the
+    /// request was handled, and may have been applied.
+    BadReply(String),
 }
 
 impl fmt::Display for LinkError {
@@ -63,6 +74,7 @@ impl fmt::Display for LinkError {
             Self::Unreachable(why) => write!(f, "the peer could not be reached: {why}"),
             Self::Timeout => f.write_str("no reply in time"),
             Self::Refused(why) => write!(f, "the peer refused: {why}"),
+            Self::BadReply(why) => write!(f, "the peer's reply does not decode: {why}"),
         }
     }
 }

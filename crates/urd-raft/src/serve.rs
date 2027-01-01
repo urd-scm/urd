@@ -7,9 +7,11 @@
 //! refuses it before it enters the log, naming the leader it knows, and the write is
 //! **forwarded to the leader once**, over the link to its node; the leader's answer is
 //! relayed. A leader that changes meanwhile answers that it does not lead, and the write
-//! fails unapplied ([`WriteError::NotApplied`]): the caller tries again, with the same
-//! conditions. A write whose fate is unknown (the leader stopped after taking it, or no
-//! answer came in time) fails so ([`WriteError::Unknown`]): it may be applied, once. A
+//! fails unapplied ([`WriteError::NotApplied`]), as it does if the leader could not be
+//! reached or refused it unhandled: the caller tries again, with the same conditions. A
+//! write whose fate is unknown (the leader stopped after taking it, no answer came in
+//! time, or one came that does not decode) fails so ([`WriteError::Unknown`]): it may be
+//! applied, once. A
 //! transaction is conditional, so a caller that tries it again after an unknown failure
 //! either applies it once or is answered the conflict its first try made.
 //!
@@ -135,8 +137,14 @@ impl<E: Env> RaftMeta<E> {
             Ok(other) => Err(WriteError::Unknown(internal(format!(
                 "an unexpected reply: {other:?}"
             )))),
-            Err(LinkError::Timeout) => Err(WriteError::Unknown(internal(LinkError::Timeout))),
-            Err(error) => Err(WriteError::NotApplied(internal(error))),
+            // The leader may have taken it.
+            Err(error @ (LinkError::Timeout | LinkError::BadReply(_))) => {
+                Err(WriteError::Unknown(internal(error)))
+            }
+            // It never reached the leader's group.
+            Err(error @ (LinkError::Unreachable(_) | LinkError::Refused(_))) => {
+                Err(WriteError::NotApplied(internal(error)))
+            }
         }
     }
 
@@ -156,7 +164,7 @@ impl<E: Env> RaftMeta<E> {
             .links
             .call(node, &addr, cluster.group, bytes, timeout)
             .await?;
-        wire::decode_reply(&reply).map_err(|error| LinkError::Refused(error.to_string()))
+        wire::decode_reply(&reply).map_err(|error| LinkError::BadReply(error.to_string()))
     }
 
     /// The entry a linearizable read on this node must wait for, asked of this node's

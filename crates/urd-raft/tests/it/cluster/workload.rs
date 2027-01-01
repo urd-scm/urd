@@ -46,7 +46,7 @@ async fn ask(links: &SimLinks, node: u64, question: &Ask) -> Result<Answer, Link
     let reply = links
         .call(node, "", CLIENT, encode_ask(question), CALL_TIMEOUT)
         .await?;
-    decode_answer(&reply).map_err(|error| LinkError::Refused(error.to_string()))
+    decode_answer(&reply).map_err(|error| LinkError::BadReply(error.to_string()))
 }
 
 /// Adds the admin client: it asks what the driver queues, each until done, and stops once
