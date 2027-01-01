@@ -65,6 +65,8 @@ urd-engine = { path = "../urd-engine" }
 urd-env.workspace = true
 urd-local = { path = "../urd-local" }
 urd-meta.workspace = true
+# The directory of the cluster a server alone is: a cluster of one.
+urd-raft.workspace = true
 # The names of the services, for the reads of objects that answer at once.
 urd-proto.workspace = true
 urd-rpc = { path = "../urd-rpc" }
