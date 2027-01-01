@@ -23,7 +23,7 @@
 //! | `login.addresses` | array of strings | none | the addresses a client names the server by, as `host` or `host:port`: a sign-in at another is refused. None: the DNS names of the certificate of TLS, alone and with the port served on; with no certificate either, signing in with an SSH key is off |
 //! | `login.per_second` | integer | 256 | the calls of signing in answered a second, in all |
 //! | `bubbles.trash_days` | integer | 7 | how many days a workspace deleted, or past the expiry someone set, keeps its objects in the trash, where an undeletion brings it back, before the server removes them; from 1 to 3,650 |
-//! | `bubbles.open_stores` | integer | 1,024 | the most stores of workspaces' bubbles a repository keeps open, each with its files: past it, the least used are closed, once durable, and opened again when needed; from 1 to 1,048,576 |
+//! | `bubbles.open_stores` | integer | 256 | the most stores of workspaces' bubbles a repository keeps open, each with its files: past it, the least used are closed, once durable, and opened again when needed; from 1 to 1,048,576 |
 //!
 //! `tls` gives both keys or neither. Without it the server speaks plain HTTP, which it does
 //! only on a loopback address unless told otherwise at its start (see

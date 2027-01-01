@@ -585,6 +585,14 @@ impl<E: Env> ObjectBackend for Objects<E> {
         self.write(async move { self.local.make_bubble(bubble).await })
     }
 
+    /// A read: it writes nothing.
+    fn open_bubbles(
+        &self,
+        bubbles: &[BubbleId],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.local.open_bubbles(bubbles)
+    }
+
     fn drop_bubbles(
         &self,
         bubbles: &[BubbleId],
