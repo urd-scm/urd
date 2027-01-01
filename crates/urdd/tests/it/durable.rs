@@ -27,6 +27,7 @@
 )]
 
 use crate::common;
+use crate::groups::{Written, logging_to};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -1103,9 +1104,21 @@ fn writer(sim: &mut Sim<'_>, shared: &Arc<Shared>, phase: &Arc<Mutex<Phase>>, ou
     .unwrap();
 }
 
-#[test]
-fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_repository_opens_again() {
-    let mut sim = SimBuilder::new(3)
+/// A client of the trial of a failed sync: it starts in the simulation, and records each
+/// outcome with the phase it ended in.
+type Client = fn(&mut Sim<'_>, &Arc<Shared>, &Arc<Mutex<Phase>>, &Outcomes);
+
+/// The trial of a failed sync, on the seed `seed`, with the client that `start` starts: it
+/// runs until `before` calls ended on a well disk, then `failing` while every sync fails;
+/// then the disk is well again, the power is cut, and the server boots again, checking the
+/// repository, and serves until `after` calls succeeded. Returns the outcomes, once checked
+/// that the boot checked and found everything the answers showed.
+fn failed_sync(
+    seed: u64,
+    start: Client,
+    [before, failing, after]: [usize; 3],
+) -> Vec<(Phase, Result<(), Error>)> {
+    let mut sim = SimBuilder::new(seed)
         .duration(Duration::from_secs(600))
         .tick(Duration::from_millis(1))
         .build();
@@ -1116,24 +1129,30 @@ fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_reposit
     sim.set_disk_faults(SERVER, healthy()).unwrap();
     let phase = Arc::new(Mutex::new(Phase::Before));
     let outcomes: Outcomes = Arc::default();
-    writer(&mut sim, &shared, &phase, &outcomes);
+    start(&mut sim, &shared, &phase, &outcomes);
     let count = |phase: Phase| {
         lock(&outcomes)
             .iter()
             .filter(|(at, _)| *at == phase)
             .count()
     };
-    while count(Phase::Before) < 10 {
-        // A step answers whether the clients are done: the writer is not, yet.
+    let succeeded = |phase: Phase| {
+        lock(&outcomes)
+            .iter()
+            .filter(|(at, outcome)| *at == phase && outcome.is_ok())
+            .count()
+    };
+    while count(Phase::Before) < before {
+        // A step answers whether the clients are done: the client is not, yet.
         assert!(!sim.step().unwrap(), "{:?}", lock(&outcomes));
     }
     *lock(&phase) = Phase::Failing;
-    let failing = DiskFaults {
+    let faults = DiskFaults {
         sync_error: 1.0,
         ..healthy()
     };
-    sim.set_disk_faults(SERVER, failing).unwrap();
-    while count(Phase::Failing) < 20 {
+    sim.set_disk_faults(SERVER, faults).unwrap();
+    while count(Phase::Failing) < failing {
         assert!(!sim.step().unwrap(), "{:?}", lock(&outcomes));
     }
     // The disk is well again; the power is cut, and the server boots, checking.
@@ -1142,18 +1161,31 @@ fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_reposit
     sim.crash(SERVER).unwrap();
     *lock(&phase) = Phase::After;
     sim.restart(SERVER).unwrap();
-    while count(Phase::After) < 30 {
+    while succeeded(Phase::After) < after {
         assert!(!sim.step().unwrap(), "{:?}", lock(&outcomes));
     }
     shared.finishing.store(true, Ordering::SeqCst);
     sim.run().unwrap();
+    assert!(shared.stats().checks > checks, "never checked");
+    let violations = std::mem::take(&mut *lock(&shared.violations));
+    assert!(violations.is_empty(), "{violations:#?}");
+    std::mem::take(&mut *lock(&outcomes))
+}
 
-    let outcomes = std::mem::take(&mut *lock(&outcomes));
-    let failing: Vec<&Result<(), Error>> = outcomes
+/// The outcomes of `phase` among `outcomes`, in order.
+fn in_phase(outcomes: &[(Phase, Result<(), Error>)], phase: Phase) -> Vec<&Result<(), Error>> {
+    outcomes
         .iter()
-        .filter(|(at, _)| *at == Phase::Failing)
+        .filter(|(at, _)| *at == phase)
         .map(|(_, outcome)| outcome)
-        .collect();
+        .collect()
+}
+
+#[test]
+fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_repository_opens_again() {
+    // The trial ends once 10 commits succeeded after the repository opened again.
+    let outcomes = failed_sync(3, writer, [10, 20, 10]);
+    let failing = in_phase(&outcomes, Phase::Failing);
     let first = failing
         .iter()
         .position(|outcome| outcome.is_err())
@@ -1166,15 +1198,61 @@ fn a_failed_sync_fails_the_answers_waiting_and_every_later_one_until_the_reposit
             other => panic!("a call after the failed sync answered {other:?}"),
         }
     }
-    let after = outcomes
+}
+
+/// The client of the trial of a failed sync of the log alone: one call after the other,
+/// each making a new workspace, which writes metadata and no object.
+fn maker(sim: &mut Sim<'_>, shared: &Arc<Shared>, phase: &Arc<Mutex<Phase>>, outcomes: &Outcomes) {
+    let (client_shared, client_phase, client_outcomes) =
+        (Arc::clone(shared), Arc::clone(phase), Arc::clone(outcomes));
+    sim.client("maker", move |env| async move {
+        let repo = client(&env, &client_shared).await;
+        let mut n = 0_u64;
+        while !client_shared.finishing() {
+            n += 1;
+            let name = WorkspaceName::new(format!("made-{n}")).unwrap();
+            let made = repo.make_workspace(&name, None, None).await.map(drop);
+            let phase = *lock(&client_phase);
+            let failed = made.is_err();
+            lock(&client_outcomes).push((phase, made));
+            if failed {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Writes of metadata alone while every sync fails: the objects have nothing to sync, so
+/// the only sync that fails is that of the log of the repository's group. The repository
+/// stops as it does after any failed barrier: from the call that failed, every call fails
+/// as the repository's failure, refused before it reaches the store; the failure is
+/// logged; and the server opens the repository again at its next start, where the trial
+/// ends once 10 workspaces were made.
+#[test]
+fn a_failed_sync_of_the_log_alone_stops_the_repository_as_a_failed_barrier_does() {
+    let log = Written::default();
+    let _logging = tracing::subscriber::set_default(logging_to(&log));
+    let outcomes = failed_sync(5, maker, [10, 20, 10]);
+    let failing = in_phase(&outcomes, Phase::Failing);
+    let first = failing
         .iter()
-        .filter(|(at, outcome)| *at == Phase::After && outcome.is_ok())
-        .count();
+        .position(|outcome| outcome.is_err())
+        .expect("no call failed while every sync failed");
+    let refused = &failing[first + 1..];
+    assert!(!refused.is_empty(), "{failing:?}");
+    for outcome in refused {
+        match outcome {
+            Err(Error::Failed(why))
+                if why
+                    .to_string()
+                    .contains("takes nothing more until the server opens it") => {}
+            other => panic!("a call after the failed sync answered {other:?}"),
+        }
+    }
     assert!(
-        after >= 10,
-        "{after} commits after the repository opened again"
+        !log.lines_with("a barrier failed").is_empty(),
+        "the failed barrier was not logged"
     );
-    assert!(shared.stats().checks > checks, "never checked");
-    let violations = std::mem::take(&mut *lock(&shared.violations));
-    assert!(violations.is_empty(), "{violations:#?}");
 }
