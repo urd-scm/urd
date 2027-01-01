@@ -52,6 +52,12 @@ three-node team cluster, or a multi-region fleet.
   | commit of 100 files | 112 ms | 345 ms | 141 ms |
   | sync, 100 changesets behind | 25.6 ms | 3.4 s | 625 ms (`git pull`) |
 
+- **Landing.** `urd land` puts a workspace's changesets on a shared ref such as `main`, on the
+  server. Work that landed meanwhile is rebased onto, and files both sides changed are merged
+  there, with the same resolver as below; what can't be merged cleanly is refused with the
+  list of conflicts. Lands on one ref are taken in rounds, so many agents land at once: several
+  hundred lands a second on a shared CI runner. A ref can require approvals, a CI result for
+  the exact tree that lands, or one changeset per land (`--squash`).
 - **Conflicts resolved without a model, where possible.** Before a conflict reaches a person
   or an agent, a merge re-aligns both sides, applies the rules a repository declares for its
   files (keep both sides of a list, regenerate a lock file, reformat), and reuses resolutions
@@ -59,10 +65,9 @@ three-node team cluster, or a multi-region fleet.
 - **For programs.** Every command answers with one JSON document under `--json`, with stable
   failure codes and exit codes, and never prompts.
 
-**Not built yet:** landing (rebases and merges on the server, and a queue that lands the work
-of many agents at once), several servers as one cluster, history queries at scale (`blame`,
-`log --follow`), and virtual working copies on macOS and Windows, where ordinary working
-copies work today.
+**Not built yet:** several servers as one cluster (under way), history queries at scale
+(`blame`, `log --follow`), and virtual working copies on macOS and Windows, where ordinary
+working copies work today.
 
 ## How it differs from git
 
