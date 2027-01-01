@@ -98,6 +98,7 @@ async fn written(dir: &std::path::Path) -> Token {
         grants: vec![(Repos::One("mono".to_owned()), Op::Write)],
         users: vec![],
         mint: vec![],
+        manage: Vec::new(),
         create: false,
         by: None,
         expires: env.now() + Duration::from_hours(1),

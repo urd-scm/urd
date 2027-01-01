@@ -25,13 +25,16 @@
 //! | Fact | What it says |
 //! |---|---|
 //! | `user($name)` | who the token was made for: the name the logs give, and the name a server checks against the people of each region of a repository |
-//! | `repo($name)` | the repository it is for; `repo("*")` for every repository of the server |
+//! | `repo($name)` | the repository it is for; `repo("*")` for every repository of the server; `repo("id:<id>")` for one by its permanent id (below) |
 //! | `op($op)` | the most it allows, `"read"`, `"write"` or `"admin"`: each allows what those before it allow |
 //! | `right($repo, $op)` | in a token of a user's rights: `$op`, the most it allows on the repository `$repo`, or on every one for `"*"` |
 //! | `users($repo)` | in a token of a user's rights: it manages the users of the repository `$repo`, or of every one for `"*"`: it makes users, adds and removes their keys, and grants them read or write there |
 //! | `mint($repo)` | in a token of a user's rights: the mint right, of a service acting for people such as a forge, which has the server mint tokens for the users of the repository `$repo`, or of every one for `"*"` |
 //! | `create("*")` | in a token of written rights: the create right, which makes repositories on the server ([`Verifier::check_create`]) and gives nothing else |
-//! | `"+created"` | in place of a repository in `right` (reading only), `users` and `mint` of a token of written rights: the repositories the token's user made, which the checker asks the server's records of at each call ([`People::made`]), so that one made after the token is reached too |
+//! | `manage($repo)` | in a token of written rights: the manage right, which renames, deletes, restores and purges the repository `$repo`, or every one for `"*"` ([`Verifier::check_manage`]), and reads nothing; `admin` of a repository holds it there |
+//! | `"+created"` | in place of a repository in `right` (reading only), `users`, `mint` and `manage` of a token of written rights: the repositories the token's user made, which the checker asks the server's records of at each call ([`People::made`]), so that one made after the token is reached too |
+//! | `"id:<id>"` | in place of a repository's name in `repo`, `right`, `users`, `mint`, `manage` and `asked`: the repository of that permanent id, in hexadecimal, whatever it is named ([`Repos::Id`]) |
+//! | `name($id, $name)` | beside a repository by its id: what it was named when the token was made, for display alone; never checked |
 //! | `key($fingerprint)` | in a person's token of a sign-in: the SSH key that signed, by its fingerprint as `ssh-keygen -l` prints it |
 //! | `asked($repo, $op)` | in a person's token the server minted at the call of a token of the mint right: a repository it was asked for, which the asking token's mint right covered, and the operation asked, `"read"` or `"write"` |
 //! | `minted_by($id)` | in a token the server minted at the call of a token of the mint right: the id of that token's first block, in hexadecimal; revoking that token revokes this one |
@@ -80,9 +83,9 @@
 //! | Fact | What it says |
 //! |---|---|
 //! | `time($date)` | the server's time, from its environment |
-//! | `resource($name)` | the repository the call is for; `resource("*")` for a service of the server itself, such as the one that makes repositories |
-//! | `operation($op)` | what the call needs: `"read"`, `"write"` or `"admin"`; `"users"` to manage the users of the resource ([`Verifier::check_users`]); `"mint"` to have the server mint tokens for the users of the resource ([`Verifier::check_mint`]); `"create"` to make a repository, with `resource("*")` ([`Verifier::check_create`]); `"account"` to reach the keys of the token's own user, with `resource("*")` ([`Verifier::check_account`]) |
-//! | `made($repo)` | for a token with a right on `"+created"`: the token's user made the resource, as the server's records say |
+//! | `resource($name)` | the repository the call is for, by the name the call gave; `resource("*")` for a service of the server itself, such as the one that makes repositories; and a second, `resource("id:<id>")`, for a repository the server found and knows the id of ([`Target::Known`]) |
+//! | `operation($op)` | what the call needs: `"read"`, `"write"` or `"admin"`; `"users"` to manage the users of the resource ([`Verifier::check_users`]); `"mint"` to have the server mint tokens for the users of the resource ([`Verifier::check_mint`]); `"manage"` to rename, delete, restore or purge it ([`Verifier::check_manage`]); `"create"` to make a repository, with `resource("*")` ([`Verifier::check_create`]); `"account"` to reach the keys of the token's own user, with `resource("*")` ([`Verifier::check_account`]) |
+//! | `made($repo)` | for a token with a right on `"+created"`: the token's user made the resource, as the server's records say, by its id when the server knows it |
 //! | `right_now($repo, $op)` | for a person's token: the most its user may do now on `$repo`, or on every repository for `"*"`, as the server's people say; given for the repositories that reach the resource alone |
 //! | `users_now($repo)` | for a person's token: its user manages the users of `$repo`, or of every one for `"*"`, now; given for the repositories that reach the resource alone |
 //!
@@ -91,15 +94,18 @@
 //! allowed if the token names a user and either its `op` allows the call's `operation` and
 //! its `repo` is the call's `resource` or `"*"`; or one of its `right` facts does so; or the
 //! call manages users and one of its `users` facts names the `resource` or `"*"`; or the call
-//! mints and one of its `mint` facts names the `resource` or `"*"`; or a `right`, `users` or
-//! `mint` of `"+created"` does so where the checker added `made` of the resource; or the
-//! call makes a repository and the token holds `create("*")`; or the call is on the account
-//! of its user. For a person's token, the same with `right_now` and `users_now` in place of
-//! `right` and `users`, and nothing else: no `repo`, `op`, `mint` or `create` of the token
-//! counts. An operation allows those below it, `"admin"` neither `"users"`, `"mint"`,
-//! `"create"` nor `"account"`. Then every check of every block must pass.
+//! mints and one of its `mint` facts names the `resource` or `"*"`; or the call manages
+//! the repository and one of its `manage` facts names the `resource` or `"*"`; or a `right`,
+//! `users`, `mint` or `manage` of `"+created"` does so where the checker added `made` of the
+//! resource; or the call makes a repository and the token holds `create("*")`; or the call
+//! is on the account of its user. For a person's token, the same with `right_now` and
+//! `users_now` in place of `right` and `users`, and nothing else: no `repo`, `op`, `mint`,
+//! `manage` or `create` of the token counts. An operation allows those below it, and
+//! `"admin"` allows `"manage"`; `"admin"` neither `"users"`, `"mint"`, `"create"` nor
+//! `"account"`. Then every check of every block must pass.
 //! So a holder narrows a token with checks such as `check if operation("read")`, `check if
 //! resource("mono")` or `check if time($time), $time <= 2026-12-23T00:00:00Z`. A token
+//! narrowed to a name reaches a repository by that name alone, as a right of a name does. A token
 //! narrowed to operations or to a repository no longer reaches its user's account: given to
 //! a program, it does not add keys.
 //!
@@ -162,6 +168,6 @@ mod verify;
 pub use key::{KeyError, PublicKey, RootKey};
 pub use revoked::{Revoked, RevokedError};
 pub use token::{
-    Agent, Grant, MintedBy, Narrowing, Op, Person, Repos, Rights, Token, TokenError, Via,
+    Agent, Grant, ID_PREFIX, MintedBy, Narrowing, Op, Person, Repos, Rights, Token, TokenError, Via,
 };
 pub use verify::{CACHED, Call, Caller, Gone, Held, People, Refusal, Target, Verifier};

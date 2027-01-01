@@ -81,7 +81,7 @@ impl Caller {
                 managed.scope.iter().any(|reached| match reached {
                     Repos::All => true,
                     Repos::One(name) => name == repo,
-                    Repos::Created => false,
+                    Repos::Id { .. } | Repos::Created => false,
                 }) || managed
                     .made
                     .as_ref()

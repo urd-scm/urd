@@ -39,6 +39,7 @@ async fn token(dir: &std::path::Path, user: &str, fill: impl FnOnce(&mut Rights)
         grants: vec![],
         users: vec![],
         mint: vec![],
+        manage: Vec::new(),
         create: false,
         by: None,
         expires: env.now() + Duration::from_hours(1),

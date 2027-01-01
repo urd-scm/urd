@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use urd_auth::ssh::{Key, KeyLine};
-use urd_auth::{Call, MintedBy, Op, Person, Refusal, RootKey, Target, Token, Verifier, Via};
+use urd_auth::{Call, MintedBy, Op, Person, Refusal, Repos, RootKey, Target, Token, Verifier, Via};
 use urd_env::RealEnv;
 
 use super::Roster;
@@ -226,7 +226,7 @@ fn a_minted_token_allows_at_each_call_what_the_model_gives_in_every_case_of_the_
         let asked: BTreeSet<String> = asked.iter().map(|repo| (*repo).to_owned()).collect();
         for op in [Op::Read, Op::Write] {
             let via = Via::Asked {
-                repos: asked.iter().cloned().collect(),
+                repos: asked.iter().map(|repo| Repos::One(repo.clone())).collect(),
                 op,
             };
             mints.push((asked.clone(), op, token(&root, via, Some(by.clone()))));

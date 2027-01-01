@@ -142,6 +142,7 @@ fn credential_token(key: &RootKey, credential: &[Repos]) -> Token {
         grants: Vec::new(),
         users: Vec::new(),
         mint: credential.to_vec(),
+        manage: Vec::new(),
         create: false,
         by: None,
         expires: now() + Duration::from_hours(1),

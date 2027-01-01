@@ -119,7 +119,10 @@ pub fn minted(
     Person {
         user: user.as_str().to_owned(),
         via: Via::Asked {
-            repos: scope.iter().map(|repo| repo.as_str().to_owned()).collect(),
+            repos: scope
+                .iter()
+                .map(|repo| Repos::One(repo.as_str().to_owned()))
+                .collect(),
             op,
         },
         by: Some(by),

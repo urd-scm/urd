@@ -35,6 +35,7 @@ fn rights(user: &str, grants: &[(Repos, Op)], users: &[Repos], mint: &[Repos]) -
         grants: grants.to_vec(),
         users: users.to_vec(),
         mint: mint.to_vec(),
+        manage: Vec::new(),
         create: false,
         by: None,
         expires: now() + Duration::from_hours(8),

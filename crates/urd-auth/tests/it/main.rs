@@ -3,6 +3,7 @@
 //! links in a fraction of the time that one program per file took.
 
 mod created;
+mod ids;
 mod kept;
 mod mint;
 mod people;
