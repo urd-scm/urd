@@ -164,11 +164,14 @@ impl<E: Env> Indexer<E> {
             state.pending.drain(..).collect()
         };
         let frames = items.iter().any(|item| matches!(item, Item::Frame { .. }));
-        if !frames && !self.must_write {
-            // Ends of segments alone wait for the next frame: they move no mark.
+        if !frames && !self.must_write && !self.says_started(&items) {
+            // Ends of segments alone wait for the next frame: they move no mark. A start
+            // the state need not say is forgotten.
             let mut state = self.shared.state();
             for item in items.into_iter().rev() {
-                state.pending.push_front(item);
+                if !matches!(item, Item::Started { .. }) {
+                    state.pending.push_front(item);
+                }
             }
             return Ok(());
         }
@@ -223,6 +226,15 @@ impl<E: Env> Indexer<E> {
         Ok(())
     }
 
+    /// Whether `items` start a segment that the state, which indexed no frame, is to name:
+    /// an opening then syncs no directory for it.
+    fn says_started(&self, items: &[Item]) -> bool {
+        self.written.last.is_none()
+            && items.iter().any(
+                |item| matches!(*item, Item::Started { segment } if segment > self.written.segment),
+            )
+    }
+
     /// The transaction that wrote the entries of `items` and the state `written` committed:
     /// their objects leave memory and the store trusts the index below the new mark, under
     /// one lock (see [`crate::state::State::committed`]).
@@ -267,7 +279,7 @@ impl<E: Env> Indexer<E> {
                 segment: at.segment,
                 offset: at.end(),
             }),
-            Item::End { .. } => None,
+            Item::End { .. } | Item::Started { .. } => None,
         });
         let mut state = self.shared.state();
         state.leave(items, true);
@@ -419,6 +431,13 @@ impl<E: Env> Indexer<E> {
                         self.index.record_key(segment),
                         index::encode_record(&record),
                     );
+                }
+                Item::Started { segment } => {
+                    // Named only while no frame is indexed: a frame's segment names it
+                    // after, with the mark.
+                    if state.last.is_none() {
+                        state.segment = state.segment.max(segment);
+                    }
                 }
             }
             if writes.len() + 1 >= MAX_WRITES {

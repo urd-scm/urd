@@ -193,10 +193,13 @@ pub(crate) async fn recover<E: Env>(
 
     // Makes durable the removal above, and the entries of segments that an earlier run
     // created but may have stopped before syncing. A store whose segments are all indexed
-    // already has nothing of the kind.
+    // already, or started durably before the index held a frame, has nothing of the kind;
+    // nor does one that holds no segment.
     let mark = trust.trusted;
-    let past_the_mark = numbers.last().is_some_and(|&last| last > mark.segment);
-    let need_dir_sync = !trust.trusting || recovering.report.removed.is_some() || past_the_mark;
+    let durable = mark.segment.max(trust.written.segment);
+    let past_the_mark = numbers.last().is_some_and(|&last| last > durable);
+    let untrusted = !trust.trusting && !numbers.is_empty();
+    let need_dir_sync = untrusted || recovering.report.removed.is_some() || past_the_mark;
     if writing && need_dir_sync {
         let fs = env.fs().clone();
         let at = recovering.dir.clone();
@@ -464,8 +467,10 @@ impl<E: Env> Recovering<'_, E> {
             }
             // After a process restart, the segment may hold writes that were never synced:
             // make durable everything that will be indexed, before anyone relies on it. What
-            // the index holds before its mark was durable when it was indexed.
-            let all_indexed = trust.trusting && number == trust.trusted.segment && len == from;
+            // the index holds before its mark was durable when it was indexed, and so was
+            // the header of a segment it says was started.
+            let marked = number == trust.trusted.segment.max(trust.written.segment);
+            let all_indexed = trust.trusting && marked && len == from;
             if cut || !all_indexed {
                 let syncing = file.clone();
                 self.env.blocking(move || syncing.sync_data()).await?;
