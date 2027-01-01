@@ -229,7 +229,8 @@ impl<E: Env> Bubbles<E> {
         }
         let opens = self.opens().await?;
         let guard = self.guard(space).await;
-        let found = self.open_guarded(space, make, |_| async { Ok(()) }).await;
+        // Boxed: an opening is rare, and its future large, held by every call's.
+        let found = Box::pin(self.open_guarded(space, make, |_| async { Ok(()) })).await;
         self.release(guard);
         drop(opens);
         found
