@@ -44,6 +44,8 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync
 urd-engine = { path = ".", features = ["bugs"] }
 urd-env = { workspace = true, features = ["sim"] }
 urd-local = { path = "../urd-local" }
+# A store of objects on several store nodes, for the crash trials over it, with its bugs.
+urd-replica = { path = "../urd-replica", features = ["bugs"] }
 urd-segstore.workspace = true
 # The syntax-tree merge, in the tests' process, for the lands that merge with it.
 urd-syntax = { path = "../urd-syntax" }

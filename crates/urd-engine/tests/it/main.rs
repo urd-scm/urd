@@ -15,6 +15,7 @@ mod attachment_history_model;
 mod attachments;
 mod attestations;
 mod bubble_crash;
+mod bubble_crash_replicated;
 mod bubble_races;
 mod bubble_speed;
 mod bubble_syncs;
