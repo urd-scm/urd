@@ -32,9 +32,27 @@ const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
 /// that handles as many leaves more for the next.
 pub const SWEEP_BATCH: usize = 1000;
 
+/// The most operations of a transaction of a sweep: small enough that a read that comes
+/// meanwhile waits for a short commit alone.
+const SWEEP_OPS: usize = 100;
+
+/// Lets the other tasks run before it goes on: pending once, and woken at once.
+async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            return std::task::Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
 /// The most bubbles a sweep claims in one transaction, each with at most three of its
 /// operations.
-const CLAIMS_PER_TXN: usize = crate::land::MAX_OPS / 3;
+const CLAIMS_PER_TXN: usize = SWEEP_OPS / 3;
 
 impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// The id of a new bubble: 16 random bytes, which no other bubble takes.
@@ -368,12 +386,14 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// Gives how many it removed. A server runs it now and then. Nothing else ever removes
     /// a bubble.
     ///
-    /// It claims them first, in one transaction on the condition that each key of the
-    /// trash is as it read it: the workspace dropped with each is noted removed, so that
-    /// an undeletion that read it before fails at its own transaction, and one after
-    /// refuses. An undeletion that took its key away first keeps its bubble: the claim
-    /// leaves that one out. Only then does the store move to its trash what a drop cut
-    /// short left out of it, and remove the bubbles; then their keys go.
+    /// It claims them first, in transactions on the condition that each key of the trash
+    /// is as it read it: the workspace dropped with each is noted removed, so that an
+    /// undeletion that read it before fails at its own transaction, and one after refuses.
+    /// An undeletion that took its key away first keeps its bubble: the claim leaves that
+    /// one out. Only then does the store move to its trash what a drop cut short left out
+    /// of it, and remove the bubbles; then their keys go. Each transaction holds at most
+    /// [`SWEEP_OPS`] operations, the task yielding between two, so that reads meanwhile
+    /// wait behind no long commit.
     ///
     /// # Errors
     ///
@@ -424,14 +444,17 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             .remove_bubbles(&bubbles)
             .await
             .map_err(Error::objects)?;
-        let keys = claimed
-            .iter()
-            .map(|one| Write::Delete(one.key.clone()))
-            .collect();
-        self.meta
-            .txn(Txn::new(Vec::new(), keys))
-            .await
-            .map_err(Error::meta)?;
+        for part in claimed.chunks(SWEEP_OPS) {
+            let keys = part
+                .iter()
+                .map(|one| Write::Delete(one.key.clone()))
+                .collect();
+            self.meta
+                .txn(Txn::new(Vec::new(), keys))
+                .await
+                .map_err(Error::meta)?;
+            yield_now().await;
+        }
         Ok(claimed.len())
     }
 
@@ -445,6 +468,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             let part: Vec<InTrash> = found.by_ref().take(CLAIMS_PER_TXN).collect();
             if self.claim_txn(&part, now).await? {
                 claimed.extend(part);
+                yield_now().await;
                 continue;
             }
             for one in part {
