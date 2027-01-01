@@ -156,6 +156,13 @@ impl<E: Env> StoreNode<E> {
 
     /// Whether a handoff deletes its hints before the owner answered: the deliberate bug
     /// [`Bug::HintDroppedEarly`](crate::Bug::HintDroppedEarly).
+    #[cfg_attr(
+        not(feature = "bugs"),
+        expect(
+            clippy::unused_self,
+            reason = "bugs are planted with the feature `bugs` alone"
+        )
+    )]
     pub(crate) fn drops_hints_early(&self) -> bool {
         planted!(self.inner.bug, HintDroppedEarly)
     }
