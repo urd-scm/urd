@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use support::{Machine, Object, in_sim, repo};
-use urd_env::Env;
 use urd_env::sim::{CrashMode, DiskFaults};
+use urd_env::{Env, Net};
 use urd_local::{Local, Options};
 use urd_meta::{KeyRange, MetaBackend, Txn, Write};
 use urd_store::contract;
@@ -220,5 +220,88 @@ fn no_entry_of_the_log_is_durable_before_the_objects_it_names() {
         }
         seen.dedup();
         assert!(seen.len() > 3, "{mode:?}: always {seen:?}");
+    }
+}
+
+/// What the machine's past life left held: a port bound then stays bound, as the
+/// environment that holds its sockets does, until every handle of that life is gone.
+const PORT: u16 = 7700;
+
+#[test]
+fn a_crash_leaves_nothing_of_a_group_held() {
+    for defer in [false, true] {
+        let mut machine = Machine::new(11);
+        machine.run(move |env| async move {
+            let local = Local::init(env.clone(), &repo(), grouped(1, defer))
+                .await
+                .unwrap();
+            let object = Object::numbered(1, 3000);
+            local
+                .put(object.ty, object.id, object.bytes.clone())
+                .await
+                .unwrap();
+            local.meta().txn(put_ref("ref", &object)).await.unwrap();
+            let listener = env.net().bind(PORT).await.unwrap();
+            // Held open until the power is cut.
+            tokio::task::spawn_local(async move {
+                let _held = (local, listener);
+                std::future::pending::<()>().await;
+            });
+        });
+        machine.crash();
+        let bound = machine.run(|env| async move { env.net().bind(PORT).await.map(drop) });
+        assert!(
+            bound.is_ok(),
+            "defer {defer}: the past life is still held: {bound:?}"
+        );
+        machine.run(|env| async move {
+            let local = Local::open(env, &repo(), Options::default()).await.unwrap();
+            assert!(local.is_group());
+            local.close().await.unwrap();
+        });
+    }
+}
+
+/// A repository cut short while its group held back what it applied: an opening for
+/// reading repairs it first, which opens the group and applies its log again, and reads
+/// every transaction answered.
+#[test]
+fn an_opening_for_reading_after_a_crash_sees_every_transaction_answered() {
+    for defer in [false, true] {
+        let mut machine = Machine::new(13);
+        machine.run(move |env| async move {
+            let local = Local::init(env, &repo(), grouped(1, defer)).await.unwrap();
+            for n in 1..=20_u64 {
+                let object = Object::numbered(n, 100);
+                local
+                    .put(object.ty, object.id, object.bytes.clone())
+                    .await
+                    .unwrap();
+                local
+                    .meta()
+                    .txn(put_ref(&format!("ref {n}"), &object))
+                    .await
+                    .unwrap();
+            }
+            // Held open until the power is cut.
+            tokio::task::spawn_local(async move {
+                let _held = local;
+                std::future::pending::<()>().await;
+            });
+        });
+        machine.crash();
+        let found = machine.run(|env| async move {
+            let local = Local::open_reading(env, &repo(), Options::default())
+                .await
+                .unwrap();
+            let read = local
+                .meta()
+                .scan(KeyRange::prefix(b"ref "), usize::MAX)
+                .await
+                .unwrap();
+            local.close().await.unwrap();
+            read.value.len()
+        });
+        assert_eq!(found, 20, "defer {defer}");
     }
 }
