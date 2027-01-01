@@ -26,6 +26,17 @@
 //! The committed log id is saved held back, with no sync: the next durable commit carries
 //! it. A crash may lose it; then the group finds the entries committed again, as openraft
 //! allows (see [`RaftLogStorage::save_committed`]).
+//!
+//! # A failed write
+//!
+//! A write that fails (any of the above, the hook of an append included) **stops the log in
+//! the failing call, before it returns**: the gate of its file shuts, so nothing more is
+//! written to it, not even by the close, and [`LogStore::stopped`] says so from then on.
+//! The write that failed may or may not be durable, whole or not at all, as a commit of
+//! `redb` is; nothing written after it is, so the next opening finds the log as that write
+//! left it. The stop is known at once, before openraft learns of the error and stops in its
+//! turn: the group's barrier, which asks it, never takes an entry whose write failed for
+//! durable.
 
 use std::fmt;
 use std::future::Future;
@@ -229,6 +240,22 @@ impl<E: Env> LogStore<E> {
         self.inner.shut.0.shut();
     }
 
+    /// Whether the log stopped: abandoned, or a write failed, which stops it in the failing
+    /// call, before it returns (see [A failed write](crate#a-failed-write)). It then writes
+    /// nothing more until it is opened again. Reads memory only.
+    pub fn stopped(&self) -> bool {
+        self.inner.shut.0.is_shut()
+    }
+
+    /// Stops the log if `written`, what a write answered, is an error: in the failing call,
+    /// before it returns.
+    fn stop_if_failed<T>(&self, written: io::Result<T>) -> io::Result<T> {
+        if written.is_err() {
+            self.abandon();
+        }
+        written
+    }
+
     fn db(&self) -> io::Result<Arc<Database>> {
         lock(&self.inner.db)
             .clone()
@@ -245,6 +272,16 @@ impl<E: Env> LogStore<E> {
             let db = db?;
             env.blocking(move || work(&db)).await
         }
+    }
+
+    /// Runs the write `work` on the database, as [`LogStore::with_db`] runs work, and stops
+    /// the log if it fails. The future borrows nothing.
+    fn write_db<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Database) -> io::Result<T> + Send + 'static,
+    ) -> impl Future<Output = io::Result<T>> + Send + 'static {
+        let (written, log) = (self.with_db(work), self.clone());
+        async move { log.stop_if_failed(written.await) }
     }
 
     /// One value of the table `state`.
@@ -307,7 +344,7 @@ impl<E: Env> RaftLogStorage<GroupTypes> for LogStore<E> {
     /// Saves `vote` in a durable commit, and returns once it is durable.
     async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         let bytes = codec::encode_vote(vote);
-        self.with_db(move |db| {
+        self.write_db(move |db| {
             let write = begin_write(db)?;
             put_state(&write, VOTE_KEY, &bytes)?;
             write.commit().map_err(io)
@@ -317,7 +354,7 @@ impl<E: Env> RaftLogStorage<GroupTypes> for LogStore<E> {
 
     /// Saves `committed` held back: the next durable commit carries it.
     async fn save_committed(&mut self, committed: Option<LogId>) -> io::Result<()> {
-        self.with_db(move |db| {
+        self.write_db(move |db| {
             let mut write = db.begin_write().map_err(io)?;
             write.set_durability(Durability::None).map_err(io)?;
             match committed {
@@ -336,6 +373,7 @@ impl<E: Env> RaftLogStorage<GroupTypes> for LogStore<E> {
 
     /// Syncs the objects (the hook), then writes `entries` in one durable commit; returns,
     /// and calls `callback`, once that commit returned. An entry is readable once durable.
+    /// If the hook or the commit fails, the log stops first.
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<GroupTypes>) -> io::Result<()>
     where
         I: IntoIterator<Item = Entry> + OptionalSend,
@@ -354,7 +392,8 @@ impl<E: Env> RaftLogStorage<GroupTypes> for LogStore<E> {
             Ok(()) => self.with_db(move |db| write_entries(db, &encoded)).await,
             Err(error) => Err(error),
         };
-        match written {
+        // Stopped before openraft hears of the failure.
+        match self.stop_if_failed(written) {
             Ok(()) => {
                 callback.io_completed(Ok(()));
                 Ok(())
@@ -369,7 +408,7 @@ impl<E: Env> RaftLogStorage<GroupTypes> for LogStore<E> {
     /// Removes the entries after `last`, in one durable commit.
     async fn truncate_after(&mut self, last: Option<LogId>) -> io::Result<()> {
         let from = last.map_or(0, |id| id.index + 1);
-        self.with_db(move |db| {
+        self.write_db(move |db| {
             let write = begin_write(db)?;
             write
                 .open_table(ENTRIES)
@@ -384,7 +423,7 @@ impl<E: Env> RaftLogStorage<GroupTypes> for LogStore<E> {
     /// Removes the entries up to `upto`, and records it as the last purged, in one durable
     /// commit: no hole is left, as the entries go from the start.
     async fn purge(&mut self, upto: LogId) -> io::Result<()> {
-        self.with_db(move |db| {
+        self.write_db(move |db| {
             let write = begin_write(db)?;
             write
                 .open_table(ENTRIES)

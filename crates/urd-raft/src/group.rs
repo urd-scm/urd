@@ -225,14 +225,39 @@ impl<E: Env> RaftMeta<E> {
     }
 
     /// Makes durable every transaction answered before: each is durable in the log once
-    /// answered, so it only says whether the store still works.
+    /// answered, so it writes nothing and waits for nothing. It says whether the group still
+    /// works, and fails once it stopped, as a store's barrier fails once a commit failed: a
+    /// caller that holds answers back for a barrier then gives none that a lost write of
+    /// the log could take back.
     ///
     /// # Errors
     ///
-    /// [`MetaError::Closed`] once closed.
+    /// - [`MetaError::Closed`] once closed;
+    /// - [`MetaError::Poisoned`] once the log stopped: abandoned, or after a write that
+    ///   failed, which stops it before it returns, so before the consensus hears of it (see
+    ///   [`LogStore::stopped`]);
+    /// - [`MetaError::Closed`] or [`MetaError::Poisoned`] once the store the group applies
+    ///   to stopped ([`LocalMeta::check_running`]);
+    /// - [`MetaError::Internal`] once the consensus stopped, as after any error of its
+    ///   storage, once its metrics said so.
     pub fn barrier(&self) -> impl Future<Output = Result<(), MetaError>> + Send + use<E> {
-        let open = lock(&self.inner.queue).is_some();
-        std::future::ready(if open { Ok(()) } else { Err(MetaError::Closed) })
+        std::future::ready(self.running())
+    }
+
+    /// Whether the group still works, reading memory only: see [`RaftMeta::barrier`].
+    fn running(&self) -> Result<(), MetaError> {
+        let inner = &self.inner;
+        if lock(&inner.queue).is_none() {
+            return Err(MetaError::Closed);
+        }
+        if inner.log.stopped() {
+            return Err(MetaError::Poisoned);
+        }
+        inner.meta.check_running()?;
+        if inner.applied.stopped() {
+            return Err(MetaError::Internal("the group stopped".to_owned()));
+        }
+        Ok(())
     }
 
     /// Stops the log from making anything more durable, touching nothing, and abandons the
