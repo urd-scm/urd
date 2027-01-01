@@ -4,9 +4,9 @@
 //! handshake presents, once webpki has read it.
 //!
 //! None of them may panic. A token it takes has one form: its text, written again, is the
-//! text it read, spaces around it aside. A key it takes is its 32 bytes. A serial of the
-//! list, a node and roles, written again, read back to themselves. A certificate that names
-//! a node gives it one role at least, and the serial webpki read.
+//! text it read, spaces around it aside. A key it takes is its 32 bytes. A serial or a
+//! removed node of the list, a node and roles, written again, read back to themselves. A
+//! certificate that names a node gives it one role at least, and the serial webpki read.
 
 #![no_main]
 
@@ -31,6 +31,10 @@ fn check_text(text: &str) {
     if let Ok(revoked) = Revoked::parse(text) {
         for serial in revoked.iter() {
             assert_eq!(serial.to_string().parse::<Serial>().as_ref(), Ok(serial));
+        }
+        for node in revoked.nodes() {
+            assert_eq!(node.to_string().parse::<NodeId>().as_ref(), Ok(node));
+            assert!(revoked.contains_node(*node));
         }
     }
     if let Ok(node) = text.parse::<NodeId>() {
