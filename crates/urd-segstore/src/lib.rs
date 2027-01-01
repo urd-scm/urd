@@ -114,6 +114,10 @@
 //! - a new segment's own sync and its directory's wait for the next sync call, or its seal;
 //! - the close syncs what was written before it stops.
 //!
+//! [`SegStore::start`] starts the first segment ahead, and syncs it with its directory's
+//! entry at once: a store made before its first put, as the store of a workspace's bubble,
+//! so spares that put's sync the directory's.
+//!
 //! What was written after the last sync may be cut anywhere by a power cut, not only at its
 //! end: a range that does not verify may be followed by frames that do. The rules of
 //! recovery keep it safe as they are: only frames that verify count, such a segment is
@@ -329,7 +333,7 @@ use activity::Counts;
 use indexer::Indexer;
 use recovery::Mode;
 use state::{Flush, Location, Mark, Prior, Shared};
-use writer::{Msg, Request, Writer};
+use writer::{Msg, Request, Synced, Writer};
 
 /// The options of a store.
 #[derive(Clone, Debug)]
@@ -1164,6 +1168,22 @@ impl<E: Env> SegStore<E> {
         self.shared.state().segments.clear();
     }
 
+    /// Starts the segment the next put writes to, if none is active, and makes it durable
+    /// with its directory's entry, then syncs as [`SegStore::sync`] does: a store made ahead
+    /// of its first put, as the store of a workspace's bubble is when the workspace is
+    /// made, so spares the first sync after that put the directory's. With a segment active
+    /// already, it is a sync. In a store open for reading, it does nothing.
+    ///
+    /// A power cut before it returns leaves the segment whole, or none: a segment whose
+    /// header is not whole is removed at the next opening.
+    ///
+    /// # Errors
+    ///
+    /// As [`SegStore::sync`].
+    pub async fn start(&self) -> Result<(), StoreError> {
+        self.sync_by(Msg::Start).await
+    }
+
     /// Makes every put answered before it durable, and has the index take the entries of
     /// their frames: in a store that defers its syncs, it syncs the active segment if it
     /// holds writes not synced, then the directory if the session made a segment since, then
@@ -1181,7 +1201,12 @@ impl<E: Env> SegStore<E> {
     /// [`StoreError::Closed`] if the store stopped before. A failure of the index's store
     /// fails nothing, as for a put.
     pub async fn sync(&self) -> Result<(), StoreError> {
-        if !self.sync_writer().await? {
+        self.sync_by(Msg::Sync).await
+    }
+
+    /// [`SegStore::sync`], asking the writer with the message `ask` makes of its answer.
+    async fn sync_by(&self, ask: fn(Synced) -> Msg) -> Result<(), StoreError> {
+        if !self.sync_writer(ask).await? {
             return Ok(());
         }
         if let Some(indexer) = &self.indexer {
@@ -1205,15 +1230,15 @@ impl<E: Env> SegStore<E> {
     ///
     /// As for [`SegStore::sync`].
     pub async fn sync_segments(&self) -> Result<(), StoreError> {
-        if self.sync_writer().await? {
+        if self.sync_writer(Msg::Sync).await? {
             Counts::add(&self.shared.counts.syncs_answered);
         }
         Ok(())
     }
 
-    /// Has the writer sync what it wrote; says whether it was asked, which a store open for
-    /// reading never is.
-    async fn sync_writer(&self) -> Result<bool, StoreError> {
+    /// Has the writer sync what it wrote, asking it with the message `ask` makes of its
+    /// answer; says whether it was asked, which a store open for reading never is.
+    async fn sync_writer(&self, ask: fn(Synced) -> Msg) -> Result<bool, StoreError> {
         if let Some(stopped) = self.shared.state().stopped() {
             return Err(stopped);
         }
@@ -1222,7 +1247,7 @@ impl<E: Env> SegStore<E> {
         }
         Counts::add(&self.shared.counts.syncs_asked);
         let (done, synced) = oneshot::channel();
-        if self.queue.send(Msg::Sync(done)).is_err() {
+        if self.queue.send(ask(done)).is_err() {
             return Err(self.writer_gone());
         }
         synced.await.unwrap_or_else(|_| Err(self.writer_gone()))?;

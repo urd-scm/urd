@@ -48,6 +48,9 @@ pub(crate) enum Msg {
     /// A sync: write the puts sent before, make what was written durable, and say how it
     /// went.
     Sync(Synced),
+    /// A sync that first starts the segment the next put writes to, if none is active: so
+    /// the segment and the directory's entry of it are durable before any put.
+    Start(Synced),
     /// A close: answer the puts sent before, then stop, and answer this once stopped.
     Close(oneshot::Sender<()>),
 }
@@ -116,6 +119,8 @@ pub(crate) struct Writer<E: Env> {
     indexer: Option<mpsc::UnboundedSender<Flush>>,
     /// The syncs asked, answered once every put before them is written and synced.
     syncs: Vec<Synced>,
+    /// Whether one of `syncs` asks to start a segment first, if none is active.
+    start: bool,
     /// In a store that defers its syncs: what waits for the index once synced, from the
     /// frames written since the last sync.
     unsynced: Vec<Item>,
@@ -196,6 +201,7 @@ impl<E: Env> Writer<E> {
             sealed: start.sealed,
             indexer,
             syncs: Vec::new(),
+            start: false,
             unsynced: Vec::new(),
             dirty: false,
             dir_dirty: false,
@@ -254,7 +260,7 @@ impl<E: Env> Writer<E> {
             }
             // Every put sent before is written: a sync, or a close, makes them durable.
             if !self.syncs.is_empty() || closing.is_some() {
-                let synced = self.sync().await;
+                let synced = self.start_then_sync().await;
                 for done in self.syncs.drain(..) {
                     let _ = done.send(synced.clone());
                 }
@@ -289,8 +295,23 @@ impl<E: Env> Writer<E> {
         match msg {
             Msg::Put(request) => self.waiting.push_back(request),
             Msg::Sync(done) => self.syncs.push(done),
+            Msg::Start(done) => {
+                self.start = true;
+                self.syncs.push(done);
+            }
             Msg::Close(closed) => *closing = Some(closed),
         }
+    }
+
+    /// [`Writer::sync`], after starting a segment if a start was asked and none is active:
+    /// its header and the directory's entry of it are synced with the rest, or at its
+    /// start in a store that does not defer.
+    async fn start_then_sync(&mut self) -> Result<(), StoreError> {
+        if std::mem::take(&mut self.start) && self.active.is_none() {
+            let active = self.start_segment().await?;
+            self.active = Some(active);
+        }
+        self.sync().await
     }
 
     /// Makes what was written durable: the active segment if it holds writes not synced,

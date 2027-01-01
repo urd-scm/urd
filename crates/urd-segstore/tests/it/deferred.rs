@@ -668,3 +668,77 @@ fn a_sync_of_the_segments_makes_the_puts_durable_without_waiting_for_the_index()
         });
     }
 }
+
+/// The syncs of the store's files and directory among `events`.
+fn store_syncs(events: &[String]) -> Vec<String> {
+    syncs(events)
+        .into_iter()
+        .filter(|sync| sync.starts_with("sync /store") || sync.starts_with("sync_dir /store"))
+        .collect()
+}
+
+/// A store started ahead of its first put, as a workspace's bubble is when the workspace is
+/// made, makes its first segment durable with the directory's entry then: the first sync
+/// after a put syncs the segment alone, as does one after the store is opened again; and
+/// a power cut right after the start leaves a store that opens and takes puts.
+#[test]
+fn a_store_started_ahead_makes_its_first_segment_durable_and_a_later_sync_syncs_no_directory() {
+    let objects: Vec<Object> = (0..6).map(|n| Object::numbered(n, 300)).collect();
+    let mut machine = Machine::new(8, DiskFaults::default());
+    let (first, second) = (objects[..3].to_vec(), objects[3..].to_vec());
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta)).await;
+        mark(&env, "/start").await;
+        store.start().await.unwrap();
+        mark(&env, "/started").await;
+        store.start().await.unwrap();
+        mark(&env, "/again").await;
+        for object in &first {
+            object.put(&store).await.unwrap();
+        }
+        store.sync().await.unwrap();
+        mark(&env, "/synced").await;
+        store.close().await;
+        let (store, _) = open(&env, deferred(&meta)).await;
+        mark(&env, "/opened").await;
+        for object in &second {
+            object.put(&store).await.unwrap();
+        }
+        store.sync().await.unwrap();
+        mark(&env, "/synced-again").await;
+        store.close().await;
+        meta.close().await.unwrap();
+    });
+    let started = store_syncs(&between(&machine, "/start", "/started"));
+    assert_eq!(started, [segment_sync(1), dir_sync()]);
+    assert_eq!(
+        store_syncs(&between(&machine, "/started", "/again")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        store_syncs(&between(&machine, "/again", "/synced")),
+        [segment_sync(1)]
+    );
+    let again = store_syncs(&between(&machine, "/opened", "/synced-again"));
+    assert_eq!(again, [segment_sync(1)]);
+
+    // Started, then the power goes: the store opens with its segment, and takes puts.
+    let mut machine = Machine::new(9, DiskFaults::default());
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta)).await;
+        store.start().await.unwrap();
+    });
+    machine.crash();
+    let all = objects.clone();
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta)).await;
+        for object in &all {
+            object.put(&store).await.unwrap();
+        }
+        store.sync().await.unwrap();
+        assert_eq!(present(&store, &all).await, all);
+    });
+}
