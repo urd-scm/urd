@@ -347,7 +347,7 @@ impl<E: Env> RaftMeta<E> {
             Err(_) if lock(&self.inner.queue).is_none() => return Err(MetaError::Closed),
             Err(error) => return Err(internal(error)),
         };
-        let wanted = linearizer.read_log_id().log_id().clone();
+        let wanted = *linearizer.read_log_id().log_id();
         self.inner
             .applied
             .wait_for(&wanted)
