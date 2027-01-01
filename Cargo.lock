@@ -3716,6 +3716,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-replica"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "futures-util",
+ "tokio",
+ "toml",
+ "urd-env",
+ "urd-local",
+ "urd-meta",
+ "urd-replica",
+ "urd-store",
+ "urd-types",
+]
+
+[[package]]
 name = "urd-rpc"
 version = "0.0.0"
 dependencies = [

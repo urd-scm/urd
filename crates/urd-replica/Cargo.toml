@@ -1,0 +1,50 @@
+[package]
+name = "urd-replica"
+description = "Objects and set-once records kept on several store nodes: a store node's engine and service, where each object lives, and the store that writes to a quorum of them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+# The integration tests are one program, `it`: a test file is a module of tests/it/main.rs,
+# as a file directly under tests/ would not be built.
+autotests = false
+
+[features]
+# Deliberate bugs, for the tests that check that the simulation and the crash trials catch
+# them. Only the tests turn it on: never in a real build.
+bugs = []
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+# The scores of rendezvous placement: a digest of each key, and of each node.
+blake3.workspace = true
+# Calls to several nodes at once, answered in the order they end.
+futures-util.workspace = true
+# `rt` for the tasks a write leaves running once answered, `sync` for their channels, `time`
+# for the delays of hedged reads and the time limits of calls.
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+# The map of the cluster read from a file.
+toml.workspace = true
+urd-env.workspace = true
+# A store node keeps each repository in the local store a server keeps.
+urd-local = { path = "../urd-local" }
+urd-meta.workspace = true
+urd-store.workspace = true
+# Frames read compressed with zstd, as a store node keeps them.
+urd-types = { workspace = true, features = ["zstd"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+urd-env = { workspace = true, features = ["sim"] }
+# The tests can always switch on the deliberate bugs, whatever features the build asks for.
+urd-replica = { path = ".", features = ["bugs"] }
+# The tests always run the contract of a store.
+urd-store = { workspace = true, features = ["contract"] }
+
+[lints]
+workspace = true
