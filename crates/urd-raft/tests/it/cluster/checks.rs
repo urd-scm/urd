@@ -19,6 +19,9 @@ pub(crate) struct Memory {
     /// The first committed membership seen without each leaving node as a voter, after
     /// every one it was seen in: (group, node) → its entry.
     removed_at: BTreeMap<(u64, u64), LogId>,
+    /// The fewest voters seen in a committed membership of each group, in its smallest
+    /// configuration if joint: group → voters.
+    pub(crate) fewest_voters: BTreeMap<u64, usize>,
 }
 
 /// Checks the report the node `node` just made: one leader per leader id, and no node
@@ -45,6 +48,7 @@ pub(crate) fn sample(shared: &SharedRef, node: u64) {
         if let Some(why) = vote_went_back(memory, group, node, status) {
             found.push(why);
         }
+        remember_voters(memory, group, status);
         for &gone in &leaving {
             remember_removal(memory, group, gone, status);
             if let Some(why) = counts_removed(memory, group, gone, node, status) {
@@ -76,6 +80,20 @@ fn vote_went_back(
         )),
         _ => None,
     }
+}
+
+/// Remembers how few voters the committed membership of `group` in `status` has, in its
+/// smallest configuration.
+fn remember_voters(memory: &mut Memory, group: u64, status: &GroupStatus) {
+    if status.committed_membership_log_id.is_none() {
+        return;
+    }
+    let configs = status.committed_membership.get_joint_config();
+    let Some(voters) = configs.iter().map(BTreeSet::len).min() else {
+        return;
+    };
+    let fewest = memory.fewest_voters.entry(group).or_insert(voters);
+    *fewest = (*fewest).min(voters);
 }
 
 /// Remembers where `gone`, a leaving node, was last seen a voter of `group`, and the first
