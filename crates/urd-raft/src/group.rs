@@ -325,12 +325,9 @@ impl<E: Env> RaftMeta<E> {
     /// Waits until a read sees every transaction answered before it was asked: the group
     /// confirms its leadership and applies what it committed.
     async fn linearize(&self) -> Result<(), MetaError> {
-        match self
-            .inner
-            .raft
-            .ensure_linearizable(ReadPolicy::ReadIndex)
-            .await
-        {
+        // On the heap: the consensus's future is large, and every read would carry it.
+        let linearized = Box::pin(self.inner.raft.ensure_linearizable(ReadPolicy::ReadIndex));
+        match linearized.await {
             Ok(_) => Ok(()),
             Err(_) if lock(&self.inner.queue).is_none() => Err(MetaError::Closed),
             Err(error) => Err(internal(error)),

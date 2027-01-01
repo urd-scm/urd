@@ -9,4 +9,5 @@ mod agreement;
 mod conversion;
 mod crash;
 mod determinism;
+mod sizes;
 mod suite;
