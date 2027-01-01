@@ -154,7 +154,37 @@ pub(crate) fn problems(setup: &Setup, run: &Run) -> Vec<String> {
         }
     }
     problems.extend(disagreements(run));
+    problems.extend(stragglers(run));
     problems.extend(memberships(setup, run));
+    problems
+}
+
+/// Once quiet, each group's leader has replicated its whole log to every node of its
+/// membership: no node is left behind, as by a replication that waits on a reply lost with
+/// its node.
+fn stragglers(run: &Run) -> Vec<String> {
+    let mut problems = Vec::new();
+    let groups: BTreeSet<u64> = run
+        .end
+        .values()
+        .flat_map(|report| report.groups.keys().copied())
+        .collect();
+    for group in groups {
+        let Some(leader) = leader_status(&run.end, group) else {
+            continue;
+        };
+        for (&node, _) in leader.membership.nodes() {
+            let matched = leader.matched.get(&node).copied().flatten();
+            let index = matched.map(|log_id| log_id.index);
+            if index < leader.last_log_index {
+                problems.push(format!(
+                    "group {group}: node {node} holds the log up to {index:?} once quiet, \
+                     its leader {} up to {:?}",
+                    leader.node, leader.last_log_index
+                ));
+            }
+        }
+    }
     problems
 }
 

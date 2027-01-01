@@ -44,6 +44,26 @@ fn a_node_far_behind_gets_a_snapshot_in_chunks_resumed_after_power_cuts() {
     }
 }
 
+/// A node far behind, as [`far_behind`], whose power is cut while it takes in the last
+/// chunk, which it answers once it installed the snapshot: the reply never comes, no
+/// other chunk is in flight, and the node, restarted, must still get the snapshot long
+/// before the wait for an install runs out.
+#[test]
+fn a_node_cut_while_it_installs_a_snapshot_gets_it_after_it_restarts() {
+    for seed in 0..3 {
+        let mut setup = far_behind(seed, Bug::None);
+        setup.sending.window = 1;
+        setup.script.truncate(3);
+        setup.script.push((2_500, Scripted::PowerCutInstalling(3)));
+        let run = run_and_check(&setup);
+        assert_eq!(
+            run.cuts_receiving,
+            (1, 1),
+            "seed {seed}: no cut fell in an install"
+        );
+    }
+}
+
 #[test]
 fn the_bytes_of_chunks_in_flight_stay_within_the_window() {
     let setup = far_behind(0, Bug::None);

@@ -669,9 +669,9 @@ fn config(options: &GroupOptions) -> Result<Config, MetaError> {
         // A node cut off asks whether it could win before it stands: it then never raises
         // the term of a group that has a leader when it comes back.
         enable_pre_vote: Some(true),
-        // How long one chunk of a snapshot waits for its reply: the last one waits
-        // `sending.install` more, for the receiver to install it (see the module
-        // `transfer`).
+        // How long one chunk of a snapshot waits for its reply, and each question that
+        // asks the receiver whether it installed the snapshot, for `sending.install` at
+        // most (see the module `transfer`).
         install_snapshot_timeout: (timing.election_max * 4).max(1_000),
         ..Config::default()
     }

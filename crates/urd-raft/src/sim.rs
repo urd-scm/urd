@@ -84,6 +84,9 @@ struct Switch {
     chunks_in_flight: BTreeMap<(u64, u64), u64>,
     /// The bytes of data of the chunks each node is taking in.
     taking: BTreeMap<u64, u64>,
+    /// The last chunks of snapshots each node is taking in: it installs the snapshot
+    /// before it answers them.
+    taking_last: BTreeMap<u64, u64>,
     most_chunk_bytes: u64,
 }
 
@@ -138,6 +141,7 @@ impl SimNetwork {
                 lost: 0,
                 chunks_in_flight: BTreeMap::new(),
                 taking: BTreeMap::new(),
+                taking_last: BTreeMap::new(),
                 most_chunk_bytes: 0,
             })),
         }
@@ -213,6 +217,15 @@ impl SimNetwork {
     /// synced, or waiting for the ones before. The probes, which carry none, do not count.
     pub fn chunk_data_taken_by(&self, node: u64) -> u64 {
         self.lock().taking.get(&node).copied().unwrap_or(0)
+    }
+
+    /// Whether `node` is taking in the last chunk of a snapshot now: writing it, or
+    /// installing the snapshot it completes, before it answers.
+    pub fn last_chunk_taken_by(&self, node: u64) -> bool {
+        self.lock()
+            .taking_last
+            .get(&node)
+            .is_some_and(|&count| count > 0)
     }
 
     /// The mailbox of `node`'s current boot, if it has one, with the roles it serves as.
@@ -326,6 +339,7 @@ struct ChunkTaken {
     network: SimNetwork,
     node: u64,
     data: u64,
+    last: bool,
 }
 
 impl ChunkTaken {
@@ -337,11 +351,18 @@ impl ChunkTaken {
             return None;
         };
         let data = chunk.data.len() as u64;
-        *network.lock().taking.entry(node).or_default() += data;
+        let last = data > 0 && chunk.offset + data == chunk.total;
+        let mut switch = network.lock();
+        *switch.taking.entry(node).or_default() += data;
+        if last {
+            *switch.taking_last.entry(node).or_default() += 1;
+        }
+        drop(switch);
         Some(Self {
             network: network.clone(),
             node,
             data,
+            last,
         })
     }
 }
@@ -351,6 +372,11 @@ impl Drop for ChunkTaken {
         let mut switch = self.network.lock();
         if let Some(taking) = switch.taking.get_mut(&self.node) {
             *taking = taking.saturating_sub(self.data);
+        }
+        if self.last
+            && let Some(count) = switch.taking_last.get_mut(&self.node)
+        {
+            *count = count.saturating_sub(1);
         }
     }
 }

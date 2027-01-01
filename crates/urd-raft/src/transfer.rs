@@ -10,9 +10,20 @@
 //! not answered: so at most `chunk × window` bytes are in flight. Each reply says how much
 //! of the file the receiver holds, from its start. A chunk the receiver did not take (it
 //! came out of order, or after the receiver restarted) makes the sender wait for the
-//! replies in flight, then go on from what the receiver holds. The reply to the last chunk
-//! comes once the receiver installed the snapshot. A transfer that makes no progress for a
-//! few rounds fails, and the consensus tries it again later, from what the receiver holds.
+//! replies in flight, then go on from what the receiver holds. A transfer that makes no
+//! progress for a few rounds fails, and the consensus tries it again later, from what the
+//! receiver holds.
+//!
+//! The reply to the last chunk comes once the receiver installed the snapshot, which may
+//! take long. Every chunk, the last one too, waits for its reply only the usual timeout:
+//! if the last one's does not come by then, the sender asks, with a chunk with no bytes
+//! every 50 ms, each question within the usual timeout, until the receiver says it
+//! installed the snapshot, or [`SnapshotSending::install`] runs out. A receiver that
+//! installs answers at once that it holds the whole file. One that holds less lost the
+//! last chunk on its way, or restarted before it installed the snapshot: the sender goes on
+//! from what it holds. So a receiver that goes down with the last chunk, whose reply never
+//! comes, gets the snapshot once it is back, and the sender does not wait for the install's
+//! whole time on a reply that will never come.
 //!
 //! # The receiver
 //!
@@ -30,20 +41,35 @@
 //! is wrong is removed, and the transfer starts again from nothing. A chunk of another
 //! snapshot removes the file of the one before.
 //!
+//! The install holds the receiver's lock, so no chunk touches the file while it is
+//! installed: without it, a chunk of a second transfer of the same snapshot (the consensus
+//! starts one when it gave up on the first) would cut the file's last bytes off as a file
+//! left by a crash, between the check and the install. A chunk of the snapshot being
+//! installed is answered at once that the receiver holds all of it, without the lock; one
+//! of the snapshot last installed since the node started, that it is installed, with the
+//! vote the install answered. A chunk of another snapshot waits for the install.
+//!
 //! # Why a crash anywhere is safe
 //!
 //! - **While chunks come**: the file is not the snapshot; the store and the log are as
 //!   they were. After a restart the receiver resumes from a prefix it synced.
 //! - **Between the last chunk and the install**: the file is whole and synced under its
-//!   receiving name; the sender sends its last chunk again, and the receiver finds it whole.
+//!   receiving name. After a restart the receiver trusts it but its last `bound` bytes;
+//!   the sender, asking whether it installed the snapshot, learns so, sends the rest
+//!   again, and the receiver finds the file whole.
 //! - **During the install**: as any install (the crate's module `machine`): the snapshot
 //!   in place and the store not replaced yet makes the next opening install it again, as
 //!   the snapshot is ahead of the store.
+//! - **After the install, before its reply**: the reply is lost with the node. The
+//!   restarted receiver no longer knows the snapshot (the file was renamed into place), so
+//!   the sender, asking, sends it whole again; the consensus skips an install of what it
+//!   already holds, and the file stays under its receiving name until a chunk of the next
+//!   snapshot removes it.
 
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -152,15 +178,20 @@ pub(crate) async fn send<E: Env>(
     };
     let mut stalls = 0;
     loop {
-        match round(&sending, &source, vote, have).await? {
+        let ended = match round(&sending, &source, vote, have).await? {
+            Round::Sent => await_install(&sending, &source, vote).await?,
+            ended => ended,
+        };
+        match ended {
             Round::Installed(vote) => return Ok(vote),
-            Round::Holds(holds) => {
+            Round::Holds(holds) | Round::Lost(holds) => {
                 stalls = if holds > have { 0 } else { stalls + 1 };
                 if stalls >= MAX_STALLS {
                     return Err(LinkError::Timeout);
                 }
                 have = holds;
             }
+            Round::Sent => unreachable!("an install awaited ends otherwise"),
         }
     }
 }
@@ -170,10 +201,50 @@ enum Round {
     Installed(Vote),
     /// The receiver refused a chunk, and holds this much.
     Holds(u64),
+    /// Every chunk was sent, and the last one's reply did not come in time, or said that
+    /// the receiver is installing the snapshot.
+    Sent,
+    /// The receiver, asked whether it installed the snapshot, holds only this much of it:
+    /// the last chunk was lost on its way, or the receiver restarted before it installed
+    /// the snapshot.
+    Lost(u64),
+}
+
+/// How long the sender waits between two questions to a receiver installing a snapshot.
+const ASK_EVERY: Duration = Duration::from_millis(50);
+
+/// Asks the receiver, with a chunk with no bytes, each question within the usual timeout,
+/// whether it installed the snapshot, until it did or [`SnapshotSending::install`] runs out.
+/// A receiver that holds less than the whole file restarted before it installed it: the
+/// sender goes on from what it holds. No question is lost on a receiver that went down with
+/// the last chunk: the next one reaches it once it is back.
+async fn await_install<E: Env>(
+    sending: &Sending,
+    source: &Source<E>,
+    vote: Vote,
+) -> Result<Round, LinkError> {
+    let deadline = tokio::time::Instant::now() + sending.settings.install;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(LinkError::Timeout);
+        }
+        tokio::time::sleep(ASK_EVERY).await;
+        let question = chunk(sending, source, vote, 0, Vec::new());
+        match sending.call(question, sending.timeout).await {
+            Ok(Reply::Installed(vote)) => return Ok(Round::Installed(vote)),
+            Ok(Reply::Have(have)) if have >= source.total => {}
+            Ok(Reply::Have(have)) => return Ok(Round::Lost(have)),
+            Ok(other) => return Err(refused(&other)),
+            Err(LinkError::Timeout) => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Sends chunks from `have` on, at most a window of them in flight, until the receiver
-/// installs the snapshot or refuses a chunk: then waits for the replies in flight.
+/// installs the snapshot or refuses a chunk (then waits for the replies in flight), or the
+/// last chunk's reply does not come within the usual timeout, or says that the receiver
+/// installs the snapshot.
 async fn round<E: Env>(
     sending: &Sending,
     source: &Source<E>,
@@ -191,11 +262,6 @@ async fn round<E: Env>(
                 .unwrap_or(usize::MAX)
                 .min(settings.chunk.max(1));
             let end = next + len as u64;
-            let timeout = if end == source.total {
-                sending.timeout.max(settings.install)
-            } else {
-                sending.timeout
-            };
             let offset = next;
             in_flight.push_back(async move {
                 let data = source
@@ -203,20 +269,28 @@ async fn round<E: Env>(
                     .await
                     .map_err(|error| LinkError::Unreachable(error.to_string()))?;
                 let chunk = chunk(sending, source, vote, offset, data);
-                sending.call(chunk, timeout).await.map(|reply| (end, reply))
+                let replied = sending.call(chunk, sending.timeout).await;
+                Ok::<_, LinkError>((end, replied))
             });
             next = end;
         }
         let Some(answered) = in_flight.next().await else {
             return Ok(Round::Holds(holds));
         };
-        match answered? {
-            (_, Reply::Installed(vote)) => return Ok(Round::Installed(vote)),
-            (end, Reply::Have(have)) => {
+        let (end, replied) = answered?;
+        let last = end == source.total;
+        match replied {
+            Ok(Reply::Installed(vote)) => return Ok(Round::Installed(vote)),
+            // The receiver holds the whole file and installs it: it answers the chunk once
+            // it installed it, or says so to a chunk that comes while it installs.
+            Ok(Reply::Have(have)) if last && have >= source.total => return Ok(Round::Sent),
+            Err(LinkError::Timeout) if last => return Ok(Round::Sent),
+            Ok(Reply::Have(have)) => {
                 holds = holds.max(have);
                 refused_one |= have < end;
             }
-            (_, other) => return Err(refused(&other)),
+            Ok(other) => return Err(refused(&other)),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -248,7 +322,34 @@ fn refused(reply: &Reply) -> LinkError {
 /// What a group receives of a snapshot: see the [module documentation](self).
 #[derive(Debug, Default)]
 pub(crate) struct Receiver {
-    state: tokio::sync::Mutex<Option<Receiving>>,
+    state: tokio::sync::Mutex<Slot>,
+    /// The id of the snapshot being installed, read without the lock, which the install
+    /// holds.
+    installing: std::sync::Mutex<Option<[u8; 32]>>,
+}
+
+#[derive(Debug, Default)]
+struct Slot {
+    receiving: Option<Receiving>,
+    /// The last snapshot installed since the node started, and the vote its install
+    /// answered.
+    installed: Option<([u8; 32], Vote)>,
+}
+
+/// Marks a snapshot as being installed while it lives.
+struct Installing<'a>(&'a std::sync::Mutex<Option<[u8; 32]>>);
+
+impl<'a> Installing<'a> {
+    fn new(slot: &'a std::sync::Mutex<Option<[u8; 32]>>, id: [u8; 32]) -> Self {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+        Self(slot)
+    }
+}
+
+impl Drop for Installing<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 #[derive(Debug)]
@@ -261,10 +362,11 @@ struct Receiving {
 /// What a chunk led to.
 #[derive(Debug)]
 pub(crate) enum Received {
-    /// The receiver holds this much of the file, from its start.
+    /// The receiver holds this much of the file, from its start: all of it while it
+    /// installs the snapshot.
     Have(u64),
-    /// The file is whole and checked, at this path, with this header: to install.
-    Whole(PathBuf, Header),
+    /// The snapshot is installed, and its install answered this vote.
+    Installed(Vote),
 }
 
 /// The name of the file of the snapshot `id` being received.
@@ -278,66 +380,113 @@ fn receiving_name(id: &[u8; 32]) -> String {
 
 impl Receiver {
     /// Takes `chunk` into the file of its snapshot, in the group's directory `dir`, if it
-    /// starts where what the file holds ends; checks the file once whole. `trust_all` is
-    /// the planted bug that trusts a whole file left by a crash, and installs it unchecked.
-    pub(crate) async fn receive<E: Env>(
+    /// starts where what the file holds ends; checks the file once whole, and installs it
+    /// with `install`, which answers the vote or why it failed. `trust_all` is the planted
+    /// bug that trusts a whole file left by a crash, and installs it unchecked.
+    ///
+    /// The install holds the lock, so no chunk touches the file while it is installed: a
+    /// chunk of the snapshot being installed is told at once that the receiver holds all
+    /// of it, and one of the snapshot last installed that it is installed.
+    pub(crate) async fn receive<E, F, I>(
         &self,
         env: &E,
         dir: &Path,
         chunk: Chunk,
         trust_all: bool,
-    ) -> io::Result<Received> {
-        let mut state = self.state.lock().await;
-        if state
-            .as_ref()
-            .is_none_or(|receiving| receiving.id != chunk.id)
+        install: F,
+    ) -> Result<Received, String>
+    where
+        E: Env,
+        F: FnOnce(PathBuf, Header) -> I,
+        I: Future<Output = Result<Vote, String>>,
+    {
+        let installing = *self
+            .installing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if installing == Some(chunk.id) {
+            return Ok(Received::Have(chunk.total));
+        }
+        let mut slot = self.state.lock().await;
+        if let Some((id, vote)) = slot.installed
+            && id == chunk.id
         {
-            *state = None;
-            let (fs, dir, id, bound) = (env.fs().clone(), dir.to_path_buf(), chunk.id, chunk.bound);
-            let resumed = env
-                .blocking(move || resume(&fs, &dir, &id, u64::from(bound), trust_all))
-                .await?;
-            *state = Some(resumed);
+            return Ok(Received::Installed(vote));
         }
-        let Some(receiving) = state.as_mut() else {
-            return Ok(Received::Have(0));
+        let id = chunk.id;
+        let whole = take(env, dir, &mut slot.receiving, chunk, trust_all)
+            .await
+            .map_err(|error| format!("receiving a snapshot: {error}"))?;
+        let Some((path, header)) = whole else {
+            let have = slot
+                .receiving
+                .as_ref()
+                .map_or(0, |receiving| receiving.have);
+            return Ok(Received::Have(have));
         };
-        if !chunk.data.is_empty() && chunk.offset == receiving.have {
-            let end = chunk.offset + chunk.data.len() as u64;
-            if end > chunk.total {
-                return Err(io::Error::other("a chunk past the end of its snapshot"));
-            }
-            let (fs, path) = (env.fs().clone(), receiving.path.clone());
-            env.blocking(move || -> io::Result<()> {
-                let file = fs.open(&path, &OpenOptions::read_write())?;
-                file.write_all_at(&chunk.data, chunk.offset)?;
-                file.sync_data()
-            })
+        let marked = Installing::new(&self.installing, id);
+        let vote = install(path, header).await?;
+        drop(marked);
+        slot.installed = Some((id, vote));
+        Ok(Received::Installed(vote))
+    }
+}
+
+/// Takes `chunk` into `receiving`, the file it is of, made or resumed if it is of another
+/// snapshot: the file, whole and checked, with its header, once the chunk completes it.
+async fn take<E: Env>(
+    env: &E,
+    dir: &Path,
+    receiving: &mut Option<Receiving>,
+    chunk: Chunk,
+    trust_all: bool,
+) -> io::Result<Option<(PathBuf, Header)>> {
+    if receiving.as_ref().is_none_or(|held| held.id != chunk.id) {
+        *receiving = None;
+        let (fs, dir, id, bound) = (env.fs().clone(), dir.to_path_buf(), chunk.id, chunk.bound);
+        let resumed = env
+            .blocking(move || resume(&fs, &dir, &id, u64::from(bound), trust_all))
             .await?;
-            receiving.have = end;
+        *receiving = Some(resumed);
+    }
+    let Some(held) = receiving.as_mut() else {
+        return Ok(None);
+    };
+    if !chunk.data.is_empty() && chunk.offset == held.have {
+        let end = chunk.offset + chunk.data.len() as u64;
+        if end > chunk.total {
+            return Err(io::Error::other("a chunk past the end of its snapshot"));
         }
-        if receiving.have < chunk.total {
-            return Ok(Received::Have(receiving.have));
-        }
-        let (fs, path) = (env.fs().clone(), receiving.path.clone());
-        let checked = env
-            .blocking(move || {
-                if trust_all {
-                    snapshot::read_header(&fs, &path)
-                } else {
-                    snapshot::verify(&fs, &path)
-                }
-            })
-            .await;
-        let path = receiving.path.clone();
-        *state = None;
-        if let Ok(header) = checked {
-            Ok(Received::Whole(path, header))
-        } else {
-            let fs = env.fs().clone();
-            env.blocking(move || fs.remove_file(&path)).await?;
-            Ok(Received::Have(0))
-        }
+        let (fs, path) = (env.fs().clone(), held.path.clone());
+        env.blocking(move || -> io::Result<()> {
+            let file = fs.open(&path, &OpenOptions::read_write())?;
+            file.write_all_at(&chunk.data, chunk.offset)?;
+            file.sync_data()
+        })
+        .await?;
+        held.have = end;
+    }
+    if held.have < chunk.total {
+        return Ok(None);
+    }
+    let (fs, path) = (env.fs().clone(), held.path.clone());
+    let checked = env
+        .blocking(move || {
+            if trust_all {
+                snapshot::read_header(&fs, &path)
+            } else {
+                snapshot::verify(&fs, &path)
+            }
+        })
+        .await;
+    let path = held.path.clone();
+    *receiving = None;
+    if let Ok(header) = checked {
+        Ok(Some((path, header)))
+    } else {
+        let fs = env.fs().clone();
+        env.blocking(move || fs.remove_file(&path)).await?;
+        Ok(None)
     }
 }
 

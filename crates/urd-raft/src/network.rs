@@ -33,7 +33,8 @@ pub struct SnapshotSending {
     pub chunk: usize,
     /// The most chunks sent and not answered: `chunk × window` bounds the bytes in flight.
     pub window: usize,
-    /// How long the receiver may take to install a whole snapshot, once it has it.
+    /// How long the receiver may take to install a whole snapshot, once it has it: the
+    /// sender asks it whether it did, until this runs out.
     pub install: Duration,
 }
 
