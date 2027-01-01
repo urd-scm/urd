@@ -300,8 +300,15 @@
 //!   what it applied in the same commit; after a crash, the group applies again what the
 //!   log holds after that record (see the crate `urd-raft`).
 //!
-//! A repository opened for reading reads `meta.redb` as a plain store does: it sees what
-//! the group applied before its last clean close.
+//! A repository opened for reading reads `meta.redb` as a plain store does. A clean close
+//! of the group made every transaction it answered durable there; a crash left the store
+//! to repair, and the repair opens the group, which applies its log again: either way,
+//! the reads see every transaction answered.
+//!
+//! The group's log syncs the stores of objects through a hook that holds them weakly: the
+//! stores hold the group, and a cycle would keep them, and the environment they hold,
+//! alive once every handle of the repository is gone, as when a task that held one is
+//! dropped unfinished.
 
 /// Whether the deliberate bug `$bug` is on: always `false` without the feature `bugs`.
 #[cfg(feature = "bugs")]
@@ -330,8 +337,8 @@ mod regions;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use tokio::sync::{RwLock, mpsc, oneshot};
 use urd_env::{Env, LockKind, LockOf};
@@ -423,6 +430,15 @@ struct Stores<E: Env> {
     options: Options,
     /// What the puts and the barriers are doing.
     counts: Arc<activity::Counts>,
+    /// In a group, what its log syncs before each durable write: held here, and only
+    /// weakly by the log, which the stores hold.
+    _for_log: Option<Arc<ForLog<E>>>,
+}
+
+/// The stores of objects, which a group syncs before each durable write of its log.
+struct ForLog<E: Env> {
+    objects: SegStore<E>,
+    regions: Arc<Regions<E>>,
 }
 
 impl<E: Env> Stores<E> {
@@ -442,9 +458,17 @@ impl<E: Env> Stores<E> {
             meta.clone(),
             writing,
         ));
-        if let Meta::Group(group) = &meta {
-            group.set_before_flush(before_flush(objects.clone(), regions.clone()));
-        }
+        let for_log = match &meta {
+            Meta::Group(group) => {
+                let for_log = Arc::new(ForLog {
+                    objects: objects.clone(),
+                    regions: regions.clone(),
+                });
+                group.set_before_flush(before_flush(Arc::downgrade(&for_log)));
+                Some(for_log)
+            }
+            Meta::Plain(_) => None,
+        };
         Self {
             objects,
             meta,
@@ -453,6 +477,7 @@ impl<E: Env> Stores<E> {
             gate: Arc::new(RwLock::new(())),
             options: options.clone(),
             counts: Arc::default(),
+            _for_log: for_log,
         }
     }
 
@@ -641,7 +666,9 @@ async fn open_meta<E: Env>(
             meta: meta_options,
             ..GroupOptions::new(node)
         };
-        return RaftMeta::open(env, dir, group_options)
+        // On the heap: the opening of a group is a large future, which every opening of a
+        // repository would carry otherwise.
+        return Box::pin(RaftMeta::open(env, dir, group_options))
             .await
             .map(Meta::Group);
     }
@@ -668,15 +695,23 @@ async fn open_meta<E: Env>(
 /// What a group runs before entries of its log become durable: the sync of what the stores
 /// of objects wrote, so that no durable entry names an object a power cut could lose. A
 /// store closed has nothing more to sync: its close synced what it wrote.
-fn before_flush<E: Env>(objects: SegStore<E>, regions: Arc<Regions<E>>) -> urd_raft::BeforeFlush {
+///
+/// It holds the stores weakly: they hold the group, whose log holds this, and a cycle
+/// would keep every store of a process cut short alive, with its environment. Once the
+/// stores are gone, nothing more may be written.
+fn before_flush<E: Env>(for_log: Weak<ForLog<E>>) -> urd_raft::BeforeFlush {
     Arc::new(move || {
-        let (objects, regions) = (objects.clone(), regions.clone());
+        let for_log = for_log.upgrade();
         Box::pin(async move {
-            match objects.sync_segments().await {
+            let Some(for_log) = for_log else {
+                return Err(std::io::Error::other("the repository is closed"));
+            };
+            match for_log.objects.sync_segments().await {
                 Ok(()) | Err(urd_segstore::StoreError::Closed) => {}
                 Err(error) => return Err(std::io::Error::other(error.to_string())),
             }
-            regions
+            for_log
+                .regions
                 .sync_segments()
                 .await
                 .map_err(|error| std::io::Error::other(error.to_string()))
