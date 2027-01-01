@@ -2,10 +2,11 @@
 //! the end of each call, as `urdd` opens its repositories and answers its calls, in a
 //! history of 10,000 files in 100 directories:
 //!
+//! - the making of a workspace with a bubble, and of one without, as made before bubbles;
 //! - a commit of one changeset writing 10 of those files, its contents, its lists of
 //!   changes and the changeset, three calls, in a workspace with a bubble and in one
-//!   without, as made before bubbles: the first in the workspace, whose bubble's store its
-//!   making made, and the next;
+//!   without: the first in the workspace, [`AFTER_MAKING`] after its making, as an agent
+//!   writes its files between, whose bubble's store the making made aside, and the next;
 //! - the land of such a changeset onto the ref it starts at, and onto the ref one land
 //!   ahead, from each of the two: what the bubble's adds is the promotion;
 //! - the drop of 1,000 workspaces, each with a bubble holding a commit, past the expiry set
@@ -77,6 +78,8 @@ const WRITTEN: usize = 10;
 const DROPPED: usize = 1_000;
 /// The workspaces deleted one call at a time.
 const DELETED: usize = 100;
+/// The time between the making of a workspace and its first commit.
+const AFTER_MAKING: Duration = Duration::from_millis(20);
 
 /// The passes of commits and lands so far, which name their workspaces.
 static PASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -154,16 +157,27 @@ async fn workspace<M: MetaBackend>(
     name: &str,
     old: bool,
 ) -> (WorkspaceName, u64) {
+    timed_workspace(server, name, old).await.0
+}
+
+/// [`workspace`], with the time of the making: the call that makes it with a bubble, or
+/// the two that make it as made before bubbles.
+async fn timed_workspace<M: MetaBackend>(
+    server: &Server<M>,
+    name: &str,
+    old: bool,
+) -> ((WorkspaceName, u64), Duration) {
     let (engine, meta) = (&server.engine, &server.meta);
     let workspace = WorkspaceName::new(name).unwrap();
     let head = engine.reference(&main_ref()).await.unwrap().unwrap().head;
+    let start = Instant::now();
     let info = engine
         .make_workspace(&workspace, Some(head), Some(&main_ref()))
         .await
         .unwrap();
     server.settle().await;
     if !old {
-        return (workspace, info.version);
+        return ((workspace, info.version), start.elapsed());
     }
     let key = workspace_key(&workspace);
     let entry = meta.get(&key).await.unwrap().value.unwrap();
@@ -174,9 +188,10 @@ async fn workspace<M: MetaBackend>(
     let txn = Txn::new(vec![], vec![Write::Put(key, encode_workspace(&record))]);
     meta.txn(txn).await.unwrap();
     server.settle().await;
+    let took = start.elapsed();
     let info = engine.workspace_info(&workspace).await.unwrap().unwrap();
     assert_eq!(info.bubble, None);
-    (workspace, info.version)
+    ((workspace, info.version), took)
 }
 
 /// Commits, in the workspace `name` at `version`, one changeset that writes `WRITTEN` files
@@ -224,20 +239,22 @@ async fn commit<M: MetaBackend>(
 }
 
 /// One run of commits and lands, the `run`th, in workspaces with bubbles or made before
-/// them (`old`), named after `tag`: the times of a first commit in a workspace, of the next
-/// one, of a land at the ref, and of a land one land behind it.
+/// them (`old`), named after `tag`: the times of the making of a workspace, of its first
+/// commit, of the next one, of a land at the ref, and of a land one land behind it.
 async fn commits_and_lands<M: MetaBackend>(
     server: &Server<M>,
     (tag, run): (&str, usize),
     old: bool,
-) -> [Duration; 4] {
+) -> [Duration; 5] {
     let engine = &server.engine;
     let tag = format!("{tag}{}", if old { "old" } else { "new" });
-    let (name, version) = workspace(server, &format!("{tag}-c{run}"), old).await;
+    let ((name, version), making) = timed_workspace(server, &format!("{tag}-c{run}"), old).await;
+    tokio::time::sleep(AFTER_MAKING).await;
     let (first_commit, made) = commit(server, (&name, version), run).await;
     let (next_commit, _) = commit(server, (&name, made.expected), run + 1).await;
     let first = workspace(server, &format!("{tag}-a{run}"), old).await;
     let second = workspace(server, &format!("{tag}-b{run}"), old).await;
+    tokio::time::sleep(AFTER_MAKING).await;
     let (_, land_first) = commit(server, (&first.0, first.1), run).await;
     let (_, land_second) = commit(server, (&second.0, second.1), run + 1).await;
     let start = Instant::now();
@@ -249,15 +266,15 @@ async fn commits_and_lands<M: MetaBackend>(
     let inside = engine.in_workspace(&second.0);
     inside.land(land_second).await.unwrap();
     server.settle().await;
-    [first_commit, next_commit, at_ref, start.elapsed()]
+    [making, first_commit, next_commit, at_ref, start.elapsed()]
 }
 
 /// The runs of commits and lands, `runs` of each kind, one with bubbles after one without
 /// them, so that both meet the disk alike: the times of each kind, without bubbles first,
-/// each of the four measures with its times.
-async fn interleaved<M: MetaBackend>(server: &Server<M>, runs: usize) -> [[Vec<Duration>; 4]; 2] {
+/// each of the five measures with its times.
+async fn interleaved<M: MetaBackend>(server: &Server<M>, runs: usize) -> [[Vec<Duration>; 5]; 2] {
     let tag = format!("p{}", PASS.fetch_add(1, Ordering::Relaxed));
-    let mut times: [[Vec<Duration>; 4]; 2] = Default::default();
+    let mut times: [[Vec<Duration>; 5]; 2] = Default::default();
     for run in 0..runs {
         for (kind, old) in [true, false].into_iter().enumerate() {
             let measured = commits_and_lands(server, (&tag, run), old).await;
@@ -420,6 +437,7 @@ fn bubbles_cost_little_to_commit_land_drop_and_sweep_on_a_server() {
         interleaved(&server, 3).await;
         let [old, new] = interleaved(&server, runs()).await;
         let measures = [
+            "making a workspace",
             "first commit",
             "next commit",
             "land at the ref",
