@@ -425,15 +425,17 @@ fn joins_past_the_bucket_are_refused() {
     let env = RealEnv::new();
     run(async {
         let (a, _node, address) = cluster_in(&env, &scratch).await;
-        let b = made(&env, &scratch, "b").await;
         let fingerprint = cluster::show(&env, &a).await.unwrap().fingerprint;
-        // Tokens of the authority that were never minted, all at once.
-        let tokens: Vec<JoinToken> = (0..3 * cluster::JOINS_PER_SECOND)
-            .map(|_| JoinToken::generate(&env, fingerprint).unwrap())
-            .collect();
-        let joins = tokens
+        // Tokens of the authority that were never minted, all at once, each from a folder
+        // of its own.
+        let mut tries = Vec::new();
+        for n in 0..3 * cluster::JOINS_PER_SECOND {
+            let dir = made(&env, &scratch, &format!("b{n}")).await;
+            tries.push((dir, JoinToken::generate(&env, fingerprint).unwrap()));
+        }
+        let joins = tries
             .iter()
-            .map(|token| cluster::join(&env, &b, &address, token, Roles::NONE));
+            .map(|(dir, token)| cluster::join(&env, dir, &address, token, Roles::NONE));
         let codes: Vec<ErrorCode> = futures_util::future::join_all(joins)
             .await
             .into_iter()
