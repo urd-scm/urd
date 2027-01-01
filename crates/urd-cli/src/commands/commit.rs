@@ -201,7 +201,8 @@ pub async fn run<E: Env>(
         (made, _) => made,
     };
     // Durable before it answers: step 8, the close as the barrier.
-    let (closed, notes) = repo.finish().await;
+    // Boxed: the command's future stays small, whatever the close holds.
+    let (closed, notes) = Box::pin(repo.finish()).await;
     warnings.extend(notes);
     let made = match made {
         Ok(made) => closed
