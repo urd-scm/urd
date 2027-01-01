@@ -4,8 +4,9 @@
 //! `bubbles/<id>/`: its public part in `objects/`, the namespace of a region in it in
 //! `regions/<region>/`. Each store is made by the first put in it, or when its workspace is
 //! made ([`urd_store::ObjectBackend::make_bubble`]), opened at the first call that needs
-//! it, and closed with the rest. Their indexes live in the metadata store under the same
-//! names: `bubbles/<id>/objects/` and `bubbles/<id>/regions/<region>/`.
+//! it, or ahead with others ([`urd_store::ObjectBackend::open_bubbles`]), and closed with
+//! the rest. Their indexes live in the metadata store under the same names:
+//! `bubbles/<id>/objects/` and `bubbles/<id>/regions/<region>/`.
 //!
 //! At most [`Options::open_bubbles`] stores stay open: past that, opening one closes those
 //! no call took for the longest time, each synced first, as a drop closes a bubble's. A
@@ -27,6 +28,7 @@
 //! and the key last. Each step can be done again after a crash, and finishes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -159,42 +161,95 @@ impl<E: Env> Bubbles<E> {
         if self.marked(&[bubble]).await?.contains_key(&bubble) {
             return Err(StoreError::InTrash { bubble });
         }
-        let dir = self.dir_of(space);
-        let failed = |error| bubble_io_failed(&bubble, error);
-        let (fs, at) = (self.env.fs().clone(), dir.clone());
-        let there = self.env.blocking(move || is_dir(&fs, &at)).await;
-        if !there.map_err(failed)? && !make {
+        let Some(store) = self.opening(space, make).open().await? else {
             return Ok(None);
-        }
-        let options = self.options.objects_of(&self.meta, &index_prefix(space));
-        let opened = if self.writing {
-            // Each folder above the store's, made durable in its parent, before the store
-            // makes its own in it.
-            let (fs, top, at) = (self.env.fs().clone(), self.dir.clone(), dir.clone());
-            let parents = self.env.blocking(move || make_parents(&fs, &top, &at));
-            parents.await.map_err(failed)?;
-            let options = options.with_defer(self.options.defers());
-            SegStore::open(self.env.clone(), &dir, options).await
-        } else {
-            SegStore::open_reading(self.env.clone(), &dir, options).await
         };
-        let (store, _recovery) = opened.map_err(|error| bubble_failed(&bubble, error))?;
         let store = Arc::new(store);
-        let unused = {
-            let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
-            let used = AtomicU64::new(self.uses.fetch_add(1, Ordering::Relaxed));
-            let entry = Open {
-                store: Arc::clone(&store),
-                used,
-            };
-            open.insert(space.clone(), entry);
-            self.unused_beyond(&mut open, space)
-        };
+        let unused = self.keep_open(vec![(space.clone(), Arc::clone(&store))]);
         // Closed before another call may open one of them again: it waits for `moving`.
         let closed = self.close_synced(unused).await;
         drop(moving);
         closed?;
         Ok(Some(store))
+    }
+
+    /// Opens the stores of those of `spaces` that are not open, out of the trash, and were
+    /// made, [`AT_ONCE`] at a time, at most [`Options::open_bubbles`] of them: the reads of
+    /// a round of lands in the bubbles of its members would open them one after the other.
+    /// The first failure, once each was tried; a store that did not open is opened by the
+    /// call that needs it, which fails if it fails again.
+    ///
+    /// # Errors
+    ///
+    /// A failure if the disk or the metadata store fails, or the repository is closed.
+    pub(crate) async fn open_all(&self, spaces: BTreeSet<Space>) -> Result<(), StoreError> {
+        let closed = |spaces: BTreeSet<Space>| -> BTreeSet<Space> {
+            let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
+            spaces
+                .into_iter()
+                .filter(|space| !open.contains_key(space))
+                .collect()
+        };
+        if closed(spaces.clone()).is_empty() {
+            return Ok(());
+        }
+        let moving = self.moving().await?;
+        // Others may have opened some meanwhile.
+        let spaces = closed(spaces);
+        let bubbles: Vec<BubbleId> = spaces.iter().map(|(bubble, _)| *bubble).collect();
+        let marked = self.marked(&bubbles).await?;
+        let opened = Arc::new(std::sync::Mutex::new(Vec::with_capacity(spaces.len())));
+        let opens = spaces
+            .into_iter()
+            .filter(|(bubble, _)| !marked.contains_key(bubble))
+            .take(self.options.open_bubbles())
+            .map(|space| {
+                let (open, opened) = (self.opening(&space, false), Arc::clone(&opened));
+                async move {
+                    if let Some(store) = open.open().await? {
+                        let mut opened = opened.lock().unwrap_or_else(PoisonError::into_inner);
+                        opened.push((space, Arc::new(store)));
+                    }
+                    Ok(())
+                }
+            })
+            .collect();
+        let first = at_once(opens).await;
+        let opened = std::mem::take(&mut *opened.lock().unwrap_or_else(PoisonError::into_inner));
+        let unused = self.keep_open(opened);
+        let closed = self.close_synced(unused).await;
+        drop(moving);
+        first.and(closed)
+    }
+
+    /// How to open the store of `space`, made if `make` asks.
+    fn opening(&self, space: &Space, make: bool) -> Opening<E> {
+        Opening {
+            env: self.env.clone(),
+            top: self.dir.clone(),
+            dir: self.dir_of(space),
+            bubble: space.0,
+            options: self.options.objects_of(&self.meta, &index_prefix(space)),
+            writing: self.writing,
+            defers: self.options.defers(),
+            make,
+        }
+    }
+
+    /// Notes `opened`, stores just opened, among those open; takes out, past
+    /// [`Options::open_bubbles`], those no call took for the longest time, for the caller
+    /// to close ([`Bubbles::close_synced`]), never one of `opened`.
+    fn keep_open(
+        &self,
+        opened: Vec<(Space, Arc<SegStore<E>>)>,
+    ) -> Vec<(BubbleId, Arc<SegStore<E>>)> {
+        let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
+        let kept: BTreeSet<Space> = opened.iter().map(|(space, _)| space.clone()).collect();
+        for (space, store) in opened {
+            let used = AtomicU64::new(self.uses.fetch_add(1, Ordering::Relaxed));
+            open.insert(space, Open { store, used });
+        }
+        self.unused_beyond(&mut open, &kept)
     }
 
     /// How many stores are open.
@@ -216,11 +271,11 @@ impl<E: Env> Bubbles<E> {
     }
 
     /// Takes out of `open`, past [`Options::open_bubbles`] stores, those no call shares,
-    /// those taken longest ago first, never the store of `kept`, just opened.
+    /// those taken longest ago first, never the stores of `kept`, just opened.
     fn unused_beyond(
         &self,
         open: &mut BTreeMap<Space, Open<E>>,
-        kept: &Space,
+        kept: &BTreeSet<Space>,
     ) -> Vec<(BubbleId, Arc<SegStore<E>>)> {
         let past = open.len().saturating_sub(self.options.open_bubbles());
         if past == 0 {
@@ -229,7 +284,7 @@ impl<E: Env> Bubbles<E> {
         // Nobody else holds a share: `open` is held alone, so nobody takes one meanwhile.
         let mut unused: Vec<(u64, Space)> = open
             .iter()
-            .filter(|(space, entry)| *space != kept && Arc::strong_count(&entry.store) == 1)
+            .filter(|(space, entry)| !kept.contains(*space) && Arc::strong_count(&entry.store) == 1)
             .map(|(space, entry)| (entry.used.load(Ordering::Relaxed), space.clone()))
             .collect();
         unused.sort_unstable();
@@ -270,25 +325,25 @@ impl<E: Env> Bubbles<E> {
     }
 
     /// Syncs what each store put in since the last sync wrote, and has its index take their
-    /// entries: the first failure, once each was asked. A put answered before the sync
-    /// began was noted before its answer ([`Bubbles::put_in`]), so its store is synced; one
-    /// noted after was answered after, and waits for the next. A store closed since synced
-    /// as it closed. After a failure, the stores are noted again, for the next sync to try.
+    /// entries, [`AT_ONCE`] stores at a time: the first failure, once each was asked. A put
+    /// answered before the sync began was noted before its answer ([`Bubbles::put_in`]), so
+    /// its store is synced; one noted after was answered after, and waits for the next. A
+    /// store closed since synced as it closed. After a failure, the stores are noted again,
+    /// for the next sync to try.
     pub(crate) async fn sync(&self) -> Result<(), StoreError> {
         let written =
             std::mem::take(&mut *self.written.lock().unwrap_or_else(PoisonError::into_inner));
-        let stores: Vec<(Space, Arc<SegStore<E>>)> = written
+        let syncs = written
             .iter()
-            .filter_map(|space| Some((space.clone(), self.opened(space)?)))
+            .filter_map(|space| {
+                let (bubble, store) = (space.0, self.opened(space)?);
+                Some(async move {
+                    let synced = store.sync().await;
+                    synced.map_err(|error| bubble_failed(&bubble, error))
+                })
+            })
             .collect();
-        let mut first = Ok(());
-        for ((bubble, _), store) in stores {
-            if let Err(error) = store.sync().await
-                && first.is_ok()
-            {
-                first = Err(bubble_failed(&bubble, error));
-            }
-        }
+        let first = at_once(syncs).await;
         if first.is_err() {
             self.written
                 .lock()
@@ -394,38 +449,22 @@ impl<E: Env> Bubbles<E> {
 
     /// Closes each of `closing`, stores taken out of those open, synced first: what a put
     /// answered before is durable then, as a barrier would have made it. They close
-    /// [`CLOSING_AT_ONCE`] at a time, each on a task of its own, so that the metadata store
-    /// takes the last entries of their indexes in few commits, and the calls of others still
-    /// get the disk meanwhile. The first failure, once each was closed: the metadata store
-    /// is abandoned then, as after a failed barrier, since the entries a store wrote to its
+    /// [`AT_ONCE`] at a time. The first failure, once each was closed: the metadata store is
+    /// abandoned then, as after a failed barrier, since the entries a store wrote to its
     /// index as it closed may name what is not durable.
     async fn close_synced(
         &self,
         closing: Vec<(BubbleId, Arc<SegStore<E>>)>,
     ) -> Result<(), StoreError> {
-        let mut first = Ok(());
-        let mut note = |joined: Result<Result<(), StoreError>, tokio::task::JoinError>| {
-            let closed = joined.unwrap_or_else(|panic| Err(StoreError::failed(panic)));
-            if closed.is_err() && first.is_ok() {
-                first = closed;
-            }
-        };
-        let mut syncs = tokio::task::JoinSet::new();
-        for (bubble, store) in closing {
-            if syncs.len() == CLOSING_AT_ONCE
-                && let Some(joined) = syncs.join_next().await
-            {
-                note(joined);
-            }
-            syncs.spawn(async move {
+        let closes = closing
+            .into_iter()
+            .map(|(bubble, store)| async move {
                 let synced = store.sync().await;
                 store.close().await;
                 synced.map_err(|error| bubble_failed(&bubble, error))
-            });
-        }
-        while let Some(joined) = syncs.join_next().await {
-            note(joined);
-        }
+            })
+            .collect();
+        let first = at_once(closes).await;
         if first.is_err() {
             self.meta.abandon();
         }
@@ -601,9 +640,89 @@ pub(crate) const DROPPED: &[u8] = b"dropped";
 /// The value of the key of the trash of a bubble whose removal began: it is never restored.
 pub(crate) const REMOVING: &[u8] = b"removing";
 
-/// How many stores of bubbles close at once: enough for the metadata store to take the
-/// entries of their indexes in few commits, few enough for other calls to get the disk.
-const CLOSING_AT_ONCE: usize = 16;
+/// How many stores of bubbles open, sync or close at once, each on a task of its own: enough
+/// for the metadata store to take the entries of their indexes in few commits, and for the
+/// disk to sync several files at once, few enough for other calls to get the disk.
+const AT_ONCE: usize = 16;
+
+/// Runs each of `work` on a task of its own, [`AT_ONCE`] at a time: the first failure, once
+/// each was done. A task that panicked is a failure.
+async fn at_once<F>(work: Vec<F>) -> Result<(), StoreError>
+where
+    F: Future<Output = Result<(), StoreError>> + Send + 'static,
+{
+    let mut first = Ok(());
+    let mut note = |joined: Result<Result<(), StoreError>, tokio::task::JoinError>| {
+        let done = joined.unwrap_or_else(|panic| Err(StoreError::failed(panic)));
+        if done.is_err() && first.is_ok() {
+            first = done;
+        }
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for one in work {
+        if tasks.len() == AT_ONCE
+            && let Some(joined) = tasks.join_next().await
+        {
+            note(joined);
+        }
+        tasks.spawn(one);
+    }
+    while let Some(joined) = tasks.join_next().await {
+        note(joined);
+    }
+    first
+}
+
+/// How the store of a namespace of a bubble opens: all it needs, owned, so that several
+/// open at once, each on a task of its own.
+struct Opening<E: Env> {
+    env: E,
+    /// The directory of the repository.
+    top: PathBuf,
+    /// The directory of the store.
+    dir: PathBuf,
+    bubble: BubbleId,
+    options: urd_segstore::Options,
+    /// Whether the store opens for writing, and defers then.
+    writing: bool,
+    defers: bool,
+    /// Whether to make the store if it was never made.
+    make: bool,
+}
+
+impl<E: Env> Opening<E> {
+    /// Opens the store: `None` if it was never made, unless `make` asks to make it. Each
+    /// folder above the store's is made durable in its parent before the store makes its
+    /// own in it. The caller holds [`Moving`], and found the bubble out of the trash.
+    async fn open(self) -> Result<Option<SegStore<E>>, StoreError> {
+        let Self {
+            env,
+            top,
+            dir,
+            bubble,
+            options,
+            writing,
+            defers,
+            make,
+        } = self;
+        let failed = |error| bubble_io_failed(&bubble, error);
+        let (fs, at) = (env.fs().clone(), dir.clone());
+        let there = env.blocking(move || is_dir(&fs, &at)).await;
+        if !there.map_err(failed)? && !make {
+            return Ok(None);
+        }
+        let opened = if writing {
+            let (fs, at) = (env.fs().clone(), dir.clone());
+            let parents = env.blocking(move || make_parents(&fs, &top, &at));
+            parents.await.map_err(failed)?;
+            SegStore::open(env, &dir, options.with_defer(defers)).await
+        } else {
+            SegStore::open_reading(env, &dir, options).await
+        };
+        let (store, _recovery) = opened.map_err(|error| bubble_failed(&bubble, error))?;
+        Ok(Some(store))
+    }
+}
 
 /// The name of the folder, in a bubble's, of the store of its public part.
 const OBJECTS_IN_BUBBLE: &str = "objects";

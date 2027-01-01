@@ -19,8 +19,9 @@ pub const TREE_LEVEL: i32 = -1;
 
 /// How many stores of bubbles a repository keeps open at most, unless its options say
 /// otherwise ([`Options::with_open_bubbles`]). A store keeps a file open for each segment
-/// it reads, one for most bubbles: a thousand stores take about a thousand files.
-pub const OPEN_BUBBLES: usize = 1024;
+/// it reads, one for most bubbles: 256 stores take about 256 files, a quarter of the
+/// 1,024 a process may open on many systems unless it raises its own limit.
+pub const OPEN_BUBBLES: usize = 256;
 
 /// The options of [`Local::init`](crate::Local::init), [`Local::open`](crate::Local::open)
 /// and [`Local::open_reading`](crate::Local::open_reading).
