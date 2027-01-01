@@ -2,22 +2,24 @@
 //! of landing checked after every step.
 //!
 //! One host runs a repository of `urd-local` that defers durability to barriers, as a
-//! server's do, the engine over it with the merge by lines and the rules of its attributes
-//! file, a lander that lands what waits in batches as a server's does (one transaction per
-//! round, then a barrier, then the answers), and the agents. Each agent loops: it makes a
-//! workspace at the ref's head or keeps the one its last land left, reads the files it is
-//! going to change at its base, writes a stack of one to three changesets, and lands it. The
-//! paths are drawn so that most lands are disjoint, some share directories with others,
-//! some change a manifest of two hundred lines (each its own line: the lands merge, unless
-//! two lines touch), some add to a changelog whose rule is `union` (they merge), some bump a
-//! version file (they clash), and some bump or pin a tool in a small file (two ways of one
-//! line clash). An agent refused for the tools alone settles as a person would: it syncs
-//! onto the ref, keeps the ref's line, and lands again from the same workspace, so that the
-//! server learns the resolution, in a task of its own beside the lander, and later lands
-//! that meet the same clash are settled by it. A few agents run codemods, which all change
-//! one tool's line from the ref's first changeset, bumping or pinning it: the same clash,
-//! met again and again, that the server settles once it has learned it. A few stacks hold
-//! a merge, or a snapshot made known by hand, and must be refused; some land squashed.
+//! server's do (its metadata a group of one voter in the runs that say so, as a server's
+//! is, the group opened again at each restart), the engine over it with the merge by lines
+//! and the rules of its attributes file, a lander that lands what waits in batches as a
+//! server's does (one transaction per round, then a barrier, then the answers), and the
+//! agents. Each agent loops: it makes a workspace at the ref's head or keeps the one its
+//! last land left, reads the files it is going to change at its base, writes a stack of one
+//! to three changesets, and lands it. The paths are drawn so that most lands are disjoint,
+//! some share directories with others, some change a manifest of two hundred lines (each
+//! its own line: the lands merge, unless two lines touch), some add to a changelog whose
+//! rule is `union` (they merge), some bump a version file (they clash), and some bump or
+//! pin a tool in a small file (two ways of one line clash). An agent refused for the tools
+//! alone settles as a person would: it syncs onto the ref, keeps the ref's line, and lands
+//! again from the same workspace, so that the server learns the resolution, in a task of
+//! its own beside the lander, and later lands that meet the same clash are settled by it. A
+//! few agents run codemods, which all change one tool's line from the ref's first
+//! changeset, bumping or pinning it: the same clash, met again and again, that the server
+//! settles once it has learned it. A few stacks hold a merge, or a snapshot made known by
+//! hand, and must be refused; some land squashed.
 //!
 //! The faults, seeded: the host's power cut at any moment (keeping a prefix of each file's
 //! writes, or any subset) and its software restarted, failed syncs (the repository stops
@@ -115,11 +117,13 @@ pub(crate) struct Config {
     pub(crate) lands: usize,
     /// Whether the nemesis acts, and the agents lose and send again their lands.
     pub(crate) faults: bool,
+    /// Whether the metadata of the repository is a group of one voter, as a server's is.
+    pub(crate) group: bool,
 }
 
 impl Config {
     /// The run of `seed` with faults, of the size the environment says, or of `agents`
-    /// agents and `lands` lands.
+    /// agents and `lands` lands; over a group if `URD_LAND_DST_GROUP` is `1`.
     pub(crate) fn sized(seed: u64, agents: usize, lands: usize) -> Self {
         let number = |name: &str, default: usize| {
             std::env::var(name)
@@ -132,6 +136,7 @@ impl Config {
             agents: number("URD_LAND_DST_AGENTS", agents).max(1),
             lands: number("URD_LAND_DST_LANDS", lands),
             faults: true,
+            group: number("URD_LAND_DST_GROUP", 0) == 1,
         }
     }
 
@@ -144,9 +149,13 @@ impl Config {
             Build::Release => " --release",
         };
         format!(
-            "URD_LAND_DST_SEED={} URD_LAND_DST_AGENTS={} URD_LAND_DST_LANDS={} cargo test{release} \
-             -p urd-engine --test it land_dst::replay -- --ignored --exact --nocapture",
-            self.seed, self.agents, self.lands
+            "URD_LAND_DST_SEED={} URD_LAND_DST_AGENTS={} URD_LAND_DST_LANDS={} \
+             URD_LAND_DST_GROUP={} cargo test{release} -p urd-engine --test it land_dst::replay \
+             -- --ignored --exact --nocapture",
+            self.seed,
+            self.agents,
+            self.lands,
+            u8::from(self.group)
         )
     }
 }
@@ -665,6 +674,34 @@ fn a_thousand_agents_land_at_once_under_faults_and_each_step_keeps_the_rules() {
 }
 
 #[test]
+fn a_thousand_agents_land_at_once_over_a_group_under_faults_and_each_step_keeps_the_rules() {
+    let config = Config {
+        group: true,
+        ..Config::sized(SEED, AGENTS, LANDS)
+    };
+    let outcome = checked(config);
+    did_enough(config, &outcome.stats);
+}
+
+#[test]
+fn the_same_seed_runs_the_same_twice_over_a_group() {
+    let config = Config {
+        group: true,
+        ..Config::sized(2, 50, 150)
+    };
+    let first = run(config);
+    let second = run(config);
+    assert!(first.violations.is_empty(), "{:#?}", first.violations);
+    assert_eq!(
+        (first.events, first.digest),
+        (second.events, second.digest),
+        "seed {}: the same seed ran differently",
+        config.seed
+    );
+    assert_eq!(first.stats, second.stats);
+}
+
+#[test]
 fn the_same_seed_runs_the_same_twice_byte_for_byte() {
     let config = Config::sized(2, 50, 150);
     let first = run(config);
@@ -722,6 +759,7 @@ fn the_seeds_that_found_bugs_keep_the_rules() {
             agents,
             lands,
             faults: true,
+            group: false,
         };
         checked(config);
     }
@@ -747,7 +785,11 @@ fn a_sweep_of_seeds() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(20);
     for seed in 100..100 + seeds {
-        let config = Config::sized(seed, 200, 2_000);
+        // Every other seed over a group.
+        let config = Config {
+            group: seed % 2 == 1,
+            ..Config::sized(seed, 200, 2_000)
+        };
         let outcome = checked(config);
         did_enough(config, &outcome.stats);
     }
