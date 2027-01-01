@@ -1095,7 +1095,7 @@ fn a_thousand_clients_land_at_once_onto_one_ref_and_every_land_keeps_the_rules()
             .open(path)
             .unwrap();
         file.write_all(summary(&runs).as_bytes()).unwrap();
-        let lines: Vec<String> = medians.iter().map(|median| median.line()).collect();
+        let lines: Vec<String> = medians.iter().map(Median::line).collect();
         file.write_all(format!("- {}\n", lines.join("\n- ")).as_bytes())
             .unwrap();
     }

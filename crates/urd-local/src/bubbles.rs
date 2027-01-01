@@ -334,7 +334,9 @@ impl<E: Env> Bubbles<E> {
         let marked = match marked {
             Ok(marked) => marked,
             Err(error) => {
-                guards.into_iter().for_each(|guard| self.release(guard));
+                for guard in guards {
+                    self.release(guard);
+                }
                 return Err(error);
             }
         };
@@ -357,7 +359,9 @@ impl<E: Env> Bubbles<E> {
         let first = at_once(opens).await;
         let opened = std::mem::take(&mut *opened.lock().unwrap_or_else(PoisonError::into_inner));
         let unused = self.keep_open(opened);
-        guards.into_iter().for_each(|guard| self.release(guard));
+        for guard in guards {
+            self.release(guard);
+        }
         let closed = self.close_synced(unused).await;
         drop(right);
         first.and(closed)
@@ -635,7 +639,9 @@ impl<E: Env> Bubbles<E> {
             })
             .collect();
         let first = at_once(closes).await;
-        guards.into_iter().for_each(|guard| self.release(guard));
+        for guard in guards {
+            self.release(guard);
+        }
         if first.is_err() {
             self.meta.abandon();
         }
