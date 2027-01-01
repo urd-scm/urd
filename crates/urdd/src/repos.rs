@@ -72,6 +72,8 @@ pub(crate) struct Repos<E: Env, A> {
     env: E,
     /// The data folder.
     dir: PathBuf,
+    /// The server's node in the group of each repository.
+    node: u64,
     /// The table of the repositories' names, which says where each is.
     registry: Arc<Registry>,
     /// The users, whom the first grants of a repository made are given to.
@@ -124,11 +126,10 @@ pub(crate) enum OpenFailure {
 
 impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     /// The repositories of the data folder `dir`, which `registry` names, none open yet,
-    /// whose engines `engine` opens over the stores of their coalescers, and `acting` gives
+    /// the server being the node `node` of the group of each, whose engines `engine` opens over the stores of their coalescers, and `acting` gives
     /// acting for a caller; the first grants of those made go to the users of `roster`.
     pub(crate) fn new(
-        env: E,
-        dir: &Path,
+        (env, dir, node): (E, &Path, u64),
         (registry, roster): (Arc<Registry>, Arc<Roster>),
         engine: OpenEngine<E, A>,
         acting: fn(&A, &str, bool) -> A,
@@ -136,6 +137,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         Self {
             env,
             dir: dir.to_path_buf(),
+            node,
             registry,
             roster,
             open: Mutex::default(),
@@ -234,13 +236,20 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             .await
             .map_err(|error| OpenFailure::Failed(format!("can't lock: {error}")))?
             .ok_or(OpenFailure::Busy)?;
-        let options = Options::default().with_defer(true);
+        let options = Options::default().with_defer(true).with_group(self.node);
         let local = match Local::open(self.env.clone(), &dir.join(STORE_DIR), options).await {
             Ok(local) => local,
             Err(LocalOpenError::Busy { .. }) => return Err(OpenFailure::Busy),
             Err(LocalOpenError::NotARepository { .. }) => return Err(OpenFailure::NoRepository),
             Err(error) => return Err(OpenFailure::Failed(error.to_string())),
         };
+        if local.converted() {
+            tracing::info!(
+                repo = name.as_str(),
+                id = %entry.record.id,
+                "converted: its metadata is a group of one voter, this server"
+            );
+        }
         let coalescer = Coalescer::new(name.as_str(), local);
         let workspaces = WorkspaceFeed::new();
         let opened =

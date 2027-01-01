@@ -150,6 +150,8 @@ pub struct Server<E: Env> {
     roster: Arc<Roster>,
     /// The folder's key, which signs the tokens of sign-ins.
     key: Arc<RootKey>,
+    /// The server's node in the group of each repository.
+    node: u64,
     /// The data folder's lock, held until the server is dropped.
     _lock: LockOf<E>,
 }
@@ -168,7 +170,8 @@ impl<E: Env> std::fmt::Debug for Server<E> {
 impl<E: Env> Server<E> {
     /// Takes the data folder `dir` to serve it: reads and checks its configuration, takes
     /// its lock, readies it ([`folder::prepare`]: converts the repositories of before ids,
-    /// and removes those whose making was cut short), reads its key, which it keeps in
+    /// and removes those whose making was cut short), reads its node ([`folder::node`],
+    /// drawn and written at the first start), its key, which it keeps in
     /// memory to sign the tokens of sign-ins, its list of revoked tokens, the records of its
     /// repositories and every user's file, which it keeps in memory too and looks at again
     /// every few seconds while it serves, and the certificate and key of TLS if it names
@@ -195,6 +198,7 @@ impl<E: Env> Server<E> {
             })?;
         let key = Arc::new(folder::read_key(&env, dir).await?);
         let registry = folder::prepare(&env, dir).await?;
+        let node = folder::node(&env, dir).await?;
         let roster = Roster::load_with(&env, dir, registry)
             .await
             .map_err(|error| match error {
@@ -228,6 +232,7 @@ impl<E: Env> Server<E> {
             verifier,
             roster,
             key,
+            node,
             _lock: lock,
         })
     }
@@ -285,8 +290,7 @@ impl<E: Env> Server<E> {
         // One merger for every repository: a worker serves one land, of one of them.
         let merger: Arc<dyn LandMerger> = self.syntax.clone();
         let repos = Arc::new(Repos::new(
-            self.env.clone(),
-            &self.dir,
+            (self.env.clone(), &self.dir, self.node),
             (Arc::clone(self.roster.registry()), Arc::clone(&self.roster)),
             Box::new(move |env, coalescer, workspaces| {
                 open_engine(

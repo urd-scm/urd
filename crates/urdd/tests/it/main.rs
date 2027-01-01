@@ -15,6 +15,7 @@ mod connections;
 mod durable;
 mod folder;
 mod generated;
+mod groups;
 mod ids;
 mod land_load;
 mod limits;
