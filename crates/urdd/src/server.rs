@@ -406,7 +406,10 @@ impl<E: Env> Server<E> {
         ));
         let admin_router = Logged::new(Metered::new(
             admin::router(
-                Arc::clone(repos),
+                (
+                    Arc::clone(repos),
+                    cluster::Removals::new(self.env.clone(), &self.dir, self.cluster.clone()),
+                ),
                 &[
                     admission,
                     Arc::new(Guard::server(

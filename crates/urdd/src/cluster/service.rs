@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use urd_ca::store::TokenError;
 use urd_ca::{Authority, JoinToken, NodeId, Peer, PublicKey, Roles, Validity};
 use urd_env::Env;
+use zeroize::Zeroize as _;
 
 use super::Node;
 use super::pb;
@@ -65,7 +66,8 @@ impl Bucket {
 #[derive(Debug)]
 pub(crate) struct Joins {
     bucket: Mutex<Bucket>,
-    one: tokio::sync::Mutex<()>,
+    /// Taken by each join, each renewal and each removal, one at a time.
+    pub(super) one: tokio::sync::Mutex<()>,
 }
 
 impl Joins {
@@ -161,7 +163,7 @@ impl<E: Env> pb::Cluster for Service<E> {
 /// Joins the node `request` names to the cluster of `node`, as the [module](self) says.
 async fn join<E: Env>(
     node: &Node<E>,
-    request: pb::JoinRequest,
+    mut request: pb::JoinRequest,
 ) -> Result<pb::JoinResponse, ConnectError> {
     let authority = held(node)?;
     if !node.joins.take() {
@@ -169,8 +171,11 @@ async fn join<E: Env>(
             "too many joins at once: try again in a second",
         ));
     }
-    let token = JoinToken::parse(&request.token)
-        .map_err(|_| ConnectError::invalid_argument("the token is not a join token"))?;
+    let token = JoinToken::parse(&request.token);
+    // Its text is not kept past its reading: the token holds its secret, wiped once dropped.
+    request.token.zeroize();
+    let token =
+        token.map_err(|_| ConnectError::invalid_argument("the token is not a join token"))?;
     let joiner: NodeId = request
         .node
         .parse()
@@ -195,6 +200,7 @@ async fn join<E: Env>(
              cluster first, on the node of the authority"
         )));
     }
+    let again = readmit(node, joiner).await?;
     let roles = tokens.consume(granted).await.map_err(token_refused)?;
     let issued = authority
         .issue(
@@ -209,20 +215,68 @@ async fn join<E: Env>(
         .record_issued(&issued, joiner, roles, "join")
         .await
         .map_err(internal)?;
-    tracing::info!(
-        target: "urdd::cluster",
-        node = %joiner,
-        %roles,
-        serial = %issued.serial,
-        token = %token.id(),
-        "a node joined the cluster"
-    );
+    if again {
+        tracing::info!(
+            target: "urdd::cluster",
+            node = %joiner,
+            %roles,
+            serial = %issued.serial,
+            token = %token.id(),
+            "a node removed before joined the cluster again"
+        );
+    } else {
+        tracing::info!(
+            target: "urdd::cluster",
+            node = %joiner,
+            %roles,
+            serial = %issued.serial,
+            token = %token.id(),
+            "a node joined the cluster"
+        );
+    }
     Ok(pb::JoinResponse {
         cert: issued.cert.to_vec(),
         not_before: unix(issued.validity.not_before),
         not_after: unix(issued.validity.not_after),
+        authority_node: node.links().node().to_string(),
         ..Default::default()
     })
+}
+
+/// Takes the node `joiner` back, if it was removed, for its join with a new token: out
+/// of the list of revoked certificates, every certificate made for it before revoked, and
+/// the list read again, so that its new certificate opens links at once. Gives whether it
+/// was removed.
+async fn readmit<E: Env>(node: &Node<E>, joiner: NodeId) -> Result<bool, ConnectError> {
+    if !node
+        .files
+        .revoked()
+        .await
+        .map_err(internal)?
+        .contains_node(joiner)
+    {
+        return Ok(false);
+    }
+    let before: Vec<_> = node
+        .files
+        .issued()
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .filter(|record| record.node == joiner)
+        .map(|record| {
+            (
+                record.serial,
+                format!("node {joiner}, before it joined again"),
+            )
+        })
+        .collect();
+    node.files
+        .readmit_node(joiner, before)
+        .await
+        .map_err(internal)?;
+    node.look_at_revoked().await.map_err(internal)?;
+    Ok(true)
 }
 
 /// Gives the node `peer`, which called on a link, a new certificate for the key `request`
@@ -240,6 +294,21 @@ async fn renew<E: Env>(
     }
     let key = PublicKey::from_bytes(&request.public_key)
         .map_err(|error| ConnectError::invalid_argument(format!("the public key: {error}")))?;
+    let _one = node.joins.one.lock().await;
+    // The list as it is on disk now, not the copy read every few seconds: a node removed a
+    // moment ago renews nothing, whatever link it still holds, whatever serial it shows.
+    let revoked = node.files.revoked().await.map_err(internal)?;
+    if revoked.refuses(peer) {
+        tracing::info!(
+            target: "urdd::cluster",
+            node = %peer.node,
+            serial = %peer.serial,
+            "a renewal refused: the certificate is revoked, or its node removed"
+        );
+        return Err(ConnectError::permission_denied(
+            "the certificate of this link is revoked, or its node was removed from the cluster",
+        ));
+    }
     let validity = Validity::from_now(node.env.now(), node.cert_ttl);
     let issued = authority
         .issue(&node.env, peer.node, peer.roles, &key, validity)

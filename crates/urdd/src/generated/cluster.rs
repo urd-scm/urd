@@ -234,6 +234,17 @@ pub struct JoinResponse {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_i64"
     )]
     pub not_after: i64,
+    /// The node that holds the authority, whose certificate a renewal's link must show: 16
+    /// hexadecimal digits.
+    ///
+    /// Field 4: `authority_node`
+    #[serde(
+        rename = "authorityNode",
+        alias = "authority_node",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub authority_node: ::buffa::alloc::string::String,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -244,6 +255,7 @@ impl ::core::fmt::Debug for JoinResponse {
             .field("cert", &self.cert)
             .field("not_before", &self.not_before)
             .field("not_after", &self.not_after)
+            .field("authority_node", &self.authority_node)
             .finish()
     }
 }
@@ -283,6 +295,11 @@ impl ::buffa::Message for JoinResponse {
         if self.not_after != 0i64 {
             size += 1u64 + ::buffa::types::int64_encoded_len(self.not_after) as u64;
         }
+        if !self.authority_node.is_empty() {
+            size
+                += 1u64
+                    + ::buffa::types::string_encoded_len(&self.authority_node) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -301,6 +318,9 @@ impl ::buffa::Message for JoinResponse {
         }
         if self.not_after != 0i64 {
             ::buffa::types::put_int64_field(3u32, self.not_after, buf);
+        }
+        if !self.authority_node.is_empty() {
+            ::buffa::types::put_string_field(4u32, &self.authority_node, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -336,6 +356,13 @@ impl ::buffa::Message for JoinResponse {
                 )?;
                 self.not_after = ::buffa::types::decode_int64(buf)?;
             }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.authority_node, buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -347,6 +374,7 @@ impl ::buffa::Message for JoinResponse {
         self.cert.clear();
         self.not_before = 0i64;
         self.not_after = 0i64;
+        self.authority_node.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -1399,6 +1427,11 @@ pub mod __buffa {
             ///
             /// Field 3: `not_after`
             pub not_after: i64,
+            /// The node that holds the authority, whose certificate a renewal's link must show: 16
+            /// hexadecimal digits.
+            ///
+            /// Field 4: `authority_node`
+            pub authority_node: &'a str,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for JoinResponseView<'a> {
@@ -1458,6 +1491,13 @@ pub mod __buffa {
                         )?;
                         view.not_after = ::buffa::types::decode_int64(&mut cur)?;
                     }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.authority_node = ::buffa::types::borrow_str(&mut cur)?;
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -1490,6 +1530,7 @@ pub mod __buffa {
                     cert: (self.cert).to_vec(),
                     not_before: self.not_before,
                     not_after: self.not_after,
+                    authority_node: self.authority_node.to_string(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -1517,6 +1558,12 @@ pub mod __buffa {
                         += 1u64
                             + ::buffa::types::int64_encoded_len(self.not_after) as u64;
                 }
+                if !self.authority_node.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.authority_node)
+                                as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -1536,6 +1583,9 @@ pub mod __buffa {
                 }
                 if self.not_after != 0i64 {
                     ::buffa::types::put_int64_field(3u32, self.not_after, buf);
+                }
+                if !self.authority_node.is_empty() {
+                    ::buffa::types::put_string_field(4u32, &self.authority_node, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -1578,6 +1628,9 @@ pub mod __buffa {
                             "notAfter",
                             &::buffa::json_helpers::ProtoJson(&self.not_after),
                         )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.authority_node) {
+                    __map.serialize_entry("authorityNode", self.authority_node)?;
                 }
                 __map.end()
             }
@@ -1692,6 +1745,14 @@ pub mod __buffa {
             #[must_use]
             pub fn not_after(&self) -> i64 {
                 self.0.reborrow().not_after
+            }
+            /// The node that holds the authority, whose certificate a renewal's link must show: 16
+            /// hexadecimal digits.
+            ///
+            /// Field 4: `authority_node`
+            #[must_use]
+            pub fn authority_node(&self) -> &'_ str {
+                self.0.reborrow().authority_node
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<JoinResponseView<'static>>>
