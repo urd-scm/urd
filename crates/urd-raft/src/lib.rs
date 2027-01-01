@@ -59,6 +59,16 @@
 //!   held; after, the group has an empty log, and its first opening writes the membership,
 //!   once.
 //!
+//! # A failed write
+//!
+//! A write of the log that fails stops the log in the failing call, before openraft hears
+//! of it; openraft then stops too. The entry may or may not be durable: its transaction
+//! fails, and nothing written after it reaches the disk. The group's barrier
+//! ([`RaftMeta::barrier`]), which writes nothing, fails from then on, as it does once the
+//! store stopped or the consensus did: a caller that holds answers back for barriers, as
+//! the server does, then gives none until the group is opened again, and the next opening
+//! finds the log as the failed write left it.
+//!
 //! # The runtime
 //!
 //! openraft runs on tokio's tasks, timers and channels, which the environment of `urd-env`

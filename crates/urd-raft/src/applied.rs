@@ -62,6 +62,11 @@ impl Applied {
         }
     }
 
+    /// Whether the consensus stopped, as the metrics last said. Reads memory only.
+    pub(crate) fn stopped(&self) -> bool {
+        self.lock().stopped
+    }
+
     /// Records what the metrics say, and wakes the waiting reads if it changed.
     fn update(&self, last: Option<LogId>, stopped: bool) {
         let mut state = self.lock();
