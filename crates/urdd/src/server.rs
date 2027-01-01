@@ -34,6 +34,7 @@ use urd_auth::{Op, RootKey, Verifier};
 use urd_engine::{Engine, LandLimits, LandMerger, RepoApi, WorkspaceName};
 use urd_env::{Env, Listener, LockOf};
 use urd_meta::MetaBackend;
+use urd_raft::{MetaNode, NodeInfo, Roles};
 use urd_rpc::{Guard, ServiceOptions, WorkspaceFeed};
 use urd_store::ObjectBackend;
 use urd_types::changeset::Person;
@@ -91,6 +92,8 @@ pub enum ServeError {
     Tls(String),
     /// The cluster is configured, and the folder's node of it could not be read.
     Cluster(cluster::ClusterError),
+    /// The server's replica of its cluster's directory could not be opened or closed.
+    Directory(urd_meta::MetaError),
 }
 
 impl std::fmt::Display for ServeError {
@@ -104,6 +107,7 @@ impl std::fmt::Display for ServeError {
             ),
             Self::Tls(why) => write!(f, "TLS: {why}"),
             Self::Cluster(error) => write!(f, "the cluster: {error}"),
+            Self::Directory(error) => write!(f, "the directory of the cluster: {error}"),
         }
     }
 }
@@ -113,6 +117,7 @@ impl std::error::Error for ServeError {
         match self {
             Self::Folder(error) => Some(error),
             Self::Cluster(error) => Some(error),
+            Self::Directory(error) => Some(error),
             _ => None,
         }
     }
@@ -357,7 +362,17 @@ impl<E: Env> Server<E> {
             .with_open_bubbles(self.config.bubbles.open_stores)
             .with_stop_time(self.config.limits.stop_time),
         );
-        self.serve(repos, (listener, admin, cluster), stop).await
+        // The server's replica of its cluster's directory, in `cluster/` beside the
+        // cluster's certificates: made at the first start, a cluster of one that names the
+        // server as its one member, at the address it listens on.
+        let info = NodeInfo::new(self.config.listen.to_string(), Roles::ALL);
+        let directory_at = self.dir.join(urd_ca::store::CLUSTER_DIR);
+        let directory = MetaNode::alone(self.env.clone(), &directory_at, self.node, info)
+            .await
+            .map_err(ServeError::Directory)?;
+        let served = self.serve(repos, (listener, admin, cluster), stop).await;
+        let closed = directory.close().await.map_err(ServeError::Directory);
+        served.and(closed)
     }
 
     /// The services of the repositories and of the admin, each with its limits and its

@@ -10,6 +10,7 @@
 //! | `serving` | the addresses of the server that holds the folder, for the commands that ask it to make or list repositories |
 //! | `tmp/` | repositories being made, moved into `repos/` once whole, and being removed |
 //! | `repos/` | the repositories: `repos/<id>/`, each with its record (see [`crate::registry`]) |
+//! | `cluster/` | the server's node of a cluster: its certificate and key, and the authority's (see [`urd_ca::store`]); and its replica of the cluster's directory, made at its first start, a cluster of one for a server alone (see [`urd_raft::cluster`]) |
 //! | `users/` | the users (see [`crate::users`]) |
 //!
 //! **A repository** `repos/<id>/` is laid out as the `.urd` directory of a local
