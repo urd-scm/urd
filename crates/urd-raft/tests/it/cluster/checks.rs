@@ -22,6 +22,15 @@ pub(crate) struct Memory {
     /// The fewest voters seen in a committed membership of each group, in its smallest
     /// configuration if joint: group → voters.
     pub(crate) fewest_voters: BTreeMap<u64, usize>,
+    /// Each node's boot, counted, its last report number, and the groups it ran in this
+    /// boot: node → them.
+    running: BTreeMap<u64, (u64, u64, BTreeSet<u64>)>,
+    /// The replicas deleted, with the boot and the report that found them gone:
+    /// (group, node) → (boot, round).
+    deleted: BTreeMap<(u64, u64), (u64, u64)>,
+    /// The reports whose directory, as the node applied it, lists a group as holding the
+    /// node after the node deleted its replica: the danger [`reopened`] looks for.
+    pub(crate) relisted: u64,
 }
 
 /// Checks the report the node `node` just made: one leader per leader id, and no node
@@ -38,8 +47,8 @@ pub(crate) fn sample(shared: &SharedRef, node: u64) {
         return;
     };
     let leaving = borrowed.leaving.clone();
-    let mut found = Vec::new();
     let memory = &mut borrowed.memory;
+    let mut found = reopened(memory, node, &report);
     // A replica deleted is forgotten: the node left the group.
     memory
         .votes
@@ -57,6 +66,42 @@ pub(crate) fn sample(shared: &SharedRef, node: u64) {
         }
     }
     borrowed.violations.extend(found);
+}
+
+/// The replicas `node` runs in `report` that it deleted before: a replica is deleted once
+/// its node left the group, or the group was removed, and none may come back, empty, as if
+/// new: a voter of the group's first membership, or of a stale candidate's, whose vote
+/// would count without the log it had. A replica is known deleted once it is gone from a
+/// report of the boot that ran it: a node opens its replicas at each boot, one by one.
+fn reopened(memory: &mut Memory, node: u64, report: &NodeReport) -> Vec<String> {
+    let (boot, last, ran) = memory.running.entry(node).or_default();
+    if report.round <= *last || *boot == 0 {
+        *boot += 1;
+        ran.clear();
+    }
+    *last = report.round;
+    let (boot, round) = (*boot, report.round);
+    let groups: BTreeSet<u64> = report.groups.keys().copied().collect();
+    for &gone in ran.difference(&groups) {
+        memory.deleted.insert((gone, node), (boot, round));
+    }
+    *ran = groups;
+    if let Some(map) = &report.map {
+        // Read after the deletion was found, in this boot or a later one.
+        let fresh = |&(at, when): &(u64, u64)| at < boot || when < report.map_round;
+        let holds = |group: u64| map.groups.get(&group).is_some_and(|r| r.holds(node));
+        let relisted = memory
+            .deleted
+            .iter()
+            .filter(|&(&(group, at), found)| at == node && fresh(found) && holds(group));
+        memory.relisted += u64::try_from(relisted.count()).unwrap_or(u64::MAX);
+    }
+    memory.running[&node]
+        .2
+        .iter()
+        .filter(|&&group| memory.deleted.contains_key(&(group, node)))
+        .map(|group| format!("group {group}: node {node} runs a replica it deleted before"))
+        .collect()
 }
 
 /// Why the vote of `node`'s replica of `group` went back since its last report, if it did.
