@@ -23,7 +23,7 @@ use urd_env::{EntryKind, Env, Fs};
 use urd_local::{
     BUBBLE_INDEX_PREFIX, BUBBLE_TRASH_PREFIX, BUBBLES_DIR, Local, Options, RECORD_PREFIX, TRASH_DIR,
 };
-use urd_meta::{KeyRange, MetaBackend};
+use urd_meta::{KeyRange, MetaBackend, Txn, Write};
 use urd_store::contract;
 use urd_store::{
     BubbleId, Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored,
@@ -219,6 +219,51 @@ fn a_bubble_made_ready_has_its_first_segment_durably() {
             segments.len()
         });
         assert_eq!(segments, 1, "defer {defer}");
+    }
+}
+
+/// In a repository whose metadata is a group of one voter, deferring durability, what the
+/// stores of bubbles wrote is synced before any entry of the group's log becomes durable,
+/// and by a barrier: after a power cut, a transaction answered after puts in a bubble, as
+/// one that names the last of them, finds every one of them, and so do puts answered
+/// before a barrier.
+#[test]
+fn over_a_group_no_entry_of_the_log_is_durable_before_the_objects_of_bubbles_put_before_it() {
+    for barrier in [false, true] {
+        let mut machine = Machine::new(12);
+        let put = objects(6);
+        let kept = put.clone();
+        machine.run(move |env| async move {
+            let options = Options::default().with_group(1).with_defer(true);
+            let local = Local::init(env.clone(), &repo(), options).await.unwrap();
+            put_all(&local, &kept).await;
+            if barrier {
+                local.barrier().await.unwrap();
+            } else {
+                let (_, last) = kept.last().unwrap();
+                let names = Write::Put(b"names".to_vec(), last.id.as_bytes().to_vec());
+                local
+                    .meta()
+                    .txn(Txn::new(Vec::new(), vec![names]))
+                    .await
+                    .unwrap();
+            }
+            // Held open when the power goes.
+            std::mem::forget(local);
+        });
+        machine.crash();
+        let (named, held) = machine.run(move |env| async move {
+            let local = Local::open(env.clone(), &repo(), Options::default())
+                .await
+                .unwrap();
+            assert!(local.is_group());
+            let named = local.meta().get(b"names").await.unwrap().value.is_some();
+            let held = holds_all(&local, &put).await;
+            local.close().await.unwrap();
+            (named, held)
+        });
+        assert_eq!(named, !barrier, "barrier {barrier}");
+        assert!(held, "barrier {barrier}: an object of a bubble was lost");
     }
 }
 

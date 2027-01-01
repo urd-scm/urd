@@ -333,7 +333,8 @@
 //! The order of durable writes changes, and so does a barrier:
 //!
 //! - **No entry of the log becomes durable before the objects written before it**: before
-//!   each durable write of the log, the stores of objects sync what they wrote
+//!   each durable write of the log, the stores of objects sync what they wrote, the
+//!   permanent store, each region's open and each bubble's put in since
 //!   ([`SegStore::sync_segments`], which does not wait for their indexes, whose own
 //!   transactions go through the same log).
 //! - A transaction is answered once its entry is durable, committed and applied: in a
@@ -507,6 +508,7 @@ struct Stores<E: Env> {
 struct ForLog<E: Env> {
     objects: SegStore<E>,
     regions: Arc<Regions<E>>,
+    bubbles: Arc<Bubbles<E>>,
 }
 
 impl<E: Env> Stores<E> {
@@ -526,12 +528,19 @@ impl<E: Env> Stores<E> {
             meta.clone(),
             writing,
         ));
-        let bubbles = Bubbles::new(env.clone(), dir, options, meta.clone(), writing);
+        let bubbles = Arc::new(Bubbles::new(
+            env.clone(),
+            dir,
+            options,
+            meta.clone(),
+            writing,
+        ));
         let for_log = match &meta {
             Meta::Group(group) => {
                 let for_log = Arc::new(ForLog {
                     objects: objects.clone(),
                     regions: regions.clone(),
+                    bubbles: bubbles.clone(),
                 });
                 group.set_before_flush(before_flush(Arc::downgrade(&for_log)));
                 Some(for_log)
@@ -542,7 +551,7 @@ impl<E: Env> Stores<E> {
             objects,
             meta,
             regions,
-            bubbles: Arc::new(bubbles),
+            bubbles,
             defer: writing && options.defers(),
             gate: Arc::new(RwLock::new(())),
             options: options.clone(),
@@ -685,11 +694,15 @@ impl<E: Env> Stores<E> {
         self.meta.barrier().await.map_err(meta_failed)
     }
 
-    /// Syncs what the stores of objects wrote, without waiting for their indexes. If that
-    /// fails, the metadata store is abandoned.
+    /// Syncs what the stores of objects wrote, the permanent store's, the regions' and the
+    /// bubbles', without waiting for their indexes. If that fails, the metadata store is
+    /// abandoned.
     async fn sync_segments(&self) -> Result<(), StoreError> {
         let synced = match self.objects.sync_segments().await {
-            Ok(()) => self.regions.sync_segments().await,
+            Ok(()) => match self.regions.sync_segments().await {
+                Ok(()) => self.bubbles.sync_segments().await,
+                Err(error) => Err(error),
+            },
             Err(error) => Err(objects_failed(error)),
         };
         if synced.is_err() {
@@ -771,8 +784,9 @@ async fn open_meta<E: Env>(
 }
 
 /// What a group runs before entries of its log become durable: the sync of what the stores
-/// of objects wrote, so that no durable entry names an object a power cut could lose. A
-/// store closed has nothing more to sync: its close synced what it wrote.
+/// of objects wrote, the permanent store's, the regions' and the bubbles', so that no
+/// durable entry names an object a power cut could lose. A store closed has nothing more to
+/// sync: its close synced what it wrote.
 ///
 /// It holds the stores weakly: they hold the group, whose log holds this, and a cycle
 /// would keep every store of a process cut short alive, with its environment. Once the
@@ -788,11 +802,9 @@ fn before_flush<E: Env>(for_log: Weak<ForLog<E>>) -> urd_raft::BeforeFlush {
                 Ok(()) | Err(urd_segstore::StoreError::Closed) => {}
                 Err(error) => return Err(std::io::Error::other(error.to_string())),
             }
-            for_log
-                .regions
-                .sync_segments()
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))
+            let io = |error: StoreError| std::io::Error::other(error.to_string());
+            for_log.regions.sync_segments().await.map_err(io)?;
+            for_log.bubbles.sync_segments().await.map_err(io)
         })
     })
 }
