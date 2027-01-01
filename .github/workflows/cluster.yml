@@ -18,6 +18,17 @@ on:
         description: The first seed
         type: number
         default: 0
+  # The gate runs it too, with its own count of seeds.
+  workflow_call:
+    inputs:
+      seeds:
+        description: Seeds of the sweep, split across the shards
+        type: number
+        default: 2000
+      first_seed:
+        description: The first seed
+        type: number
+        default: 0
   schedule:
     - cron: "17 3 * * 0"
   pull_request:
@@ -28,8 +39,9 @@ on:
 permissions:
   contents: read
 
+# Not named after the workflow: called by the gate, it would share the gate's group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: cluster-sweep-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
