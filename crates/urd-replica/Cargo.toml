@@ -27,7 +27,7 @@ blake3.workspace = true
 futures-util.workspace = true
 # `rt` for the tasks a write leaves running once answered, `sync` for their channels, `time`
 # for the delays of hedged reads and the time limits of calls.
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 # The map of the cluster read from a file.
 toml.workspace = true
 urd-env.workspace = true

@@ -102,12 +102,15 @@ pub(crate) struct Acked {
     pub(crate) copies: Vec<(NodeId, Option<NodeId>)>,
 }
 
+/// The records of one call of `set_records`.
+pub(crate) type Records = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// What the hosts and the checks share, in the one thread of the simulation.
 pub(crate) struct Shared {
     pub(crate) setup: Setup,
     pub(crate) objects: Vec<Acked>,
     /// Every call of `set_records` tried, with whether it was acknowledged.
-    pub(crate) batches: Vec<(Vec<(Vec<u8>, Vec<u8>)>, bool)>,
+    pub(crate) batches: Vec<(Records, bool)>,
     pub(crate) next_write: usize,
     pub(crate) writer_done: bool,
     pub(crate) stop_reading: bool,
@@ -188,7 +191,7 @@ type StoreBoot = std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>>>>;
 /// Runs the simulation of `setup`.
 pub(crate) fn run(setup: &Setup) -> Outcome {
     let mut sim = SimBuilder::new(setup.seed)
-        .duration(Duration::from_secs(4 * 3600))
+        .duration(Duration::from_hours(4))
         .build();
     let board = Switchboard::new();
     let world: World = Rc::new(RefCell::new(Shared {

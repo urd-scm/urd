@@ -66,15 +66,11 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             judge_put,
             placed.fallbacks.clone(),
         );
+        if planted!(self.inner.bug, PutAnswersEarly) {
+            return self.answer_early(quorum, &placed.owners).await;
+        }
         for &owner in &placed.owners {
             quorum.send(owner, None);
-        }
-        if planted!(self.inner.bug, PutAnswersEarly) {
-            quorum.finish_aside();
-            return Ok(Written {
-                put: Put::Stored,
-                copies: Vec::new(),
-            });
         }
         let needed = if planted!(self.inner.bug, AckAtOne) {
             1
@@ -93,6 +89,37 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             Ended::Short => Err(short(&quorum, writes)),
         };
         quorum.finish_aside();
+        answer
+    }
+}
+
+impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
+    /// The deliberate bug [`Bug::PutAnswersEarly`](crate::Bug::PutAnswersEarly): sends the
+    /// write to the first of `owners` alone, answers once it is durable there, and sends it
+    /// to the others only later, as to slow owners.
+    async fn answer_early(
+        &self,
+        mut quorum: Quorum<T, Put>,
+        owners: &[NodeId],
+    ) -> Result<Written, StoreError> {
+        quorum.send(owners[0], None);
+        let ended = gather(&mut quorum, 1, Some(owners[0]), self.inner.config.grace).await;
+        let answer = match ended {
+            Ended::Durable => Ok(Written {
+                put: quorum.copies[0].answer,
+                copies: quorum.copies.iter().map(|c| (c.holder, c.hinted)).collect(),
+            }),
+            Ended::Refused(error) => Err(error),
+            Ended::Short => Err(short(&quorum, 1)),
+        };
+        let later = owners[1..].to_vec();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            for owner in later {
+                quorum.send(owner, None);
+            }
+            while quorum.next().await.is_some() {}
+        });
         answer
     }
 }

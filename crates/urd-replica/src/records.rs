@@ -25,6 +25,9 @@ struct Run {
     fallbacks: Vec<NodeId>,
 }
 
+/// The records to write back to each owner that lacked them.
+type Repairs = BTreeMap<NodeId, Vec<(Vec<u8>, Vec<u8>)>>;
+
 /// What the decider of a run answered: the records it set, in order, up to the first that
 /// holds another value, and that conflict.
 type Decided = (Vec<SetOnce>, Option<StoreError>);
@@ -104,11 +107,11 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
         let (_, writes) = self.quorum(placement);
         let slice = &records[run.start..run.end];
         let mut failures = Vec::new();
-        let mut decided = None;
+        let mut answered = None;
         for &decider in &run.owners {
             match self.decide(decider, slice).await {
                 Ok(answer) => {
-                    decided = Some((decider, answer));
+                    answered = Some((decider, answer));
                     break;
                 }
                 Err(Verdict::Refused(error)) => return Err(error),
@@ -116,7 +119,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 Err(Verdict::Durable(never)) => match never {},
             }
         }
-        let Some((decider, (set, conflict))) = decided else {
+        let Some((decider, (set, conflict))) = answered else {
             return Err(StoreError::failed(format!(
                 "no owner of the records took them ({})",
                 failures.join("; ")
@@ -245,7 +248,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             })
             .collect();
         self.ask_records(keys, &rest, &mut seen).await;
-        let mut repairs: BTreeMap<NodeId, Vec<(Vec<u8>, Vec<u8>)>> = BTreeMap::new();
+        let mut repairs: Repairs = BTreeMap::new();
         let mut values = Vec::with_capacity(keys.len());
         for (at, seen) in seen.into_iter().enumerate() {
             if seen.disagree {
@@ -320,7 +323,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
     }
 
     /// Writes records back to the owners that lacked them, on a task of its own.
-    fn repair_records(&self, repairs: BTreeMap<NodeId, Vec<(Vec<u8>, Vec<u8>)>>) {
+    fn repair_records(&self, repairs: Repairs) {
         for (node, records) in repairs {
             let request = Request::SetRecords {
                 repo: self.inner.repo,

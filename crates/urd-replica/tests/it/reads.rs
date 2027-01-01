@@ -15,7 +15,12 @@ async fn put_on(cluster: &Cluster, on: &[urd_replica::NodeId], object: &Object) 
     for &n in on {
         let answers = cluster
             .node(n)
-            .put(&repo(), Namespace::PUBLIC, &[frame.clone()], None)
+            .put(
+                &repo(),
+                Namespace::PUBLIC,
+                std::slice::from_ref(&frame),
+                None,
+            )
             .await
             .unwrap();
         answers[0].clone().unwrap();
@@ -46,7 +51,7 @@ fn a_read_of_a_slow_owner_is_hedged_to_the_next_after_the_delay() {
             .put(object.ty, object.id, object.bytes.clone())
             .await
             .unwrap();
-        let placed = cluster.placed(&store, object.id);
+        let placed = Cluster::placed(&store, object.id);
         cluster
             .board
             .slow(placed.owners[0], Duration::from_millis(50));
@@ -61,12 +66,43 @@ fn a_read_of_a_slow_owner_is_hedged_to_the_next_after_the_delay() {
 }
 
 #[test]
+fn an_owner_known_to_be_slow_is_gone_around_at_once() {
+    in_sim(12, |env| async move {
+        let cluster = Cluster::start(&env, 3, 3).await;
+        let store = cluster.store(Config::default());
+        let object = Object::numbered(12, 4096);
+        store
+            .put(object.ty, object.id, object.bytes.clone())
+            .await
+            .unwrap();
+        let placed = Cluster::placed(&store, object.id);
+        cluster
+            .board
+            .slow(placed.owners[0], Duration::from_millis(50));
+        // Long enough for the late answers of the slow owner to be noted.
+        for _ in 0..40 {
+            store.get(object.id).await.unwrap().unwrap();
+        }
+        settle().await;
+        for _ in 0..20 {
+            let start = tokio::time::Instant::now();
+            let got = store.get(object.id).await.unwrap().unwrap();
+            assert_eq!(got.bytes, object.bytes);
+            // Less than the longest wait for the slow owner: the simulation's clock moves
+            // by a millisecond at a time, and a read takes one.
+            let took = start.elapsed();
+            assert!(took < Config::default().hedge_high, "a read took {took:?}");
+        }
+    });
+}
+
+#[test]
 fn a_read_falls_through_an_owner_that_lacks_the_object_and_repairs_it() {
     in_sim(12, |env| async move {
         let cluster = Cluster::start(&env, 3, 3).await;
         let store = cluster.store(Config::default());
         let object = Object::numbered(12, 300);
-        let placed = cluster.placed(&store, object.id);
+        let placed = Cluster::placed(&store, object.id);
         put_on(&cluster, &placed.owners[1..], &object).await;
         assert!(store.has(object.id).await.unwrap());
         let got = store.get(object.id).await.unwrap().unwrap();
@@ -86,7 +122,7 @@ fn a_read_asks_the_fallbacks_when_no_owner_holds_the_object() {
         let cluster = Cluster::start(&env, 5, 5).await;
         let store = cluster.store(Config::default());
         let object = Object::numbered(13, 300);
-        let placed = cluster.placed(&store, object.id);
+        let placed = Cluster::placed(&store, object.id);
         put_on(&cluster, &placed.fallbacks[1..], &object).await;
         let got = store.get(object.id).await.unwrap().unwrap();
         assert_eq!(got.bytes, object.bytes);
@@ -108,7 +144,7 @@ fn an_object_nowhere_is_absent_unless_too_many_nodes_do_not_answer() {
         let object = Object::numbered(14, 300);
         assert_eq!(store.get(object.id).await.unwrap(), None);
         assert!(!store.has(object.id).await.unwrap());
-        let placed = cluster.placed(&store, object.id);
+        let placed = Cluster::placed(&store, object.id);
         // One node not answering: the two others would hold an acknowledged object.
         cluster.down(placed.owners[0]);
         assert_eq!(store.get(object.id).await.unwrap(), None);
@@ -136,7 +172,7 @@ fn a_damaged_copy_is_refused_and_the_read_answered_from_another() {
             .await
             .unwrap();
         settle().await;
-        let placed = cluster.placed(&store, object.id);
+        let placed = Cluster::placed(&store, object.id);
         cluster.board.damage(placed.owners[0], 1);
         let got = store.get(object.id).await.unwrap().unwrap();
         assert_eq!(got.bytes, object.bytes);
@@ -157,7 +193,7 @@ fn a_copy_damaged_on_disk_is_refused_and_repaired_from_another() {
             .await
             .unwrap();
         settle().await;
-        let first = cluster.placed(&store, object.id).owners[0];
+        let first = Cluster::placed(&store, object.id).owners[0];
         // Closed, so that the node knows its copy from its index alone, and checks it.
         cluster.node(first).close().await;
         damage_segments(&env, first.get(), &object.bytes);

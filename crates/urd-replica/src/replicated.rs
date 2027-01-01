@@ -35,7 +35,8 @@
 //!
 //! A read asks the first owner. If no answer came after a delay, the 95th percentile of that
 //! node's last reads within [`Config::hedge_low`] and [`Config::hedge_high`], it asks the next
-//! node too (a **hedged** read), and so on. An absent answer, a failure or a copy that fails
+//! node too (a **hedged** read), and so on; a node whose median read took longer than
+//! `hedge_high` is slow, and the next node is asked with it at once. An absent answer, a failure or a copy that fails
 //! its check moves on to the next node at once: the owners in their order, then the
 //! fallbacks, which may hold a hinted copy. The first copy that checks is the answer.
 //!
@@ -56,16 +57,17 @@
 //! written in two steps:
 //!
 //! 1. to its **decider**, the owner with the lowest number (or, if it fails, the next): one
-//!    transaction for the run, in order, which stores each record or finds it set, and stops
-//!    at the first that holds another value ([`StoreError::RecordConflict`]);
+//!    request for the run, which stores each record in order or finds it set, and stops at
+//!    the first that holds another value ([`StoreError::RecordConflict`]);
 //! 2. then to the other owners at once, with the records before the conflict if there was
-//!    one, each in one transaction, with fallbacks and hints as for objects, until `W`
-//!    copies, the decider's among them, are durable.
+//!    one, with fallbacks and hints as for objects, until `W` copies, the decider's among
+//!    them, are durable.
 //!
 //! The next run starts only once the one before is durable on `W` nodes. So the promise of
 //! `set_records` holds across nodes: **no record is durable on any node before every record
-//! before it is durable on `W` nodes.** Within a run, each node writes the run in one
-//! transaction, so a node holds a record only with the records before it. A reader that finds
+//! before it is durable on `W` nodes.** Within a run, each node sets the run's records in
+//! order, each of its transactions durable after the one before, so a node holds a record
+//! only with the records before it. A reader that finds
 //! a record, on an owner or on a fallback, finds each record before it too, as long as fewer
 //! than `W` of the nodes that hold that one are lost: they are its owners, or fallbacks it
 //! asks, since a run takes as fallbacks only the nodes that are fallbacks of each of its
@@ -77,9 +79,16 @@
 //! writers disagree on the decider (it was unreachable for one of them), two values may be
 //! stored, and a read that meets both fails rather than choose.
 //!
-//! A read of a record asks the nodes of its key as a read of an object does; when two answer,
-//! their values are compared. A value found after an owner said it lacked it is written back
-//! to that owner.
+//! A read of records asks the first owner of each key, all keys of one node in one request;
+//! then, for the keys not found, every other node of each at once. When two nodes answer a
+//! value, the values are compared. A key found nowhere is absent only if fewer than `W` of
+//! its nodes did not answer, as for objects.
+//!
+//! A value found on `W` nodes or more, after an owner said it lacked it, is written back to
+//! that owner; a value found on fewer is not. Such a record may be one of a run that a
+//! writer left on its decider alone when it stopped, and writing it elsewhere without the
+//! records before it would break the order: once on `W` nodes, every record before it is on
+//! `W` nodes too, and the repair loses nothing of the order.
 //!
 //! # Regions and bubbles
 //!

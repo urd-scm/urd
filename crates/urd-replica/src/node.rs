@@ -16,8 +16,9 @@
 //!   once its segment is synced. The frames of one request are stored at once, so that the
 //!   segment store's group commit makes them durable with one sync;
 //! - **records** ([`StoreNode::set_records`]): one call of
-//!   [`ObjectBackend::set_records`], which sets them in order in one transaction for many,
-//!   each committed durably: after a crash, a record set has every record before it set;
+//!   [`ObjectBackend::set_records`], which sets them in order, many in each transaction,
+//!   each transaction committed durably after the one before: after a crash, a record set
+//!   has every record before it set;
 //! - **hints**: a write for another node (see [Hints](#hints)) is answered once both the
 //!   objects or records and their hints are durable, the hints written after: a hint never
 //!   names what the node lacks;
@@ -46,7 +47,9 @@
 //!
 //! [`hand_off`](StoreNode::hand_off) gives the hints back: for each owner that answers, it
 //! writes to it what the hints name, read from the node's own stores, and deletes the hints
-//! once the owner answered them durable. A crash between leaves the hints, and the next
+//! once the owner answered them durable. The records of one pass go to their owner in one
+//! request, in the order of their hints, not the order they were set in: each is durable on
+//! `W` nodes already (the node's copy among them), so the owner may take them in any order. A crash between leaves the hints, and the next
 //! handoff writes again what the owner may hold already: writes are idempotent. What a
 //! hint names that the node no longer holds (a region dropped, a bubble removed) has nothing
 //! to give back, and its hint is deleted. The node keeps its own copies: nothing is ever
@@ -344,10 +347,10 @@ impl<E: Env> StoreNode<E> {
             None => Vec::new(),
         };
         let mut set = local.set_records(records).await;
-        if let (Some(absent), Ok(_)) = (hint, &set) {
-            if let Err(error) = hints::hint_records(&local, absent, &keys).await {
-                set = Err(error);
-            }
+        if let (Some(absent), Ok(_)) = (hint, &set)
+            && let Err(error) = hints::hint_records(&local, absent, &keys).await
+        {
+            set = Err(error);
         }
         self.after(repo, failed(&set)).await;
         set
