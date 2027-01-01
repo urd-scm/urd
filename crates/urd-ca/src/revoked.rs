@@ -2,8 +2,8 @@
 //!
 //! The list is a file of the node's folder for now, a serial per line in hexadecimal, as
 //! [`Serial`]'s `Display` writes it; `#` starts a comment, to the end of its line. A node
-//! reads it at its start and again when told; the handshakes in between read the list in
-//! memory ([`Revocations`]).
+//! reads it at its start and again now and then, urdd every few seconds; the handshakes in
+//! between read the list in memory ([`Revocations`]).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -14,8 +14,8 @@ use crate::peer::Serial;
 /// What a new list says, before any serial.
 pub const HEADER: &str = "# Revoked certificates of the cluster: the serial of a certificate per line, in \
                           hexadecimal.\n\
-                          # `urdd cluster remove-node` writes the serials of a node here. A node \
-                          reads this file at its start, and again on SIGHUP.\n";
+                          # `urdd cluster remove-node` writes the serials of a node here. A server \
+                          reads this file again within seconds.\n";
 
 /// The serials of revoked certificates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
