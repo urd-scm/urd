@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! urdd init <DIR> [--listen ADDR] [--admin ADDR]
-//! urdd serve <DIR> [--insecure-plain]
+//! urdd serve <DIR> [--insecure-plain] [--join ADDRESS --token-file FILE]
 //! urdd repo create <NAME> [--dir DIR]
 //! urdd repo list [--trashed] [--dir DIR]
 //! urdd repo rename <NAME> <NEW_NAME> [--dir DIR]
@@ -21,6 +21,12 @@
 //! urdd user grant <NAME> --repo <NAME|*> --op <read|write|admin|users|none> [--dir DIR]
 //! urdd user key add <NAME> <FILE> [--scope <NAME|*|+created:USER>]... [--max-op <read|write|admin>] [--dir DIR]
 //! urdd user key remove <NAME> <FINGERPRINT> [--dir DIR]
+//! urdd cluster init [--roles ROLES] [--dir DIR]
+//! urdd cluster join-token --roles ROLES [--ttl TTL] [--dir DIR]
+//! urdd cluster join <ADDRESS> --token-file FILE [--roles ROLES] [--dir DIR]
+//! urdd cluster remove-node <NODE> [--dir DIR]
+//! urdd cluster hello <ADDRESS> [--dir DIR]
+//! urdd cluster show [--dir DIR]
 //! ```
 //!
 //! The commands of users change the folder's `users/` whether a server serves it or not:
@@ -45,6 +51,12 @@
 //! it a new name: the name it had still reaches it, until another repository takes it.
 //!
 //! `urdd serve` reads the folder's list of revoked tokens again on SIGHUP.
+//!
+//! `urdd cluster` makes a cluster of data folders, each a node: `init` on the first, which
+//! holds the cluster's authority; `join-token` there, which prints a token that joins one
+//! node; `join` on the new node, or `serve --join`, which read the token from a file, never
+//! from the command line, where other users of the machine read it. A node serves its
+//! cluster on `[cluster] listen` in `urdd.toml`. See the crate's `cluster` module.
 //!
 //! This is the only code of the crate that reads the process: its arguments, its working
 //! directory, its signals, and its standard error, where the log goes.
@@ -89,6 +101,18 @@ enum Command {
         /// network between can read and change the repositories.
         #[arg(long)]
         insecure_plain: bool,
+        /// Join the cluster whose authority's node is at this address, `host:port`, before
+        /// serving, unless the folder is in a cluster already.
+        #[arg(long, requires = "token_file", value_name = "ADDRESS")]
+        join: Option<String>,
+        /// The file of the join token, for --join.
+        #[arg(long, requires = "join", value_name = "FILE")]
+        token_file: Option<PathBuf>,
+    },
+    /// The cluster of data folders this one is a node of: made, joined, its nodes removed.
+    Cluster {
+        #[command(subcommand)]
+        command: ClusterCommand,
     },
     /// Make or list repositories: through the server that holds the folder, or on the
     /// folder when none does.
@@ -118,6 +142,77 @@ enum Command {
         #[command(subcommand)]
         command: UserCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum ClusterCommand {
+    /// Make a cluster, of which this folder is the first node, and the holder of its
+    /// authority, which signs the certificates of its nodes.
+    Init {
+        /// The node's roles, separated by commas: `api`, `store`, `meta`, `cache`,
+        /// `derive`; all by default.
+        #[arg(long, value_parser = roles)]
+        roles: Option<urd_ca::Roles>,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Print a token that joins one node to the cluster, on standard output, and its id on
+    /// standard error: on the node of the authority.
+    JoinToken {
+        /// The roles the node may take, separated by commas.
+        #[arg(long, value_parser = roles)]
+        roles: urd_ca::Roles,
+        /// How long the token may be used: such as 30m, 1h or 2d; at most 7d.
+        #[arg(long, value_parser = tokens::parse_ttl, default_value = "1h")]
+        ttl: std::time::Duration,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Join this folder to a cluster, with a token of its authority.
+    Join {
+        /// The cluster address of the authority's node: `host:port`.
+        address: String,
+        /// The file of the token, as `urdd cluster join-token` printed it.
+        #[arg(long)]
+        token_file: PathBuf,
+        /// The roles to take, separated by commas; all those of the token by default.
+        #[arg(long, value_parser = roles)]
+        roles: Option<urd_ca::Roles>,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Remove a node from the cluster: revoke its certificates, on the node of the
+    /// authority.
+    RemoveNode {
+        /// The node's number, in hexadecimal.
+        node: urd_ca::NodeId,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Greet a node of the cluster over a link: both sides check each other's certificate.
+    Hello {
+        /// Its cluster address: `host:port`.
+        address: String,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Show this folder's node of its cluster.
+    Show {
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+}
+
+/// The roles `text` names.
+fn roles(text: &str) -> Result<urd_ca::Roles, String> {
+    text.parse()
+        .map_err(|error: urd_ca::InvalidName| error.to_string())
 }
 
 #[derive(Subcommand)]
@@ -357,7 +452,16 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
         Command::Serve {
             dir,
             insecure_plain,
-        } => serve(&cwd.join(dir), insecure_plain).await,
+            join,
+            token_file,
+        } => {
+            let dir = cwd.join(dir);
+            if let (Some(address), Some(file)) = (join, token_file) {
+                Box::pin(join_first(&env, &dir, &address, &cwd.join(file))).await?;
+            }
+            serve(&dir, insecure_plain).await
+        }
+        Command::Cluster { command } => Box::pin(cluster(&env, command, cwd)).await,
         Command::Repo { command } => match command {
             RepoCommand::List {
                 trashed: false,
@@ -562,6 +666,126 @@ async fn user(env: &RealEnv, command: UserCommand, cwd: &Path) -> Result<(), Str
     Ok(())
 }
 
+/// Joins the data folder `dir` to the cluster at `address` with the token of `file`, unless
+/// it is in a cluster already, as a restart with the same arguments finds it.
+async fn join_first(env: &RealEnv, dir: &Path, address: &str, file: &Path) -> Result<(), String> {
+    let said = |error: urdd::cluster::ClusterError| error.to_string();
+    match urdd::cluster::show(env, dir).await {
+        Ok(member) => {
+            tracing::info!(node = %member.node, "in a cluster already: --join is not needed");
+            return Ok(());
+        }
+        Err(urdd::cluster::ClusterError::NoCluster { .. }) => {}
+        Err(error) => return Err(said(error)),
+    }
+    let token = urdd::cluster::read_token_file(env, file)
+        .await
+        .map_err(said)?;
+    let member = urdd::cluster::join(env, dir, address, &token, urd_ca::Roles::NONE)
+        .await
+        .map_err(said)?;
+    tracing::info!(
+        node = %member.node,
+        roles = %member.roles,
+        fingerprint = %member.fingerprint,
+        "joined the cluster"
+    );
+    Ok(())
+}
+
+/// Runs the command of the cluster `command`, with relative paths from `cwd`.
+async fn cluster(env: &RealEnv, command: ClusterCommand, cwd: &Path) -> Result<(), String> {
+    use urdd::cluster;
+    let said = |error: cluster::ClusterError| error.to_string();
+    match command {
+        ClusterCommand::Init { roles, dir } => {
+            let roles = roles.unwrap_or_else(urd_ca::Roles::all);
+            let member = cluster::init(env, &cwd.join(dir), roles)
+                .await
+                .map_err(said)?;
+            println!(
+                "made a cluster: this folder is its node {} ({}), and holds its authority {}",
+                member.node, member.roles, member.fingerprint
+            );
+        }
+        ClusterCommand::JoinToken { roles, ttl, dir } => {
+            let token = cluster::join_token(env, &cwd.join(dir), roles, ttl)
+                .await
+                .map_err(said)?;
+            println!("{}", token.expose().as_str());
+            eprintln!(
+                "id {}: joins one node, with the roles {roles} at most, until {}",
+                token.id(),
+                cluster::shown(env.now() + ttl)
+            );
+        }
+        ClusterCommand::Join {
+            address,
+            token_file,
+            roles,
+            dir,
+        } => {
+            let token = cluster::read_token_file(env, &cwd.join(token_file))
+                .await
+                .map_err(said)?;
+            let asked = roles.unwrap_or(urd_ca::Roles::NONE);
+            let member = cluster::join(env, &cwd.join(dir), &address, &token, asked)
+                .await
+                .map_err(said)?;
+            println!(
+                "joined the cluster {}: this folder is its node {} ({}), until {}",
+                member.fingerprint,
+                member.node,
+                member.roles,
+                cluster::shown(member.validity.not_after)
+            );
+        }
+        ClusterCommand::RemoveNode { node, dir } => {
+            let revoked = cluster::remove_node(env, &cwd.join(dir), node)
+                .await
+                .map_err(said)?;
+            println!("removed the node {node}: revoked {revoked} certificates");
+        }
+        ClusterCommand::Hello { address, dir } => {
+            let greeting = cluster::hello(env, &cwd.join(dir), &address)
+                .await
+                .map_err(said)?;
+            println!(
+                "node {} ({}) answered, and sees this node as {} ({}), certificate {}",
+                greeting.node,
+                greeting.roles,
+                greeting.caller,
+                greeting.caller_roles,
+                greeting.caller_serial
+            );
+        }
+        ClusterCommand::Show { dir } => {
+            let member = cluster::show(env, &cwd.join(dir)).await.map_err(said)?;
+            print!("{}", shown_member(&member));
+        }
+    }
+    Ok(())
+}
+
+/// What `member` is, one thing per line.
+fn shown_member(member: &urdd::cluster::Member) -> String {
+    let authority = if member.authority {
+        "held here".to_owned()
+    } else {
+        format!("its node at {}", member.address)
+    };
+    format!(
+        "node {}\nroles {}\nserial {}\nfrom {}\nuntil {}\nauthority {} ({})\n",
+        member.node,
+        member.roles,
+        member.serial,
+        urdd::cluster::shown(member.validity.not_before),
+        urdd::cluster::shown(member.validity.not_after),
+        member.fingerprint,
+        authority
+    )
+}
+
 /// `urdd serve`: serves the data folder `dir` until SIGTERM or Ctrl-C.
 async fn serve(dir: &Path, insecure_plain: bool) -> Result<(), String> {
     // The program serves as its own worker of the syntax-tree merge of lands.
@@ -575,6 +799,17 @@ async fn serve(dir: &Path, insecure_plain: bool) -> Result<(), String> {
     // milliseconds; where none can start, the log says why, once.
     server.prepare_syntax();
     let (listen, admin) = (server.config().listen, server.config().admin);
+    let cluster = match server.config().cluster.listen {
+        Some(at) => Some(
+            RealEnv::new()
+                .with_listen_ip(at.ip())
+                .net()
+                .bind(at.port())
+                .await
+                .map_err(|error| format!("can't listen on {at}: {error}"))?,
+        ),
+        None => None,
+    };
     let listener = RealEnv::new()
         .with_listen_ip(listen.ip())
         .net()
@@ -590,7 +825,7 @@ async fn serve(dir: &Path, insecure_plain: bool) -> Result<(), String> {
     // Set before the server serves: a SIGHUP that comes first would end the process.
     let reloads = reload_on_hangup(server.revocations());
     let outcome = server
-        .run(listener, admin_listener, stop())
+        .run_with_cluster(listener, admin_listener, cluster, stop())
         .await
         .map_err(|error| error.to_string());
     if let Some(reloads) = reloads {

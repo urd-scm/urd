@@ -320,6 +320,7 @@ flowchart TB
 | `urd-rpc` | a server for any repository's interface, and a client that is one |
 | `urd-proto` | the protobuf definitions of that interface, and the code generated from them |
 | `urd-auth` | tokens signed by a server's key, narrowed by their holders, checked on each call |
+| `urd-ca` | the cluster's own authority: the certificates of servers that run together, one-time tokens to join, and links of TLS checked on both sides |
 | **Working copies** | |
 | `urd-wc` | a working copy of ordinary files: which differ from a base tree, with a stat cache that never trusts what it can't vouch for |
 | `urd-vfs` | the portable core of a virtual working copy: inodes over a base tree, an overlay of changed files, a journal and a status |

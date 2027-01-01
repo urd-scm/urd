@@ -66,6 +66,7 @@
 mod accounts;
 pub mod admin;
 pub mod catalog;
+pub mod cluster;
 pub mod config;
 mod convert;
 mod durable;

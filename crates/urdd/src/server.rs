@@ -41,6 +41,7 @@ use urd_types::changeset::Person;
 use crate::accounts;
 use crate::admin;
 use crate::catalog;
+use crate::cluster;
 use crate::config::{Config, Land};
 use crate::durable::{Coalescer, Objects, Settle};
 use crate::folder::{self, FolderError};
@@ -88,6 +89,8 @@ pub enum ServeError {
     },
     /// The certificate or the key of TLS could not be used.
     Tls(String),
+    /// The cluster is configured, and the folder's node of it could not be read.
+    Cluster(cluster::ClusterError),
 }
 
 impl std::fmt::Display for ServeError {
@@ -100,6 +103,7 @@ impl std::fmt::Display for ServeError {
                  the configuration, or --insecure-plain to serve plain HTTP to the network"
             ),
             Self::Tls(why) => write!(f, "TLS: {why}"),
+            Self::Cluster(error) => write!(f, "the cluster: {error}"),
         }
     }
 }
@@ -108,6 +112,7 @@ impl std::error::Error for ServeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Folder(error) => Some(error),
+            Self::Cluster(error) => Some(error),
             _ => None,
         }
     }
@@ -152,6 +157,8 @@ pub struct Server<E: Env> {
     key: Arc<RootKey>,
     /// The server's node in the group of each repository.
     node: u64,
+    /// The server's node of its cluster, if it serves one.
+    cluster: Option<Arc<cluster::Node<E>>>,
     /// The data folder's lock, held until the server is dropped.
     _lock: LockOf<E>,
 }
@@ -174,8 +181,8 @@ impl<E: Env> Server<E> {
     /// drawn and written at the first start), its key, which it keeps in
     /// memory to sign the tokens of sign-ins, its list of revoked tokens, the records of its
     /// repositories and every user's file, which it keeps in memory too and looks at again
-    /// every few seconds while it serves, and the certificate and key of TLS if it names
-    /// them.
+    /// every few seconds while it serves, the certificate and key of TLS if it names
+    /// them, and its node of the cluster if it serves one (`cluster.listen`).
     ///
     /// # Errors
     ///
@@ -183,7 +190,8 @@ impl<E: Env> Server<E> {
     /// its key, its list of revoked tokens, a record or a user's file does not read, or
     /// another holds its lock; [`ServeError::PlainNotLoopback`] if it would serve plain
     /// HTTP to the network unasked; [`ServeError::Tls`] if its certificate or key can't be
-    /// used.
+    /// used; [`ServeError::Cluster`] if it serves a cluster and its node of it does not
+    /// read.
     pub async fn open(env: E, dir: &Path, options: Options) -> Result<Self, ServeError> {
         let config = folder::read_config(&env, dir).await?;
         if config.tls.is_none() && !config.listen.ip().is_loopback() && !options.insecure_plain {
@@ -220,6 +228,14 @@ impl<E: Env> Server<E> {
             }
             None => (None, Vec::new()),
         };
+        let cluster = match config.cluster.listen {
+            Some(_) => Some(Arc::new(
+                cluster::Node::open(env.clone(), dir, config.cluster.cert_ttl)
+                    .await
+                    .map_err(ServeError::Cluster)?,
+            )),
+            None => None,
+        };
         let syntax = Arc::new(Syntax::without(NO_WORKERS));
         Ok(Self {
             env,
@@ -233,6 +249,7 @@ impl<E: Env> Server<E> {
             roster,
             key,
             node,
+            cluster,
             _lock: lock,
         })
     }
@@ -286,6 +303,35 @@ impl<E: Env> Server<E> {
         M: Listener,
         F: Future<Output = ()> + Send,
     {
+        self.run_with_cluster(listener, admin, None::<L>, stop)
+            .await
+    }
+
+    /// What the server's node of its cluster is, if it serves one.
+    pub fn cluster(&self) -> Option<&Arc<cluster::Node<E>>> {
+        self.cluster.as_ref()
+    }
+
+    /// Serves as [`Server::run`] does, and the cluster on `cluster` if the folder serves
+    /// one: its links and joins, the renewals of its node's certificate, and its list of
+    /// revoked certificates read again every few seconds, until the stop.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::run`].
+    pub async fn run_with_cluster<L, M, C, F>(
+        self,
+        listener: L,
+        admin: M,
+        cluster: Option<C>,
+        stop: F,
+    ) -> Result<(), ServeError>
+    where
+        L: Listener,
+        M: Listener,
+        C: Listener,
+        F: Future<Output = ()> + Send,
+    {
         let (committer, land) = (self.config.committer.clone(), self.config.land.clone());
         let trash_days = self.config.bubbles.trash_days;
         // One merger for every repository: a worker serves one land, of one of them.
@@ -311,7 +357,7 @@ impl<E: Env> Server<E> {
             .with_open_bubbles(self.config.bubbles.open_stores)
             .with_stop_time(self.config.limits.stop_time),
         );
-        self.serve(repos, listener, admin, stop).await
+        self.serve(repos, (listener, admin, cluster), stop).await
     }
 
     /// The services of the repositories and of the admin, each with its limits and its
@@ -448,17 +494,17 @@ impl<E: Env> Server<E> {
             )
     }
 
-    async fn serve<A, L, M, F>(
+    async fn serve<A, L, M, C, F>(
         self,
         repos: Arc<Repos<E, A>>,
-        listener: L,
-        admin: M,
+        (listener, admin, cluster): (L, M, Option<C>),
         stop: F,
     ) -> Result<(), ServeError>
     where
         A: RepoApi + 'static,
         L: Listener,
         M: Listener,
+        C: Listener,
         F: Future<Output = ()> + Send,
     {
         let limits = &self.config.limits;
@@ -471,18 +517,12 @@ impl<E: Env> Server<E> {
         let (repos_router, admin_router) = self.services(&repos, &accepting, addresses);
         let listen = address(self.config.listen, listener.local_port().ok());
         let admin_at = address(self.config.admin, admin.local_port().ok());
-        folder::write_serving(&self.env, &self.dir, &listen, &admin_at).await?;
-        let scheme = if self.tls.is_some() { "https" } else { "http" };
-        tracing::info!(
-            dir = %self.dir.display(),
-            "serving on {scheme}://{listen}, the admin service on http://{admin_at}"
-        );
-        if self.tls.is_none() && !self.config.listen.ip().is_loopback() {
-            tracing::warn!(
-                "--insecure-plain: serving plain HTTP on {listen}, which is not a loopback \
-                 address: anyone on the network between can read and change the repositories"
-            );
-        }
+        let cluster_at = match (&self.config.cluster.listen, &cluster) {
+            (Some(at), Some(listener)) => Some(address(*at, listener.local_port().ok())),
+            _ => None,
+        };
+        self.announce(&listen, &admin_at, cluster_at.as_deref())
+            .await?;
         let per_connection = limits.calls_per_connection;
         // A connection may open more streams than it may have calls in flight, so that a
         // call past its limit is refused rather than held back by HTTP/2.
@@ -496,6 +536,8 @@ impl<E: Env> Server<E> {
             tokio::spawn(Arc::clone(&self.roster).keep_looking(self.env.clone(), self.dir.clone()));
         // The trash, swept of what stayed there too long, until the stop.
         let sweeping = tokio::spawn(Arc::clone(&repos).sweep(self.config.trash.days));
+        // The cluster, its renewals and its revoked certificates, until the stop.
+        let clustering = self.serve_cluster(cluster, cluster_at.as_deref());
         let mut connections = JoinSet::new();
         let mut accepting_repos = Accepting::new(limits.connections);
         tokio::pin!(stop);
@@ -545,6 +587,9 @@ impl<E: Env> Server<E> {
         accepting.store(false, Ordering::SeqCst);
         looking.abort();
         sweeping.abort();
+        for task in clustering {
+            task.abort();
+        }
         drop((listener, admin));
         // A watch lasts until it is ended: ended now, it holds up no connection.
         repos.end_watches();
@@ -557,6 +602,67 @@ impl<E: Env> Server<E> {
         folder::remove_serving(&self.env, &self.dir).await;
         tracing::info!("stopped");
         Ok(())
+    }
+}
+
+impl<E: Env> Server<E> {
+    /// Writes in the data folder that the server serves at `listen`, its admin service at
+    /// `admin`, and its cluster at `cluster` if it serves one; and says so in the log.
+    async fn announce(
+        &self,
+        listen: &str,
+        admin: &str,
+        cluster: Option<&str>,
+    ) -> Result<(), ServeError> {
+        folder::write_serving_all(&self.env, &self.dir, (listen, admin), cluster).await?;
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        tracing::info!(
+            dir = %self.dir.display(),
+            "serving on {scheme}://{listen}, the admin service on http://{admin}"
+        );
+        if self.tls.is_none() && !self.config.listen.ip().is_loopback() {
+            tracing::warn!(
+                "--insecure-plain: serving plain HTTP on {listen}, which is not a loopback \
+                 address: anyone on the network between can read and change the repositories"
+            );
+        }
+        Ok(())
+    }
+
+    /// Starts the tasks of the cluster on `listener`, at `at`, if the server serves one:
+    /// its listener, its renewals, its list of revoked certificates read again.
+    fn serve_cluster<C: Listener>(
+        &self,
+        listener: Option<C>,
+        at: Option<&str>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let (Some(node), Some(listener), Some(at)) = (&self.cluster, listener, at) else {
+            if self.cluster.is_some() {
+                tracing::warn!(target: "urdd::cluster", "the cluster is configured, and the server was given no listener for it");
+            }
+            return Vec::new();
+        };
+        let identity = node.links().identity();
+        tracing::info!(
+            target: "urdd::cluster",
+            node = %identity.peer().node,
+            roles = %identity.peer().roles,
+            authority = node.holds_authority(),
+            until = %cluster::shown(identity.validity().not_after),
+            "serving the cluster on {at}"
+        );
+        if self.env.now() > identity.validity().not_after {
+            tracing::error!(
+                target: "urdd::cluster",
+                "this node's certificate of the cluster has expired: no link opens with it; \
+                 join the cluster again, with a new token"
+            );
+        }
+        vec![
+            tokio::spawn(Arc::clone(node).serve(listener)),
+            tokio::spawn(Arc::clone(node).keep_renewed()),
+            tokio::spawn(Arc::clone(node).keep_looking()),
+        ]
     }
 }
 
