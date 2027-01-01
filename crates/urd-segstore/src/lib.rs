@@ -210,9 +210,13 @@
 //!    them;
 //! 8. leaves damage in sealed segments as it is, and reports what it scanned;
 //! 9. syncs the directory, unless every segment is the mark's or before it and nothing was
-//!    removed: the directory's entries of indexed segments are durable already.
+//!    removed: the directory's entries of indexed segments are durable already. So is the
+//!    entry of a segment that the index says was started, durably with its entry, before
+//!    it took any frame the index holds ([`SegStore::start`]); and a directory that holds
+//!    no segment, and lost none, has no entry to make durable.
 //!
-//! So after a clean close an opening writes nothing, syncs nothing, and reads no frame.
+//! So after a clean close an opening writes nothing, syncs nothing, and reads no frame;
+//! nor does one of a store started and never written, after a power cut too.
 //!
 //! It returns a [`Recovery`] report: what it made of the index, and why; segments, frames
 //! scanned and objects indexed, bytes scanned and cut from a torn tail, each damaged range
@@ -522,6 +526,9 @@ pub enum Bug {
     SyncSkipsDirectory,
     /// In a store that defers its syncs, a segment is sealed without its sync.
     SealWithoutSync,
+    /// In a store that defers its syncs, the index says a new segment was started as soon
+    /// as it is created, before the sync that makes it and its directory's entry durable.
+    StartedBeforeSync,
     /// An opening fails, as damage, where the last segment holds a range that does not
     /// verify followed by frames that do: what a write never synced may leave.
     FailOnDamage,
@@ -1173,6 +1180,10 @@ impl<E: Env> SegStore<E> {
     /// of its first put, as the store of a workspace's bubble is when the workspace is
     /// made, so spares the first sync after that put the directory's. With a segment active
     /// already, it is a sync. In a store open for reading, it does nothing.
+    ///
+    /// In a store with an index that holds no frame yet, the index's state then says so:
+    /// the segment is durable, with its entry. So the store opens again, after a restart,
+    /// syncing nothing, as after a clean close.
     ///
     /// A power cut before it returns leaves the segment whole, or none: a segment whose
     /// header is not whole is removed at the next opening.

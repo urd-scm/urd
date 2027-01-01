@@ -643,6 +643,17 @@ impl<E: Env> Writer<E> {
                 }
             }
         }
+        // The index says it started once it is durable with its directory's entry: at the
+        // next sync, in a store that defers its syncs.
+        let started = Item::Started { segment: number };
+        if planted!(self.shared.options, StartedBeforeSync) {
+            self.shared.state().pending.push_back(started);
+            state::flush(self.indexer.as_ref());
+        } else if defers {
+            self.unsynced.push(started);
+        } else {
+            self.shared.state().pending.push_back(started);
+        }
         if sealed.is_some() {
             // A segment was sealed: the entries waiting are written.
             state::flush(self.indexer.as_ref());

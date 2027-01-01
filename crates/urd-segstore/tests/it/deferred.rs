@@ -28,7 +28,7 @@ use urd_meta::{
     Read, Txn,
 };
 use urd_segstore::{
-    Index, IndexerDoing, Options, Put, Recovery, SegStore, StoreError, WriterDoing, segment,
+    Bug, Index, IndexerDoing, Options, Put, Recovery, SegStore, StoreError, WriterDoing, segment,
 };
 
 /// The directory of the metadata store that holds the index.
@@ -741,4 +741,122 @@ fn a_store_started_ahead_makes_its_first_segment_durable_and_a_later_sync_syncs_
         store.sync().await.unwrap();
         assert_eq!(present(&store, &all).await, all);
     });
+}
+
+/// A store opened where it holds no segment syncs no directory of its own: nothing in it
+/// has an entry to make durable. Started and never written, it opens again after a power
+/// cut syncing nothing at all, as after a clean close: its index says the segment is
+/// durable with its entry.
+#[test]
+fn a_store_with_no_segment_syncs_no_directory_and_one_started_opens_again_syncing_nothing() {
+    let mut machine = Machine::new(10, DiskFaults::default());
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        mark(&env, "/open").await;
+        let (store, _) = open(&env, deferred(&meta)).await;
+        mark(&env, "/opened").await;
+        store.start().await.unwrap();
+        // Held open when the power goes.
+        std::mem::forget((store, meta));
+    });
+    let opened = store_syncs(&between(&machine, "/open", "/opened"));
+    assert_eq!(opened, Vec::<String>::new());
+    machine.crash();
+    let report = machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        mark(&env, "/again").await;
+        let (store, report) = open(&env, deferred(&meta)).await;
+        mark(&env, "/opened-again").await;
+        store.close().await;
+        meta.close().await.unwrap();
+        report
+    });
+    assert!(
+        matches!(report.index, urd_segstore::IndexOpen::FromMark { .. }),
+        "{report:?}"
+    );
+    let again = syncs(&between(&machine, "/again", "/opened-again"));
+    assert_eq!(again, Vec::<String>::new());
+}
+
+/// The first boot opens a store and starts it, on a disk whose directories sync each on
+/// its own, with `bug`; its process stops after `steps` steps of the start. The second puts
+/// objects and syncs them, and the power goes. Gives whether the third finds every one, or
+/// `None` once the start finishes within `steps`.
+fn stopped_while_starting(seed: u64, steps: u64, bug: Bug) -> Option<bool> {
+    let objects: Vec<Object> = (0..4).map(|n| Object::numbered(n, 300)).collect();
+    let options = move |meta: &LocalMeta<SimEnv>| deferred(meta).with_bug(bug);
+    let mut machine = Machine::with_dir_sync(seed, DiskFaults::default(), DirSync::Own);
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, options(&meta)).await;
+        tokio::spawn(async move {
+            store.start().await.unwrap();
+            finished.store(true, Ordering::SeqCst);
+            std::mem::forget((store, meta));
+        });
+    });
+    machine.set_faults(DiskFaults {
+        min_latency: Duration::from_millis(1),
+        max_latency: Duration::from_millis(2),
+        min_sync_latency: Duration::from_millis(2),
+        max_sync_latency: Duration::from_millis(5),
+        ..DiskFaults::default()
+    });
+    for _ in 0..steps {
+        machine.sim.step().unwrap();
+        if done.load(Ordering::SeqCst) {
+            return None;
+        }
+    }
+    machine.restart();
+    machine.set_faults(DiskFaults::default());
+    let put = objects.clone();
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, options(&meta)).await;
+        for object in &put {
+            object.put(&store).await.unwrap();
+        }
+        store.sync().await.unwrap();
+        std::mem::forget((store, meta));
+    });
+    machine.crash();
+    Some(machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, options(&meta)).await;
+        present(&store, &objects).await == objects
+    }))
+}
+
+/// Whether some stop of the process while a store starts, for seeds and moments spread
+/// over the start, loses an object synced after it, with `bug`.
+fn a_stop_while_starting_loses_some(bug: Bug) -> bool {
+    let mut stops = 0;
+    for seed in 20..30 {
+        for steps in 0.. {
+            match stopped_while_starting(seed, steps, bug) {
+                None => break,
+                Some(false) => return true,
+                Some(true) => stops += 1,
+            }
+        }
+    }
+    assert!(stops > 20, "{stops} stops");
+    false
+}
+
+/// The index says a segment was started only once it is durable with its directory's
+/// entry: an opening after a process stopped in the start, which trusts it and syncs no
+/// directory, loses no object synced into that segment after, when the power goes.
+#[test]
+fn a_started_segment_is_in_the_index_only_once_durable_with_its_entry() {
+    assert!(!a_stop_while_starting_loses_some(Bug::None));
+}
+
+#[test]
+fn a_started_segment_said_durable_before_its_sync_is_caught() {
+    assert!(a_stop_while_starting_loses_some(Bug::StartedBeforeSync));
 }

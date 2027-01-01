@@ -66,6 +66,9 @@ const ENTRY: u8 = b'o';
 const CLEARING: u8 = 1;
 /// The flag of a state whose mark's segment was sealed by damage.
 const SEALED: u8 = 2;
+/// The flag of a state that indexed no frame, and names the last segment started, durable
+/// with its directory's entry.
+const STARTED: u8 = 4;
 
 const STATE_LEN: usize = WHOLE_STATE_LEN + 8;
 /// The length of a state of layout `1`, without its saved bytes.
@@ -427,7 +430,9 @@ pub(crate) struct State {
     pub(crate) sealed: bool,
     /// The objects the index holds, in frames this version can read.
     pub(crate) objects: u64,
-    /// The mark's segment: `0` when nothing is indexed.
+    /// The mark's segment: `0` when nothing is indexed, unless a segment was started since,
+    /// durable with its directory's entry, and no frame indexed: then that segment, with no
+    /// `last`, and no mark.
     pub(crate) segment: u64,
     /// The last frame indexed: the mark is its end.
     pub(crate) last: Option<Last>,
@@ -520,13 +525,12 @@ pub(crate) fn encode_state(state: &State) -> Vec<u8> {
     if state.sealed {
         flags |= SEALED;
     }
+    if state.last.is_none() && state.segment != 0 {
+        flags |= STARTED;
+    }
     out.push(flags);
     out.extend_from_slice(&state.objects.to_le_bytes());
-    let segment = if state.last.is_some() {
-        state.segment
-    } else {
-        0
-    };
+    let segment = state.segment;
     out.extend_from_slice(&segment.to_le_bytes());
     put_last(&mut out, state.last.filter(|_| segment != 0));
     out.extend_from_slice(&state.saved.to_le_bytes());
@@ -541,10 +545,14 @@ fn decode_state(bytes: &[u8]) -> Option<State> {
         _ => return None,
     };
     let flags = bytes[1];
-    if flags & !(CLEARING | SEALED) != 0 {
+    if flags & !(CLEARING | SEALED | STARTED) != 0 {
         return None;
     }
     let segment = u64_at(bytes, 10)?;
+    let started = flags & STARTED != 0;
+    if started && segment == 0 {
+        return None;
+    }
     let last = Last {
         offset: u64_at(bytes, 18)?,
         len: u64_at(bytes, 26)?,
@@ -556,7 +564,7 @@ fn decode_state(bytes: &[u8]) -> Option<State> {
         sealed: flags & SEALED != 0,
         objects: u64_at(bytes, 2)?,
         segment,
-        last: (segment != 0).then_some(last),
+        last: (segment != 0 && !started).then_some(last),
         saved,
     })
 }

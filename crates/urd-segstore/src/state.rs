@@ -121,8 +121,8 @@ impl Mark {
     };
 }
 
-/// A frame, or the end of a segment, waiting to be written to the index, in the order of
-/// the segments.
+/// A frame, the end of a segment, or the start of one, waiting to be written to the index,
+/// in the order of the segments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Item {
     /// A frame that verified, durable.
@@ -146,6 +146,9 @@ pub(crate) enum Item {
     },
     /// A segment that takes no more frames, and its length.
     End { segment: u64, len: u64 },
+    /// A segment started, durable with its directory's entry: an index that holds no frame
+    /// says so in its state, and an opening then syncs no directory for it.
+    Started { segment: u64 },
 }
 
 /// A frame that verified, or a foreign one, as the store takes it in.
@@ -323,7 +326,8 @@ impl<E: Env> State<E> {
         }
     }
 
-    /// Queues `item`, of a durable frame or the end of a segment, for the index.
+    /// Queues `item`, of a durable frame, the end of a segment or the start of a durable
+    /// one, for the index.
     pub(crate) fn wait_for_index(&mut self, item: Item) {
         if let Item::Frame { at, .. } = item {
             self.pending_bytes += at.len;
