@@ -1,9 +1,14 @@
 //! A repository's metadata store as a group: [`RaftMeta`].
+//!
+//! A group runs alone, as a server alone runs every repository's ([`Start::Alone`]), or as
+//! one replica among the `meta` nodes of a cluster ([`Start::Members`], [`Start::Join`]),
+//! reaching the others over the node's links ([`ClusterLinks`]). The reads and the writes
+//! of a replica that does not lead go to the leader: see the module `serve`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -11,19 +16,23 @@ use openraft::async_runtime::WatchReceiver as _;
 use openraft::impls::ProgressResponder;
 use openraft::raft::ClientWriteResult;
 use openraft::storage::{LogState, RaftLogStorage as _};
-use openraft::{Config, Raft, ReadPolicy, ServerState, SnapshotPolicy};
+use openraft::type_config::alias::OneshotReceiverOf;
+use openraft::{ChangeMembers, Config, Raft, ServerState, SnapshotPolicy};
 use tokio::sync::mpsc;
 use urd_env::{Env, Fs as _};
-use urd_meta::{
-    Entry, Key, KeyRange, Limits, LocalMeta, LocalOptions, MetaBackend, MetaError, Outcome, Read,
-    Txn,
-};
+use urd_meta::{Limits, LocalMeta, LocalOptions, MetaError, Txn};
 
 use crate::applied::{self, Applied};
+#[cfg(feature = "bugs")]
+use crate::bug::Bug;
+use crate::clock;
+use crate::links::{GroupId, Links};
 use crate::log::{BeforeFlush, LogStore};
 use crate::machine::StateMachine;
-use crate::network::NoPeers;
-use crate::types::{GroupTypes, Request, Runtime};
+use crate::network::{Peers, SnapshotSending};
+use crate::node::NodeInfo;
+use crate::transfer::Receiver;
+use crate::types::{GroupTypes, LogId, Membership, Request, Vote};
 
 /// The name of the group's directory, in the store's directory.
 pub const GROUP_DIR: &str = "raft";
@@ -34,12 +43,87 @@ const READY_WAIT: Duration = Duration::from_secs(120);
 /// The most transactions handed to the consensus at once.
 const MAX_SUBMIT: usize = 4096;
 
+/// The share of a leader's lease that a linearizable read on it trusts, in percent: a read
+/// served on a quorum's acknowledgement older than this share of the lease asks a quorum
+/// again, as `ReadIndex` does.
+///
+/// # The margin against the drift of clocks
+///
+/// A follower that took a heartbeat grants no vote to another candidate for the lease,
+/// counted on its own clock from when the heartbeat came. The leader counts from when it
+/// sent the heartbeat, on its own clock, which is earlier. If the leader's clock runs slow
+/// by a fraction `ρl` and a follower's fast by `ρf`, the follower's promise lasts
+/// `lease / (1 + ρf)` of real time and the leader's trust `share × lease / (1 − ρl)`; the
+/// read is safe while `share ≤ (1 − ρl) / (1 + ρf)`. At 80%, clocks may each drift up to
+/// 10% from real time ((1 − 0.1) / (1 + 0.1) ≈ 0.82), far beyond what a running machine's
+/// clock does. The simulation skews clocks within that bound (see [`crate::Skew`]).
+pub const LEASE_MARGIN: u32 = 80;
+
+/// How a group starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Start {
+    /// A group of one voter, this node, as a server alone runs each repository's: made so
+    /// if new, and opened once this node leads it and applied its log.
+    #[default]
+    Alone,
+    /// A replica of a cluster's group whose first voters are these: a new replica writes
+    /// them as its first entry (every one of them writes the same, at the same place), and
+    /// opens without waiting for a leader.
+    Members(BTreeMap<u64, NodeInfo>),
+    /// A replica the group's leader adds: opened with no membership of its own, it waits
+    /// for the leader to reach it.
+    Join,
+}
+
+/// The links of a group's node to the other nodes of a cluster, and the group's id there.
+#[derive(Clone)]
+pub struct ClusterLinks {
+    /// The node's links.
+    pub links: Arc<dyn Links>,
+    /// The group's id in the cluster.
+    pub group: GroupId,
+}
+
+impl fmt::Debug for ClusterLinks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClusterLinks")
+            .field("group", &self.group)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The timers of the consensus, in milliseconds. A leader's lease is the longest election
+/// timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    /// Between two heartbeats of a leader.
+    pub heartbeat: u64,
+    /// The shortest time without a leader's message before a follower stands for election.
+    pub election_min: u64,
+    /// The longest: also the leader's lease.
+    pub election_max: u64,
+}
+
+impl Default for Timing {
+    /// Heartbeats every 50 ms, elections after 150 to 300 ms.
+    fn default() -> Self {
+        Self {
+            heartbeat: 50,
+            election_min: 150,
+            election_max: 300,
+        }
+    }
+}
+
 /// How a group is opened.
 #[derive(Clone, Debug)]
 pub struct GroupOptions {
     /// The node that a store converted now belongs to. A group made before keeps the node
     /// its log names.
     pub node: u64,
+    /// What the membership says of this node: its address and roles. The unknown
+    /// `NodeInfo` (the default) leaves the membership as it is.
+    pub info: NodeInfo,
     /// The options of the store. It always defers durability: the log is what is durable.
     pub meta: LocalOptions,
     /// The entries applied between two snapshots. 10,000 by default.
@@ -47,6 +131,17 @@ pub struct GroupOptions {
     /// The entries kept in the log before the last snapshot: the log holds at most about
     /// `snapshot_every + keep_logs` entries. 1,000 by default.
     pub keep_logs: u64,
+    /// How the group starts.
+    pub start: Start,
+    /// The links to the other nodes, for a group of a cluster.
+    pub cluster: Option<ClusterLinks>,
+    /// The timers of the consensus.
+    pub timing: Timing,
+    /// How snapshots are sent to nodes behind.
+    pub sending: SnapshotSending,
+    /// A deliberate bug, for the tests that check that the simulation catches it.
+    #[cfg(feature = "bugs")]
+    pub bug: Bug,
 }
 
 impl GroupOptions {
@@ -54,9 +149,16 @@ impl GroupOptions {
     pub fn new(node: u64) -> Self {
         Self {
             node,
+            info: NodeInfo::default(),
             meta: LocalOptions::default(),
             snapshot_every: 10_000,
             keep_logs: 1_000,
+            start: Start::Alone,
+            cluster: None,
+            timing: Timing::default(),
+            sending: SnapshotSending::default(),
+            #[cfg(feature = "bugs")]
+            bug: Bug::None,
         }
     }
 }
@@ -65,7 +167,7 @@ impl GroupOptions {
 /// transactions: see the [crate documentation](crate). Cheap to clone: clones share one
 /// group.
 pub struct RaftMeta<E: Env> {
-    inner: Arc<Inner<E>>,
+    pub(crate) inner: Arc<Inner<E>>,
 }
 
 impl<E: Env> Clone for RaftMeta<E> {
@@ -84,37 +186,105 @@ impl<E: Env> fmt::Debug for RaftMeta<E> {
     }
 }
 
-type Submission = (
+/// The answer of the consensus to a transaction submitted.
+pub(crate) type Answered = OneshotReceiverOf<GroupTypes, ClientWriteResult<GroupTypes>>;
+
+pub(crate) type Submission = (
     Request,
     ProgressResponder<GroupTypes, ClientWriteResult<GroupTypes>>,
 );
 
-struct Inner<E: Env> {
-    raft: Raft<GroupTypes, StateMachine<E>>,
-    meta: LocalMeta<E>,
-    log: LogStore<E>,
-    limits: Limits,
+pub(crate) struct Inner<E: Env> {
+    pub(crate) env: E,
+    pub(crate) raft: Raft<GroupTypes, StateMachine<E>>,
+    pub(crate) meta: LocalMeta<E>,
+    pub(crate) log: LogStore<E>,
+    pub(crate) limits: Limits,
     converted: bool,
+    addressed: bool,
+    /// The group's directory.
+    pub(crate) dir: PathBuf,
+    /// The links to the other nodes, for a group of a cluster.
+    pub(crate) cluster: Option<ClusterLinks>,
+    /// What this node receives of a snapshot.
+    pub(crate) receiver: Receiver,
+    /// How long a linearizable read trusts a quorum's acknowledgement: see [`LEASE_MARGIN`].
+    pub(crate) lease: Duration,
     /// What the group applied, for the reads that wait for it.
-    applied: Arc<Applied>,
+    pub(crate) applied: Arc<Applied>,
     /// The queue of the task that hands transactions to the consensus, in order: `None`
     /// once closed.
-    queue: Mutex<Option<mpsc::UnboundedSender<Submission>>>,
+    pub(crate) queue: Mutex<Option<mpsc::UnboundedSender<Submission>>>,
     /// The end of that task, which the close awaits.
     submitter: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The answer of the close, once made.
     closed: tokio::sync::Mutex<Option<Result<(), MetaError>>>,
+    #[cfg(feature = "bugs")]
+    pub(crate) bug: Bug,
+}
+
+/// What a group is now, as this node sees it: for the reconciling of memberships, and for
+/// the checks of the simulation.
+#[derive(Clone, Debug)]
+pub struct GroupStatus {
+    /// This node.
+    pub node: u64,
+    /// The term this node is in.
+    pub term: u64,
+    /// The last vote made durable here: a leader is told apart by its term and its node
+    /// (a term may see several, the greater one winning), and a replica's vote never goes
+    /// back.
+    pub vote: Vote,
+    /// Whether this node leads the group.
+    pub leading: bool,
+    /// The leader this node knows, if any.
+    pub leader: Option<u64>,
+    /// The membership in effect on this node, and the entry that brought it.
+    pub membership: Membership,
+    /// The entry that brought it.
+    pub membership_log_id: Option<LogId>,
+    /// The last membership this node knows committed.
+    pub committed_membership: Membership,
+    /// The entry that brought it.
+    pub committed_membership_log_id: Option<LogId>,
+    /// The last entry applied here.
+    pub applied: Option<LogId>,
+    /// The index of the last entry of the log here.
+    pub last_log_index: Option<u64>,
+    /// On the leader: the last entry each other node is known to hold.
+    pub matched: BTreeMap<u64, Option<LogId>>,
+    /// Whether the consensus stopped.
+    pub stopped: bool,
+}
+
+impl GroupStatus {
+    /// The voters of the membership in effect, of every configuration of a joint one.
+    pub fn voters(&self) -> BTreeSet<u64> {
+        self.membership.voter_ids().collect()
+    }
+
+    /// Whether the membership in effect is joint: a change under way.
+    pub fn joint(&self) -> bool {
+        self.membership.get_joint_config().len() > 1
+    }
 }
 
 impl<E: Env> RaftMeta<E> {
-    /// Opens the store in `dir` as the state of its group, a group of one voter: converts a
-    /// store that has no group yet in place, making its log beside it (in `dir/raft/`), and
-    /// makes a new store if `dir` has none. Returns once the group elected its voter and
-    /// applied every entry its log holds.
+    /// Opens the store in `dir` as the state of its group, as `options.start` says: alone,
+    /// a group of one voter, it converts a store that has no group yet in place, making its
+    /// log beside it (in `dir/raft/`), and makes a new store if `dir` has none; it returns
+    /// once the group elected its voter and applied every entry its log holds. A replica of
+    /// a cluster's group returns once it runs, leader or not.
     ///
     /// A conversion moves no data: the store's state becomes the state before the first
     /// entry of the log. It is durable and whole or not at all (see
     /// [`LogStore::make_if_missing`]); a later opening finds the group and converts nothing.
+    ///
+    /// A group alone whose voter the membership does not know (the layout before nodes had
+    /// addresses: see the crate's module `codec`) gets `options.info` as its voter's, if
+    /// known: an entry of the log, the membership with that node, which the group commits
+    /// and applies as any entry. A crash before it is durable leaves the membership as it
+    /// was, and the next opening writes it again; after, nothing is written again.
     ///
     /// Spawns tasks with `tokio::spawn`: call it inside a tokio runtime.
     ///
@@ -140,8 +310,7 @@ impl<E: Env> RaftMeta<E> {
     }
 
     /// Makes the log if the store has none, opens it, starts the consensus over the log
-    /// and the store, writes the membership of one voter if the group is new, and waits
-    /// until the voter leads and applied its log.
+    /// and the store, and starts the group as `options.start` says.
     async fn start(
         env: E,
         dir: &Path,
@@ -158,36 +327,60 @@ impl<E: Env> RaftMeta<E> {
         let log = LogStore::open(env.clone(), &group_dir)
             .await
             .map_err(disk)?;
-        let machine = StateMachine::new(env.clone(), meta.clone(), group_dir)
+        let machine = StateMachine::new(env.clone(), meta.clone(), group_dir.clone())
             .await
             .map_err(disk)?;
+        #[cfg(feature = "bugs")]
+        let machine = machine.with_bug(options.bug);
         let node = log.node();
         let config = Arc::new(config(options)?);
+        let network = Peers::new(
+            env.clone(),
+            options
+                .cluster
+                .as_ref()
+                .map(|cluster| cluster.links.clone()),
+            options.cluster.as_ref().map_or(0, |cluster| cluster.group),
+            options.sending,
+        );
         // The seed of the consensus's randomness: the tasks it spawns draw from it.
         let seed = env.random_u64().map_err(disk)?;
-        let started = Runtime::scope(seed, Raft::new(node, config, NoPeers, log.clone(), machine));
+        let started =
+            clock::Runtime::scope(seed, Raft::new(node, config, network, log.clone(), machine));
         let raft = started.await.map_err(internal)?;
-        if let Err(error) = elect(&raft, node).await {
-            let _ = raft.shutdown().await;
-            log.close().await;
-            return Err(error);
-        }
+        let addressed = match begin(&raft, node, options).await {
+            Ok(addressed) => addressed,
+            Err(error) => {
+                let _ = raft.shutdown().await;
+                log.close().await;
+                return Err(error);
+            }
+        };
         let (queue, submissions) = mpsc::unbounded_channel();
-        let submitter = tokio::spawn(submit_in_order(raft.clone(), submissions));
+        let submitter = clock::spawn(submit_in_order(raft.clone(), submissions));
         // Once the group is ready, so that nothing else waits on the metrics with it.
         let applied = Arc::new(Applied::default());
-        tokio::spawn(applied::relay(raft.metrics(), applied.clone()));
+        clock::spawn(applied::relay(raft.metrics(), applied.clone()));
+        let lease = Duration::from_millis(options.timing.election_max) * LEASE_MARGIN / 100;
         Ok(Self {
             inner: Arc::new(Inner {
+                env,
                 raft,
                 limits: options.meta.limits,
                 meta,
                 log,
                 converted: made && existed,
+                addressed,
+                dir: group_dir,
+                cluster: options.cluster.clone(),
+                receiver: Receiver::default(),
+                lease,
                 applied,
                 queue: Mutex::new(Some(queue)),
                 submitter: tokio::sync::Mutex::new(Some(submitter)),
                 closed: tokio::sync::Mutex::new(None),
+                #[cfg(feature = "bugs")]
+                bug: options.bug,
             }),
         })
     }
@@ -206,6 +399,12 @@ impl<E: Env> RaftMeta<E> {
         self.inner.converted
     }
 
+    /// Whether this opening wrote this node's address and roles into the membership of a
+    /// group alone whose voter it did not know (see [`RaftMeta::open`]).
+    pub fn addressed(&self) -> bool {
+        self.inner.addressed
+    }
+
     /// What the store's committer was asked and did: for a caller that wants to say why the
     /// store stopped answering. Reads memory only.
     pub fn activity(&self) -> urd_meta::Activity {
@@ -215,6 +414,34 @@ impl<E: Env> RaftMeta<E> {
     /// The node of this server in the group.
     pub fn node(&self) -> u64 {
         self.inner.log.node()
+    }
+
+    /// The group's id in its cluster: 0 for a group alone.
+    pub fn group_id(&self) -> GroupId {
+        self.inner
+            .cluster
+            .as_ref()
+            .map_or(0, |cluster| cluster.group)
+    }
+
+    /// What the group is now, as this node sees it. Reads memory only.
+    pub fn status(&self) -> GroupStatus {
+        let metrics = self.inner.raft.metrics().borrow_watched().clone();
+        GroupStatus {
+            node: metrics.id,
+            term: metrics.current_term,
+            vote: metrics.vote,
+            leading: metrics.state == ServerState::Leader,
+            leader: metrics.current_leader,
+            membership: metrics.membership_config.membership().clone(),
+            membership_log_id: *metrics.membership_config.log_id(),
+            committed_membership: metrics.committed_membership_config.membership().clone(),
+            committed_membership_log_id: *metrics.committed_membership_config.log_id(),
+            applied: metrics.last_applied,
+            last_log_index: metrics.last_log_index,
+            matched: metrics.replication.clone().unwrap_or_default(),
+            stopped: metrics.running_state.is_err(),
+        }
     }
 
     /// Sets what runs before entries of the log become durable: the sync of the objects
@@ -328,12 +555,9 @@ impl<E: Env> RaftMeta<E> {
         ))
     }
 
-    /// Hands `txn` to the consensus, in order: the answer comes once its entry is durable,
-    /// committed and applied.
-    fn submit(
-        &self,
-        txn: Txn,
-    ) -> Result<impl Future<Output = Result<Outcome, MetaError>> + Send + use<E>, MetaError> {
+    /// Hands `txn` to the consensus of this node, in order: the answer comes once its entry
+    /// is durable, committed and applied, or at once if this node does not lead.
+    pub(crate) fn submit(&self, txn: Txn) -> Result<Answered, MetaError> {
         txn.validate(&self.inner.limits)
             .map_err(MetaError::Invalid)?;
         let (responder, answered) = ProgressResponder::complete_only();
@@ -342,73 +566,29 @@ impl<E: Env> RaftMeta<E> {
             .ok_or(MetaError::Closed)?
             .send((Request(txn), responder))
             .map_err(|_| MetaError::Closed)?;
-        Ok(async move {
-            match answered.await {
-                Ok(Ok(response)) => response.data.0,
-                Ok(Err(refused)) => Err(MetaError::Internal(format!(
-                    "the group refused the transaction: {refused}"
-                ))),
-                // The consensus stopped: the transaction may or may not be applied.
-                Err(_) => Err(MetaError::Closed),
-            }
-        })
-    }
-
-    /// Waits until a read sees every transaction answered before it was asked: the group
-    /// confirms its leadership, says which entry it last committed, and the read waits
-    /// until that entry is applied.
-    async fn linearize(&self) -> Result<(), MetaError> {
-        let stopped = || {
-            if lock(&self.inner.queue).is_none() {
-                MetaError::Closed
-            } else {
-                MetaError::Internal("the group stopped".to_owned())
-            }
-        };
-        // On the heap: the consensus's future is large, and every read would carry it.
-        let asked = Box::pin(self.inner.raft.get_read_linearizer(ReadPolicy::ReadIndex));
-        let linearizer = match asked.await {
-            Ok(linearizer) => linearizer,
-            Err(_) if lock(&self.inner.queue).is_none() => return Err(MetaError::Closed),
-            Err(error) => return Err(internal(error)),
-        };
-        let wanted = *linearizer.read_log_id().log_id();
-        self.inner
-            .applied
-            .wait_for(&wanted)
-            .await
-            .map_err(|applied::Stopped| stopped())
+        Ok(answered)
     }
 }
 
-impl<E: Env> MetaBackend for RaftMeta<E> {
-    /// A write of the group: the transaction is validated, then handed to the consensus
-    /// when this is called; answered once applied, its entry durable in the log.
-    fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
-        let submitted = self.submit(txn);
-        async move { submitted?.await }
-    }
-
-    /// A linearizable read: it sees every transaction answered before it was asked.
-    async fn get(&self, key: &[u8]) -> Result<Read<Option<Entry>>, MetaError> {
-        self.linearize().await?;
-        self.inner.meta.get(key).await
-    }
-
-    /// A linearizable read of many keys, from one revision.
-    async fn get_many(&self, keys: Vec<Key>) -> Result<Read<Vec<Option<Entry>>>, MetaError> {
-        self.linearize().await?;
-        self.inner.meta.get_many(keys).await
-    }
-
-    /// A listing, read from the store as applied: it sees every transaction this server
-    /// answered, without asking the group.
-    async fn scan(
-        &self,
-        range: KeyRange,
-        limit: usize,
-    ) -> Result<Read<Vec<(Key, Entry)>>, MetaError> {
-        self.inner.meta.scan(range, limit).await
+/// Starts the group as `options.start` says; says whether it wrote this node's address
+/// into the membership of a group alone.
+async fn begin<E: Env>(
+    raft: &Raft<GroupTypes, StateMachine<E>>,
+    node: u64,
+    options: &GroupOptions,
+) -> Result<bool, MetaError> {
+    match &options.start {
+        Start::Alone => {
+            elect(raft, node, &options.info).await?;
+            address(raft, node, &options.info).await
+        }
+        Start::Members(members) => {
+            if !raft.is_initialized().await.map_err(internal)? {
+                raft.initialize(members.clone()).await.map_err(internal)?;
+            }
+            Ok(false)
+        }
+        Start::Join => Ok(false),
     }
 }
 
@@ -421,9 +601,10 @@ impl<E: Env> MetaBackend for RaftMeta<E> {
 async fn elect<E: Env>(
     raft: &Raft<GroupTypes, StateMachine<E>>,
     node: u64,
+    info: &NodeInfo,
 ) -> Result<(), MetaError> {
     if !raft.is_initialized().await.map_err(internal)? {
-        raft.initialize(BTreeSet::from([node]))
+        raft.initialize(BTreeMap::from([(node, info.clone())]))
             .await
             .map_err(internal)?;
     }
@@ -440,6 +621,29 @@ async fn elect<E: Env>(
         .map_err(internal)
 }
 
+/// Gives `node`, the one voter of a group alone, the address and roles of `info` in the
+/// membership, if the membership does not know it and `info` is known: a membership entry
+/// of the log, durable and applied once this returns. Says whether it wrote one.
+async fn address<E: Env>(
+    raft: &Raft<GroupTypes, StateMachine<E>>,
+    node: u64,
+    info: &NodeInfo,
+) -> Result<bool, MetaError> {
+    let unknown = {
+        let metrics = raft.metrics().borrow_watched().clone();
+        let membership = metrics.membership_config.membership();
+        membership.get_node(&node).is_some_and(NodeInfo::is_unknown)
+    };
+    if !unknown || info.is_unknown() {
+        return Ok(false);
+    }
+    let change = ChangeMembers::SetNodes(BTreeMap::from([(node, info.clone())]));
+    raft.change_membership(change, false)
+        .await
+        .map_err(internal)?;
+    Ok(true)
+}
+
 /// Whether `path` exists.
 async fn exists<E: Env>(env: &E, path: &Path) -> io::Result<bool> {
     let (fs, path) = (env.fs().clone(), path.to_path_buf());
@@ -453,11 +657,22 @@ async fn exists<E: Env>(env: &E, path: &Path) -> io::Result<bool> {
 
 /// The configuration of the consensus.
 fn config(options: &GroupOptions) -> Result<Config, MetaError> {
+    let timing = options.timing;
     Config {
         cluster_name: "urd".to_owned(),
+        heartbeat_interval: timing.heartbeat,
+        election_timeout_min: timing.election_min,
+        election_timeout_max: timing.election_max,
         snapshot_policy: SnapshotPolicy::LogsSinceLast(options.snapshot_every.max(1)),
         max_in_snapshot_log_to_keep: options.keep_logs,
         purge_batch_size: 1,
+        // A node cut off asks whether it could win before it stands: it then never raises
+        // the term of a group that has a leader when it comes back.
+        enable_pre_vote: Some(true),
+        // How long one chunk of a snapshot waits for its reply: the last one waits
+        // `sending.install` more, for the receiver to install it (see the module
+        // `transfer`).
+        install_snapshot_timeout: (timing.election_max * 4).max(1_000),
         ..Config::default()
     }
     .validate()
@@ -483,15 +698,15 @@ async fn submit_in_order(
     }
 }
 
-fn disk(error: io::Error) -> MetaError {
+pub(crate) fn disk(error: io::Error) -> MetaError {
     MetaError::Io(Arc::new(error))
 }
 
-fn internal(error: impl fmt::Display) -> MetaError {
+pub(crate) fn internal(error: impl fmt::Display) -> MetaError {
     MetaError::Internal(error.to_string())
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -499,6 +714,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use urd_env::RealEnv;
+    use urd_meta::MetaBackend as _;
 
     fn is_send<T: Send>(_: &T) {}
 
@@ -515,6 +731,6 @@ mod tests {
 
     #[allow(dead_code, reason = "only compiled")]
     fn elect_is_send(raft: &Raft<GroupTypes, StateMachine<RealEnv>>) {
-        is_send(&elect(raft, 1));
+        is_send(&elect(raft, 1, &NodeInfo::default()));
     }
 }

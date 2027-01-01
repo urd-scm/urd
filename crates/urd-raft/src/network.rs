@@ -1,66 +1,219 @@
-//! The network of a group of one voter: no peer, so nothing to reach.
+//! The network of a group: openraft's calls to the other nodes of the membership, over the
+//! node's links ([`crate::links`]), each message marked with the group's id.
 //!
-//! openraft asks for a connection only to the other members of a group. A group of one
-//! never asks; should it, every call answers that the peer is unreachable.
+//! A group with no links, as a server alone, has no peer: openraft asks a network for a
+//! connection only to the other members of a group, and a group of one never asks; should
+//! it, every call answers that the peer is unreachable.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
 
-use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+use futures_util::future::{Either, select};
+use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::RPCOption;
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
-use openraft::{AnyError, EmptyNode, RaftNetworkFactory, RaftNetworkV2};
+use openraft::{AnyError, RaftNetworkFactory, RaftNetworkV2};
+use urd_env::Env;
 
+use crate::links::{GroupId, LinkError, Links};
 use crate::machine::GroupSnapshot;
+use crate::node::NodeInfo;
 use crate::snapshot::SnapshotFile;
+use crate::transfer::{self, Sending};
 use crate::types::{GroupTypes, Vote};
+use crate::wire::{self, Reply, Request};
 
-/// The network of a group with no peer.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoPeers;
-
-fn unreachable() -> Unreachable<GroupTypes> {
-    Unreachable::new(&AnyError::error(
-        "a group of one voter has no peer to reach",
-    ))
+/// How a group's snapshots are sent: see [`crate::transfer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotSending {
+    /// The most bytes of one chunk.
+    pub chunk: usize,
+    /// The most chunks sent and not answered: `chunk × window` bounds the bytes in flight.
+    pub window: usize,
+    /// How long the receiver may take to install a whole snapshot, once it has it.
+    pub install: Duration,
 }
 
-impl RaftNetworkFactory<GroupTypes> for NoPeers {
-    type Network = Self;
-
-    fn new_client(&mut self, _target: u64, _node: &EmptyNode) -> impl Future<Output = Self> + Send {
-        std::future::ready(Self)
+impl Default for SnapshotSending {
+    /// Chunks of 256 KiB, four in flight (1 MiB), ten minutes to install.
+    fn default() -> Self {
+        Self {
+            chunk: 256 << 10,
+            window: 4,
+            install: Duration::from_secs(600),
+        }
     }
 }
 
-impl RaftNetworkV2<GroupTypes> for NoPeers {
+/// The network of a group: openraft's [`RaftNetworkFactory`].
+pub struct Peers<E: Env> {
+    env: E,
+    links: Option<Arc<dyn Links>>,
+    group: GroupId,
+    sending: SnapshotSending,
+}
+
+impl<E: Env> Peers<E> {
+    /// The network of the group `group` over `links`, or of a group with no peer.
+    pub(crate) fn new(
+        env: E,
+        links: Option<Arc<dyn Links>>,
+        group: GroupId,
+        sending: SnapshotSending,
+    ) -> Self {
+        Self {
+            env,
+            links,
+            group,
+            sending,
+        }
+    }
+}
+
+/// A connection of a group to one peer, over the link to its node.
+pub struct PeerLink<E: Env> {
+    env: E,
+    links: Option<Arc<dyn Links>>,
+    group: GroupId,
+    target: u64,
+    addr: String,
+    sending: SnapshotSending,
+}
+
+impl<E: Env> RaftNetworkFactory<GroupTypes> for Peers<E> {
+    type Network = PeerLink<E>;
+
+    fn new_client(&mut self, target: u64, node: &NodeInfo) -> impl Future<Output = Self::Network> {
+        std::future::ready(PeerLink {
+            env: self.env.clone(),
+            links: self.links.clone(),
+            group: self.group,
+            target,
+            addr: node.addr.clone(),
+            sending: self.sending,
+        })
+    }
+}
+
+fn unreachable(why: &str) -> Unreachable<GroupTypes> {
+    Unreachable::new(&AnyError::error(why))
+}
+
+/// openraft's error for a failed call: an unreachable peer waits before the next try, any
+/// other failure is tried again at once, a few times.
+fn rpc_error(error: LinkError) -> RPCError<GroupTypes> {
+    match error {
+        LinkError::Unreachable(why) | LinkError::Refused(why) => {
+            RPCError::Unreachable(unreachable(&why))
+        }
+        LinkError::Timeout => RPCError::Network(NetworkError::from_string("no reply in time")),
+    }
+}
+
+fn unexpected(reply: &Reply) -> RPCError<GroupTypes> {
+    RPCError::Network(NetworkError::from_string(format!(
+        "an unexpected reply: {reply:?}"
+    )))
+}
+
+impl<E: Env> PeerLink<E> {
+    /// Calls the peer with `request`, and decodes its reply.
+    async fn call(&self, request: &Request, timeout: Duration) -> Result<Reply, LinkError> {
+        let Some(links) = &self.links else {
+            return Err(LinkError::Unreachable(
+                "a group with no links has no peer to reach".to_owned(),
+            ));
+        };
+        let bytes = wire::encode_request(request);
+        let answer = links
+            .call(self.target, &self.addr, self.group, bytes, timeout)
+            .await?;
+        wire::decode_reply(&answer).map_err(|error| LinkError::Refused(error.to_string()))
+    }
+
+    async fn vote_call(
+        &self,
+        request: Request,
+        option: &RPCOption,
+    ) -> Result<VoteResponse<GroupTypes>, RPCError<GroupTypes>> {
+        match self.call(&request, option.hard_ttl()).await {
+            Ok(Reply::Vote(response)) => Ok(response),
+            Ok(Reply::Failed(why)) => Err(RPCError::Unreachable(unreachable(&why))),
+            Ok(other) => Err(unexpected(&other)),
+            Err(error) => Err(rpc_error(error)),
+        }
+    }
+}
+
+impl<E: Env> RaftNetworkV2<GroupTypes> for PeerLink<E> {
     type SnapshotData = SnapshotFile;
 
-    fn append_entries(
+    async fn append_entries(
         &mut self,
-        _rpc: AppendEntriesRequest<GroupTypes>,
-        _option: RPCOption,
-    ) -> impl Future<Output = Result<AppendResult<GroupTypes>, RPCError<GroupTypes>>> + Send {
-        std::future::ready(Err(RPCError::Unreachable(unreachable())))
+        rpc: AppendEntriesRequest<GroupTypes>,
+        option: RPCOption,
+    ) -> Result<AppendResult<GroupTypes>, RPCError<GroupTypes>> {
+        match self.call(&Request::Append(rpc), option.hard_ttl()).await {
+            Ok(Reply::Append(result)) => Ok(result),
+            Ok(Reply::Failed(why)) => Err(RPCError::Unreachable(unreachable(&why))),
+            Ok(other) => Err(unexpected(&other)),
+            Err(error) => Err(rpc_error(error)),
+        }
     }
 
-    fn vote(
+    async fn vote(
         &mut self,
-        _rpc: VoteRequest<GroupTypes>,
-        _option: RPCOption,
-    ) -> impl Future<Output = Result<VoteResponse<GroupTypes>, RPCError<GroupTypes>>> + Send {
-        std::future::ready(Err(RPCError::Unreachable(unreachable())))
+        rpc: VoteRequest<GroupTypes>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<GroupTypes>, RPCError<GroupTypes>> {
+        self.vote_call(Request::Vote(rpc), &option).await
     }
 
-    fn full_snapshot(
+    async fn pre_vote(
         &mut self,
-        _vote: Vote,
-        _snapshot: GroupSnapshot,
-        _cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
-        _option: RPCOption,
-    ) -> impl Future<Output = Result<SnapshotResponse<GroupTypes>, StreamingError<GroupTypes>>> + Send
-    {
-        std::future::ready(Err(StreamingError::Unreachable(unreachable())))
+        rpc: VoteRequest<GroupTypes>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<GroupTypes>, RPCError<GroupTypes>> {
+        self.vote_call(Request::PreVote(rpc), &option).await
+    }
+
+    /// Sends the snapshot in chunks, resuming from what the peer holds, and answers once
+    /// the peer installed it: see [`crate::transfer`].
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote,
+        snapshot: GroupSnapshot,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<GroupTypes>, StreamingError<GroupTypes>> {
+        let Some(links) = self.links.clone() else {
+            return Err(StreamingError::Unreachable(unreachable(
+                "a group with no links has no peer to reach",
+            )));
+        };
+        let sending = Sending {
+            links,
+            group: self.group,
+            target: self.target,
+            addr: self.addr.clone(),
+            settings: self.sending,
+            timeout: option.hard_ttl(),
+        };
+        let send = Box::pin(transfer::send(self.env.clone(), sending, vote, snapshot));
+        match select(Box::pin(cancel), send).await {
+            Either::Left((closed, _)) => Err(StreamingError::Closed(closed)),
+            Either::Right((Ok(vote), _)) => Ok(SnapshotResponse::new(vote)),
+            Either::Right((Err(error), _)) => Err(match error {
+                LinkError::Timeout => {
+                    StreamingError::Network(NetworkError::from_string("no reply in time"))
+                }
+                LinkError::Unreachable(why) | LinkError::Refused(why) => {
+                    StreamingError::Unreachable(unreachable(&why))
+                }
+            }),
+        }
     }
 }

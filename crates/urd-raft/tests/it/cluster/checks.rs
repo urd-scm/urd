@@ -1,0 +1,270 @@
+//! The checks of a run: some as it runs, on each node's reports, the others at its end.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use urd_raft::check::{Verdict, check};
+use urd_raft::{ClusterMap, GroupStatus, LogId, Vote};
+
+use super::{NodeReport, Run, Setup, SharedRef};
+
+/// What the checks of a run remember between reports.
+#[derive(Default)]
+pub(crate) struct Memory {
+    /// The last vote each replica made durable: (group, node) → vote.
+    votes: BTreeMap<(u64, u64), Vote>,
+    /// The last membership in which each leaving node was seen a voter: (group, node) →
+    /// the entry that brought it.
+    voter_until: BTreeMap<(u64, u64), LogId>,
+    /// The first committed membership seen without each leaving node as a voter, after
+    /// every one it was seen in: (group, node) → its entry.
+    removed_at: BTreeMap<(u64, u64), LogId>,
+}
+
+/// Checks the report the node `node` just made: one leader per leader id, and no node
+/// counts a voter removed by a membership it applied.
+///
+/// A leader is told apart by its term and its node: a term may see two leaders, whose
+/// entries carry each its own node, and the greater one wins the votes of the smaller's.
+/// One leader per leader id holds if no replica's vote ever goes back, across restarts and
+/// power cuts: a replica that forgot a vote could grant a second one to the same leader
+/// id, or to a smaller one it refused.
+pub(crate) fn sample(shared: &SharedRef, node: u64) {
+    let mut borrowed = shared.borrow_mut();
+    let Some(report) = borrowed.reports.get(&node).cloned() else {
+        return;
+    };
+    let leaving = borrowed.leaving.clone();
+    let mut found = Vec::new();
+    let memory = &mut borrowed.memory;
+    // A replica deleted is forgotten: the node left the group.
+    memory
+        .votes
+        .retain(|&(group, at), _| at != node || report.groups.contains_key(&group));
+    for (&group, status) in &report.groups {
+        if let Some(why) = vote_went_back(memory, group, node, status) {
+            found.push(why);
+        }
+        for &gone in &leaving {
+            remember_removal(memory, group, gone, status);
+            if let Some(why) = counts_removed(memory, group, gone, node, status) {
+                found.push(why);
+            }
+        }
+    }
+    borrowed.violations.extend(found);
+}
+
+/// Why the vote of `node`'s replica of `group` went back since its last report, if it did.
+///
+/// A replica that made nothing durable since it started reports the vote of term 0, not
+/// the one it read back: that says nothing.
+fn vote_went_back(
+    memory: &mut Memory,
+    group: u64,
+    node: u64,
+    status: &GroupStatus,
+) -> Option<String> {
+    if status.vote.leader_id.term == 0 {
+        return None;
+    }
+    let before = memory.votes.insert((group, node), status.vote)?;
+    match status.vote.partial_cmp(&before) {
+        Some(Ordering::Less) | None => Some(format!(
+            "group {group}: the vote of node {node} went back from {before} to {}",
+            status.vote
+        )),
+        _ => None,
+    }
+}
+
+/// Remembers where `gone`, a leaving node, was last seen a voter of `group`, and the first
+/// committed membership after that without it.
+fn remember_removal(memory: &mut Memory, group: u64, gone: u64, status: &GroupStatus) {
+    let key = (group, gone);
+    for (membership, log_id) in [
+        (&status.membership, status.membership_log_id),
+        (
+            &status.committed_membership,
+            status.committed_membership_log_id,
+        ),
+    ] {
+        let Some(log_id) = log_id else { continue };
+        if membership.voter_ids().any(|voter| voter == gone) {
+            let until = memory.voter_until.entry(key).or_insert(log_id);
+            *until = (*until).max(log_id);
+            if memory.removed_at.get(&key).is_some_and(|at| *at < log_id) {
+                memory.removed_at.remove(&key);
+            }
+        }
+    }
+    let Some(committed) = status.committed_membership_log_id else {
+        return;
+    };
+    let was_voter = memory
+        .voter_until
+        .get(&key)
+        .is_some_and(|until| *until < committed);
+    let excluded = !status
+        .committed_membership
+        .voter_ids()
+        .any(|voter| voter == gone);
+    if was_voter && excluded {
+        let at = memory.removed_at.entry(key).or_insert(committed);
+        *at = (*at).min(committed);
+    }
+}
+
+/// Whether `node` counts `gone` as a voter of `group` though it applied the membership that
+/// removed it: its membership is older than an entry it applied.
+fn counts_removed(
+    memory: &Memory,
+    group: u64,
+    gone: u64,
+    node: u64,
+    status: &GroupStatus,
+) -> Option<String> {
+    let removed = *memory.removed_at.get(&(group, gone))?;
+    let applied = status.applied?;
+    let counts = status.voters().contains(&gone);
+    let older = status.membership_log_id.is_none_or(|id| id < removed);
+    (applied >= removed && counts && older).then(|| {
+        format!(
+            "group {group}: node {node} applied {applied} and counts node {gone} as a voter, \
+             removed at {removed}"
+        )
+    })
+}
+
+/// Whether no check found anything wrong as the run went.
+pub(crate) fn is_clean(violations: &[String]) -> bool {
+    violations.is_empty()
+}
+
+/// What the end of a run shows wrong.
+pub(crate) fn problems(setup: &Setup, run: &Run) -> Vec<String> {
+    let mut problems = run.violations.clone();
+    match check(&run.history) {
+        Verdict::Linearizable => {}
+        Verdict::NotLinearizable { key, calls } => problems.push(format!(
+            "the history of key {key} is not linearizable: {calls:#?}"
+        )),
+        Verdict::TooHard { key } => {
+            problems.push(format!("the history of key {key} is too hard to check"));
+        }
+    }
+    problems.extend(disagreements(run));
+    problems.extend(memberships(setup, run));
+    problems
+}
+
+/// The replicas of each group that its membership holds, once quiet, must hold the same.
+fn disagreements(run: &Run) -> Vec<String> {
+    // Each replica of each group: its node, and what it holds (applied, revision, hash).
+    type Held = (u64, (u64, u64, [u8; 32]));
+    let mut problems = Vec::new();
+    let mut by_group: BTreeMap<u64, Vec<Held>> = BTreeMap::new();
+    for (&node, replicas) in &run.audits {
+        for &(group, applied, revision, hash) in replicas {
+            by_group
+                .entry(group)
+                .or_default()
+                .push((node, (applied, revision, hash)));
+        }
+    }
+    for (group, replicas) in by_group {
+        let Some(members) = members_of(&run.end, group) else {
+            problems.push(format!("group {group} has no leader once quiet"));
+            continue;
+        };
+        let held: Vec<_> = replicas
+            .iter()
+            .filter(|(node, _)| members.contains(node))
+            .collect();
+        if held.windows(2).any(|pair| pair[0].1 != pair[1].1) {
+            problems.push(format!(
+                "the replicas of group {group} disagree once quiet: {held:?}"
+            ));
+        }
+    }
+    problems
+}
+
+/// The leader's status of `group`, once quiet.
+fn leader_status(end: &BTreeMap<u64, NodeReport>, group: u64) -> Option<&GroupStatus> {
+    end.values()
+        .filter_map(|report| report.groups.get(&group))
+        .filter(|status| status.leading)
+        .max_by_key(|status| status.term)
+}
+
+/// The nodes `group`'s membership holds, as its leader says.
+fn members_of(end: &BTreeMap<u64, NodeReport>, group: u64) -> Option<BTreeSet<u64>> {
+    let status = leader_status(end, group)?;
+    Some(status.membership.nodes().map(|(&id, _)| id).collect())
+}
+
+/// Once quiet, every group's membership is the directory's target, and the directory
+/// records it.
+fn memberships(setup: &Setup, run: &Run) -> Vec<String> {
+    let mut problems = Vec::new();
+    let Some(directory) = leader_status(&run.end, 0) else {
+        return vec!["the directory has no leader once quiet".to_owned()];
+    };
+    let Some(map) = run
+        .end
+        .get(&directory.node)
+        .and_then(|report| report.map.clone())
+    else {
+        return vec!["the directory's leader could not read it".to_owned()];
+    };
+    if let Some(gone) = map.members.iter().find(|(_, member)| member.leaving) {
+        problems.push(format!("node {} is still leaving once quiet", gone.0));
+    }
+    if map.groups.is_empty() {
+        problems.push("the repository's group was never made".to_owned());
+    }
+    let mut groups = vec![(0, directory.clone())];
+    for &id in map.groups.keys() {
+        match leader_status(&run.end, id) {
+            Some(status) => groups.push((id, status.clone())),
+            None => problems.push(format!("group {id} has no leader once quiet")),
+        }
+    }
+    for (id, status) in groups {
+        problems.extend(membership_of(setup, &map, id, &status));
+    }
+    problems
+}
+
+fn membership_of(_setup: &Setup, map: &ClusterMap, id: u64, status: &GroupStatus) -> Vec<String> {
+    let mut problems = Vec::new();
+    let voters = status.voters();
+    let learners: BTreeSet<u64> = status
+        .membership
+        .nodes()
+        .map(|(&node, _)| node)
+        .filter(|node| !voters.contains(node))
+        .collect();
+    if status.joint() {
+        problems.push(format!("group {id} is left joint: {:?}", status.membership));
+    }
+    if voters != map.voters() || learners != map.learners() {
+        problems.push(format!(
+            "group {id} has voters {voters:?} and learners {learners:?}, the directory wants \
+             {:?} and {:?}",
+            map.voters(),
+            map.learners()
+        ));
+    }
+    if let Some(record) = map.groups.get(&id)
+        && (record.voters != voters || record.learners != learners)
+    {
+        problems.push(format!(
+            "the directory records group {id} as {:?} and {:?}, it is {voters:?} and \
+             {learners:?}",
+            record.voters, record.learners
+        ));
+    }
+    problems
+}

@@ -17,7 +17,7 @@ use std::time::Duration;
 use urd_env::Env;
 use urd_env::sim::{CrashMode, DiskFaults, SimBuilder};
 use urd_meta::{Entry, Key, LocalMeta, LocalOptions, MemMeta, MetaBackend, Outcome, Read};
-use urd_raft::{GroupOptions, RaftMeta};
+use urd_raft::{GroupOptions, NodeInfo, RaftMeta, Roles};
 
 use crate::crash::{block_on, dir, model, txn};
 use crate::support::{everything, in_sim};
@@ -155,6 +155,101 @@ fn a_power_cut_during_a_conversion_leaves_the_plain_store_or_the_group() {
         assert!(
             seen.contains(&false),
             "{mode:?}: always converted before a cut"
+        );
+    }
+}
+
+/// A group whose one voter the membership names with no address (as groups made before
+/// nodes had addresses do) gets the address and roles of the server that opens it
+/// knowing them: once, as an entry of its log, moving no data.
+#[test]
+fn a_group_alone_learns_its_voters_address_once() {
+    let result = in_sim(23, |env| async move {
+        let old = RaftMeta::open(env.clone(), &dir(), GroupOptions::new(3))
+            .await
+            .map_err(|e| e.to_string())?;
+        for i in 1..=5 {
+            old.txn(txn(i)).await.unwrap();
+        }
+        let node = old.status().membership.get_node(&3).cloned().unwrap();
+        assert!(node.is_unknown());
+        assert!(!old.addressed());
+        old.close().await.map_err(|e| e.to_string())?;
+        let info = NodeInfo::new("10.0.0.3:7700", Roles::ALL);
+        let options = GroupOptions {
+            info: info.clone(),
+            ..GroupOptions::new(3)
+        };
+        let addressed = RaftMeta::open(env.clone(), &dir(), options.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(addressed.addressed());
+        assert_eq!(addressed.status().membership.get_node(&3), Some(&info));
+        assert_eq!(everything(&addressed).await.unwrap(), model(5).await);
+        addressed.close().await.map_err(|e| e.to_string())?;
+        let again = RaftMeta::open(env.clone(), &dir(), options)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(!again.addressed());
+        assert_eq!(again.status().membership.get_node(&3), Some(&info));
+        again.close().await.map_err(|e| e.to_string())
+    });
+    result.unwrap();
+}
+
+/// A power cut at any point while the address is written leaves the membership with no
+/// address, and the next opening writes it, or with the address, and it writes nothing.
+#[test]
+fn a_power_cut_while_the_address_is_written_leaves_it_written_or_not() {
+    for steps in [1, 3, 6, 10, 15, 25] {
+        let mut sim = SimBuilder::new(40 + steps)
+            .duration(Duration::from_secs(600))
+            .build();
+        let opened = Rc::new(Cell::new(0));
+        let seen = opened.clone();
+        sim.host("server", move |env| {
+            let seen = seen.clone();
+            async move {
+                let boot = seen.get();
+                seen.set(boot + 1);
+                let info = NodeInfo::new("10.0.0.3:7700", Roles::ALL);
+                let options = GroupOptions {
+                    info: if boot == 0 {
+                        NodeInfo::default()
+                    } else {
+                        info.clone()
+                    },
+                    ..GroupOptions::new(3)
+                };
+                let group = RaftMeta::open(env.clone(), &dir(), options)
+                    .await
+                    .map_err(io::Error::other)?;
+                if boot == 0 {
+                    group.txn(txn(1)).await.map_err(io::Error::other)?;
+                    group.close().await.map_err(io::Error::other)?;
+                    return Ok(());
+                }
+                let node = group.status().membership.get_node(&3).cloned();
+                if boot >= 2 {
+                    assert_eq!(node.as_ref(), Some(&info), "boot {boot}");
+                }
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        })
+        .unwrap();
+        sim.run_for(Duration::from_secs(2)).unwrap();
+        sim.restart("server").unwrap();
+        for _ in 0..steps {
+            sim.step().unwrap();
+        }
+        sim.crash("server").unwrap();
+        sim.restart("server").unwrap();
+        sim.run_for(Duration::from_secs(2)).unwrap();
+        assert!(
+            opened.get() >= 3,
+            "the server opened {} times",
+            opened.get()
         );
     }
 }
