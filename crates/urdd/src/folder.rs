@@ -594,22 +594,25 @@ pub async fn find<E: Env>(
 /// Readies the data folder `dir` for a server, or for a command that holds its lock: the
 /// start. Converts the repositories by name to repositories by id, each moved whole to its
 /// directory once its record is written, so that a cut conversion is finished by the next
-/// start, and a converted folder converts nothing; reads the records; writes every user's file by ids, without the
-/// repositories being made, whose grants go so; then removes those repositories, and what
-/// `tmp/` holds. Each step is idempotent: a start cut short is finished by the next.
+/// start, and a converted folder converts nothing; reads the records; writes every user's
+/// file by ids, without the repositories being made and those being purged, whose grants
+/// and key scopes go so; then removes those repositories, and what `tmp/` holds. So a
+/// start finishes every purge a cut left ([`crate::lifecycle`]). Each step is idempotent:
+/// a start cut short is finished by the next.
 ///
 /// # Errors
 ///
 /// [`FolderError::Io`] if the disk fails; [`FolderError::Invalid`] for a record that does
-/// not read, or two of one name.
+/// not read, or a name two records hold.
 pub async fn prepare<E: Env>(env: &E, dir: &Path) -> Result<Arc<Registry>, FolderError> {
     let (converting, at) = (env.clone(), dir.to_path_buf());
-    let (registry, pending) = env
+    let loaded = env
         .blocking(move || {
             crate::convert::convert(&converting, &at)?;
             Registry::load_now(converting.fs(), &at)
         })
         .await?;
+    let (registry, pending, purging) = (loaded.registry, loaded.pending, loaded.purging);
     let registry = Arc::new(registry);
     users::rewrite(env, dir, &registry)
         .await
@@ -625,6 +628,10 @@ pub async fn prepare<E: Env>(env: &E, dir: &Path) -> Result<Arc<Registry>, Folde
         for id in pending {
             discard_now(&fs, &at, id)?;
             tracing::warn!(id = %id, "removed a repository whose making was cut short");
+        }
+        for id in purging {
+            discard_now(&fs, &at, id)?;
+            tracing::warn!(target: "urdd::lifecycle", id = %id, "purged: a cut had left its purge unfinished");
         }
         clear_tmp(&fs, &at)
     })
@@ -651,8 +658,8 @@ pub async fn registry<E: Env>(env: &E, dir: &Path) -> Result<Arc<Registry>, Fold
 
 /// Makes the repository of `record` in the data folder `dir`, being made: its stores and
 /// the engine's state in `tmp/<id>/`, each step durable, with the marker `pending` and its
-/// record; then moves it to `repos/<id>/`, and makes that durable. Removing the marker
-/// ([`finish`]) makes it.
+/// record. Moving it to `repos/<id>/` ([`enter`]), then removing the marker ([`finish`]),
+/// makes it.
 ///
 /// A cut before the move leaves `tmp/<id>/`, which the next start clears; after it, a
 /// repository being made, which the next start removes ([`prepare`]).
@@ -683,10 +690,28 @@ pub(crate) async fn create<E: Env>(
     let closed = local.close().await;
     made.map_err(|error: EngineOpenError| failed(error.to_string()))?;
     closed.map_err(|error| failed(error.to_string()))?;
-    let (fs, text, target) = (env.fs().clone(), record.to_toml(), repo_dir(dir, record.id));
+    let (fs, text) = (env.fs().clone(), record.to_toml());
     env.blocking(move || -> Result<(), FolderError> {
         write_file(&fs, &tmp.join(PENDING_FILE), b"")?;
-        write_file(&fs, &tmp.join(RECORD_FILE), text.as_bytes())?;
+        write_file(&fs, &tmp.join(RECORD_FILE), text.as_bytes())
+    })
+    .await
+    .map_err(|error| failed(error.to_string()))
+}
+
+/// Moves the repository `id` being made from `tmp/<id>/` to `repos/<id>/` in the data
+/// folder `dir` ([`create`]), and makes that durable.
+///
+/// # Errors
+///
+/// [`FolderError::Io`] if the disk fails.
+pub(crate) async fn enter<E: Env>(env: &E, dir: &Path, id: RepoId) -> Result<(), FolderError> {
+    let (fs, tmp, target) = (
+        env.fs().clone(),
+        dir.join(TMP_DIR).join(id.to_string()),
+        repo_dir(dir, id),
+    );
+    env.blocking(move || {
         fs.rename(&tmp, &target).map_err(io_at("move", &tmp))?;
         for synced in [target.parent(), tmp.parent()].into_iter().flatten() {
             fs.sync_dir(synced).map_err(io_at("sync", synced))?;
@@ -694,7 +719,6 @@ pub(crate) async fn create<E: Env>(
         Ok(())
     })
     .await
-    .map_err(|error| failed(error.to_string()))
 }
 
 /// Writes `record` over the record of its repository in the data folder `dir`, whole.

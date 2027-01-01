@@ -130,8 +130,11 @@ fn the_check_of_a_persons_token() {
         let roster = Roster::load(&env, &dir).await.unwrap();
         let verifier = Verifier::new(urdd::tokens::public_key(&env, &dir).await.unwrap())
             .with_people(roster.clone());
+        // As the server checks a call, having found its repository: by its name and its id.
+        let registry = urdd::registry::Registry::load(&env, &dir).await.unwrap();
+        let mut id = String::new();
         let call = Call {
-            target: Target::Repo("mono"),
+            target: common::found(&registry, Target::Repo("mono"), &mut id),
             op: Op::Write,
         };
         let now = env.now();

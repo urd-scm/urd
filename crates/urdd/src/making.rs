@@ -3,13 +3,15 @@
 //!
 //! In this order, each step durable before the next:
 //!
-//! 1. the repository is made in `tmp/<id>/`, with its record and the marker `pending`, and
-//!    moved to `repos/<id>/`; the table of names holds it, being made,
-//!    which no call reaches;
+//! 1. the repository is made in `tmp/<id>/`, with its record and the marker `pending`; if
+//!    its name is another repository's old name, that repository's record is written
+//!    without it (`lifecycle::take`); then the repository is moved to `repos/<id>/`; the
+//!    table of names holds it, being made, which no call reaches;
 //! 2. each first grant is written in its user's file, by the repository's id;
 //! 3. the marker is removed: the repository is made, and calls reach it.
 //!
-//! A cut before 1 ends leaves nothing in `repos/`. A cut after, before 3 ends, leaves a
+//! A cut before 1 ends leaves nothing in `repos/`, and an old name it took held by no
+//! repository. A cut after, before 3 ends, leaves a
 //! repository being made, which the next start removes, and with it its grants: the start
 //! writes the users' files with the ids of the repositories made alone, then removes those
 //! being made ([`folder::prepare`]). So a crash leaves either no repository and no grant,
@@ -27,8 +29,9 @@ use urd_auth::Op;
 use urd_env::Env;
 
 use crate::folder::{self, FolderError};
+use crate::lifecycle::{self, LifeError};
 use crate::names::RepoName;
-use crate::registry::{Entry, Record, Registry, RepoId};
+use crate::registry::{Entry, Holder, Record, Registry, RepoId};
 use crate::roster::Roster;
 use crate::users::{self, Access, UserName, UsersError};
 
@@ -132,7 +135,7 @@ pub(crate) async fn make<E: Env>(
     making: &Making,
 ) -> Result<RepoId, MakeError> {
     let name = making.name.as_str();
-    if let Some(entry) = registry.get(name) {
+    if let Some(Holder::Name(entry)) = registry.holder(name) {
         return Err(MakeError::Exists {
             id: entry.record.id,
             made_by: entry.record.made_by.clone(),
@@ -141,9 +144,9 @@ pub(crate) async fn make<E: Env>(
     check_users(env, dir, registry, roster, making).await?;
     let id = RepoId::draw(env).map_err(|error| MakeError::Failed(error.to_string()))?;
     let record = Record::new(env, id, making.name.clone(), making.public, &making.by);
-    if let Err(error) = folder::create(env, dir, &record).await {
+    if let Err(error) = create(env, dir, registry, &record).await {
         let _ = folder::discard(env, dir, id).await;
-        return Err(MakeError::Failed(error.to_string()));
+        return Err(error);
     }
     registry.insert(Entry {
         record: record.clone(),
@@ -166,6 +169,34 @@ pub(crate) async fn make<E: Env>(
     });
     tracing::info!(repo = name, id = %id, by = making.by, "made");
     Ok(id)
+}
+
+/// Step 1 of a making: the repository of `record` made in `tmp/`, being made; the old name
+/// it takes, if its name is one, dropped from the record that holds it; then the repository
+/// moved into `repos/`.
+async fn create<E: Env>(
+    env: &E,
+    dir: &Path,
+    registry: &Registry,
+    record: &Record,
+) -> Result<(), MakeError> {
+    let failed = |error: &dyn fmt::Display| MakeError::Failed(error.to_string());
+    folder::create(env, dir, record)
+        .await
+        .map_err(|error| failed(&error))?;
+    match lifecycle::take(env, dir, registry, &record.name, None).await {
+        Ok(()) => {}
+        Err(LifeError::Taken(id)) => {
+            let made_by = registry
+                .by_id(id)
+                .map_or_else(String::new, |entry| entry.record.made_by.clone());
+            return Err(MakeError::Exists { id, made_by });
+        }
+        Err(error) => return Err(failed(&error)),
+    }
+    folder::enter(env, dir, record.id)
+        .await
+        .map_err(|error| failed(&error))
 }
 
 /// Checks that every user of the first grants of `making` is there, before anything is

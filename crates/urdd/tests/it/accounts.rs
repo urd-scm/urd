@@ -94,7 +94,10 @@ async fn allowed(
 ) -> (bool, Vec<Repos>) {
     let env = RealEnv::new();
     let roster = urdd::roster::Roster::load(&env, dir).await.unwrap();
+    let registry = urdd::registry::Registry::load(&env, dir).await.unwrap();
     let verifier = Verifier::new(tokens::public_key(&env, dir).await.unwrap()).with_people(roster);
+    let mut id = String::new();
+    let target = common::found(&registry, target, &mut id);
     let allows = verifier
         .check(token, &Call { target, op }, env.now())
         .is_ok();

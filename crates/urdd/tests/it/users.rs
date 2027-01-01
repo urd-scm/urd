@@ -33,13 +33,12 @@ fn id(n: u8) -> RepoId {
 
 /// A table of the repositories `repos`, the `n`th of the id [`id`]`(n)`.
 fn names(repos: &[&str]) -> Registry {
-    Registry::of(repos.iter().zip(1..).map(|(repo, n)| Record {
-        id: id(n),
-        name: RepoName::new(*repo).unwrap(),
-        public: false,
-        made_by: String::new(),
-        made: 0,
-    }))
+    Registry::of(
+        repos
+            .iter()
+            .zip(1..)
+            .map(|(repo, n)| Record::first(id(n), RepoName::new(*repo).unwrap(), false, "", 0)),
+    )
 }
 
 fn scope(repos: &[&str]) -> BTreeSet<String> {

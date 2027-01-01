@@ -1,4 +1,5 @@
-// The administration of a server: the repositories it serves.
+// The administration of a server: the repositories it serves, made, listed, renamed,
+// deleted to the trash, restored and purged.
 //
 // It is served on a loopback address of its own, apart from the repositories, so that only
 // the server's own machine reaches it: `POST http://127.0.0.1:<port>/urd.admin.v1.Admin/<Method>`.
@@ -18,8 +19,20 @@ service Admin {
   // one of that name, whose message gives its id, and `invalid_argument` if the name is not
   // one.
   rpc CreateRepository(CreateRepositoryRequest) returns (CreateRepositoryResponse);
-  // A page of the repositories' names, in order.
+  // A page of the repositories' names, in order: the live ones, or those in the trash.
   rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
+  // Gives a live repository a new name: the name it had still reaches it, until another
+  // repository takes it. Fails with `already_exists` if a repository holds the new name,
+  // in the trash included, and `not_found` if no live repository is named so.
+  rpc RenameRepository(RenameRepositoryRequest) returns (RenameRepositoryResponse);
+  // Deletes a live repository to the trash, where no call reaches it but its restoring and
+  // its purge, until the server purges it.
+  rpc DeleteRepository(DeleteRepositoryRequest) returns (DeleteRepositoryResponse);
+  // Restores a repository from the trash, as it was.
+  rpc RestoreRepository(RestoreRepositoryRequest) returns (RestoreRepositoryResponse);
+  // Purges a repository, live or in the trash, for good, with its grants. Answered once
+  // the purge began, which the server finishes, even after a crash.
+  rpc PurgeRepository(PurgeRepositoryRequest) returns (PurgeRepositoryResponse);
 }
 
 message CreateRepositoryRequest {
@@ -34,6 +47,8 @@ message ListRepositoriesRequest {
   optional string after = 1;
   // The most names to give, from 1 to 1,000; 0 gives 1,000.
   uint32 limit = 2;
+  // The repositories in the trash, in place of the live ones.
+  bool trashed = 3;
 }
 
 message ListRepositoriesResponse {
@@ -41,4 +56,52 @@ message ListRepositoriesResponse {
   repeated string names = 1;
   // Whether there are names after the last one given.
   bool more = 2;
+  // The repositories of the names, in their order.
+  repeated Repository repositories = 3;
 }
+
+// A repository, as the list gives it.
+message Repository {
+  // Its name.
+  string name = 1;
+  // Its id.
+  string id = 2;
+  // The names it had, the newest first.
+  repeated string old_names = 3;
+  // When it was deleted, in seconds since the Unix epoch, if it is in the trash; 0
+  // otherwise.
+  int64 deleted = 4;
+  // When the server purges it, in seconds since the Unix epoch, if it is in the trash; 0
+  // otherwise.
+  int64 purged = 5;
+}
+
+message RenameRepositoryRequest {
+  // Its name, or one of its old names.
+  string name = 1;
+  // Its new name.
+  string new_name = 2;
+}
+
+message RenameRepositoryResponse {}
+
+message DeleteRepositoryRequest {
+  // Its name, or one of its old names.
+  string name = 1;
+}
+
+message DeleteRepositoryResponse {}
+
+message RestoreRepositoryRequest {
+  // The name of the repository in the trash.
+  string name = 1;
+}
+
+message RestoreRepositoryResponse {}
+
+message PurgeRepositoryRequest {
+  // The name of the repository, live or in the trash.
+  string name = 1;
+}
+
+message PurgeRepositoryResponse {}

@@ -24,6 +24,7 @@
 //! | `login.per_second` | integer | 256 | the calls of signing in answered a second, in all |
 //! | `bubbles.trash_days` | integer | 7 | how many days a workspace deleted, or past the expiry someone set, keeps its objects in the trash, where an undeletion brings it back, before the server removes them; from 1 to 3,650 |
 //! | `bubbles.open_stores` | integer | 256 | the most stores of workspaces' bubbles a repository keeps open, each with its files: past it, the least used are closed, once durable, and opened again when needed; from 1 to 1,048,576 |
+//! | `repos.trash_days` | integer | 30 | how many days a deleted repository stays in the trash, restorable, before the server purges it, at most 3,650 (see [`crate::lifecycle`]) |
 //!
 //! `tls` gives both keys or neither. Without it the server speaks plain HTTP, which it does
 //! only on a loopback address unless told otherwise at its start (see
@@ -83,6 +84,8 @@ pub struct Config {
     pub login: Login,
     /// The trash of workspaces' bubbles.
     pub bubbles: Bubbles,
+    /// How long a deleted repository stays in the trash.
+    pub trash: Trash,
 }
 
 /// The bubbles of workspaces: how many stores of them a repository keeps open, what a
@@ -97,7 +100,7 @@ pub struct Bubbles {
     pub open_stores: usize,
 }
 
-/// The most days the trash keeps a bubble: ten years.
+/// The most days a trash keeps a bubble, or a repository: ten years.
 pub const MAX_TRASH_DAYS: u32 = 3650;
 
 /// The most stores of bubbles a repository may keep open.
@@ -109,6 +112,20 @@ impl Default for Bubbles {
             trash_days: urd_engine::TRASH_DAYS,
             open_stores: urd_local::OPEN_BUBBLES,
         }
+    }
+}
+
+/// How long a deleted repository stays in the trash (see [`crate::lifecycle`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trash {
+    /// The days it stays, restorable, before the server purges it: from 1 to
+    /// [`MAX_TRASH_DAYS`].
+    pub days: u32,
+}
+
+impl Default for Trash {
+    fn default() -> Self {
+        Self { days: 30 }
     }
 }
 
@@ -228,6 +245,7 @@ impl Default for Config {
             land: Land::default(),
             login: Login::default(),
             bubbles: Bubbles::default(),
+            trash: Trash::default(),
         }
     }
 }
@@ -343,6 +361,7 @@ impl Config {
                 }
                 "login" => config.login = login(table_of(name, value.get_ref())?)?,
                 "bubbles" => config.bubbles = bubbles(table_of(name, value.get_ref())?)?,
+                "repos" => config.trash = trash(table_of(name, value.get_ref())?)?,
                 _ => return Err(bad(name, "unknown key")),
             }
         }
@@ -430,7 +449,9 @@ impl Config {
              # The calls of signing in answered a second, in all.\n\
              per_second = {per_second}\n\
              \n\
-             {bubbles}",
+             {bubbles}\
+             \n\
+             {trash}",
             listen = self.listen,
             admin = self.admin,
             connections = limits.connections,
@@ -459,6 +480,7 @@ impl Config {
                 .join(", "),
             per_second = self.login.per_second,
             bubbles = self.bubbles.to_toml(),
+            trash = self.trash.to_toml(),
         )
     }
 }
@@ -503,6 +525,37 @@ fn bubbles(table: &DeTable<'_>) -> Result<Bubbles, ConfigError> {
         }
     }
     Ok(bubbles)
+}
+
+impl Trash {
+    /// The table `repos` as TOML, with a comment for each key: see [`Config::to_toml`].
+    fn to_toml(self) -> String {
+        format!(
+            "[repos]\n\
+             # How many days a deleted repository stays in the trash, restorable, before the\n\
+             # server purges it: at most {MAX_TRASH_DAYS}.\n\
+             trash_days = {days}\n",
+            days = self.days,
+        )
+    }
+}
+
+/// The section `[repos]`, `table`: how long the trash keeps a repository.
+fn trash(table: &DeTable<'_>) -> Result<Trash, ConfigError> {
+    let mut trash = Trash::default();
+    for (name, value) in table {
+        let full = format!("repos.{}", name.get_ref());
+        match name.get_ref().as_ref() {
+            "trash_days" => {
+                trash.days = u32::try_from(positive(&full, value.get_ref())?)
+                    .ok()
+                    .filter(|&days| days <= MAX_TRASH_DAYS)
+                    .ok_or_else(|| bad(&full, format!("at most {MAX_TRASH_DAYS} days")))?;
+            }
+            _ => return Err(bad(&full, "unknown key")),
+        }
+    }
+    Ok(trash)
 }
 
 /// The bounds of sign-ins of the table `login`.

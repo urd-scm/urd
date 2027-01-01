@@ -24,6 +24,16 @@
 //! service that makes repositories and acts for people on them, such as a forge:
 //! `--op create --op read --op users --op mint --repo +created`.
 //!
+//! **A token of the manage right** (`--op manage`) renames, deletes, restores and purges
+//! the repositories it names, `*` for every one, `+created` for those its user made, in the
+//! trash too; it allows nothing else. `admin` holds it: an admin of a repository manages it.
+//!
+//! **A repository is named by its id**: `urdd token mint --repo <NAME>` writes the id the
+//! folder's records give the name ([`by_id`]), with the name beside it, so that the token
+//! reaches the repository by its new name after a rename, and never another repository that
+//! takes its old name. A name no repository has is refused. A token minted with a name
+//! before repositories had ids reaches what that name reaches.
+//!
 //! **The admin service needs an admin token of every repository**, on the loopback too: the
 //! commands `urdd repo create` and `urdd repo list` mint one for themselves, of a few
 //! minutes, from the folder's key, when a server holds the folder.
@@ -39,6 +49,7 @@ use urd_env::Env;
 
 use crate::folder::{self, FolderError};
 use crate::names::{InvalidRepoName, RepoName};
+use crate::registry::Registry;
 
 /// The longest lifetime [`parse_ttl`] reads: ten years, past which a token is no lifetime's.
 pub const MAX_TTL: Duration = Duration::from_hours(24 * 366 * 10);
@@ -55,6 +66,9 @@ pub enum MintError {
     Lifetime(String),
     /// The token could not be made: an empty user, or no randomness.
     Token(TokenError),
+    /// No live repository has the name: a token names a repository by its id, so the
+    /// repository is made first.
+    Unknown(String),
 }
 
 impl fmt::Display for MintError {
@@ -64,6 +78,11 @@ impl fmt::Display for MintError {
             Self::Name(error) => write!(f, "{error}"),
             Self::Lifetime(why) => write!(f, "{why}"),
             Self::Token(error) => write!(f, "{error}"),
+            Self::Unknown(name) => write!(
+                f,
+                "no repository is named {name:?}: a token names a repository by its id, so \
+                 make the repository first"
+            ),
         }
     }
 }
@@ -74,7 +93,7 @@ impl std::error::Error for MintError {
             Self::Folder(error) => Some(error),
             Self::Name(error) => Some(error),
             Self::Token(error) => Some(error),
-            Self::Lifetime(_) => None,
+            Self::Lifetime(_) | Self::Unknown(_) => None,
         }
     }
 }
@@ -104,21 +123,25 @@ pub enum Allows {
     Mint,
     /// The create right: it makes repositories, and allows nothing else.
     Create,
+    /// The manage right, on one repository or more: it renames, deletes, restores and
+    /// purges them, and allows nothing else. `admin` holds it.
+    Manage,
 }
 
 impl FromStr for Allows {
     type Err = TokenError;
 
-    /// `read`, `write`, `admin`, `users`, `mint` or `create`.
+    /// `read`, `write`, `admin`, `users`, `mint`, `create` or `manage`.
     fn from_str(text: &str) -> Result<Self, TokenError> {
         match text {
             "users" => Ok(Self::Users),
             "mint" => Ok(Self::Mint),
             "create" => Ok(Self::Create),
+            "manage" => Ok(Self::Manage),
             op => op.parse().map(Self::Op).map_err(|_| TokenError::Invalid {
                 why: format!(
-                    "{text:?} is not what a token allows: read, write, admin, users, mint or \
-                     create"
+                    "{text:?} is not what a token allows: read, write, admin, users, mint, \
+                     create or manage"
                 ),
             }),
         }
@@ -216,7 +239,8 @@ pub async fn mint_allowing<E: Env>(
         }
         _ if reaching && repos.is_empty() => {
             return invalid(
-                "the users right and the mint right are given on one repository or more",
+                "the users right, the mint right and the manage right are given on one \
+                 repository or more",
             );
         }
         _ if !reaching && !repos.is_empty() => {
@@ -244,7 +268,7 @@ pub async fn mint_allowing<E: Env>(
             .collect(),
         users: given(Allows::Users),
         mint: given(Allows::Mint),
-        manage: Vec::new(),
+        manage: given(Allows::Manage),
         create: allows.contains(&Allows::Create),
         by: None,
         expires,
@@ -252,10 +276,45 @@ pub async fn mint_allowing<E: Env>(
     key.mint_rights(env, &rights).map_err(MintError::Token)
 }
 
-/// Checks that `repos` is `*` or the name of a repository.
+/// `repos`, each repository named by its name there named by its id, with its name, as the
+/// records of the data folder `dir` say: what `urdd token mint` writes, so that the token
+/// reaches the repository by any of its names, and never another repository that takes one
+/// of them. `*` and `+created` are left as they are.
+///
+/// The records are read as they are on the disk, whether a server holds the folder or not:
+/// each is written whole, by a rename.
+///
+/// # Errors
+///
+/// [`MintError::Name`] for a name that is not one; [`MintError::Unknown`] for one no live
+/// repository has; [`MintError::Folder`] if the records can't be read.
+pub async fn by_id<E: Env>(env: &E, dir: &Path, repos: &[Repos]) -> Result<Vec<Repos>, MintError> {
+    if !repos.iter().any(|repo| matches!(repo, Repos::One(_))) {
+        return Ok(repos.to_vec());
+    }
+    let registry = Registry::load(env, dir).await.map_err(MintError::Folder)?;
+    repos
+        .iter()
+        .map(|repo| match repo {
+            Repos::One(name) => {
+                RepoName::new(name.as_str()).map_err(MintError::Name)?;
+                let entry = registry
+                    .found(name)
+                    .ok_or_else(|| MintError::Unknown(name.clone()))?;
+                Ok(Repos::of_id(&entry.record.id.to_string(), name))
+            }
+            other => Ok(other.clone()),
+        })
+        .collect()
+}
+
+/// Checks that `repos` is `*`, `+created`, the name of a repository, or an id with a name.
 fn check_repos(repos: &Repos) -> Result<(), MintError> {
-    if let Repos::One(name) = repos {
-        RepoName::new(name.as_str()).map_err(MintError::Name)?;
+    match repos {
+        Repos::One(name) | Repos::Id { name, .. } => {
+            RepoName::new(name.as_str()).map_err(MintError::Name)?;
+        }
+        _ => {}
     }
     Ok(())
 }

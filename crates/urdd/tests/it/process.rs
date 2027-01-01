@@ -274,8 +274,16 @@ fn the_program_mints_a_token_of_the_mint_right_of_named_repositories() {
     };
     let env = RealEnv::new();
     let verifier = Verifier::new(run(urdd::tokens::public_key(&env, &dir)).unwrap());
+    // A repository no one made is refused: a token names a repository by its id.
+    let unknown = mint("mint", &["mono", "docs"]);
+    assert!(!unknown.status.success(), "{unknown:?}");
+    let said = String::from_utf8(unknown.stderr).unwrap();
+    assert!(said.contains("no repository is named \"docs\""), "{said}");
+    let created = urdd(&["repo", "create", "docs", "--dir", dir_arg]);
+    assert!(created.status.success(), "{created:?}");
     let minted = mint("mint", &["mono", "docs"]);
     assert!(minted.status.success(), "{minted:?}");
+    let registry = run(urdd::registry::Registry::load(&env, &dir)).unwrap();
     let token: Token = String::from_utf8(minted.stdout)
         .unwrap()
         .trim()
@@ -285,11 +293,11 @@ fn the_program_mints_a_token_of_the_mint_right_of_named_repositories() {
     assert!(said.contains(&token.ids().unwrap()[0]), "{said}");
     let token = token.as_str();
     for repo in ["mono", "docs"] {
-        verifier
-            .check_mint(token, Target::Repo(repo), env.now())
-            .unwrap();
+        let mut id = String::new();
+        let target = common::found(&registry, Target::Repo(repo), &mut id);
+        verifier.check_mint(token, target, env.now()).unwrap();
         let read = Call {
-            target: Target::Repo(repo),
+            target,
             op: Op::Read,
         };
         assert!(verifier.check(token, &read, env.now()).is_err());

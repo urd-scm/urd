@@ -27,11 +27,13 @@ use urd_auth::{Op, Repos as Reached, Token};
 use urd_engine::RepoApi;
 use urd_env::{Env, Net as _};
 
+use crate::catalog::{life_refused, not_found};
 use crate::folder::{self, CreateError, FolderError};
+use crate::lifecycle::{self, LifeError};
 use crate::making::{self, MakeError, Making};
 use crate::names::RepoName;
 use crate::pb;
-use crate::registry::Registry;
+use crate::registry::{Record, Registry, RepoId};
 use crate::repos::Repos;
 use crate::tokens::{self, MintError};
 
@@ -50,19 +52,22 @@ pub const COMMAND_USER: &str = "urdd";
 /// How long the token a command mints for itself lasts.
 const COMMAND_TTL: Duration = Duration::from_mins(5);
 
-/// The service, over the repositories of a server.
+/// The service, over the repositories of a server, which keeps a repository in the trash
+/// `trash_days` days.
 pub(crate) struct Service<E: Env, A> {
     repos: Arc<Repos<E, A>>,
+    trash_days: u32,
 }
 
 /// The router of the admin service: the service, with `interceptors` after the check of the
-/// peer, each call cut at `time_limit`.
+/// peer, each call cut at `time_limit`; the repositories kept in the trash `trash_days`
+/// days.
 pub(crate) fn router<E: Env, A: RepoApi + 'static>(
     repos: Arc<Repos<E, A>>,
     interceptors: &[Arc<dyn Interceptor>],
-    time_limit: Duration,
+    (time_limit, trash_days): (Duration, u32),
 ) -> axum::Router {
-    let service = Service { repos };
+    let service = Service { repos, trash_days };
     let mut service = ConnectRpcService::new(pb::AdminServer::new(service))
         .with_deadline_policy(
             DeadlinePolicy::new()
@@ -133,19 +138,145 @@ impl<E: Env, A: RepoApi + 'static> pb::Admin for Service<E, A> {
                 0 => MAX_PAGE,
                 limit => limit.min(MAX_PAGE),
             };
-            let (names, more) = names(
-                self.repos.registry(),
-                request.after.as_deref(),
-                limit as usize,
+            let (page, more) = self.repos.registry().list(
+                (request.after.as_deref(), limit as usize),
+                request.trashed,
+                |_| true,
             );
+            let records: Vec<&Record> = page.iter().map(|entry| &entry.record).collect();
             Response::ok(pb::ListRepositoriesResponse {
-                names,
+                names: records
+                    .iter()
+                    .map(|record| record.name.as_str().to_owned())
+                    .collect(),
+                repositories: records
+                    .iter()
+                    .map(|record| listed(record, self.trash_days))
+                    .collect(),
                 more,
                 ..Default::default()
             })
         }
     }
+
+    fn rename_repository(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, pb::RenameRepositoryRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::RenameRepositoryResponse>> + Send {
+        let request = request.to_owned_message();
+        async move {
+            let name = request.name.as_str();
+            let to = RepoName::new(request.new_name.as_str())
+                .map_err(|why| ConnectError::invalid_argument(why.to_string()))?;
+            let id = self.live(name)?;
+            self.repos
+                .rename(id, &to)
+                .await
+                .map_err(|error| match error {
+                    LifeError::Taken(_) => life_refused(to.as_str(), error),
+                    error => life_refused(name, error),
+                })?;
+            Response::ok(pb::RenameRepositoryResponse::default())
+        }
+    }
+
+    fn delete_repository(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, pb::DeleteRepositoryRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::DeleteRepositoryResponse>> + Send {
+        let request = request.to_owned_message();
+        async move {
+            let name = request.name.as_str();
+            let id = self.live(name)?;
+            self.repos
+                .delete(id)
+                .await
+                .map_err(|error| life_refused(name, error))?;
+            Response::ok(pb::DeleteRepositoryResponse::default())
+        }
+    }
+
+    fn restore_repository(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, pb::RestoreRepositoryRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::RestoreRepositoryResponse>> + Send {
+        let request = request.to_owned_message();
+        async move {
+            let name = request.name.as_str();
+            let id = self.restorable(name)?;
+            self.repos
+                .restore(id)
+                .await
+                .map_err(|error| life_refused(name, error))?;
+            Response::ok(pb::RestoreRepositoryResponse::default())
+        }
+    }
+
+    fn purge_repository(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, pb::PurgeRepositoryRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::PurgeRepositoryResponse>> + Send {
+        let request = request.to_owned_message();
+        async move {
+            let name = request.name.as_str();
+            let id = self.restorable(name)?;
+            self.repos
+                .purge(id)
+                .await
+                .map_err(|error| life_refused(name, error))?;
+            Response::ok(pb::PurgeRepositoryResponse::default())
+        }
+    }
 }
+
+impl<E: Env, A: RepoApi + 'static> Service<E, A> {
+    /// The id of the live repository `name`, by its name or an old name.
+    fn live(&self, name: &str) -> Result<RepoId, ConnectError> {
+        self.repos
+            .registry()
+            .resolve(name)
+            .map(|entry| entry.record.id)
+            .ok_or_else(|| not_found(name))
+    }
+
+    /// The id of the repository `name` in the trash, or else live.
+    fn restorable(&self, name: &str) -> Result<RepoId, ConnectError> {
+        let registry = self.repos.registry();
+        registry
+            .trashed(name)
+            .or_else(|| registry.resolve(name))
+            .map(|entry| entry.record.id)
+            .ok_or_else(|| not_found(name))
+    }
+}
+
+/// The repository of `record` as the list gives it, kept in the trash `trash_days` days.
+fn listed(record: &Record, trash_days: u32) -> pb::Repository {
+    let deleted = record.deleted.unwrap_or_default();
+    let purged = match record.deleted {
+        Some(deleted) => deleted.saturating_add(u64::from(trash_days).saturating_mul(DAY)),
+        None => 0,
+    };
+    pb::Repository {
+        name: record.name.as_str().to_owned(),
+        id: record.id.to_string(),
+        old_names: record
+            .old_names
+            .iter()
+            .map(|name| name.as_str().to_owned())
+            .collect(),
+        deleted: i64::try_from(deleted).unwrap_or(i64::MAX),
+        purged: i64::try_from(purged).unwrap_or(i64::MAX),
+        ..Default::default()
+    }
+}
+
+/// How long a day is, in seconds.
+const DAY: u64 = 24 * 60 * 60;
 
 /// The repository `name` to make for a command of the program: private, with no grant, made
 /// by no user's token.
@@ -161,7 +292,7 @@ fn by_program(name: RepoName) -> Making {
 /// The names of the repositories of `registry` after `after`, in order, at most `limit`;
 /// and whether there are more.
 fn names(registry: &Registry, after: Option<&str>, limit: usize) -> (Vec<String>, bool) {
-    let (page, more) = registry.list(after, limit, |_| true);
+    let (page, more) = registry.list((after, limit), false, |_| true);
     let names = page
         .iter()
         .map(|entry| entry.record.name.as_str().to_owned())
@@ -296,6 +427,102 @@ impl AdminClient {
                 return Ok(names);
             }
         }
+    }
+
+    /// The repositories in the trash, in the order of names: page after page.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError`] if a call fails.
+    pub async fn list_trashed(&self) -> Result<Vec<Trashed>, AdminError> {
+        let mut trashed: Vec<Trashed> = Vec::new();
+        loop {
+            let page = self
+                .client
+                .list_repositories(pb::ListRepositoriesRequest {
+                    after: trashed.last().map(|repo| repo.name.clone()),
+                    limit: MAX_PAGE,
+                    trashed: true,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            let empty = page.repositories.is_empty();
+            trashed.extend(page.repositories.into_iter().map(|repo| Trashed {
+                name: repo.name,
+                id: repo.id,
+                old_names: repo.old_names,
+                deleted: u64::try_from(repo.deleted).unwrap_or_default(),
+                purged: u64::try_from(repo.purged).unwrap_or_default(),
+            }));
+            if !page.more || empty {
+                return Ok(trashed);
+            }
+        }
+    }
+
+    /// Renames the live repository `name`, by its name or an old name, `to`.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError`] with the server's code: `not_found`, `already_exists`,
+    /// `invalid_argument`, `unavailable`; or that of a failure of the network.
+    pub async fn rename(&self, name: &str, to: &str) -> Result<(), AdminError> {
+        self.client
+            .rename_repository(pb::RenameRepositoryRequest {
+                name: name.to_owned(),
+                new_name: to.to_owned(),
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Deletes the live repository `name` to the trash.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError`] with the server's code: `not_found`, `unavailable`; or that of a
+    /// failure of the network.
+    pub async fn delete(&self, name: &str) -> Result<(), AdminError> {
+        self.client
+            .delete_repository(pb::DeleteRepositoryRequest {
+                name: name.to_owned(),
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Restores the repository `name` from the trash.
+    ///
+    /// # Errors
+    ///
+    /// As [`delete`](Self::delete).
+    pub async fn restore(&self, name: &str) -> Result<(), AdminError> {
+        self.client
+            .restore_repository(pb::RestoreRepositoryRequest {
+                name: name.to_owned(),
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Purges the repository `name`, live or in the trash, for good: answered once the
+    /// purge began, which the server finishes.
+    ///
+    /// # Errors
+    ///
+    /// As [`delete`](Self::delete).
+    pub async fn purge(&self, name: &str) -> Result<(), AdminError> {
+        self.client
+            .purge_repository(pb::PurgeRepositoryRequest {
+                name: name.to_owned(),
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
     }
 }
 
@@ -455,6 +682,209 @@ pub async fn list<E: Env>(env: &E, dir: &Path) -> Result<(Vec<String>, Done), Co
             drop(lock);
             let registry = ready.map_err(CommandError::Folder)?;
             Ok((names(&registry, None, usize::MAX).0, Done::OnFolder))
+        }
+    }
+}
+
+/// A repository of the trash, as `urdd repo list --trashed` gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trashed {
+    /// Its name.
+    pub name: String,
+    /// Its id.
+    pub id: String,
+    /// The names it had, the newest first.
+    pub old_names: Vec<String>,
+    /// When it was deleted, in seconds since 1970.
+    pub deleted: u64,
+    /// When the server purges it, in seconds since 1970.
+    pub purged: u64,
+}
+
+/// Runs `change` on the data folder `dir`, holding its lock `lock`: the folder started as
+/// a server starts it, its table of repositories given to `change`; the lock freed after.
+async fn on_folder<E, F, Fut>(
+    env: &E,
+    dir: &Path,
+    lock: urd_env::LockOf<E>,
+    change: F,
+) -> Result<Done, CommandError>
+where
+    E: Env,
+    F: FnOnce(Arc<Registry>) -> Fut,
+    Fut: Future<Output = Result<(), LifeError>>,
+{
+    let ready = folder::prepare(env, dir).await;
+    let changed = match ready {
+        Ok(registry) => change(registry).await.map_err(life_failed),
+        Err(error) => Err(CommandError::Folder(error)),
+    };
+    drop(lock);
+    changed.map(|()| Done::OnFolder)
+}
+
+/// The failure of a command for `error`.
+fn life_failed(error: LifeError) -> CommandError {
+    CommandError::Admin(AdminError::from(match error {
+        LifeError::NotFound => ConnectError::not_found("no such repository"),
+        LifeError::Taken(id) => {
+            ConnectError::already_exists(format!("another repository, {id}, holds the name"))
+        }
+        LifeError::Failed(why) => ConnectError::unavailable(why),
+    }))
+}
+
+/// The id of the repository `name` of `registry`: live, by its name or an old name; or in
+/// the trash too if `trashed`.
+fn id_in(registry: &Registry, name: &str, trashed: bool) -> Result<RepoId, LifeError> {
+    let trash = trashed.then(|| registry.trashed(name)).flatten();
+    trash
+        .or_else(|| registry.resolve(name))
+        .map(|entry| entry.record.id)
+        .ok_or(LifeError::NotFound)
+}
+
+/// `urdd repo rename`: renames the live repository `name` of the data folder `dir` `to`,
+/// through the server that holds it, or on the folder if none does
+/// (`lifecycle::rename`).
+///
+/// # Errors
+///
+/// [`CommandError`].
+pub async fn rename<E: Env>(
+    env: &E,
+    dir: &Path,
+    name: &str,
+    to: &str,
+) -> Result<Done, CommandError> {
+    let to = RepoName::new(to).map_err(CommandError::InvalidName)?;
+    match server_or_lock(env, dir).await? {
+        Ok(client) => {
+            client
+                .rename(name, to.as_str())
+                .await
+                .map_err(CommandError::Admin)?;
+            Ok(Done::ByServer)
+        }
+        Err(lock) => {
+            let change = |registry: Arc<Registry>| async move {
+                let id = id_in(&registry, name, false)?;
+                lifecycle::rename(env, dir, &registry, id, &to)
+                    .await
+                    .map(drop)
+            };
+            on_folder(env, dir, lock, change).await
+        }
+    }
+}
+
+/// `urdd repo delete`: deletes the live repository `name` of the data folder `dir` to the
+/// trash, through the server that holds it, or on the folder if none does
+/// (`lifecycle::delete`).
+///
+/// # Errors
+///
+/// [`CommandError`].
+pub async fn delete<E: Env>(env: &E, dir: &Path, name: &str) -> Result<Done, CommandError> {
+    match server_or_lock(env, dir).await? {
+        Ok(client) => {
+            client.delete(name).await.map_err(CommandError::Admin)?;
+            Ok(Done::ByServer)
+        }
+        Err(lock) => {
+            let change = |registry: Arc<Registry>| async move {
+                let id = id_in(&registry, name, false)?;
+                lifecycle::delete(env, dir, &registry, id).await.map(drop)
+            };
+            on_folder(env, dir, lock, change).await
+        }
+    }
+}
+
+/// `urdd repo restore`: restores the repository `name` of the data folder `dir` from the
+/// trash, through the server that holds it, or on the folder if none does
+/// (`lifecycle::restore`).
+///
+/// # Errors
+///
+/// [`CommandError`].
+pub async fn restore<E: Env>(env: &E, dir: &Path, name: &str) -> Result<Done, CommandError> {
+    match server_or_lock(env, dir).await? {
+        Ok(client) => {
+            client.restore(name).await.map_err(CommandError::Admin)?;
+            Ok(Done::ByServer)
+        }
+        Err(lock) => {
+            let change = |registry: Arc<Registry>| async move {
+                let id = id_in(&registry, name, true)?;
+                lifecycle::restore(env, dir, &registry, id).await.map(drop)
+            };
+            on_folder(env, dir, lock, change).await
+        }
+    }
+}
+
+/// `urdd repo purge`: purges the repository `name` of the data folder `dir`, live or in
+/// the trash, for good, through the server that holds it, or on the folder if none does:
+/// there, the whole purge before the command returns (`lifecycle::begin_purge`, then
+/// `lifecycle::finish_purge`).
+///
+/// # Errors
+///
+/// [`CommandError`].
+pub async fn purge<E: Env>(env: &E, dir: &Path, name: &str) -> Result<Done, CommandError> {
+    match server_or_lock(env, dir).await? {
+        Ok(client) => {
+            client.purge(name).await.map_err(CommandError::Admin)?;
+            Ok(Done::ByServer)
+        }
+        Err(lock) => {
+            let change = |registry: Arc<Registry>| async move {
+                let id = id_in(&registry, name, true)?;
+                lifecycle::begin_purge(env, dir, &registry, id).await?;
+                lifecycle::finish_purge(env, dir, &registry, id).await
+            };
+            on_folder(env, dir, lock, change).await
+        }
+    }
+}
+
+/// `urdd repo list --trashed`: the repositories in the trash of the data folder `dir`, in
+/// the order of names, from the server that holds it, or from the folder if none does.
+///
+/// # Errors
+///
+/// [`CommandError`].
+pub async fn list_trashed<E: Env>(
+    env: &E,
+    dir: &Path,
+) -> Result<(Vec<Trashed>, Done), CommandError> {
+    match server_or_lock(env, dir).await? {
+        Ok(client) => Ok((
+            client.list_trashed().await.map_err(CommandError::Admin)?,
+            Done::ByServer,
+        )),
+        Err(lock) => {
+            let ready = folder::prepare(env, dir).await;
+            let config = folder::read_config(env, dir).await;
+            drop(lock);
+            let registry = ready.map_err(CommandError::Folder)?;
+            let days = config.map_err(CommandError::Folder)?.trash.days;
+            let (page, _) = registry.list((None, usize::MAX), true, |_| true);
+            let trashed = page
+                .iter()
+                .map(|entry| {
+                    let repo = listed(&entry.record, days);
+                    Trashed {
+                        name: repo.name,
+                        id: repo.id,
+                        old_names: repo.old_names,
+                        deleted: u64::try_from(repo.deleted).unwrap_or_default(),
+                        purged: u64::try_from(repo.purged).unwrap_or_default(),
+                    }
+                })
+                .collect();
+            Ok((trashed, Done::OnFolder))
         }
     }
 }

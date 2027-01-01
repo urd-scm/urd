@@ -25,6 +25,11 @@
 //! repository made after it was added. The users' files name repositories by id, which the
 //! roster reads as names through the same records.
 //!
+//! **The rights it gives name each repository by its id**, with its name beside it
+//! ([`urd_auth::Repos::Id`]): a call reaches the repository by its name or an old one, and
+//! a right never reaches another repository that takes an old name. A minted token asked
+//! for repositories by id: the roster reads each id as the name it has at the call.
+//!
 //! A version, moved on after each change of the users or of the records, tells the checker
 //! when the rights it read and the answers it gave stop holding.
 
@@ -34,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
-use urd_auth::{Gone, Held, Op, People, Via};
+use urd_auth::{Gone, Held, ID_PREFIX, Op, People, Repos, Via};
 use urd_env::{Env, Fs};
 
 use crate::folder;
@@ -274,13 +279,46 @@ impl Roster {
         let mut scope = BTreeSet::new();
         for repo in &key.scope {
             match repo.strip_prefix(CREATED_SCOPE) {
-                Some(user) => scope.extend(self.registry.made_by(user)),
+                Some(user) => scope.extend(
+                    self.registry
+                        .made_by(user)
+                        .into_iter()
+                        .filter_map(|id| self.registry.name_of(id)),
+                ),
                 None => {
                     scope.insert(repo.clone());
                 }
             }
         }
         scope
+    }
+
+    /// `repo`, a repository of a user's file by its name, named by its id, with its name:
+    /// the rights the roster gives reach a repository by any of its names, its old ones
+    /// included, and never another repository that takes one of them. `*` stays.
+    fn by_id(&self, repo: Repos) -> Repos {
+        match repo {
+            Repos::One(name) => match self.registry.id_of(&name) {
+                Some(id) => Repos::of_id(&id.to_string(), &name),
+                None => Repos::One(name),
+            },
+            other => other,
+        }
+    }
+
+    /// The names, now, of the repositories a minted token asked for: each by its id the
+    /// name it has now, one no longer there left out; each by its name that name.
+    fn asked(&self, repos: &[Repos]) -> BTreeSet<String> {
+        repos
+            .iter()
+            .filter_map(|repo| match repo {
+                Repos::Id { id, .. } => {
+                    let id = id.strip_prefix(ID_PREFIX)?.parse().ok()?;
+                    self.registry.name_of(id)
+                }
+                other => Some(other.as_str().to_owned()),
+            })
+            .collect()
     }
 
     /// The names of the users, in increasing order.
@@ -332,12 +370,16 @@ impl People for Roster {
                 user.rights_capped(&self.scope_now(key), key.cap())
             }
             Via::Asked { repos, op } => {
-                let scope = repos.iter().map(|repo| repo.as_str().to_owned()).collect();
                 // Never the users right, whatever was asked.
                 let op = (*op).min(Op::Write);
-                (user.rights_capped(&scope, op).0, Vec::new())
+                (user.rights_capped(&self.asked(repos), op).0, Vec::new())
             }
         };
+        let grants = grants
+            .into_iter()
+            .map(|(repo, op)| (self.by_id(repo), op))
+            .collect();
+        let users = users.into_iter().map(|repo| self.by_id(repo)).collect();
         Ok(Held { grants, users })
     }
 
