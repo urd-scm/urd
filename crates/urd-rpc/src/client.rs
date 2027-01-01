@@ -14,6 +14,10 @@
 //! A call too large to send is refused before it leaves, with the refusal a repository
 //! gives it: these checks are a repository's first, so the answer is the same as if it had
 //! been sent.
+//!
+//! A server answers a call that gave an old name of a renamed repository with the header
+//! [`MOVED_TO`], the name it has now: the client keeps the last one it read
+//! ([`RemoteClient::moved_to`]), for its user to learn where the repository moved.
 
 use std::fmt;
 use std::future::Future;
@@ -21,8 +25,11 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use connectrpc::client::{CallOptions, ClientConfig, Http2Connection, SharedHttp2Connection};
+use connectrpc::client::{
+    CallOptions, ClientConfig, Http2Connection, SharedHttp2Connection, UnaryResponse,
+};
 use connectrpc::{ConnectError, Protocol as ConnectProtocol};
+use futures_util::FutureExt as _;
 use http::header::AUTHORIZATION;
 use http::{HeaderMap, HeaderValue, Uri};
 use hyper_util::rt::TokioIo;
@@ -53,6 +60,10 @@ use crate::wire::{self, Read, count, id, id_bytes, ids, ids_bytes};
 
 /// How long a call waits for its answer, unless told otherwise.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The header of an answer to a call that gave an old name of its repository: the name it
+/// has now.
+pub const MOVED_TO: &str = "urd-moved-to";
 
 /// The most calls that may wait at once for the connection to be ready.
 const QUEUE: usize = 1024;
@@ -197,6 +208,9 @@ pub struct RemoteClient {
     /// The workspace each call is made in, as its header says
     /// ([`WORKSPACE_HEADER`](crate::WORKSPACE_HEADER)).
     workspace: Option<HeaderValue>,
+    /// The name the repository moved to, as the last answer that said it did: shared by
+    /// the clones of the client.
+    moved: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl fmt::Debug for RemoteClient {
@@ -338,6 +352,7 @@ impl RemoteClient {
             headers: None,
             token: None,
             workspace: None,
+            moved: Arc::default(),
         };
         client.rebuild();
         Ok(client)
@@ -428,6 +443,7 @@ impl RemoteClient {
             .map_err(|_| invalid("not a repository's name"))?;
         let mut client = self.clone();
         client.base = base;
+        client.moved = Arc::default();
         client.rebuild();
         Ok(client)
     }
@@ -489,6 +505,42 @@ impl RemoteClient {
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone())),
         )
+    }
+
+    /// The name the server said the repository moved to, in the last answer of this client
+    /// or a clone of it to a call that gave an old name of the repository; `None` if no
+    /// answer said so.
+    pub fn moved_to(&self) -> Option<String> {
+        self.moved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The answer of the unary call `send`, within the client's timeout, the name it says
+    /// the repository moved to kept ([`RemoteClient::moved_to`]). A combinator rather than
+    /// a function of its own that awaits: the future of every call holds the call's once.
+    pub(crate) fn unary<'a, M: 'a>(
+        &'a self,
+        send: impl Future<Output = Result<UnaryResponse<M>, ConnectError>> + 'a,
+    ) -> impl Future<Output = Result<UnaryResponse<M>, Error>> + 'a {
+        self.call(send).map(|answer| {
+            if let Ok(answer) = &answer {
+                self.note_moved(answer.headers());
+            }
+            answer
+        })
+    }
+
+    /// Keeps the name the answer of headers `headers` says the repository moved to, if it
+    /// says one.
+    fn note_moved(&self, headers: &HeaderMap) {
+        if let Some(moved) = headers.get(MOVED_TO).and_then(|value| value.to_str().ok()) {
+            *self
+                .moved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(moved.to_owned());
+        }
     }
 
     /// The answer of the call `send`, within the client's timeout.
@@ -669,7 +721,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .has_contents_with_options(request, self.options()),
             )
@@ -698,7 +750,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .put_contents_with_options(request, self.options()),
             )
@@ -715,7 +767,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .put_change_lists_with_options(request, self.options()),
             )
@@ -739,7 +791,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .read_content_with_options(request, self.options()),
             )
@@ -764,7 +816,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .content_infos_with_options(request, self.options()),
             )
@@ -802,7 +854,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .contents_of_git_blobs_with_options(request, self.options()),
             )
@@ -824,7 +876,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.workspace_with_options(request, self.options()))
+            .unary(self.client.workspace_with_options(request, self.options()))
             .await?
             .into_owned();
         answer
@@ -848,7 +900,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .create_changesets_with_options(request, self.options()),
             )
@@ -868,7 +920,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .put_changesets_with_options(request, self.options()),
             )
@@ -883,7 +935,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.reference_with_options(request, self.options()))
+            .unary(self.client.reference_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(wire::maybe_reference(answer.r#ref.as_option()))
@@ -891,7 +943,7 @@ impl RepoApi for RemoteClient {
 
     async fn caller(&self) -> Result<Option<String>, Error> {
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .caller_with_options(pb::CallerRequest::default(), self.options()),
             )
@@ -942,7 +994,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .make_workspace_with_options(request, self.options()),
             )
@@ -957,7 +1009,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .workspace_info_with_options(request, self.options()),
             )
@@ -983,7 +1035,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.workspaces_with_options(request, self.options()))
+            .unary(self.client.workspaces_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(wire::workspaces(&answer))
@@ -1002,7 +1054,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .workspace_log_with_options(request, self.options()),
             )
@@ -1024,7 +1076,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .restore_workspace_with_options(request, self.options()),
             )
@@ -1046,7 +1098,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .set_workspace_onto_with_options(request, self.options()),
             )
@@ -1061,7 +1113,7 @@ impl RepoApi for RemoteClient {
             expected,
             ..Default::default()
         };
-        self.call(
+        self.unary(
             self.client
                 .delete_workspace_with_options(request, self.options()),
         )
@@ -1075,7 +1127,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .undelete_workspace_with_options(request, self.options()),
             )
@@ -1097,7 +1149,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .set_workspace_expiry_with_options(request, self.options()),
             )
@@ -1113,7 +1165,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.refs_with_options(request, self.options()))
+            .unary(self.client.refs_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(wire::refs(&answer))
@@ -1132,7 +1184,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.make_ref_with_options(request, self.options()))
+            .unary(self.client.make_ref_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(required_ref(&answer.r#ref))
@@ -1146,7 +1198,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.move_ref_with_options(request, self.options()))
+            .unary(self.client.move_ref_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(required_ref(&answer.r#ref))
@@ -1165,7 +1217,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .set_ref_rules_with_options(request, self.options()),
             )
@@ -1180,7 +1232,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.tag_with_options(request, self.options()))
+            .unary(self.client.tag_with_options(request, self.options()))
             .await?
             .into_owned();
         answer
@@ -1197,7 +1249,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.tags_with_options(request, self.options()))
+            .unary(self.client.tags_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(wire::tags(&answer))
@@ -1214,7 +1266,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .tag_changesets_with_options(request, self.options()),
             )
@@ -1238,7 +1290,7 @@ impl RepoApi for RemoteClient {
             tag: bytes,
             ..Default::default()
         };
-        self.call(self.client.make_tag_with_options(request, self.options()))
+        self.unary(self.client.make_tag_with_options(request, self.options()))
             .await?;
         Ok(())
     }
@@ -1249,7 +1301,7 @@ impl RepoApi for RemoteClient {
             config: wire::hash_bytes(config),
             ..Default::default()
         };
-        self.call(
+        self.unary(
             self.client
                 .declare_source_with_options(request, self.options()),
         )
@@ -1263,7 +1315,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .declaration_with_options(request, self.options()),
             )
@@ -1289,7 +1341,7 @@ impl RepoApi for RemoteClient {
             entries: wire::map_entries_message(&entries),
             ..Default::default()
         };
-        self.call(self.client.map_ids_with_options(request, self.options()))
+        self.unary(self.client.map_ids_with_options(request, self.options()))
             .await?;
         Ok(())
     }
@@ -1306,7 +1358,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.mapped_ids_with_options(request, self.options()))
+            .unary(self.client.mapped_ids_with_options(request, self.options()))
             .await?
             .into_owned();
         if answer.changesets.len() != ids.len() {
@@ -1330,7 +1382,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .find_mapped_ids_with_options(request, self.options()),
             )
@@ -1346,7 +1398,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.changesets_with_options(request, self.options()))
+            .unary(self.client.changesets_with_options(request, self.options()))
             .await?
             .into_owned();
         if answer.changesets.len() != ids.len() {
@@ -1371,7 +1423,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.entry_with_options(request, self.options()))
+            .unary(self.client.entry_with_options(request, self.options()))
             .await?
             .into_owned();
         answer
@@ -1396,7 +1448,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.list_dir_with_options(request, self.options()))
+            .unary(self.client.list_dir_with_options(request, self.options()))
             .await?;
         self::answer(wire::listing(answer.view().listing.as_option()))
     }
@@ -1407,7 +1459,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.root_tree_with_options(request, self.options()))
+            .unary(self.client.root_tree_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(id(&answer.tree, "tree"))
@@ -1420,7 +1472,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.git_tree_with_options(request, self.options()))
+            .unary(self.client.git_tree_with_options(request, self.options()))
             .await?
             .into_owned();
         match answer.tree.as_ref() {
@@ -1443,7 +1495,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.list_tree_with_options(request, self.options()))
+            .unary(self.client.list_tree_with_options(request, self.options()))
             .await?;
         self::answer(wire::listing(answer.view().listing.as_option()))
     }
@@ -1454,7 +1506,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .find_changesets_with_options(request, self.options()),
             )
@@ -1488,7 +1540,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.history_with_options(request, self.options()))
+            .unary(self.client.history_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(wire::history(&answer))
@@ -1501,7 +1553,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .is_ancestor_with_options(request, self.options()),
             )
@@ -1517,7 +1569,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .merge_bases_with_options(request, self.options()),
             )
@@ -1537,7 +1589,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .first_parent_ancestor_with_options(request, self.options()),
             )
@@ -1559,7 +1611,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .file_changes_with_options(request, self.options()),
             )
@@ -1583,7 +1635,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .changed_files_with_options(request, self.options()),
             )
@@ -1655,7 +1707,7 @@ impl RepoApi for RemoteClient {
         let answer = self
             // On the heap: the call's future holds its request, and the agent in it, several
             // times over, and a caller may wait on many at once.
-            .call(Box::pin(
+            .unary(Box::pin(
                 self.client.land_with_options(request, self.options()),
             ))
             .await?
@@ -1686,7 +1738,7 @@ impl RepoApi for RemoteClient {
         }
         let request = wire::commit_files_message(call);
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .commit_files_with_options(request, self.options()),
             )
@@ -1702,7 +1754,7 @@ impl RepoApi for RemoteClient {
     async fn revert(&self, call: Revert) -> Result<Applied, Error> {
         let request = wire::revert_message(&call);
         let answer = self
-            .call(self.client.revert_with_options(request, self.options()))
+            .unary(self.client.revert_with_options(request, self.options()))
             .await?
             .into_owned();
         Ok(Applied {
@@ -1716,7 +1768,7 @@ impl RepoApi for RemoteClient {
     async fn graft(&self, call: Graft) -> Result<Applied, Error> {
         let request = wire::graft_message(&call);
         let answer = self
-            .call(self.client.graft_with_options(request, self.options()))
+            .unary(self.client.graft_with_options(request, self.options()))
             .await?
             .into_owned();
         Ok(Applied {
@@ -1732,7 +1784,7 @@ impl RepoApi for RemoteClient {
         let answer = self
             // On the heap: the call's future holds its request, and the agent in it, several
             // times over, and a caller may wait on many at once.
-            .call(Box::pin(
+            .unary(Box::pin(
                 self.client.amend_with_options(request, self.options()),
             ))
             .await?
@@ -1743,7 +1795,7 @@ impl RepoApi for RemoteClient {
     async fn sync(&self, call: urd_engine::SyncRequest) -> Result<urd_engine::Synced, Error> {
         let request = crate::syncing::request_message(call);
         let answer = self
-            .call(self.client.sync_with_options(request, self.options()))
+            .unary(self.client.sync_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(crate::syncing::synced(&answer))
@@ -1760,7 +1812,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .read_conflict_with_options(request, self.options()),
             )
@@ -1778,7 +1830,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(self.client.conflicts_with_options(request, self.options()))
+            .unary(self.client.conflicts_with_options(request, self.options()))
             .await?
             .into_owned();
         self::answer(
@@ -1813,7 +1865,7 @@ impl RepoApi for RemoteClient {
             ..Default::default()
         };
         let answer = self
-            .call(
+            .unary(
                 self.client
                     .change_versions_with_options(request, self.options()),
             )

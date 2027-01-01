@@ -29,6 +29,11 @@
 //! The caller a token names goes into the extensions of the call, as a
 //! [`Caller`](urd_auth::Caller), for the handlers and the logs.
 //!
+//! **A repository the server found** for the call's name ([`Found`]) is checked by that
+//! name and by its id ([`Target::Known`]): a token that names it by id reaches it by any of
+//! its names, and a token that names a repository by its name reaches the one the call
+//! finds by that name. Without it, the call is checked by its name alone.
+//!
 //! A workspace is written by its owner, or with a token that administers the repository;
 //! a workspace with no owner, as the one a repository starts with, by any token that
 //! writes. For the methods that write a workspace, [`OWNED`], the guard checks the token for
@@ -52,7 +57,7 @@ use http::header::AUTHORIZATION;
 use urd_auth::{Call, Op, Refusal, Target, Verifier};
 use urd_env::Env;
 
-use crate::server::RepoName;
+use crate::server::{Found, RepoName};
 
 /// The service of a repository's interface.
 const REPO: &str = urd_proto::SERVICE;
@@ -232,7 +237,9 @@ enum Scope {
     Server(Op),
 }
 
-/// Whether the repository of a name is public: read by any caller, with a token or not.
+/// Whether a repository is public: read by any caller, with a token or not. It is given
+/// the repository's name, or `id:` and its id for a repository the server found
+/// ([`Found`]).
 pub type Public = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// The interceptor that checks the token of each call, before its body is read.
@@ -346,11 +353,15 @@ impl<E: Env> Guard<E> {
             .extensions()
             .get::<RepoName>()
             .map_or("", |name| name.0.as_str());
-        Ok(Asked {
-            call: Call {
-                target: Target::Repo(repo),
-                op,
+        let target = match head.extensions().get::<Found>() {
+            Some(found) => Target::Known {
+                name: repo,
+                id: &found.id,
             },
+            None => Target::Repo(repo),
+        };
+        Ok(Asked {
+            call: Call { target, op },
             owned: (service == REPO && OWNED.contains(&method))
                 || (service == ATTEST && ATTEST_ADMINISTERED.contains(&method))
                 || (service == ATTACH && ATTACH_ADMINISTERED.contains(&method)),
@@ -359,29 +370,38 @@ impl<E: Env> Guard<E> {
         })
     }
 
+    /// Whether the repository `target` is public, and its name; `None` for the server.
+    fn public<'a>(&self, target: Target<'a>) -> Option<(bool, &'a str)> {
+        let (repo, key) = match target {
+            Target::Repo(repo) => (repo, repo.to_owned()),
+            Target::Known { name, id } => (name, format!("{}{id}", urd_auth::ID_PREFIX)),
+            Target::Server => return None,
+        };
+        let public = self.public.as_ref().is_some_and(|public| public(&key));
+        Some((public, repo))
+    }
+
     /// Whether the call `asked` is answered to anyone: it reads a public repository, and
     /// records nothing of who calls.
     fn public_read(&self, asked: &Asked<'_>) -> bool {
-        let Target::Repo(repo) = asked.call.target else {
-            return false;
-        };
         asked.call.op == Op::Read
             && !asked.signed
-            && self.public.as_ref().is_some_and(|public| public(repo))
+            && self
+                .public(asked.call.target)
+                .is_some_and(|(public, _)| public)
     }
 
     /// The refusal of `call`, which the good token `token` does not allow for `why`:
     /// `permission_denied` if the token reads the repository, or it is public; otherwise
     /// the `not_found` of a repository that is not there.
     fn refusal(&self, token: &str, call: &Call<'_>, why: String) -> ConnectError {
-        let Target::Repo(repo) = call.target else {
+        let Some((public, repo)) = self.public(call.target) else {
             return ConnectError::permission_denied(why);
         };
         let read = Call {
             op: Op::Read,
             ..*call
         };
-        let public = self.public.as_ref().is_some_and(|public| public(repo));
         if public || self.verifier.check(token, &read, self.env.now()).is_ok() {
             ConnectError::permission_denied(why)
         } else {
