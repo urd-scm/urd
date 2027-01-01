@@ -49,11 +49,11 @@ use urd_types::changeset::{Changeset, FileKind};
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::object::Object;
 
-const HOST: &str = "repo";
+pub(crate) const HOST: &str = "repo";
 
 /// How the stack lands.
 #[derive(Clone, Copy, Debug)]
-enum Shape {
+pub(crate) enum Shape {
     /// On the ref's head: as it is.
     AsItIs,
     /// After another's land: rebased.
@@ -89,30 +89,30 @@ impl Kept {
 
 /// What the host and the test share.
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     /// 1 once the stack is ready, 2 once the land is answered.
-    phase: AtomicUsize,
+    pub(crate) phase: AtomicUsize,
     /// 1 once the test lets the land start.
-    go: AtomicUsize,
+    pub(crate) go: AtomicUsize,
     /// The boots of the host so far.
-    boots: AtomicUsize,
+    pub(crate) boots: AtomicUsize,
     /// The head of the ref before the land.
-    before: Mutex<Option<ChangesetId>>,
+    pub(crate) before: Mutex<Option<ChangesetId>>,
     /// The workspaces landing, each with its version.
-    landing: Mutex<Vec<(WorkspaceName, u64)>>,
+    pub(crate) landing: Mutex<Vec<(WorkspaceName, u64)>>,
     /// What the check after the power loss found: whether the ref moved, or what is wrong.
-    verdict: Mutex<Option<Result<bool, String>>>,
+    pub(crate) verdict: Mutex<Option<Result<bool, String>>>,
 }
 
-fn main_ref() -> RefName {
+pub(crate) fn main_ref() -> RefName {
     RefName::new("main").unwrap()
 }
 
-type SimEngine<M> = Engine<SimEnv, Local<SimEnv>, M>;
+pub(crate) type SimEngine<O, M> = Engine<SimEnv, O, M>;
 
 /// Commits `files` in the workspace `name` at version `expected`, through `engine`.
-async fn commit<M: MetaBackend>(
-    engine: &SimEngine<M>,
+async fn commit<O: ObjectBackend, M: MetaBackend>(
+    engine: &SimEngine<O, M>,
     name: &WorkspaceName,
     expected: u64,
     files: &[(String, String)],
@@ -149,7 +149,11 @@ fn files(prefix: &str, count: usize) -> Vec<(String, String)> {
 }
 
 /// Lands the workspace `name` at version `expected` onto main.
-async fn land<M: MetaBackend>(engine: &SimEngine<M>, name: &WorkspaceName, expected: u64) {
+async fn land<O: ObjectBackend, M: MetaBackend>(
+    engine: &SimEngine<O, M>,
+    name: &WorkspaceName,
+    expected: u64,
+) -> Result<(), String> {
     engine
         .land(LandRequest {
             workspace: name.clone(),
@@ -160,11 +164,15 @@ async fn land<M: MetaBackend>(engine: &SimEngine<M>, name: &WorkspaceName, expec
             agent: None,
         })
         .await
-        .unwrap();
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Lands the workspaces `landing`, each at its version, onto main in one round.
-async fn land_round<M: MetaBackend>(engine: &SimEngine<M>, landing: &[(WorkspaceName, u64)]) {
+async fn land_round<O: ObjectBackend, M: MetaBackend>(
+    engine: &SimEngine<O, M>,
+    landing: &[(WorkspaceName, u64)],
+) -> Result<(), String> {
     let members = landing
         .iter()
         .map(|(name, expected)| {
@@ -180,15 +188,20 @@ async fn land_round<M: MetaBackend>(engine: &SimEngine<M>, landing: &[(Workspace
         })
         .collect();
     for outcome in engine.land_batch(&main_ref(), members).await {
-        outcome.answer().expect("answered in the round").unwrap();
+        let answer = outcome.answer().expect("answered in the round");
+        answer.map_err(|e| e.to_string())?;
     }
+    Ok(())
 }
 
 /// Makes the repository, the ref, and the workspace `w` with its stack in its bubble;
 /// another's land first if the stack is to be rebased; two other workspaces with their
 /// stacks in their bubbles if they land in one round. Gives the workspaces to land, each
 /// with its version.
-async fn prepare<M: MetaBackend>(engine: &SimEngine<M>, shape: Shape) -> Vec<(WorkspaceName, u64)> {
+pub(crate) async fn prepare<O: ObjectBackend, M: MetaBackend>(
+    engine: &SimEngine<O, M>,
+    shape: Shape,
+) -> Vec<(WorkspaceName, u64)> {
     let start = commit(engine, &ws("start"), 0, &files("base", 6)).await;
     engine
         .make_ref(&main_ref(), start.head, RefRules::default())
@@ -206,7 +219,7 @@ async fn prepare<M: MetaBackend>(engine: &SimEngine<M>, shape: Shape) -> Vec<(Wo
             .unwrap();
         let other_in = engine.in_workspace(&ws("other"));
         let done = commit(&other_in, &ws("other"), other.version, &files("other", 4)).await;
-        land(&other_in, &ws("other"), done.version).await;
+        land(&other_in, &ws("other"), done.version).await.unwrap();
     }
     let inside = engine.in_workspace(&ws("w"));
     let first = commit(&inside, &ws("w"), made.version, &files("mine", 5)).await;
@@ -258,7 +271,7 @@ fn simulation(shared: &Arc<Shared>, shape: Shape, kept: Kept, bug: Option<Bug>) 
                     Some(bug) => engine.with_bug(bug),
                     None => engine,
                 };
-                land_all(&engine, &landing).await;
+                land_all(&engine, &landing).await.unwrap();
                 local.barrier().await.unwrap();
                 shared.phase.store(2, Ordering::SeqCst);
             } else {
@@ -270,7 +283,8 @@ fn simulation(shared: &Arc<Shared>, shape: Shape, kept: Kept, bug: Option<Bug>) 
                     .with_trash_days(0);
                 let before = shared.before.lock().unwrap().unwrap();
                 let landing = shared.landing.lock().unwrap().clone();
-                let verdict = check_then_sweep(&engine, &local, before, &landing).await;
+                let verdict =
+                    check_then_sweep(&engine, (&local, &local), before, &landing, || {}).await;
                 *shared.verdict.lock().unwrap() = Some(verdict);
                 local.close().await.unwrap();
             }
@@ -282,32 +296,39 @@ fn simulation(shared: &Arc<Shared>, shape: Shape, kept: Kept, bug: Option<Bug>) 
 }
 
 /// Lands `landing`, the workspaces each at its version: one alone, or several in a round.
-async fn land_all<M: MetaBackend>(engine: &SimEngine<M>, landing: &[(WorkspaceName, u64)]) {
+pub(crate) async fn land_all<O: ObjectBackend, M: MetaBackend>(
+    engine: &SimEngine<O, M>,
+    landing: &[(WorkspaceName, u64)],
+) -> Result<(), String> {
     if let [(name, version)] = landing {
-        land(&engine.in_workspace(name), name, *version).await;
+        land(&engine.in_workspace(name), name, *version).await
     } else {
-        land_round(engine, landing).await;
+        land_round(engine, landing).await
     }
 }
 
 /// Checks the ref; if it is still at `before`, lands `landing` again and checks the ref;
-/// then drops every workspace, sweeps the trash, and checks the ref again: whether the ref
-/// had moved past `before` when the power came back.
-async fn check_then_sweep<M: MetaBackend>(
-    engine: &SimEngine<M>,
-    local: &Local<SimEnv>,
+/// then, once `bring_back` has run, drops every workspace, sweeps the trash, and checks the ref
+/// again: whether the ref had moved past `before` when the power came back. `local` is the
+/// permanent store, and `scan` lists its records.
+pub(crate) async fn check_then_sweep<O: ObjectBackend, M: MetaBackend>(
+    engine: &SimEngine<O, M>,
+    (local, scan): (&O, &impl Scan),
     before: ChangesetId,
     landing: &[(WorkspaceName, u64)],
+    bring_back: impl FnOnce(),
 ) -> Result<bool, String> {
     let read_head = async || {
         let read = engine.reference(&main_ref()).await;
         Ok::<_, String>(read.map_err(|e| e.to_string())?.ok_or("no ref")?.head)
     };
     let found = read_head().await?;
-    check_known(engine, local).await?;
+    check_known(engine, local, scan).await?;
     check_permanent(engine, local, found, Through::NoContext).await?;
     let head = if found == before {
-        land_all(engine, landing).await;
+        land_all(engine, landing)
+            .await
+            .map_err(|why| format!("landing again failed: {why}"))?;
         let head = read_head().await?;
         check_permanent(engine, local, head, Through::NoContext)
             .await
@@ -316,6 +337,7 @@ async fn check_then_sweep<M: MetaBackend>(
     } else {
         found
     };
+    bring_back();
     for name in ["w", "other", "start"].into_iter().chain(OTHERS) {
         if let Some(info) = engine
             .workspace_info(&ws(name))
@@ -354,9 +376,9 @@ enum Through {
 /// Whether every changeset of the history of `head`, its records, its tree and its
 /// contents, each with its info and the alias of its git id, are in the permanent store of
 /// `local`; each read `through` the engine or the store.
-async fn check_permanent<M: MetaBackend>(
-    engine: &SimEngine<M>,
-    local: &Local<SimEnv>,
+async fn check_permanent<O: ObjectBackend, M: MetaBackend>(
+    engine: &SimEngine<O, M>,
+    local: &O,
     head: ChangesetId,
     through: Through,
 ) -> Result<(), String> {
@@ -424,17 +446,18 @@ async fn check_permanent<M: MetaBackend>(
 /// changeset with the records of its tree and its graph, which make it known to a caller in
 /// no workspace if no index entry says otherwise, whole, with its history, as
 /// [`check_permanent`] says.
-async fn check_known<M: MetaBackend>(
-    engine: &SimEngine<M>,
-    local: &Local<SimEnv>,
+async fn check_known<O: ObjectBackend, M: MetaBackend>(
+    engine: &SimEngine<O, M>,
+    local: &O,
+    scan: &impl Scan,
 ) -> Result<(), String> {
-    for (key, _) in records_under(local, INFO_PREFIX).await? {
+    for (key, _) in scan.records_under(INFO_PREFIX).await? {
         let content = content_at_end(&key);
         if !local.has(content.hash()).await.map_err(|e| e.to_string())? {
             return Err(format!("the info of {content} is set, but not the content"));
         }
     }
-    for (key, value) in records_under(local, ALIAS_PREFIX).await? {
+    for (key, value) in scan.records_under(ALIAS_PREFIX).await? {
         let content = decode_alias(&key, &value).map_err(|e| format!("{e:?}"))?;
         let info = content_info(local, content)
             .await
@@ -444,7 +467,7 @@ async fn check_known<M: MetaBackend>(
         }
     }
     let sample = mapping_key::<RootTree>(ChangesetId::from_hash(Hash::from_bytes([0; 32])));
-    for (key, _) in records_under(local, &sample[..sample.len() - 32]).await? {
+    for (key, _) in scan.records_under(&sample[..sample.len() - 32]).await? {
         let id = ChangesetId::from_hash(content_at_end(&key).hash());
         let graph = derived::<GraphRecord, _>(local, id).await;
         if graph.map_err(|e| e.to_string())?.is_none() {
@@ -457,17 +480,21 @@ async fn check_known<M: MetaBackend>(
     Ok(())
 }
 
-/// The records of the permanent store of `local` whose keys start with `prefix`, each as
-/// the store keeps it.
-async fn records_under(
-    local: &Local<SimEnv>,
-    prefix: &[u8],
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-    let prefix = [urd_local::RECORD_PREFIX, prefix].concat();
-    let found = local.meta().scan(KeyRange::prefix(&prefix), 10_000).await;
-    let found = found.map_err(|e| e.to_string())?.value;
-    let records = found.into_iter().map(|(key, entry)| (key, entry.value));
-    Ok(records.collect())
+/// How a check lists the records of a permanent store.
+pub(crate) trait Scan {
+    /// The records a reader of the permanent store finds whose keys start with `prefix`,
+    /// each with its key as the store keeps it.
+    async fn records_under(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String>;
+}
+
+impl Scan for Local<SimEnv> {
+    async fn records_under(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let prefix = [urd_local::RECORD_PREFIX, prefix].concat();
+        let found = self.meta().scan(KeyRange::prefix(&prefix), 10_000).await;
+        let found = found.map_err(|e| e.to_string())?.value;
+        let records = found.into_iter().map(|(key, entry)| (key, entry.value));
+        Ok(records.collect())
+    }
 }
 
 /// The id whose 32 bytes end `key`.
@@ -477,7 +504,7 @@ fn content_at_end(key: &[u8]) -> ContentId {
 }
 
 /// Steps `sim` until the host is at `phase`.
-fn until(sim: &mut Sim<'_>, shared: &Shared, phase: usize) {
+pub(crate) fn until(sim: &mut Sim<'_>, shared: &Shared, phase: usize) {
     while shared.phase.load(Ordering::SeqCst) < phase {
         assert!(
             sim.step().unwrap(),
@@ -489,8 +516,19 @@ fn until(sim: &mut Sim<'_>, shared: &Shared, phase: usize) {
 /// Cuts the land at moments spread over it, and checks the repository after each: the
 /// first violation found, if any.
 fn cut_everywhere(shape: Shape, kept: Kept, bug: Option<Bug>) -> Result<(), String> {
+    let label = format!("{shape:?}, {kept:?}");
+    cut_everywhere_in(&label, |shared, _| simulation(shared, shape, kept, bug))
+}
+
+/// Cuts the land of the simulations `simulation` makes, at moments spread over it, and
+/// checks the repository after each: the first violation found, if any. `simulation` is
+/// given the point of the cut, from 0 to 60; the land's length is measured with point 0.
+pub(crate) fn cut_everywhere_in(
+    label: &str,
+    simulation: impl Fn(&Arc<Shared>, usize) -> Sim<'static>,
+) -> Result<(), String> {
     let shared = Arc::new(Shared::default());
-    let mut sim = simulation(&shared, shape, kept, bug);
+    let mut sim = simulation(&shared, 0);
     until(&mut sim, &shared, 1);
     let start = sim.trace().len();
     shared.go.store(1, Ordering::SeqCst);
@@ -504,7 +542,7 @@ fn cut_everywhere(shape: Shape, kept: Kept, bug: Option<Bug>) -> Result<(), Stri
     for point in 0..=points {
         for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
             let shared = Arc::new(Shared::default());
-            let mut sim = simulation(&shared, shape, kept, bug);
+            let mut sim = simulation(&shared, point);
             until(&mut sim, &shared, 1);
             shared.go.store(1, Ordering::SeqCst);
             let at = start + length * point / points;
@@ -529,7 +567,7 @@ fn cut_everywhere(shape: Shape, kept: Kept, bug: Option<Bug>) -> Result<(), Stri
                 Ok(true) => after += 1,
                 Err(why) => {
                     return Err(format!(
-                        "{shape:?}, {kept:?}, cut at {point}/{points} ({mode:?}): {why}"
+                        "{label}, cut at {point}/{points} ({mode:?}): {why}"
                     ));
                 }
             }

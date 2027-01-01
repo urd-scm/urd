@@ -3542,6 +3542,7 @@ dependencies = [
  "urd-graph",
  "urd-local",
  "urd-meta",
+ "urd-replica",
  "urd-segstore",
  "urd-store",
  "urd-syntax",
