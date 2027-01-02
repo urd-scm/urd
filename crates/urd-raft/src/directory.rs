@@ -90,7 +90,9 @@
 //! written again by its leader. While the meta nodes are upgraded one by one, a node of the
 //! older code keeps the older rule, and a leader of the older code does not write again a
 //! record that does not change: a leaving node of the newer code waits for a leader of the
-//! newer code.
+//! newer code. A directory led by the older code may forget it first: its replicas then
+//! stay on its disk, which serves no cluster again (a node forgotten never joins again
+//! under its id).
 //!
 //! # Why a crash at any point is safe
 //!
