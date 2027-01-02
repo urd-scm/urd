@@ -58,6 +58,40 @@
 //! refused, and one could win without entries that were committed. A machine that comes
 //! back joins under a new id, with an empty folder.
 //!
+//! # A leaving member's replicas
+//!
+//! A group's record holds its membership as its leader last reported it, and a leader
+//! reports only once the group is at its target: the record lags the membership. A node
+//! added and then promoted without a report between them is a voter before any record
+//! holds it; marked leaving before the report, it finds a record that does not hold it,
+//! and that says nothing of whether it is still a voter. Had it deleted its replica then,
+//! the group would count a voter with no log, kept down by its mark: it would take one
+//! failure fewer, as if a disk were lost.
+//!
+//! So a leaving node deletes its replica of a group only once it is out of it for good
+//! ([`ClusterMap::out_of`]): the group's record does not hold it, and was written after the
+//! change that marked it leaving. Each side's revision is its entry's version, the revision
+//! of the change that last wrote it, and a leaving member is not written again. Such a
+//! record was reported by a leader at its target, from the directory read at the epoch of
+//! the report, where the node is leaving: the membership it reports, committed, holds the
+//! node neither as a voter nor as a learner. No leader adds a leaving node back, and a
+//! leader reports only once an entry of its own term is applied, after which no membership
+//! left in the log of an older leader can commit (see [`crate::cluster`]). The leader of a
+//! group whose record does not change writes it again for this ([`ClusterMap::report`]),
+//! and the directory keeps a leaving member in its own membership until every record is
+//! so.
+//!
+//! A learner's replica deleted early would do no harm: no quorum counts a learner's vote
+//! or log. The rule waits for a learner too: from the record alone, a node cannot tell
+//! whether a promotion it has not applied yet made it a voter.
+//!
+//! The revisions are the entries' versions, which every directory keeps: a directory
+//! written before the rule reads as it is, and a record older than a leaving mark is
+//! written again by its leader. While the meta nodes are upgraded one by one, a node of the
+//! older code keeps the older rule, and a leader of the older code does not write again a
+//! record that does not change: a leaving node of the newer code waits for a leader of the
+//! newer code.
+//!
 //! # Why a crash at any point is safe
 //!
 //! - A change is a transaction of the directory's log: applied whole or not at all.
@@ -106,6 +140,10 @@ pub struct Member {
     /// Whether it is leaving: removed from every group, then from the directory, then
     /// forgotten.
     pub leaving: bool,
+    /// The revision of the directory's change that last wrote it, as its entry says; 0 in
+    /// a member not read from a directory. A leaving member is not written again until it
+    /// is forgotten: in one, it is the change that marked it leaving.
+    pub written: u64,
 }
 
 impl Member {
@@ -116,6 +154,7 @@ impl Member {
             domain: domain.into(),
             joined: 0,
             leaving: false,
+            written: 0,
         }
     }
 
@@ -135,6 +174,10 @@ pub struct GroupRecord {
     pub voters: BTreeSet<u64>,
     /// Its learners, as its leader last reported them.
     pub learners: BTreeSet<u64>,
+    /// The revision of the directory's change that last wrote it, as its entry says: the
+    /// change that made the group, or its leader's last report; 0 in a record not read from
+    /// a directory.
+    pub written: u64,
 }
 
 impl GroupRecord {
@@ -226,9 +269,15 @@ impl ClusterMap {
         } else if key == NEXT {
             self.next_group = u64_of(value)?;
         } else if let Some(id) = key.strip_prefix(MEMBER) {
-            self.members.insert(id_of(id)?, decode_member(value)?);
+            let member = decode_member(value)?;
+            let written = entry.version;
+            self.members
+                .insert(id_of(id)?, Member { written, ..member });
         } else if let Some(id) = key.strip_prefix(GROUP) {
-            self.groups.insert(id_of(id)?, decode_group(value)?);
+            let record = decode_group(value)?;
+            let written = entry.version;
+            self.groups
+                .insert(id_of(id)?, GroupRecord { written, ..record });
         } else if let Some(repo) = key.strip_prefix(REPO) {
             match decode_repo(value)? {
                 Ok(group) => self.repos.insert(repo.to_vec(), group).map(drop),
@@ -367,6 +416,7 @@ impl ClusterMap {
             voters: first.keys().copied().collect(),
             learners: BTreeSet::new(),
             first,
+            written: 0,
         };
         let (condition, raise) = self.step();
         let writes = vec![
@@ -392,7 +442,9 @@ impl ClusterMap {
     }
 
     /// The change that records the voters and learners of `group`, as its leader reports
-    /// them: `None` if the directory has them already, or no longer lists the group.
+    /// them: `None` if the directory has them already, and the record was written after
+    /// every leaving member they do not hold was marked leaving (see [`Self::out_of`]); or
+    /// if the directory no longer lists the group.
     pub fn report(
         &self,
         group: GroupId,
@@ -400,7 +452,13 @@ impl ClusterMap {
         learners: &BTreeSet<u64>,
     ) -> Option<Txn> {
         let record = self.groups.get(&group)?;
-        if &record.voters == voters && &record.learners == learners {
+        let unsettled = self.members.iter().any(|(id, member)| {
+            member.leaving
+                && !voters.contains(id)
+                && !learners.contains(id)
+                && record.written <= member.written
+        });
+        if &record.voters == voters && &record.learners == learners && !unsettled {
             return None;
         }
         let record = GroupRecord {
@@ -417,6 +475,17 @@ impl ClusterMap {
     /// under its id.
     pub fn left(&self, node: u64) -> bool {
         self.forgotten.contains(&node) || self.revoked.contains_key(&node)
+    }
+
+    /// Whether `node`, a leaving member, is out of `group` for good: the group's record,
+    /// written after the node was marked leaving, does not hold it. See
+    /// [the module documentation](self) for why an older record does not tell.
+    pub fn out_of(&self, group: GroupId, node: u64) -> bool {
+        let (Some(member), Some(record)) = (self.members.get(&node), self.groups.get(&group))
+        else {
+            return false;
+        };
+        member.leaving && !record.holds(node) && record.written > member.written
     }
 
     /// The change that removes `node` from the cluster: written in the list of nodes
@@ -597,6 +666,7 @@ fn decode_member(bytes: &[u8]) -> io::Result<Member> {
         domain,
         joined,
         leaving,
+        written: 0,
     })
 }
 
@@ -642,6 +712,7 @@ fn decode_group(bytes: &[u8]) -> io::Result<GroupRecord> {
         first,
         voters,
         learners,
+        written: 0,
     })
 }
 
@@ -716,30 +787,63 @@ mod tests {
             first: BTreeMap::from([(1, NodeInfo::new("a", Roles::META))]),
             voters: BTreeSet::from([1, 2]),
             learners: BTreeSet::from([3]),
+            written: 0,
         };
         assert_eq!(decode_group(&encode_group(&record)).unwrap(), record);
     }
 
-    /// Applies `txn`'s puts and deletes to `entries`, as a store would, and reads the map.
-    fn applied(entries: &mut BTreeMap<Key, Vec<u8>>, txn: &Txn) -> ClusterMap {
+    /// Applies `txn`'s puts and deletes to `entries`, as a store would, at the revision
+    /// after the last (every change writes the epoch), and reads the map.
+    fn applied(entries: &mut BTreeMap<Key, Entry>, txn: &Txn) -> ClusterMap {
+        let version = entries
+            .values()
+            .map(|entry| entry.version)
+            .max()
+            .unwrap_or(0)
+            + 1;
         for write in &txn.writes {
             match write {
-                Write::Put(key, value) => drop(entries.insert(key.clone(), value.clone())),
+                Write::Put(key, value) => {
+                    let value = value.clone();
+                    drop(entries.insert(key.clone(), Entry { value, version }));
+                }
                 Write::Delete(key) => drop(entries.remove(key)),
                 Write::Append { .. } => unreachable!("the directory appends nothing"),
             }
         }
         let read: Vec<(Key, Entry)> = entries
             .iter()
-            .map(|(key, value)| {
-                let entry = Entry {
-                    value: value.clone(),
-                    version: 1,
-                };
-                (key.clone(), entry)
-            })
+            .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect();
-        ClusterMap::decode(1, &read).unwrap()
+        ClusterMap::decode(version, &read).unwrap()
+    }
+
+    /// A node promoted in a group, then marked leaving before the group's leader reported
+    /// it: the record, which does not hold it, is older than its mark, and it is not out of
+    /// the group until the leader writes the record again, even unchanged.
+    #[test]
+    fn a_leaving_node_is_out_of_a_group_only_by_a_record_written_after_its_mark() {
+        let mut entries = BTreeMap::new();
+        let founders = BTreeMap::from([(1, member("a")), (2, member("b"))]);
+        let map = applied(
+            &mut entries,
+            &ClusterMap::default().found(&founders).unwrap(),
+        );
+        let (group, txn) = map.make_group(b"repo").unwrap();
+        let map = applied(&mut entries, &txn.unwrap());
+        let map = applied(&mut entries, &map.join(3, &member("c")).unwrap());
+        let map = applied(&mut entries, &map.leave(3).unwrap());
+        assert!(!map.groups[&group].holds(3));
+        assert!(!map.out_of(group, 3), "out by a record older than its mark");
+        let (voters, learners) = (BTreeSet::from([1, 2]), BTreeSet::new());
+        let again = map.report(group, &voters, &learners);
+        let map = applied(&mut entries, &again.expect("the record written again"));
+        assert!(map.out_of(group, 3));
+        assert!(!map.out_of(group, 1), "a member that is not leaving");
+        assert!(map.report(group, &voters, &learners).is_none());
+        let held = BTreeSet::from([3]);
+        let map = applied(&mut entries, &map.report(group, &voters, &held).unwrap());
+        assert!(!map.out_of(group, 3), "a record that holds it");
     }
 
     #[test]
