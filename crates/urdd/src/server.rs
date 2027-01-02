@@ -18,8 +18,9 @@
 //!
 //! What the stop does, as a client sees it, is described on [`Server`]. Inside, it keeps
 //! one rule: **once [`Server::run`] returns, nothing of the server runs, and every
-//! repository's store is closed, its lock free**, so that the process may end, or open the
-//! folder again. So it ends every task that holds a repository, in this order:
+//! repository's store is closed, its lock free, and so is the replica of the cluster's
+//! directory**, so that the process may end, or open the folder again. So it ends every
+//! task that holds a repository, in this order:
 //!
 //! 1. **It stops accepting.** The listeners close, `GET /healthz` answers 503, the tasks of
 //!    the server's own (the look at the users, the sweep of the trash, the cluster's) are
@@ -38,8 +39,11 @@
 //!    watches are waited for up to the stop's time limit, then cut.
 //! 6. **Each store closes, with its last barrier**, so that what it held back is durable,
 //!    and its lock is freed.
-//! 7. **The folder is freed**: the file that says where the server serves is removed, and
-//!    the folder's lock freed as the server is dropped; `run` returns.
+//! 7. **The replica of the cluster's directory closes**, once it opened: an opening under
+//!    way, which began with the serving, ends whole first.
+//! 8. **The folder is freed**, last, so that no other server takes it while a store of this
+//!    one is open: the file that says where the server serves is removed, and the folder's
+//!    lock freed as the server is dropped; `run` returns.
 //!
 //! So a stop ends within its time limit, plus the time the openings under way and the last
 //! barriers take.
@@ -97,6 +101,9 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 /// How often, at most, the log says that the connections are at their limit, or that one
 /// could not be accepted.
 const SAID_EVERY: Duration = Duration::from_secs(60);
+
+/// How long the calls cut at the stop may take to end before the log says they hang.
+const CUT_CALLS_END: Duration = Duration::from_secs(1);
 
 /// How long a connection of HTTP/2 may stay quiet before the server pings it, as servers of
 /// gRPC do by default: one whose client does not answer within 20 seconds is closed. It also
@@ -180,7 +187,8 @@ impl From<FolderError> for ServeError {
 /// 4. closes every repository, with a last barrier, so that what it holds back is durable
 ///    and its locks free: nothing it started runs on, a land it began within the time limit
 ///    left, then cut;
-/// 5. frees the data folder.
+/// 5. closes its replica of the cluster's directory;
+/// 6. frees the data folder.
 ///
 /// The order inside, and what it waits for, is in the documentation of the module.
 pub struct Server<E: Env> {
@@ -428,10 +436,14 @@ impl<E: Env> Server<E> {
         };
         let (opened, served) =
             tokio::join!(opening, self.serve(repos, (listener, admin, cluster), stop));
+        // The stop's last steps, once the repositories closed: the directory closes, then
+        // the folder is freed, its lock as `self` is dropped.
         let closed = match opened {
             Ok(directory) => directory.close().await,
             Err(error) => Err(error),
         };
+        folder::remove_serving(&self.env, &self.dir).await;
+        tracing::info!("stopped");
         served.and(closed.map_err(ServeError::Directory))
     }
 
@@ -572,8 +584,10 @@ impl<E: Env> Server<E> {
             )
     }
 
+    /// Serves `repos` and the admin service on the listeners, and the cluster if given,
+    /// until `stop`; then stops, until every repository closed ([`Server::stop`]).
     async fn serve<A, L, M, C, F>(
-        self,
+        &self,
         repos: Arc<Repos<E, A>>,
         (listener, admin, cluster): (L, M, Option<C>),
         stop: F,
@@ -648,8 +662,8 @@ impl<E: Env> Server<E> {
 
     /// Stops, once it accepts no more connections, in the order of the module's
     /// documentation: its own tasks `own` cut and waited for, the watches of `repos` ended,
-    /// the calls of `connections` and `serving` drained or cut, every repository closed,
-    /// and the folder freed.
+    /// the calls of `connections` and `serving` drained or cut, every repository closed.
+    /// The directory's replica closes, and the folder is freed, after it.
     async fn stop<A: RepoApi + 'static>(
         &self,
         repos: &Repos<E, A>,
@@ -671,8 +685,6 @@ impl<E: Env> Server<E> {
         );
         wind_down(connections, &serving.calls, &serving.winding, until).await;
         repos.close_all(until).await;
-        folder::remove_serving(&self.env, &self.dir).await;
-        tracing::info!("stopped");
     }
 }
 
@@ -863,7 +875,7 @@ fn said_now(last: &mut Option<tokio::time::Instant>) -> bool {
 
 /// Asks each connection of `connections` to end once its calls in flight are answered, and
 /// waits for them and for every call of `calls` until `until`; then cuts those left, and
-/// waits for them to end.
+/// waits for them to end, saying so if that takes longer than [`CUT_CALLS_END`].
 async fn wind_down(
     connections: &mut JoinSet<()>,
     calls: &Calls,
@@ -885,7 +897,18 @@ async fn wind_down(
         calls.cut();
         connections.abort_all();
         while connections.join_next().await.is_some() {}
-        calls.ended().await;
+        // A call cut ends at its next wait, which the drop of its connection brings: h2
+        // wakes every stream of a connection gone. One still running a second later hangs.
+        if tokio::time::timeout(CUT_CALLS_END, calls.ended())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                calls = calls.len(),
+                "calls cut at the stop still run a second later: waiting for them"
+            );
+            calls.ended().await;
+        }
     }
 }
 
