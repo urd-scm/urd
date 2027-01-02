@@ -7,7 +7,9 @@ name: Gate
 # - git.git imported, its every commit checked, then exported as a stream and as git's own
 #   objects, beside git's own round trip;
 # - the simulation of a cluster of meta nodes under every fault, with many seeds
-#   (cluster.yml).
+#   (cluster.yml);
+# - the simulation of the store nodes under every fault, with many seeds (replica.yml),
+#   with the cluster's.
 # Nothing waits on it: what it finds is fixed afterwards. The mutants of some packages alone,
 # or some mutants alone, run with `packages` or `mutants` and the other checks turned off.
 on:
@@ -46,7 +48,7 @@ on:
         type: number
         default: 200
       cluster:
-        description: Sweep the simulation of a cluster of meta nodes
+        description: Sweep the simulations of a cluster of meta nodes and of the store nodes
         type: boolean
         default: true
       cluster_seeds:
@@ -347,3 +349,9 @@ jobs:
     with:
       # A number, as the called workflow's input wants: the dispatch gives it as text.
       seeds: ${{ fromJSON(inputs.cluster_seeds) }}
+
+  # Its 2,000 seeds: a dispatch takes at most ten inputs, all taken.
+  replica:
+    name: replica
+    if: inputs.cluster
+    uses: ./.github/workflows/replica.yml
