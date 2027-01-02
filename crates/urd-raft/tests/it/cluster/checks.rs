@@ -31,6 +31,9 @@ pub(crate) struct Memory {
     /// The reports whose directory, as the node applied it, lists a group as holding the
     /// node after the node deleted its replica: the danger [`reopened`] looks for.
     pub(crate) relisted: u64,
+    /// The last committed membership of each group that a report showed, and its voters,
+    /// in every configuration if joint: group → them.
+    committed: BTreeMap<u64, (LogId, BTreeSet<u64>)>,
 }
 
 /// Checks the report the node `node` just made: one leader per leader id, and no node
@@ -49,6 +52,11 @@ pub(crate) fn sample(shared: &SharedRef, node: u64) {
     let leaving = borrowed.leaving.clone();
     let memory = &mut borrowed.memory;
     let mut found = reopened(memory, node, &report);
+    // What this report shows committed counts from the next report on: the deletions it
+    // shows are weighed against what the reports before showed.
+    for (&group, status) in &report.groups {
+        remember_committed(memory, group, status);
+    }
     // A replica deleted is forgotten: the node left the group.
     memory
         .votes
@@ -82,10 +90,13 @@ fn reopened(memory: &mut Memory, node: u64, report: &NodeReport) -> Vec<String> 
     *last = report.round;
     let (boot, round) = (*boot, report.round);
     let groups: BTreeSet<u64> = report.groups.keys().copied().collect();
-    for &gone in ran.difference(&groups) {
-        memory.deleted.insert((gone, node), (boot, round));
-    }
+    let gone: Vec<u64> = ran.difference(&groups).copied().collect();
     *ran = groups;
+    let mut found = Vec::new();
+    for gone in gone {
+        memory.deleted.insert((gone, node), (boot, round));
+        found.extend(deleted_as_voter(memory, gone, node));
+    }
     if let Some(map) = &report.map {
         // Read after the deletion was found, in this boot or a later one.
         let fresh = |&(at, when): &(u64, u64)| at < boot || when < report.map_round;
@@ -96,12 +107,50 @@ fn reopened(memory: &mut Memory, node: u64, report: &NodeReport) -> Vec<String> 
             .filter(|&(&(group, at), found)| at == node && fresh(found) && holds(group));
         memory.relisted += u64::try_from(relisted.count()).unwrap_or(u64::MAX);
     }
-    memory.running[&node]
-        .2
+    found.extend(
+        memory.running[&node]
+            .2
+            .iter()
+            .filter(|&&group| memory.deleted.contains_key(&(group, node)))
+            .map(|group| format!("group {group}: node {node} runs a replica it deleted before")),
+    );
+    found
+}
+
+/// Remembers the committed membership of `group` in `status`, if it is the last one seen.
+fn remember_committed(memory: &mut Memory, group: u64, status: &GroupStatus) {
+    let Some(at) = status.committed_membership_log_id else {
+        return;
+    };
+    if memory
+        .committed
+        .get(&group)
+        .is_some_and(|(seen, _)| *seen >= at)
+    {
+        return;
+    }
+    let voters = status
+        .committed_membership
+        .get_joint_config()
         .iter()
-        .filter(|&&group| memory.deleted.contains_key(&(group, node)))
-        .map(|group| format!("group {group}: node {node} runs a replica it deleted before"))
-        .collect()
+        .flatten()
+        .copied()
+        .collect();
+    memory.committed.insert(group, (at, voters));
+}
+
+/// Why `node` should not have deleted its replica of `group`, if the last committed
+/// membership of the group that a report showed counts it a voter: a voter that deletes its
+/// replica never votes nor holds the log again, and the group loses some of the failures it
+/// could take, as if a disk were lost.
+fn deleted_as_voter(memory: &Memory, group: u64, node: u64) -> Option<String> {
+    let (at, voters) = memory.committed.get(&group)?;
+    voters.contains(&node).then(|| {
+        format!(
+            "group {group}: node {node} deleted its replica while a voter of the committed \
+             membership of {at}"
+        )
+    })
 }
 
 /// Why the vote of `node`'s replica of `group` went back since its last report, if it did.
