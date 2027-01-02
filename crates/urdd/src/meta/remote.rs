@@ -76,6 +76,9 @@ struct Inner<E: Env> {
 struct Shared<E: Env> {
     node: Arc<Node<E>>,
     group: u64,
+    /// The nodes the client learned the group from first, asked again when none of the
+    /// replicas it knows answers.
+    seeds: Vec<String>,
     /// The replicas of the group, by node, at their cluster address, and its leader.
     view: Mutex<View>,
     /// The client of each address.
@@ -111,6 +114,7 @@ impl<E: Env> RemoteMeta<E> {
         let shared = Arc::new(Shared {
             node,
             group,
+            seeds: seeds.to_vec(),
             view: Mutex::new(View::default()),
             clients: Mutex::new(BTreeMap::new()),
             floor: AtomicU64::new(0),
@@ -222,7 +226,8 @@ impl<E: Env> Shared<E> {
     }
 
     /// Learns the group's replicas and leader from the first node of `addresses` that runs
-    /// it.
+    /// it and knows its members: a replica that joined the group holds no membership until
+    /// its leader sends it the log.
     async fn learn(&self, addresses: &[String]) -> Result<(), MetaError> {
         let mut last = None;
         for address in addresses {
@@ -239,22 +244,31 @@ impl<E: Env> Shared<E> {
             };
             match asked {
                 Ok(answer) => {
-                    if let Some(status) = answer.groups.into_iter().find(|s| s.group == self.group)
-                    {
-                        let mut view = self.view.lock().unwrap_or_else(PoisonError::into_inner);
-                        view.replicas = status
-                            .nodes
-                            .iter()
-                            .filter_map(|n| Some((convert::node_of(&n.node)?, n.address.clone())))
-                            .filter(|(_, address)| !address.is_empty())
-                            .collect();
-                        view.leader = convert::node_of(&status.leader);
-                        return Ok(());
+                    let Some(status) = answer.groups.into_iter().find(|s| s.group == self.group)
+                    else {
+                        last = Some(format!(
+                            "{address} runs no replica of the group {}",
+                            self.group
+                        ));
+                        continue;
+                    };
+                    let replicas: BTreeMap<u64, String> = status
+                        .nodes
+                        .iter()
+                        .filter_map(|n| Some((convert::node_of(&n.node)?, n.address.clone())))
+                        .filter(|(_, address)| !address.is_empty())
+                        .collect();
+                    if replicas.is_empty() {
+                        last = Some(format!(
+                            "{address} knows no member of the group {} yet",
+                            self.group
+                        ));
+                        continue;
                     }
-                    last = Some(format!(
-                        "{address} runs no replica of the group {}",
-                        self.group
-                    ));
+                    let mut view = self.view.lock().unwrap_or_else(PoisonError::into_inner);
+                    view.replicas = replicas;
+                    view.leader = convert::node_of(&status.leader);
+                    return Ok(());
                 }
                 Err(error) => last = Some(format!("{address}: {error}")),
             }
@@ -266,10 +280,13 @@ impl<E: Env> Shared<E> {
         )))
     }
 
-    /// Learns the group's replicas again, from those the client knows.
+    /// Learns the group's replicas again, from those the client knows, then from the nodes
+    /// it learned them from first.
     async fn relearn(&self) {
         let known: Vec<String> = self.view().replicas.into_values().collect();
-        let _ = self.learn(&known).await;
+        let seeds = self.seeds.iter().filter(|seed| !known.contains(seed));
+        let asked: Vec<String> = known.iter().chain(seeds).cloned().collect();
+        let _ = self.learn(&asked).await;
     }
 
     /// The client of the node at `address`; if `expect` is given, the node there must be
