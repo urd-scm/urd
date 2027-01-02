@@ -14,6 +14,11 @@
 //!   of the call's;
 //! - with any one node down, and after any one node is lost with its disk, every
 //!   acknowledged object and record is read back;
+//! - once the faults stop and a few rounds of anti-entropy pass, every acknowledged object
+//!   and record is on all `R` of its owners, not only `W`; again after a node is lost with
+//!   its disk, which rounds alone fill back;
+//! - at the end, each digest a node keeps equals one computed again by a scan, and no pull
+//!   handed the store a frame it had not checked;
 //! - the same seed gives the same run: the same trace, and the same log of what the
 //!   writer and the reader saw.
 
@@ -31,7 +36,7 @@ use std::time::Duration;
 use urd_env::sim::{CrashMode, EventKind, SimBuilder, SimEnv, SimRng};
 use urd_local::Options;
 use urd_replica::{
-    Bug, Config, FixedMap, Map, Member, NodeId, StoreNode, StoreService, Switchboard,
+    Bug, Config, Entropy, FixedMap, Map, Member, NodeId, StoreNode, StoreService, Switchboard,
 };
 
 use crate::support::Object;
@@ -49,6 +54,8 @@ const CHAOS: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(50);
 /// How often a node gives back its hints.
 const HANDOFF_EVERY: Duration = Duration::from_millis(300);
+/// How often a node runs a round with each peer.
+const ROUNDS_EVERY: Duration = Duration::from_secs(2);
 
 /// One run of the simulation.
 #[derive(Clone, Debug)]
@@ -63,6 +70,8 @@ pub(crate) struct Setup {
     /// A deliberate bug of the store nodes.
     pub(crate) node_bug: Option<Bug>,
     pub(crate) crash_mode: CrashMode,
+    /// Whether the store nodes run anti-entropy.
+    pub(crate) entropy: bool,
 }
 
 impl Setup {
@@ -75,6 +84,7 @@ impl Setup {
             writes: 250,
             bug: None,
             node_bug: None,
+            entropy: true,
             crash_mode: if seed % 2 == 0 {
                 CrashMode::Prefix
             } else {
@@ -157,15 +167,34 @@ pub(crate) fn config() -> Config {
     }
 }
 
+/// The anti-entropy of the store nodes: rounds every two seconds, and a scrubber that reads
+/// 200 objects a second.
+pub(crate) fn entropy() -> Entropy {
+    Entropy {
+        every: ROUNDS_EVERY,
+        timeout: Duration::from_secs(2),
+        scrub: true,
+        scrub_objects: 200,
+        scrub_rest: Duration::from_secs(5),
+        ..crate::support::entropy()
+    }
+}
+
 /// The software of store node `id`, at each boot: its node, on the folder the world gives
-/// it, answering calls, and giving back its hints.
-fn store_software(world: World, board: Switchboard, id: NodeId) -> impl Fn(SimEnv) -> StoreBoot {
+/// it, answering calls, giving back its hints, and running its anti-entropy.
+fn store_software(
+    world: World,
+    board: Switchboard,
+    map: FixedMap,
+    id: NodeId,
+) -> impl Fn(SimEnv) -> StoreBoot {
     move |env| {
-        let (world, board) = (world.clone(), board.clone());
+        let (world, board, map) = (world.clone(), board.clone(), map.clone());
         Box::pin(async move {
-            let (root, bug) = {
+            let (root, bug, rounds) = {
                 let shared = world.borrow();
-                (shared.roots[&id].clone(), shared.setup.node_bug)
+                let setup = &shared.setup;
+                (shared.roots[&id].clone(), setup.node_bug, setup.entropy)
             };
             let node = loop {
                 match StoreNode::open(env.clone(), id, &root, Options::default()).await {
@@ -174,12 +203,18 @@ fn store_software(world: World, board: Switchboard, id: NodeId) -> impl Fn(SimEn
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 }
             };
+            let node = if rounds {
+                node.with_entropy(map, board.transport(id), entropy())
+            } else {
+                node
+            };
             let node = match bug {
                 Some(bug) => node.with_bug(bug),
                 None => node,
             };
             let line = board.attach(id);
             tokio::spawn(urd_replica::serve(line, StoreService::new(node.clone())));
+            tokio::spawn(node.clone().run_entropy());
             urd_replica::hand_off_every(node, board.transport(id), HANDOFF_EVERY).await;
             Ok(())
         })
@@ -212,8 +247,8 @@ pub(crate) fn run(setup: &Setup) -> Outcome {
     let map = map(setup);
     for n in 1..=setup.nodes {
         let name = host(node(n));
-        sim.host(&name, store_software(world.clone(), board.clone(), node(n)))
-            .unwrap();
+        let software = store_software(world.clone(), board.clone(), map.clone(), node(n));
+        sim.host(&name, software).unwrap();
         let faults = urd_env::sim::DiskFaults {
             crash_mode: setup.crash_mode,
             ..Default::default()
@@ -318,9 +353,15 @@ fn the_same_seed_gives_the_same_run() {
 
 /// Runs seeds with `bug` planted until one breaks an invariant: the seed, and what broke.
 fn caught(bug: Bug, on_nodes: bool) -> (u64, Vec<String>) {
+    caught_with(bug, on_nodes, true)
+}
+
+/// [`caught`], with the store nodes running anti-entropy if `entropy`.
+fn caught_with(bug: Bug, on_nodes: bool, entropy: bool) -> (u64, Vec<String>) {
     for seed in 1..=8 {
         let mut setup = Setup::new(seed, 5, 3);
         setup.writes = 150;
+        setup.entropy = entropy;
         if on_nodes {
             setup.node_bug = Some(bug);
         } else {
@@ -350,9 +391,21 @@ fn a_write_acknowledged_at_one_copy_is_caught() {
 
 #[test]
 fn a_hint_dropped_before_it_is_handed_back_is_caught() {
-    let (seed, broke) = caught(Bug::HintDroppedEarly, true);
+    // Rounds would bring the owner what a dropped hint named: the hints alone are checked.
+    let (seed, broke) = caught_with(Bug::HintDroppedEarly, true, false);
     assert!(
         broke.iter().any(|v| v.contains("owner")),
+        "seed {seed}: {broke:#?}"
+    );
+}
+
+#[test]
+fn a_write_that_leaves_the_digests_as_they_were_is_caught() {
+    let (seed, broke) = caught(Bug::DigestNotUpdated, true);
+    assert!(
+        broke
+            .iter()
+            .any(|v| v.contains("differs from a scan") || v.contains("owners")),
         "seed {seed}: {broke:#?}"
     );
 }
