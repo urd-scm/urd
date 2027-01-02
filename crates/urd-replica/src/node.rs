@@ -54,6 +54,14 @@
 //! hint names that the node no longer holds (a region dropped, a bubble removed) has nothing
 //! to give back, and its hint is deleted. The node keeps its own copies: nothing is ever
 //! removed from a store but a namespace whole.
+//!
+//! # Anti-entropy
+//!
+//! A node built [`with_entropy`](StoreNode::with_entropy) also keeps digests of what it
+//! holds, runs rounds with its peers, and scrubs its stores (see [`crate::entropy`]). Its
+//! writes then pass each repository's gate shared, which a drop of a namespace and a clean
+//! close pass alone; each object stored marks its leaf of the digests stale, once durable;
+//! and the copies it found damaged are neither served nor counted.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -71,8 +79,10 @@ use urd_types::frame;
 use urd_types::object::ObjectType;
 
 use crate::RepoKey;
+use crate::entropy::{Entropy, Keeper};
 use crate::hints::{self, HINT_SCAN};
-use crate::map::NodeId;
+use crate::map::{ClusterMap, NodeId};
+use crate::transport::Transport;
 
 pub use crate::hints::HINT_PREFIX;
 
@@ -101,6 +111,8 @@ struct NodeInner<E: Env> {
     options: Options,
     /// The repositories open, by key. Opened under the lock, one at a time.
     repos: Mutex<BTreeMap<RepoKey, Local<E>>>,
+    /// The node's anti-entropy, if it runs one.
+    entropy: Option<Arc<Keeper>>,
     /// The deliberate bug, if any.
     #[cfg(feature = "bugs")]
     bug: Option<crate::Bug>,
@@ -131,6 +143,7 @@ impl<E: Env> StoreNode<E> {
                 root: root.to_path_buf(),
                 options,
                 repos: Mutex::new(BTreeMap::new()),
+                entropy: None,
                 #[cfg(feature = "bugs")]
                 bug: None,
             }),
@@ -149,9 +162,59 @@ impl<E: Env> StoreNode<E> {
                 root: inner.root.clone(),
                 options: inner.options.clone(),
                 repos: Mutex::new(BTreeMap::new()),
+                entropy: inner.entropy.clone(),
                 bug: Some(bug),
             }),
         }
+    }
+
+    /// The same node, running anti-entropy with `config` (see [`crate::entropy`]): it reads
+    /// the owners of each key from `map`, and reaches its peers through `transport`, whose
+    /// calls come from it. [`StoreNode::run_entropy`] runs its rounds and its scrubber.
+    #[must_use]
+    pub fn with_entropy<M: ClusterMap, T: Transport>(
+        self,
+        map: M,
+        transport: T,
+        config: Entropy,
+    ) -> Self {
+        let inner = &self.inner;
+        Self {
+            inner: Arc::new(NodeInner {
+                env: inner.env.clone(),
+                id: inner.id,
+                root: inner.root.clone(),
+                options: inner.options.clone(),
+                repos: Mutex::new(BTreeMap::new()),
+                entropy: Some(Arc::new(Keeper::new(map, transport, config))),
+                #[cfg(feature = "bugs")]
+                bug: inner.bug,
+            }),
+        }
+    }
+
+    /// The node's anti-entropy, if it runs one.
+    pub(crate) fn keeper(&self) -> Option<&Arc<Keeper>> {
+        self.inner.entropy.as_ref()
+    }
+
+    /// The deliberate bug, if any.
+    #[cfg(feature = "bugs")]
+    pub(crate) fn bug(&self) -> Option<crate::Bug> {
+        self.inner.bug
+    }
+
+    /// Whether a round adds to namespaces that are not live: the deliberate bug
+    /// [`Bug::Resurrects`](crate::Bug::Resurrects).
+    #[cfg_attr(
+        not(feature = "bugs"),
+        expect(
+            clippy::unused_self,
+            reason = "bugs are planted with the feature `bugs` alone"
+        )
+    )]
+    pub(crate) fn resurrects(&self) -> bool {
+        planted!(self.inner.bug, Resurrects)
     }
 
     /// Whether a handoff deletes its hints before the owner answered: the deliberate bug
@@ -201,15 +264,25 @@ impl<E: Env> StoreNode<E> {
             opened => opened,
         };
         let local = opened.map_err(StoreError::failed)?;
+        if let Some(keeper) = self.keeper()
+            && let Err(error) = self.load_trees(keeper, repo, &local).await
+        {
+            // The failure to report is the load's.
+            let _ = local.close().await;
+            return Err(error);
+        }
         repos.insert(*repo, local.clone());
         Ok(Some(local))
     }
 
     /// Closes the repository `repo` if a call met a failure of its disk: its stores stop
     /// there, and only opening again finds what the disk holds.
-    async fn after(&self, repo: &RepoKey, failed: bool) {
+    pub(crate) async fn after(&self, repo: &RepoKey, failed: bool) {
         if !failed {
             return;
+        }
+        if let Some(keeper) = self.keeper() {
+            keeper.sets.forget(repo);
         }
         let local = self.inner.repos.lock().await.remove(repo);
         if let Some(local) = local {
@@ -218,13 +291,35 @@ impl<E: Env> StoreNode<E> {
         }
     }
 
-    /// Closes every repository open.
+    /// Closes every repository open: on a node that runs anti-entropy, each behind its
+    /// gate, once its digests are written (see [`crate::entropy`]).
     pub async fn close(&self) {
         let repos = std::mem::take(&mut *self.inner.repos.lock().await);
-        for local in repos.into_values() {
+        for (repo, local) in repos {
+            if let Some(keeper) = self.keeper() {
+                let gate = keeper.gate(&repo);
+                let _alone = gate.write().await;
+                // Digests not written are built again at the next opening.
+                let _ = self.save_trees(keeper, &repo, &local).await;
+                keeper.sets.forget(&repo);
+                let _ = local.close().await;
+                continue;
+            }
             // Each store reports its own failures to the calls that met them.
             let _ = local.close().await;
         }
+    }
+
+    /// The gate of `repo`, passed shared, on a node that runs anti-entropy.
+    async fn shared(&self, repo: &RepoKey) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let gate = self.keeper()?.gate(repo);
+        Some(gate.read_owned().await)
+    }
+
+    /// The gate of `repo`, passed alone, on a node that runs anti-entropy.
+    async fn alone(&self, repo: &RepoKey) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        let gate = self.keeper()?.gate(repo);
+        Some(gate.write_owned().await)
     }
 
     /// The keys of the repositories on the node's disk, in their order.
@@ -279,20 +374,25 @@ impl<E: Env> StoreNode<E> {
         frames: &[Arc<[u8]>],
         hint: Option<NodeId>,
     ) -> Result<Vec<Result<Put, StoreError>>, StoreError> {
+        let _shared = self.shared(repo).await;
         let Some(local) = self.repository(repo, true).await? else {
             return Err(StoreError::failed("the repository was not made"));
         };
-        let puts = frames.iter().map(|frame| put_frame(&local, ns, frame));
-        let mut answers = futures_util::future::join_all(puts).await;
+        let kept = self.store_frames(&local, repo, ns, frames).await;
+        // A frame refused is the writer's fault, not the store's: the store stays open.
+        let mut failure = kept.iter().any(|kept| matches!(kept, Kept::Failed(_)));
+        let mut answers: Vec<Result<Put, StoreError>> =
+            kept.into_iter().map(Kept::answer).collect();
         if let Some(absent) = hint {
             let hinted = hints::hint_objects(&local, absent, ns, frames, &answers).await;
             if let Err(error) = hinted {
+                failure |= !error.is_refusal();
                 for answer in answers.iter_mut().filter(|answer| answer.is_ok()) {
                     *answer = Err(error.clone());
                 }
             }
         }
-        self.after(repo, answers.iter().any(failed)).await;
+        self.after(repo, failure).await;
         Ok(answers)
     }
 
@@ -311,7 +411,11 @@ impl<E: Env> StoreNode<E> {
             return Ok(ids.iter().map(|_| Ok(None)).collect());
         };
         let reads = ids.iter().map(|id| local.frame_in(ns, *id));
-        let frames = futures_util::future::join_all(reads).await;
+        let mut frames = futures_util::future::join_all(reads).await;
+        if let Some(keeper) = self.keeper() {
+            self.mind_damage(keeper, repo, &local, ns, ids, &mut frames)
+                .await;
+        }
         Ok(frames)
     }
 
@@ -329,8 +433,14 @@ impl<E: Env> StoreNode<E> {
         let Some(local) = self.repository(repo, false).await? else {
             return Ok(vec![false; ids.len()]);
         };
-        let held = local.has_many_in(ns, ids).await;
+        let mut held = local.has_many_in(ns, ids).await;
         self.after(repo, failed(&held)).await;
+        if let (Some(keeper), Ok(held)) = (self.keeper(), &mut held) {
+            self.load_damaged(keeper, repo, &local).await?;
+            for (id, yes) in ids.iter().zip(held.iter_mut()) {
+                *yes &= keeper.sets.is_damaged(repo, ns, *id) != Some(true);
+            }
+        }
         held
     }
 
@@ -346,6 +456,7 @@ impl<E: Env> StoreNode<E> {
         records: Vec<(Vec<u8>, Vec<u8>)>,
         hint: Option<NodeId>,
     ) -> Result<Vec<SetOnce>, StoreError> {
+        let _shared = self.shared(repo).await;
         let Some(local) = self.repository(repo, true).await? else {
             return Err(StoreError::failed("the repository was not made"));
         };
@@ -353,7 +464,7 @@ impl<E: Env> StoreNode<E> {
             Some(_) => records.iter().map(|(key, _)| key.clone()).collect(),
             None => Vec::new(),
         };
-        let mut set = local.set_records(records).await;
+        let mut set = self.store_records(&local, repo, records).await;
         if let (Some(absent), Ok(_)) = (hint, &set)
             && let Err(error) = hints::hint_records(&local, absent, &keys).await
         {
@@ -416,15 +527,175 @@ impl<E: Env> StoreNode<E> {
     }
 }
 
-/// Checks `bytes`, one whole frame, and stores its object in `ns` of `local`, keeping the
-/// frame as it came if the store may.
-async fn put_frame<E: Env>(
-    local: &Local<E>,
-    ns: &Namespace,
-    bytes: &[u8],
-) -> Result<Put, StoreError> {
-    let (ty, id, object) = unframe(bytes)?;
-    local.put_frame_in(ns, ty, id, object, bytes.to_vec()).await
+/// A frame read: the type, the id and the bytes of its object, or why not.
+type Unframed = Result<(ObjectType, Hash, Vec<u8>), StoreError>;
+
+/// What became of a frame a write or a pull handed to [`StoreNode::store_frames`].
+pub(crate) enum Kept {
+    /// Stored, or there already: durable.
+    Put(Put),
+    /// Refused: the frame does not decode whole, or its object hashes to another id. The
+    /// store is not at fault.
+    Bad(StoreError),
+    /// The store failed: its disk, or its copy is damaged still.
+    Failed(StoreError),
+}
+
+impl Kept {
+    /// As a put answers it.
+    fn answer(self) -> Result<Put, StoreError> {
+        match self {
+            Self::Put(put) => Ok(put),
+            Self::Bad(error) | Self::Failed(error) => Err(error),
+        }
+    }
+}
+
+impl<E: Env> StoreNode<E> {
+    /// Checks each of `frames`, each one whole frame, and stores its object in `ns` of
+    /// `local`, keeping the frame as it came if the store may, all at once, so that one
+    /// sync makes them durable. On a node that runs anti-entropy, each object stored marks
+    /// its leaf stale, once durable, and one whose copy was found damaged is first handed
+    /// to the index, so that the store checks the copy it holds and replaces it, then read
+    /// back whole: its mark goes once the copy checks.
+    pub(crate) async fn store_frames(
+        &self,
+        local: &Local<E>,
+        repo: &RepoKey,
+        ns: &Namespace,
+        frames: &[Arc<[u8]>],
+    ) -> Vec<Kept> {
+        let parsed: Vec<Unframed> = frames.iter().map(|frame| unframe(frame)).collect();
+        let keeper = self.keeper();
+        let mut healing = Vec::new();
+        if let Some(keeper) = keeper {
+            if let Err(error) = self.load_damaged(keeper, repo, local).await {
+                return frames.iter().map(|_| Kept::Failed(error.clone())).collect();
+            }
+            healing = parsed
+                .iter()
+                .filter_map(|p| p.as_ref().ok().map(|(_, id, _)| *id))
+                .filter(|id| keeper.sets.is_damaged(repo, ns, *id) == Some(true))
+                .collect();
+            if !healing.is_empty()
+                && let Err(error) = local.index_now(ns).await
+            {
+                let refused = error.is_refusal();
+                let kept = |error: StoreError| {
+                    if refused {
+                        Kept::Bad(error)
+                    } else {
+                        Kept::Failed(error)
+                    }
+                };
+                return frames.iter().map(|_| kept(error.clone())).collect();
+            }
+        }
+        let puts = parsed
+            .into_iter()
+            .zip(frames)
+            .map(|(parsed, frame)| async move {
+                let (ty, id, object) = parsed.map_err(Kept::Bad)?;
+                match local.put_frame_in(ns, ty, id, object, frame.to_vec()).await {
+                    Ok(put) => Ok((id, put)),
+                    Err(error) if error.is_refusal() => Err(Kept::Bad(error)),
+                    Err(error) => Err(Kept::Failed(error)),
+                }
+            });
+        let answers = futures_util::future::join_all(puts).await;
+        let Some(keeper) = keeper else {
+            return answers
+                .into_iter()
+                .map(|a| a.map_or_else(|k| k, |(_, put)| Kept::Put(put)))
+                .collect();
+        };
+        let stored: Vec<Hash> = answers
+            .iter()
+            .filter_map(|answer| match answer {
+                Ok((id, Put::Stored)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if !planted!(self.inner.bug, DigestNotUpdated) {
+            keeper.sets.mark_objects(repo, ns, &stored);
+        }
+        let mut kept = Vec::with_capacity(answers.len());
+        for answer in answers {
+            kept.push(match answer {
+                Ok((id, put)) if healing.contains(&id) => {
+                    self.heal(keeper, repo, local, ns, id, put).await
+                }
+                Ok((_, put)) => Kept::Put(put),
+                Err(kept) => kept,
+            });
+        }
+        kept
+    }
+
+    /// Reads back whole the object `id` of `ns` a write stored over a damaged copy, and
+    /// takes its mark away if it checks.
+    async fn heal(
+        &self,
+        keeper: &Keeper,
+        repo: &RepoKey,
+        local: &Local<E>,
+        ns: &Namespace,
+        id: Hash,
+        put: Put,
+    ) -> Kept {
+        match local.get_in(ns, id).await {
+            Ok(Some(_)) => match self.clear_damaged(keeper, repo, local, ns, id).await {
+                Ok(()) => Kept::Put(put),
+                Err(error) => Kept::Failed(error),
+            },
+            Ok(None) => Kept::Failed(StoreError::failed("the object stored is not found")),
+            Err(error) => Kept::Failed(error),
+        }
+    }
+
+    /// Sets `records` in `local`, in order: on a node that runs anti-entropy, a record set
+    /// marks the records of `repo` stale, once durable.
+    pub(crate) async fn store_records(
+        &self,
+        local: &Local<E>,
+        repo: &RepoKey,
+        records: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<SetOnce>, StoreError> {
+        let set = local.set_records(records).await;
+        if let Some(keeper) = self.keeper()
+            && !planted!(self.inner.bug, DigestNotUpdated)
+        {
+            // A failed call may have set its first records: marked too.
+            keeper.sets.mark_records(repo);
+        }
+        set
+    }
+
+    /// Answers "absent" for the copies of `ids` found damaged, and marks damaged those a
+    /// read of `frames` found so.
+    async fn mind_damage(
+        &self,
+        keeper: &Keeper,
+        repo: &RepoKey,
+        local: &Local<E>,
+        ns: &Namespace,
+        ids: &[Hash],
+        frames: &mut [Result<Option<Vec<u8>>, StoreError>],
+    ) {
+        if self.load_damaged(keeper, repo, local).await.is_err() {
+            return;
+        }
+        for (id, frame) in ids.iter().zip(frames.iter_mut()) {
+            if keeper.sets.is_damaged(repo, ns, *id) == Some(true) {
+                *frame = Ok(None);
+            } else if let Err(error) = frame
+                && urd_local::is_damage(error)
+            {
+                // A mark not written leaves the copy for the scrubber to find.
+                let _ = self.mark_damaged(keeper, repo, local, ns, *id).await;
+            }
+        }
+    }
 }
 
 /// The type, the id and the bytes of the object of `bytes`, one whole frame, as given: its
@@ -456,6 +727,7 @@ impl<E: Env> StoreNode<E> {
     ///
     /// Those of [`ObjectBackend::drop_region`].
     pub async fn drop_region(&self, repo: &RepoKey, region: &RegionId) -> Result<(), StoreError> {
+        let _alone = self.alone(repo).await;
         let Some(local) = self.repository(repo, false).await? else {
             return Ok(());
         };
@@ -515,6 +787,7 @@ impl<E: Env> StoreNode<E> {
         repo: &RepoKey,
         bubbles: &[BubbleId],
     ) -> Result<(), StoreError> {
+        let _alone = self.alone(repo).await;
         let Some(local) = self.repository(repo, true).await? else {
             return Err(StoreError::failed("the repository was not made"));
         };
@@ -549,6 +822,7 @@ impl<E: Env> StoreNode<E> {
         repo: &RepoKey,
         bubbles: &[BubbleId],
     ) -> Result<(), StoreError> {
+        let _alone = self.alone(repo).await;
         let Some(local) = self.repository(repo, false).await? else {
             return Ok(());
         };

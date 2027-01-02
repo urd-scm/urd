@@ -61,7 +61,7 @@ fn record_key(absent: NodeId, record: &[u8]) -> Vec<u8> {
 }
 
 /// Writes `ns` as a hint's key holds it.
-fn encode_namespace(ns: &Namespace, out: &mut Vec<u8>) {
+pub(crate) fn encode_namespace(ns: &Namespace, out: &mut Vec<u8>) {
     let region = |region: &RegionId, out: &mut Vec<u8>| {
         // A region's id is at most 64 bytes.
         let id = region.as_str().as_bytes();
@@ -88,7 +88,7 @@ fn encode_namespace(ns: &Namespace, out: &mut Vec<u8>) {
 
 /// Reads a namespace as a hint's key holds it, at the start of `bytes`: the namespace, and
 /// the rest of `bytes`.
-fn decode_namespace(bytes: &[u8]) -> Option<(Namespace, &[u8])> {
+pub(crate) fn decode_namespace(bytes: &[u8]) -> Option<(Namespace, &[u8])> {
     let (&kind, rest) = bytes.split_first()?;
     let bubble = |rest: &[u8]| -> Option<(BubbleId, usize)> {
         let id: [u8; BubbleId::LEN] = rest.get(..BubbleId::LEN)?.try_into().ok()?;

@@ -7,6 +7,7 @@
 //! their certificate is not revoked.
 
 use urd_env::Env;
+use urd_store::StoreError;
 
 use crate::message::{Request, Response};
 use crate::node::StoreNode;
@@ -61,13 +62,19 @@ impl<E: Env> StoreService<E> {
                 .hints()
                 .await
                 .map(|counts| Response::Hints(counts.into_iter().collect())),
+            request @ (Request::Sets { .. }
+            | Request::Digest { .. }
+            | Request::Ids { .. }
+            | Request::Pull { .. }
+            | Request::Entropy
+            | Request::Audit) => self.entropy(request).await,
             other => self.namespaces(other).await,
         };
         answer.unwrap_or_else(Response::Failed)
     }
 
     /// Answers the requests about whole namespaces: regions and bubbles.
-    async fn namespaces(&self, request: Request) -> Result<Response, urd_store::StoreError> {
+    async fn namespaces(&self, request: Request) -> Result<Response, StoreError> {
         let node = &self.node;
         let done = |()| Response::Done;
         match request {
@@ -97,12 +104,58 @@ impl<E: Env> StoreService<E> {
             Request::BubbleBytes { repo, bubble } => {
                 node.bubble_bytes(&repo, &bubble).await.map(Response::Bytes)
             }
-            Request::Put { .. }
-            | Request::Get { .. }
-            | Request::Has { .. }
-            | Request::SetRecords { .. }
-            | Request::GetRecords { .. }
-            | Request::Hints => Err(urd_store::StoreError::failed("not a request of namespaces")),
+            _ => Err(StoreError::failed("not a request of namespaces")),
+        }
+    }
+
+    /// Answers the requests of anti-entropy (see [`crate::entropy`]): refused by a node
+    /// that runs none.
+    async fn entropy(&self, request: Request) -> Result<Response, StoreError> {
+        let node = &self.node;
+        let keeper = node
+            .keeper()
+            .cloned()
+            .ok_or_else(|| StoreError::failed("the node runs no anti-entropy"))?;
+        match request {
+            Request::Sets { peer, epoch } => {
+                if epoch != keeper.map().epoch {
+                    return Err(StoreError::failed(format!(
+                        "a round in the map of epoch {epoch}, and the node's is {}",
+                        keeper.map().epoch
+                    )));
+                }
+                node.set_roots(&keeper, peer).await.map(Response::Sets)
+            }
+            Request::Digest {
+                repo,
+                set,
+                peer,
+                nodes,
+            } => node
+                .digests(&keeper, &repo, &set, peer, &nodes)
+                .await
+                .map(Response::Digests),
+            Request::Ids {
+                repo,
+                set,
+                peer,
+                leaves,
+            } => node
+                .listing(&keeper, &repo, &set, peer, &leaves)
+                .await
+                .map(Response::Ids),
+            Request::Pull {
+                repo,
+                set,
+                from,
+                wanted,
+            } => node
+                .pull(&keeper, from, &repo, &set, wanted)
+                .await
+                .map(Response::Pulled),
+            Request::Entropy => Ok(Response::Entropy(Box::new(keeper.metrics()))),
+            Request::Audit => node.audit(&keeper).await.map(Response::Audit),
+            _ => Err(StoreError::failed("not a request of anti-entropy")),
         }
     }
 }
