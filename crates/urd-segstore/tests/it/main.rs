@@ -11,6 +11,7 @@ mod deferred;
 mod determinism;
 mod foreign_marks;
 mod frames;
+mod ids;
 mod index;
 mod memory;
 mod older;

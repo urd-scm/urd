@@ -281,6 +281,41 @@ impl Index {
         read.value.map(|entry| decoded(id, &entry)).transpose()
     }
 
+    /// The entries of the ids between `start` and `end`, in the order of the ids, at most
+    /// `limit`: each id with where its frame is, whatever the mark. The caller keeps those
+    /// it trusts.
+    pub(crate) async fn entries(
+        &self,
+        start: Bound<Hash>,
+        end: Bound<Hash>,
+        limit: usize,
+    ) -> Result<Vec<(Hash, Found)>, MetaError> {
+        let key = |id: Hash| self.entry_key(id);
+        let start = match start {
+            Bound::Included(id) => Bound::Included(key(id)),
+            Bound::Excluded(id) => Bound::Excluded(key(id)),
+            Bound::Unbounded => Bound::Included(self.key(ENTRY, &[])),
+        };
+        let end = match end {
+            Bound::Included(id) => Bound::Included(key(id)),
+            Bound::Excluded(id) => Bound::Excluded(key(id)),
+            Bound::Unbounded => Bound::Excluded(self.key(ENTRY + 1, &[])),
+        };
+        let page = self.store.scan(KeyRange::new(start, end), limit).await?;
+        let skip = self.prefix.len() + 1;
+        page.value
+            .into_iter()
+            .map(|(key, entry)| {
+                let bytes: [u8; Hash::LEN] = key
+                    .get(skip..)
+                    .and_then(|rest| rest.try_into().ok())
+                    .ok_or_else(|| MetaError::Corrupt("a key of the index's entries".to_owned()))?;
+                let id = Hash::from_bytes(bytes);
+                Ok((id, decoded(id, &entry)?))
+            })
+            .collect()
+    }
+
     /// The entry of each of `ids`, in the order given, if the index holds one: in one read
     /// of its store ([`MetaBackend::get_many`]), where a lookup of each would make one read
     /// of each. The caller bounds the list.
