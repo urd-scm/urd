@@ -232,7 +232,7 @@ mod tests {
         Engine, LandMerger, LandRefusal, LandRequest, Landed, RefRules, RepoApi, SyntaxFuture,
         WorkspaceName,
     };
-    use urd_env::sim::{SimBuilder, SimEnv};
+    use urd_env::sim::{DiskFaults, SimBuilder, SimEnv};
     use urd_local::{Local, Options};
     use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
     use urd_types::id::{ChangesetId, ContentId};
@@ -299,8 +299,8 @@ mod tests {
 
     /// The workspace `name`, made at `base` with one changeset writing `file`: the request
     /// to land it onto `main`.
-    async fn work<M: MetaBackend>(
-        engine: &TestEngine<M>,
+    async fn work<O: ObjectBackend, M: MetaBackend>(
+        engine: &Engine<SimEnv, O, M>,
         name: &str,
         base: ChangesetId,
         file: &str,
@@ -509,5 +509,95 @@ mod tests {
                 "the lands took {beside:?} beside a merge of ten seconds, {alone:?} alone"
             );
         });
+    }
+
+    /// A repository whose writes go through a coalescer, on a disk whose every sync takes
+    /// [`SYNC`]: so that a batch waits that long for its barrier.
+    async fn held_back(
+        env: &SimEnv,
+    ) -> (
+        Engine<SimEnv, crate::durable::Objects<SimEnv>, impl MetaBackend>,
+        ChangesetId,
+        Arc<Coalescer<SimEnv>>,
+    ) {
+        let local = Local::init(env.clone(), Path::new("/repo"), Options::default())
+            .await
+            .unwrap();
+        let coalescer = Coalescer::new("repo", local);
+        let (engine, _) = Engine::init(env.clone(), coalescer.objects(), coalescer.meta())
+            .await
+            .unwrap();
+        engine
+            .put_contents((0..10).map(content).collect())
+            .await
+            .unwrap();
+        let (bytes, root) = changeset(None, "base", 0);
+        engine.put_changesets(vec![bytes]).await.unwrap();
+        engine
+            .make_ref(&RefName::new("main").unwrap(), root, RefRules::default())
+            .await
+            .unwrap();
+        (engine, root, coalescer)
+    }
+
+    const SYNC: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Whether `answer` answered at once as a land whose task stopped.
+    async fn stopped(answer: LandAnswer) -> bool {
+        let answered = tokio::time::timeout(std::time::Duration::from_millis(1), answer).await;
+        matches!(
+            answered.map(LandOutcome::answer),
+            Ok(Some(Err(Error::Refused(Refusal::ChangedDuringCall))))
+        )
+    }
+
+    #[test]
+    fn a_land_whose_task_is_cut_is_answered_and_its_queue_leaves() {
+        let mut sim = SimBuilder::new(1)
+            .duration(std::time::Duration::from_secs(3600))
+            .build();
+        sim.client("test", |env: SimEnv| async move {
+            let (engine, root, coalescer) = held_back(&env).await;
+            let tasks = Arc::new(Tasks::new());
+            let landers = Arc::new(Landers::new(2, Some(coalescer), Some(Arc::clone(&tasks))));
+            let engine = engine.with_lander(landers.clone());
+            let mut requests = Vec::new();
+            for n in 1..=6 {
+                requests.push(work(&engine, &format!("w{n}"), root, &format!("f{n}"), n).await);
+            }
+            let late = requests.pop().unwrap();
+            // A batch of two waits for its barrier, three lands behind it, as the
+            // repository's tasks are cut.
+            let answers: Vec<LandAnswer> = requests
+                .into_iter()
+                .map(|request| landers.land(LandMember::new(engine.clone(), request)))
+                .collect();
+            tokio::time::sleep(SYNC / 10).await;
+            assert_eq!(landers.sizes(), BTreeMap::from([(2, 1)]));
+            tasks.end(Some(tokio::time::Instant::now())).await;
+            assert_eq!(landers.running(), 0, "the queue of the task cut stayed");
+            for (n, answer) in answers.into_iter().enumerate() {
+                assert!(stopped(answer).await, "land {n} was not answered at once");
+            }
+            // Once the set ended, a land is answered at once, and leaves no queue.
+            let answer = landers.land(LandMember::new(engine.clone(), late));
+            assert!(
+                stopped(answer).await,
+                "the late land was not answered at once"
+            );
+            assert_eq!(landers.running(), 0, "the queue of the task refused stayed");
+            Ok(())
+        })
+        .unwrap();
+        sim.set_disk_faults(
+            "test",
+            DiskFaults {
+                min_sync_latency: SYNC,
+                max_sync_latency: SYNC,
+                ..DiskFaults::default()
+            },
+        )
+        .unwrap();
+        sim.run().unwrap();
     }
 }
