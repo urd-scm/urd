@@ -3,12 +3,14 @@
 //! node that leaves is demoted, then removed, group by group, the directory last, then
 //! forgotten. The checks of every run then say that the memberships are the directory's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
 use urd_raft::{GroupStatus, SnapshotSending};
 
-use super::{Faults, Scripted, Setup, World, checks, run_and_check};
+use super::front::Ask;
+use super::{Faults, Scripted, Setup, Shared, World, checks, run_and_check};
 
 fn quiet(seed: u64) -> Setup {
     Setup {
@@ -164,14 +166,10 @@ fn a_group_removed_in_the_directory_is_deleted_on_every_node() {
     let mut world = World::start(&setup);
     world.run_clients();
     world.settle(Duration::from_secs(2));
-    world
-        .shared
-        .borrow_mut()
-        .admin
-        .push_back(super::front::Ask::RemoveGroup);
+    world.shared.borrow_mut().admin.push_back(Ask::RemoveGroup);
     world.settle(Duration::from_secs(3));
     for node in 1..=3 {
-        let log = std::path::Path::new("/data/groups/0000000000000001/raft/log.redb");
+        let log = Path::new("/data/groups/0000000000000001/raft/log.redb");
         let left = world.sim.read_file(&super::host(node), log).unwrap();
         assert!(left.is_none(), "node {node} kept its replica");
     }
@@ -180,4 +178,86 @@ fn a_group_removed_in_the_directory_is_deleted_on_every_node() {
     assert!(report.map.as_ref().unwrap().removed.contains(&1));
     assert!(!report.groups.contains_key(&1));
     assert!(checks::is_clean(&borrowed.violations));
+}
+
+/// A node marked leaving just after its promotion in a group, before the group's leader
+/// reported it to the directory: the group's record does not hold it yet, and it is a
+/// voter of the committed membership. It keeps its replica until the leader took it out of
+/// the voters and said so in the record; then it deletes it, and the directory forgets it.
+///
+/// The founders apply the directory every 2 s, so that the leader's report comes long after
+/// the promotion; the node that leaves, every 50 ms, so that it sees itself leaving before.
+#[test]
+fn a_node_marked_leaving_before_its_promotion_is_reported_keeps_its_replica() {
+    let setup = Setup {
+        spares: 1,
+        domains: vec!["a", "b", "c", "d"],
+        clients: 0,
+        ticks: BTreeMap::from([(1, 2_000), (2, 2_000), (3, 2_000)]),
+        ..quiet(6)
+    };
+    let mut world = World::start(&setup);
+    let domain = super::member(&setup, 4).domain;
+    world.shared.borrow_mut().started.insert(4);
+    let join = Ask::Join { node: 4, domain };
+    world.shared.borrow_mut().admin.push_back(join);
+    world.sim.restart(&super::host(4)).unwrap();
+    run_until(&mut world, "node 4 promoted in group 1", |shared| {
+        committed_voters(shared, 1).contains(&4)
+    });
+    let mut borrowed = world.shared.borrow_mut();
+    borrowed.leaving.insert(4);
+    borrowed.admin.push_back(Ask::Leave(4));
+    drop(borrowed);
+    run_until(&mut world, "node 4 sees itself leaving", |shared| {
+        let map = shared
+            .reports
+            .get(&4)
+            .and_then(|report| report.map.as_ref());
+        map.is_some_and(|map| map.members.get(&4).is_some_and(|member| member.leaving))
+    });
+    let borrowed = world.shared.borrow();
+    let map = borrowed.reports[&4].map.clone().unwrap();
+    assert!(
+        !map.groups[&1].holds(4),
+        "the record of group 1 holds node 4 already: {:?}",
+        map.groups[&1]
+    );
+    assert!(committed_voters(&borrowed, 1).contains(&4));
+    drop(borrowed);
+    world.drain_admin();
+    world.settle(Duration::from_secs(20));
+    let log = Path::new("/data/groups/0000000000000001/raft/log.redb");
+    let kept = world.sim.read_file(&super::host(4), log).unwrap();
+    assert!(
+        kept.is_none(),
+        "node 4 kept its replica once out of group 1"
+    );
+    let run = world.finish();
+    let problems = checks::problems(&setup, &run);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let directory = run.end[&1].map.as_ref().unwrap();
+    assert!(directory.forgotten.contains(&4));
+}
+
+/// The voters of the last committed membership of `group` that a report shows, in every
+/// configuration if joint.
+fn committed_voters(shared: &Shared, group: u64) -> BTreeSet<u64> {
+    let status = shared
+        .reports
+        .values()
+        .filter_map(|report| report.groups.get(&group))
+        .max_by_key(|status| status.committed_membership_log_id);
+    status.map_or_else(BTreeSet::new, |status| {
+        status.committed_membership.voter_ids().collect()
+    })
+}
+
+/// Runs `world` until `done` holds, for at most a minute.
+fn run_until(world: &mut World, what: &str, done: impl Fn(&Shared) -> bool) {
+    let deadline = world.sim.elapsed() + Duration::from_secs(60);
+    while !done(&world.shared.borrow()) {
+        assert!(world.sim.elapsed() < deadline, "never: {what}");
+        world.sim.step().unwrap();
+    }
 }
