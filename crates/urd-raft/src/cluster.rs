@@ -19,19 +19,21 @@
 //!    of its first voters if the directory names it so (it then writes the group's first
 //!    entry, the same on every first voter), else empty, for the leader to fill;
 //! 2. **deletes the replica of each group removed** (its tombstone applied), and of each
-//!    group that no longer holds it once it is leaving;
+//!    group it is out of for good once it is leaving: whose record, written after it was
+//!    marked leaving, does not hold it (see [`crate::directory`]);
 //! 3. **for each group it leads**, the directory included, makes one step of its
-//!    membership toward the directory's, and once there, reports it to the directory. It
-//!    reads the directory for this through its leader (a linearizable read), not from its
-//!    replica, which may lag: a leader whose target is stale would add back to its group a
-//!    node that left.
+//!    membership toward the directory's, and once there, reports it to the directory, once
+//!    an entry of its own term is applied. It reads the directory for this through its
+//!    leader (a linearizable read), not from its replica, which may lag: a leader whose
+//!    target is stale would add back to its group a node that left.
 //!
 //! # Membership changes
 //!
 //! A group's target is the directory's: its voters are the first five active meta members
 //! by failure domain then by joining order, its learners the other active meta members
 //! (see [`ClusterMap::voters`]). The directory keeps a leaving member as a learner until no
-//! group holds it: a node leaves the directory last. The leader of a group makes one
+//! group holds it, and every group's record says so, written after it was marked leaving:
+//! a node leaves the directory last. The leader of a group makes one
 //! change at a time, each through openraft's joint consensus, each conditional on the
 //! membership it read (openraft's `LastMembershipLogId` precondition), in this order:
 //!
@@ -60,9 +62,9 @@
 //! - A report to the directory is a transaction conditional on the epoch: a stale one fails
 //!   and is made again.
 //! - A replica is opened only for a group listed, and deleted only once the directory
-//!   says it is removed, or once it no longer holds this leaving node: a directory replica
-//!   that went back to an older state after a power cut says neither of a group it should
-//!   keep.
+//!   says it is removed, or once a record of the group written after this node was marked
+//!   leaving no longer holds it: a directory replica that went back to an older state
+//!   after a power cut says neither of a group it should keep.
 //! - A replica deleted never comes back. Before it deletes one, the node marks the group
 //!   in `left/`, durably (the file, then its folder synced), and it never opens a replica
 //!   of a group marked: a directory replica that went back after a power cut may list the
@@ -575,17 +577,14 @@ impl<E: Env> MetaNode<E> {
         Ok(())
     }
 
-    /// Deletes the replica of each group removed, and, on a leaving node, of each group
-    /// that no longer holds it, each marked first as left. A group whose replica is deleted
-    /// whole, or removed and found with no replica here, is not looked at again.
+    /// Deletes the replica of each group removed, and, on a leaving node, of each group it
+    /// is out of for good ([`ClusterMap::out_of`]), each marked first as left. A group
+    /// whose replica is deleted whole, or removed and found with no replica here, is not
+    /// looked at again.
     async fn delete_removed(&self, map: &ClusterMap) -> Result<(), MetaError> {
         let me = self.node();
-        let leaving = map.members.get(&me).is_some_and(|member| member.leaving);
         let mut doomed: BTreeSet<GroupId> = map.removed.clone();
-        if leaving {
-            let gone = map.groups.iter().filter(|(_, record)| !record.holds(me));
-            doomed.extend(gone.map(|(&id, _)| id));
-        }
+        doomed.extend(map.groups.keys().filter(|&&id| map.out_of(id, me)));
         for id in doomed {
             if lock(&self.inner.settled).contains(&id) {
                 continue;
@@ -655,15 +654,22 @@ impl<E: Env> MetaNode<E> {
     }
 
     /// One step of the directory's own membership, led by this node: leaving members stay
-    /// in it, as learners, until no group holds them, and are then forgotten.
+    /// in it, as learners, until they are out of every group for good, and are then
+    /// forgotten. A member forgotten has no revision to tell its marks by: it would never
+    /// delete the replicas left.
     async fn lead_directory(&self, map: &ClusterMap, status: &GroupStatus) {
         let voters = map.voters();
         let mut wanted: BTreeSet<u64> = voters.union(&map.learners()).copied().collect();
         let held = |id: &u64| map.groups.values().any(|record| record.holds(*id));
+        // Kept, never added: a member that is no meta node is in no membership.
+        let unsettled = |id: &u64| {
+            status.membership.get_node(id).is_some()
+                && map.groups.keys().any(|&group| !map.out_of(group, *id))
+        };
         let lingering = map
             .members
             .iter()
-            .filter(|(id, member)| member.leaving && held(id));
+            .filter(|(id, member)| member.leaving && (held(id) || unsettled(id)));
         wanted.extend(lingering.map(|(&id, _)| id));
         let target = Target {
             voters: &voters,
@@ -702,6 +708,16 @@ impl<E: Env> MetaNode<E> {
             map,
         };
         if self.step(group, status, &target).await {
+            return;
+        }
+        // A membership in the log of an older leader, which this one's lacks, may still
+        // commit until an entry of this leader's term does: a report before could say a
+        // node is out that such a membership holds.
+        let term = status
+            .applied
+            .as_ref()
+            .map(|applied| applied.leader_id.term);
+        if term != Some(status.term) {
             return;
         }
         let current = status.voters();
