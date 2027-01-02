@@ -160,6 +160,8 @@ struct Shared {
     token: Mutex<Option<Token>>,
     /// The nemesis asks the server to stop.
     stop: AtomicBool,
+    /// Whether the repository was made: a boot after makes it no more.
+    made: AtomicBool,
     /// The clients end.
     finishing: AtomicBool,
     /// Whether the server checks the repository at each boot after the first.
@@ -240,9 +242,11 @@ async fn server(env: SimEnv, shared: Arc<Shared>) -> io::Result<()> {
             Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
         }
     }
-    loop {
+    while !shared.made.load(Ordering::SeqCst) {
         match admin::create(&env, &dir, REPO).await {
-            Ok(_) | Err(CommandError::Create(CreateError::Exists { .. })) => break,
+            Ok(_) | Err(CommandError::Create(CreateError::Exists { .. })) => {
+                shared.made.store(true, Ordering::SeqCst);
+            }
             Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
         }
     }

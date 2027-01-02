@@ -37,6 +37,8 @@ fn a_follower_that_reads_its_own_state_is_caught_by_the_checker() {
 /// restarted, to a membership that still counts the voter removed since.
 #[test]
 fn a_node_that_counts_a_removed_voter_is_caught() {
+    // With no change of the registry, the last change the node applied before its restart
+    // is the membership's.
     let run = run(&Setup {
         founders: 4,
         domains: vec!["a", "b", "c", "d"],
@@ -45,6 +47,7 @@ fn a_node_that_counts_a_removed_voter_is_caught() {
         clients: 2,
         calls: 40,
         script: vec![(100, Scripted::Leave(4)), (3_000, Scripted::Restart(2))],
+        registry: 0,
         ..Setup::new(4)
     });
     let counted = run

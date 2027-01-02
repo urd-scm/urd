@@ -51,7 +51,7 @@ use urd_env::Env;
 use urd_proto::auth::v1 as pb;
 
 use crate::config::Login as LoginConfig;
-use crate::roster::Roster;
+use crate::copies::Copies;
 use crate::users::{self, User, UserName};
 
 /// The namespace of the signatures of sign-ins.
@@ -165,7 +165,7 @@ struct Bucket {
 /// What a challenge proves: that the holder of a key of a user signed it.
 #[derive(Clone, Debug)]
 pub(crate) struct Proven {
-    /// The user, who exists, as its file held it when the proof was checked.
+    /// The user, who exists, as the copy of the registry held it when the proof was checked.
     pub(crate) user: User,
     /// The key that signed, which the user holds.
     pub(crate) key: users::UserKey,
@@ -174,9 +174,9 @@ pub(crate) struct Proven {
 /// The sign-ins of a server: its challenges, and the key that signs its tokens.
 pub(crate) struct Login<E: Env> {
     env: E,
-    dir: std::path::PathBuf,
-    /// The users, read at each sign-in from their files.
-    roster: Arc<Roster>,
+    /// The copies of the users, read at each sign-in, and read again from the directory
+    /// before a sign-in is refused for a user or a key they don't hold.
+    copies: Arc<Copies>,
     key: Arc<RootKey>,
     config: LoginConfig,
     /// The addresses it takes sign-ins at: none if empty.
@@ -197,20 +197,18 @@ fn refused(error: &SshError) -> ConnectError {
 }
 
 impl<E: Env> Login<E> {
-    /// The sign-ins of the data folder `dir`, of the users of `roster`, whose tokens `key`
-    /// signs, taken at `addresses` (see [`addresses`]).
+    /// The sign-ins of the users of `copies`, whose tokens `key` signs, taken at
+    /// `addresses` (see [`addresses`]).
     pub(crate) fn new(
         env: E,
-        dir: &std::path::Path,
-        roster: Arc<Roster>,
+        copies: Arc<Copies>,
         key: Arc<RootKey>,
         config: LoginConfig,
         addresses: Vec<String>,
     ) -> Self {
         Self {
             env,
-            dir: dir.to_path_buf(),
-            roster,
+            copies,
             key,
             addresses,
             open: Mutex::new(VecDeque::new()),
@@ -382,8 +380,8 @@ impl<E: Env> Login<E> {
         }
         let name = UserName::new(user).map_err(|_| unauthenticated("not a user's name"))?;
         let held = self
-            .roster
-            .fresh(&self.env, &self.dir, &name)
+            .copies
+            .user_if(&name, |user| user.key(&open.key).is_some())
             .await
             .map_err(|error| {
                 tracing::error!(target: "urdd::login", user, %error, "can't read the user");

@@ -65,14 +65,17 @@
 
 mod accounts;
 pub mod admin;
+mod alone;
 mod calls;
 pub mod catalog;
 pub mod cluster;
 pub mod config;
 mod convert;
+mod copies;
 mod durable;
 pub mod folder;
 pub mod found;
+mod holding;
 mod lander;
 pub mod lifecycle;
 mod limits;
@@ -83,6 +86,8 @@ pub mod making;
 pub mod meta;
 pub mod minting;
 mod names;
+#[doc(hidden)]
+pub mod older;
 pub mod open_files;
 pub mod registry;
 mod repos;

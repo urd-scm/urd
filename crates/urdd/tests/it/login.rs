@@ -21,7 +21,7 @@ use common::signin::{add_key, challenge, failure, sign_in, sign_in_with};
 use common::{Running, folder_with, raw, run};
 use urd_auth::{Call, Op, Repos, Rights, Target, Verifier};
 use urd_engine::TransportKind;
-use urd_env::{Env as _, RealEnv};
+use urd_env::{Env as _, Fs as _, RealEnv};
 use urdd::config::Login;
 use urdd::users::{self, Access};
 use urdd::{Config, Server, folder, tokens};
@@ -512,14 +512,14 @@ fn a_server_that_knows_no_address_of_its_own_takes_no_sign_in() {
 }
 
 #[test]
-fn a_server_with_a_broken_user_file_does_not_start() {
+fn a_folder_of_an_older_version_with_a_broken_user_file_does_not_start() {
     run(async {
+        // Not imported yet: its users' files are read once, at its first start.
         let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
-        users::add(&RealEnv::new(), &dir, "ada", "urdd")
-            .await
-            .unwrap();
+        let users_dir = dir.join(users::USERS_DIR);
+        RealEnv::new().fs().create_dir_all(&users_dir).unwrap();
         common::write_file(
-            &dir.join(users::USERS_DIR).join("ada.toml"),
+            &users_dir.join("ada.toml"),
             b"[grants]\nmono = \"everything\"\n",
         );
         let error = Server::open(RealEnv::new(), &dir, urdd::Options::default())

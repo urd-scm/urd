@@ -27,6 +27,7 @@
 //! | `repos.trash_days` | integer | 30 | how many days a deleted repository stays in the trash, restorable, before the server purges it, at most 3,650 (see [`crate::lifecycle`]) |
 //! | `cluster.listen` | string | none | the address the node serves its cluster on: links with the other nodes, and joins on the node of the authority (see [`crate::cluster`]). None: no cluster served |
 //! | `cluster.cert_ttl` | string | `7d` | how long the certificates of nodes that this node's authority makes last, from `1h` to `30d`: each node renews its own at two thirds of its life |
+//! | `cluster.copy_lease` | string | `2s` | how long a node answers calls from its copy of the registry after it last knew it current, from `1s` to `60s`: past it, the node refuses calls until it caught up, and a change that takes rights away is answered once every node holds it or lost its lease (see [`crate::copies`]) |
 //!
 //! `tls` gives both keys or neither. Without it the server speaks plain HTTP, which it does
 //! only on a loopback address unless told otherwise at its start (see
@@ -103,7 +104,16 @@ pub struct Cluster {
     /// How long the certificates of nodes that this node's authority makes last: from
     /// [`MIN_CERT_TTL`] to [`MAX_CERT_TTL`].
     pub cert_ttl: Duration,
+    /// How long the node answers calls from its copy of the registry after it last knew
+    /// it current: from [`MIN_COPY_LEASE`] to [`MAX_COPY_LEASE`].
+    pub copy_lease: Duration,
 }
+
+/// The shortest lease of a copy of the registry: a second.
+pub const MIN_COPY_LEASE: Duration = Duration::from_secs(1);
+
+/// The longest lease of a copy of the registry: a minute.
+pub const MAX_COPY_LEASE: Duration = Duration::from_secs(60);
 
 /// The shortest life of a node's certificate: an hour.
 pub const MIN_CERT_TTL: Duration = Duration::from_hours(1);
@@ -116,6 +126,7 @@ impl Default for Cluster {
         Self {
             listen: None,
             cert_ttl: urd_ca::NODE_LIFETIME,
+            copy_lease: crate::copies::COPY_LEASE,
         }
     }
 }
@@ -135,8 +146,12 @@ impl Cluster {
              {listen}\
              # How long the certificates of nodes that this node's authority makes last, from\n\
              # 1h to 30d: each node renews its own at two thirds of its life.\n\
-             cert_ttl = \"{ttl}s\"\n",
+             cert_ttl = \"{ttl}s\"\n\
+             # How long this node answers calls from its copy of the registry after it last\n\
+             # knew it current, from 1s to 60s.\n\
+             copy_lease = \"{lease}s\"\n",
             ttl = self.cert_ttl.as_secs(),
+            lease = self.copy_lease.as_secs(),
         )
     }
 }
@@ -156,6 +171,15 @@ fn cluster(table: &DeTable<'_>) -> Result<Cluster, ConfigError> {
                     return Err(bad(&full, "must be from 1h to 30d"));
                 }
                 cluster.cert_ttl = ttl;
+            }
+            "copy_lease" => {
+                let text = string(&full, value.get_ref())?;
+                let lease = crate::tokens::parse_ttl(text)
+                    .map_err(|error| bad(&full, error.to_string()))?;
+                if !(MIN_COPY_LEASE..=MAX_COPY_LEASE).contains(&lease) {
+                    return Err(bad(&full, "must be from 1s to 60s"));
+                }
+                cluster.copy_lease = lease;
             }
             _ => return Err(bad(&full, "unknown key")),
         }

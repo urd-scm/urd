@@ -1,7 +1,7 @@
 //! The program itself: `urdd init`, `urdd repo create` on the folder, `urdd serve`, `urdd
 //! repo list` through the server, and a stop on SIGTERM that lets the server end cleanly;
-//! `urdd key public`, `urdd token mint`, of an operation or of the mint right, and the list
-//! of revoked tokens read again on SIGHUP.
+//! `urdd key public`, `urdd token mint`, of an operation or of the mint right, and `urdd
+//! token revoke` through the running server.
 
 #![cfg(unix)]
 #![allow(
@@ -172,7 +172,7 @@ fn the_program_refuses_plain_http_to_the_network() {
 }
 
 #[test]
-fn the_program_mints_tokens_and_reads_the_revoked_ones_again_on_sighup() {
+fn the_program_mints_tokens_and_revokes_them_through_the_running_server() {
     let scratch = Scratch::new();
     let dir = made(&scratch);
     let dir_arg = dir.to_str().unwrap();
@@ -234,23 +234,16 @@ fn the_program_mints_tokens_and_reads_the_revoked_ones_again_on_sighup() {
             Some(TransportKind::Denied)
         );
     });
-    let mut listed = read_file(&dir.join("revoked")).unwrap();
-    listed.extend_from_slice(format!("{id}\n").as_bytes());
-    write_file(&dir.join("revoked"), &listed);
-    // Not until the server reads the list again; then from its next call, which comes once
-    // the server has handled the signal.
-    run(async { client.has_contents(&[]).await.unwrap() });
+    // Revoked through the server: refused from its next call.
+    let revoked = urdd(&["token", "revoke", &id, "--dir", dir_arg]);
+    assert!(revoked.status.success(), "{revoked:?}");
+    let refused = run(async { kind(&client.has_contents(&[]).await) });
+    assert_eq!(refused, Some(TransportKind::Unauthenticated));
+    // A list written by hand is read no more, at a SIGHUP neither.
+    write_file(&dir.join("revoked"), b"");
     signal(&server, "-HUP");
-    let refused = run(async {
-        for _ in 0..1000 {
-            let answer = kind(&client.has_contents(&[]).await);
-            if answer.is_some() {
-                return answer;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        None
-    });
+    std::thread::sleep(Duration::from_millis(500));
+    let refused = run(async { kind(&client.has_contents(&[]).await) });
     assert_eq!(refused, Some(TransportKind::Unauthenticated));
 
     let stopped = terminate(server);

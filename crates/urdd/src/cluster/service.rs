@@ -198,6 +198,30 @@ impl<E: Env> pb::Cluster for Service<E> {
         }
     }
 
+    fn copied(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::CopiedRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::CopiedResponse>> + Send {
+        let peer = ctx.extensions().get::<Peer>().cloned();
+        let (revision, within_ms) = (request.revision, request.within_ms);
+        async move {
+            peer.ok_or_else(|| ConnectError::unauthenticated("a question comes on a link"))?;
+            let copies = self.node.copies().ok_or_else(|| {
+                ConnectError::failed_precondition("this node keeps no copies of the registry yet")
+            })?;
+            let within = Duration::from_millis(within_ms).min(super::copied::MAX_WAIT);
+            let held = copies
+                .caught_up(revision, within)
+                .await
+                .map_err(|error| ConnectError::unavailable(error.to_string()))?;
+            Response::ok(pb::CopiedResponse {
+                revision: held,
+                ..Default::default()
+            })
+        }
+    }
+
     fn hello(
         &self,
         ctx: RequestContext,

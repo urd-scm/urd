@@ -10,6 +10,7 @@ use urd_auth::{Call, Rights, Token};
 use urd_env::RealEnv;
 
 use super::*;
+use crate::copies::COPY_LEASE;
 use crate::roster::Roster;
 use crate::users::Access;
 
@@ -118,20 +119,16 @@ fn model(
     Ok(grants)
 }
 
-/// A key, the users in memory, their checker, and the mints of a folder that is never
-/// read.
+/// A key, the users in memory, their checker, and the mints of copies no directory
+/// fills.
 fn minter() -> (Arc<RootKey>, Arc<Roster>, Arc<Verifier>, Minter<RealEnv>) {
     let env = RealEnv::new();
     let key = Arc::new(RootKey::generate(&env).unwrap());
-    let roster = Arc::new(Roster::default());
+    let registry = Arc::new(Registry::default());
+    let roster = Roster::new(Arc::clone(&registry));
     let verifier = Arc::new(Verifier::new(key.public()).with_people(Arc::clone(&roster) as _));
-    let minter = Minter::new(
-        env,
-        Path::new("unread"),
-        Arc::clone(&roster),
-        Arc::clone(&key),
-        Arc::clone(&verifier),
-    );
+    let copies = Copies::new(registry, Arc::clone(&roster), None, 1, COPY_LEASE);
+    let minter = Minter::new(env, copies, Arc::clone(&key), Arc::clone(&verifier));
     (key, roster, verifier, minter)
 }
 
@@ -190,7 +187,7 @@ fn the_rights_of_a_minted_token_are_those_of_the_rule_in_every_case_of_the_world
     // Each token the rule leads to, as the checker reads it, its user as it was minted.
     let forge = credential_token(&key, &[Repos::All]);
     for (user, scope, op, grants) in tokens.into_values() {
-        roster.wrote(&user, Vec::new());
+        roster.put(&user);
         check_minted(&key, &verifier, &forge, (&scope, op), &grants);
     }
 }

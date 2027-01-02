@@ -63,6 +63,9 @@ pub(crate) struct Setup {
     pub(crate) script: Vec<(u64, Scripted)>,
     /// How often each node listed applies the directory, in ms, by id; 50 ms for the others.
     pub(crate) ticks: BTreeMap<u64, u64>,
+    /// How many entries of the directory's registry the clients change, beside the
+    /// repository's keys.
+    pub(crate) registry: u64,
 }
 
 /// What a script does.
@@ -115,6 +118,7 @@ impl Setup {
             ballast: 0,
             script: Vec::new(),
             ticks: BTreeMap::new(),
+            registry: 2,
         }
     }
 }

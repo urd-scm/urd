@@ -1,11 +1,12 @@
-//! The repositories of a data folder by their permanent ids: the record of each, and the
-//! table of their names that a server holds in memory.
+//! The repositories of a server by their permanent ids: the record of each, and the table
+//! of their names that a server holds in memory.
 //!
-//! A repository lives in `repos/<id>/`, its id 128 random bits written as 32 lowercase
-//! hexadecimal digits ([`RepoId`]), drawn when it is made and never changed. Its record,
-//! `repos/<id>/repo.toml`, holds its id again, its name, whether it is public, who made
-//! it, and when; and, once it was renamed or deleted, its old names and when it was
-//! deleted:
+//! A repository's data lives in `repos/<id>/` of the server that holds it, its id 128
+//! random bits written as 32 lowercase hexadecimal digits ([`RepoId`]), drawn when it is
+//! made and never changed. Its record, in the cluster's directory (see [`crate::copies`];
+//! `repos/<id>/repo.toml` in a folder of an older version, imported once), holds its id
+//! again, its name, whether it is public, who made it, and when; once it was renamed or
+//! deleted, its old names and when it was deleted; and the node that holds its data:
 //!
 //! ```toml
 //! id = "5f0c6e1d2a3b4c5d6e7f8091a2b3c4d5"
@@ -27,23 +28,24 @@
 //! | `old_names` | the names it had, the newest first, at most [`MAX_OLD_NAMES`]: a call that gives one reaches it, until another repository takes that name; absent if none |
 //! | `deleted` | when it was deleted, in seconds since 1970: it is in the trash, and no call reaches it but its restoring and its purge; absent if it is not |
 //! | `purging` | `true` once its purge began: the start that finds it finishes the purge; absent if not |
+//! | `holder` | the node of the server whose folder holds its data, in hexadecimal: in the copy the cluster's directory holds, never in a folder's file |
 //!
-//! **The records are the folder's table of names.** A server reads them all at its start
-//! ([`Registry::load`]), and refuses to start on a name two records hold, as a name or an
-//! old name; it keeps the table in memory, changed in the same step as each record it
-//! writes. A name is taken once: a server makes, renames and deletes one repository at a
-//! time, and a command that does so holds the folder's lock, each checking the table first.
-//! A record is written whole, as every file of the folder: to a draft, synced, renamed over
-//! it.
+//! **The records are the registry's table of names.** Every node serving calls holds the
+//! table in memory, built from the directory and kept by its watch ([`crate::copies`]).
+//! A name is taken once: each name is a key of the directory, and each making, renaming,
+//! deleting, restoring and purge is one transaction conditional on the keys it read, so
+//! that of two changes of one name at once, through one node or two, one fails and is
+//! made again from the table read again. A folder of an older version whose records hold
+//! a name twice is refused at its import.
 //!
 //! **Each repository of the table is in one state**, which its record and its marker say:
 //!
 //! | State | What says it | Calls that reach it |
 //! |---|---|---|
-//! | being made | the empty file `pending` beside its record | none: a start that finds it removes it with its grants ([`crate::folder::prepare`]) |
+//! | being made | the empty file `pending` in its directory, and no record | none: a start that finds it removes it ([`crate::holding`]) |
 //! | live | neither `deleted` nor `purging` | every call, by its name or an old name ([`Registry::resolve`]) |
 //! | in the trash | `deleted` | its restoring and its purge alone, by its name ([`Registry::trashed`]); to every other call it is not there |
-//! | being purged | `purging` | none: its purge finishes, at a start if it was cut short ([`crate::lifecycle`]) |
+//! | being purged | `purging` | none: the server that holds it finishes its purge, at a start if it was cut short ([`crate::lifecycle`]) |
 //!
 //! A repository in any state holds its name and its old names: no other repository takes
 //! them until it is purged, but an old name a making or a renaming takes, which its record
@@ -88,6 +90,16 @@ const MAX_MADE_BY: usize = 256;
 pub struct RepoId([u8; 16]);
 
 impl RepoId {
+    /// The id of these bytes.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Its bytes.
+    pub fn bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
     /// A new id, drawn from the randomness of `env`.
     ///
     /// # Errors
@@ -165,6 +177,8 @@ pub struct Record {
     pub deleted: Option<u64>,
     /// Whether its purge began.
     pub purging: bool,
+    /// The node of the server that holds its data, in its folder; 0 in a folder's file.
+    pub holder: u64,
 }
 
 impl Record {
@@ -184,6 +198,7 @@ impl Record {
             old_names: Vec::new(),
             deleted: None,
             purging: false,
+            holder: 0,
         }
     }
 
@@ -197,7 +212,7 @@ impl Record {
             DeTable::parse(text).map_err(|error| format!("not TOML: {}", error.message()))?;
         let (mut id, mut name, mut public, mut made_by, mut made) =
             (None, None, false, String::new(), 0);
-        let (mut old_names, mut deleted, mut purging) = (Vec::new(), None, false);
+        let (mut old_names, mut deleted, mut purging, mut holder) = (Vec::new(), None, false, 0);
         for (key, value) in table.get_ref() {
             let key: &str = key.get_ref();
             match (key, value.get_ref()) {
@@ -210,6 +225,12 @@ impl Record {
                     );
                 }
                 ("purging", DeValue::Boolean(on)) => purging = *on,
+                ("holder", DeValue::String(text)) => {
+                    holder = u64::from_str_radix(text, 16)
+                        .ok()
+                        .filter(|node| *node != 0)
+                        .ok_or_else(|| "holder: must be a node, in hexadecimal".to_owned())?;
+                }
                 ("id", DeValue::String(text)) => {
                     id = Some(text.parse().map_err(|why| format!("id: {why}"))?);
                 }
@@ -227,7 +248,7 @@ impl Record {
                 }
                 (
                     "id" | "name" | "public" | "made_by" | "made" | "old_names" | "deleted"
-                    | "purging",
+                    | "purging" | "holder",
                     _,
                 ) => {
                     return Err(format!("{key}: not of its kind"));
@@ -248,6 +269,7 @@ impl Record {
             old_names,
             deleted,
             purging,
+            holder,
         })
     }
 
@@ -276,6 +298,9 @@ impl Record {
         }
         if self.purging {
             text.push_str("purging = true\n");
+        }
+        if self.holder != 0 {
+            let _ = writeln!(text, "holder = \"{:x}\"", self.holder);
         }
         text
     }
@@ -386,20 +411,40 @@ pub(crate) struct Loaded {
 }
 
 impl Registry {
-    /// The table of the repositories of the data folder `dir` that are made, from their
-    /// records: those being purged left out.
+    /// The table of the repositories of the data folder `dir`, as its registry holds them:
+    /// from the server that holds the folder, or from the folder's directory if none does
+    /// (see [`crate::admin`]). Those being purged are left out.
     ///
     /// # Errors
     ///
-    /// [`FolderError::Io`] if the disk fails; [`FolderError::Invalid`] for a record that
-    /// does not read, or a name two records hold.
+    /// [`FolderError`] if the folder can't be read, or the server or the directory
+    /// fails.
     pub async fn load<E: Env>(env: &E, dir: &Path) -> Result<Self, FolderError> {
-        let (fs, dir) = (env.fs().clone(), dir.to_path_buf());
-        env.blocking(move || Self::load_now(&fs, &dir).map(|loaded| loaded.registry))
+        crate::admin::registry(env, dir)
             .await
+            .map_err(|error| match error {
+                crate::CommandError::Folder(error) => error,
+                error => FolderError::Invalid {
+                    file: dir.to_path_buf(),
+                    why: error.to_string(),
+                },
+            })
     }
 
-    /// As [`Registry::load`], on this thread; with the repositories it leaves out.
+    /// Every record of the table, in the order of the ids.
+    pub fn records(&self) -> Vec<Record> {
+        let table = self.read();
+        table
+            .by_id
+            .keys()
+            .filter_map(|id| table.entry(*id))
+            .map(|entry| entry.record.clone())
+            .collect()
+    }
+
+    /// The table of the repositories of the data folder `dir` that are made, from their
+    /// records, as a folder of an older version holds them: those being purged left out,
+    /// with the repositories it leaves out. What the import reads.
     pub(crate) fn load_now<F: Fs>(fs: &F, dir: &Path) -> Result<Loaded, FolderError> {
         let mut loaded = Loaded {
             registry: Self::default(),
@@ -605,13 +650,14 @@ impl Registry {
     }
 
     /// The id and the name of every repository made, live or in the trash, whose purge did
-    /// not begin: those a server holds.
-    pub fn held(&self) -> Vec<(RepoId, String)> {
+    /// not begin, whose data the node `node` holds.
+    pub fn held(&self, node: u64) -> Vec<(RepoId, String)> {
         let table = self.read();
         table
             .by_name
             .values()
             .filter(|entry| !entry.pending && !entry.record.purging)
+            .filter(|entry| entry.record.holder == node)
             .map(|entry| (entry.record.id, entry.record.name.as_str().to_owned()))
             .collect()
     }
@@ -634,11 +680,37 @@ impl Registry {
         self.version.fetch_add(1, Ordering::Release);
     }
 
-    /// Takes the repository `id` out of the table, its names freed, and moves the version
-    /// on.
-    pub(crate) fn remove(&self, id: RepoId) {
+    /// Puts each record of `put` in the table, over the repository of its id if there is
+    /// one, and takes each repository of `gone` out, in one step: a reader sees the table
+    /// before or after, and the version moves on once.
+    pub(crate) fn update(&self, put: Vec<Record>, gone: Vec<RepoId>) {
+        if put.is_empty() && gone.is_empty() {
+            return;
+        }
         let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
-        forget(&mut table, id);
+        for id in gone {
+            forget(&mut table, id);
+        }
+        // Each forgotten first, so that an old name one drops and another takes in the
+        // same step goes to the one that takes it.
+        for record in &put {
+            forget(&mut table, record.id);
+        }
+        for record in put {
+            let (id, name) = (record.id, record.name.as_str().to_owned());
+            for old in &record.old_names {
+                table.old.entry(old.as_str().to_owned()).or_insert(id);
+            }
+            table.old.remove(&name);
+            table.by_id.insert(id, name.clone());
+            table.by_name.insert(
+                name,
+                Arc::new(Entry {
+                    record,
+                    pending: false,
+                }),
+            );
+        }
         drop(table);
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -792,7 +864,7 @@ mod tests {
             registry.made("", &format!("id:{a}"))
         );
         // Purged, its names are free.
-        registry.remove(a.parse().unwrap());
+        registry.update(Vec::new(), vec![a.parse().unwrap()]);
         assert!(registry.holder("old").is_none() && registry.holder("web").is_none());
         assert_eq!(registry.holder("docs").map(|_| ()), Some(()));
     }

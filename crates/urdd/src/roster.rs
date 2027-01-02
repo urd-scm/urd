@@ -9,16 +9,18 @@
 //! - **A minted token** allows the user's grants on the repositories asked that the asking
 //!   token's mint right covered, lowered to the operation asked ([`User::rights_capped`]),
 //!   and never the users right.
-//! - **A user who is gone**, or whose file does not read, and **a key the user no longer
+//! - **A user who is gone**, or whose entry does not read, and **a key the user no longer
 //!   holds**: the token is refused as unauthenticated, at the next call.
 //!
-//! The roster is read whole at the server's start. Each write of the server's own (the
-//! service of users) changes it in the same step as the file, under the lock of the users:
-//! the call that wrote is answered once the next call sees it. **A change by hand**, by a
-//! command of the program such as `urdd user grant` or in an editor, is seen at the next
-//! look: every [`LOOK_EVERY`] (2 seconds), the server reads each file of `users/` and takes
-//! those whose bytes changed since it last read them, and drops the users whose files are
-//! gone. A sign-in, a mint and a user shown read their user's file at once.
+//! The roster is a copy of the users the cluster's directory holds, one entry per user,
+//! built from it and kept by following it ([`crate::copies`]): every change of a user, by
+//! the service of users or by a command of the program, is one transaction of the
+//! directory, which every node's roster takes as its node applies it. A refusal is given
+//! only after the node read the directory linearizably and found it still so, so a user or
+//! a key added through another node is never refused at the next call; and a change that
+//! takes rights away is answered only once every node's roster holds it (see
+//! [`crate::copies`]). The files of `users/` are read no more once imported into the
+//! directory.
 //!
 //! A key's scope may be the repositories a user made (`+created:<user>`): at each call, those
 //! the records say the user made then ([`Registry::made_by`]), so that the key reaches a
@@ -34,20 +36,13 @@
 //! when the rights it read and the answers it gave stop holding.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use urd_auth::{Gone, Held, ID_PREFIX, Op, People, Repos, Via};
-use urd_env::{Env, Fs};
 
-use crate::folder;
 use crate::registry::Registry;
-use crate::users::{self, CREATED_SCOPE, User, UserKey, UserName, UsersError};
-
-/// How often the server looks at the files of `users/` for changes by hand.
-pub const LOOK_EVERY: Duration = Duration::from_secs(2);
+use crate::users::{CREATED_SCOPE, User, UserKey};
 
 /// A user as the roster holds it.
 #[derive(Debug)]
@@ -57,19 +52,24 @@ enum Entry {
         user: User,
         fingerprints: Vec<String>,
     },
-    /// Its file does not read, for this reason.
+    /// Its entry does not read, for this reason.
     Unread(String),
 }
 
 impl Entry {
-    /// The entry of `user`.
-    fn of(user: User) -> Self {
-        let fingerprints = user
-            .keys
-            .iter()
-            .map(|key| key.line.key.fingerprint())
-            .collect();
-        Self::Read { user, fingerprints }
+    /// The entry of `user`, or of why it does not read.
+    fn of(user: Result<User, String>) -> Self {
+        match user {
+            Ok(user) => {
+                let fingerprints = user
+                    .keys
+                    .iter()
+                    .map(|key| key.line.key.fingerprint())
+                    .collect();
+                Self::Read { user, fingerprints }
+            }
+            Err(why) => Self::Unread(why),
+        }
     }
 }
 
@@ -79,165 +79,81 @@ pub struct Roster {
     users: RwLock<BTreeMap<String, Arc<Entry>>>,
     /// Moved on after each change of `users`.
     version: AtomicU64,
-    /// The repositories, which name those of the users' files, and say who made each.
+    /// The repositories, which name those of the users' entries, and say who made each.
     registry: Arc<Registry>,
-    /// The version of the records when the files were last read: the files are read
-    /// again whole once it moves, so that a repository made since is named.
-    names_at: AtomicU64,
-    /// The bytes of each file as last read. Held by each look and each write of the
-    /// server's, from the read of a file to the change of `users` it leads to, so that a
-    /// look never puts back what a write replaced.
-    read: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 impl Roster {
-    /// The roster of the users of the data folder `dir`, read whole, its repositories
-    /// named by the records of the folder ([`folder::registry`]).
-    ///
-    /// # Errors
-    ///
-    /// [`UsersError::Folder`] for the first file that can't be read or does not read, or
-    /// if the records can't be read.
-    pub async fn load<E: Env>(env: &E, dir: &Path) -> Result<Arc<Self>, UsersError> {
-        let registry = folder::registry(env, dir).await?;
-        Self::load_with(env, dir, registry).await
-    }
-
-    /// As [`Roster::load`], its repositories named by `registry`.
-    ///
-    /// # Errors
-    ///
-    /// [`UsersError::Folder`] for the first file that can't be read or does not read.
-    pub async fn load_with<E: Env>(
-        env: &E,
-        dir: &Path,
-        registry: Arc<Registry>,
-    ) -> Result<Arc<Self>, UsersError> {
-        let roster = Arc::new(Self {
-            names_at: AtomicU64::new(registry.version()),
+    /// A roster with no user, its repositories named by `registry`.
+    pub fn new(registry: Arc<Registry>) -> Arc<Self> {
+        Arc::new(Self {
             registry,
             ..Self::default()
-        });
-        let (fs, dir, loading) = (env.fs().clone(), dir.to_path_buf(), Arc::clone(&roster));
-        env.blocking(move || {
-            let mut read = loading.read.lock().unwrap_or_else(PoisonError::into_inner);
-            for name in users::names_in(&fs, &dir)? {
-                let Some((bytes, parsed)) = users::read_bytes(&fs, &dir, &name, &loading.registry)?
-                else {
-                    continue;
-                };
-                let user = parsed.map_err(|why| users::unread(&dir, &name, why))?;
-                loading.set(name.as_str(), Some(Entry::of(user)));
-                read.insert(name.as_str().to_owned(), bytes);
-            }
-            Ok::<_, UsersError>(())
         })
-        .await?;
-        Ok(roster)
     }
 
-    /// Looks at the files of the data folder `dir` again: takes those whose bytes changed
-    /// since they were last read, and drops the users whose files are gone. A file that
-    /// does not read refuses its user's tokens until it reads again.
+    /// The users of the data folder `dir`, with the table of its repositories, as its
+    /// registry holds them: through the server that holds the folder, or on the folder's
+    /// directory if none does ([`crate::admin`]). For what checks tokens with no server.
     ///
     /// # Errors
     ///
-    /// [`UsersError::Folder`] if `users/` can't be listed: the roster stays as it was.
-    pub async fn look<E: Env>(self: &Arc<Self>, env: &E, dir: &Path) -> Result<(), UsersError> {
-        let (fs, dir, roster) = (env.fs().clone(), dir.to_path_buf(), Arc::clone(self));
-        env.blocking(move || roster.look_now(&fs, &dir)).await
-    }
-
-    /// As [`Roster::look`], on this thread.
-    fn look_now<F: Fs>(&self, fs: &F, dir: &Path) -> Result<(), UsersError> {
-        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
-        let names = users::names_in(fs, dir)?;
-        let names_at = self.registry.version();
-        if self.names_at.swap(names_at, Ordering::AcqRel) != names_at {
-            read.clear();
-        }
-        for known in self.names() {
-            if !names.iter().any(|name| name.as_str() == known) {
-                read.remove(&known);
-                self.set(&known, None);
-                tracing::info!(target: "urdd::users", user = known, "the user's file is gone");
-            }
-        }
-        for name in &names {
-            self.take(&mut read, fs, dir, name);
-        }
-        Ok(())
-    }
-
-    /// The user `name` of the data folder `dir`, its file read now and taken if it changed:
-    /// what a sign-in, a mint and a user shown read.
-    ///
-    /// # Errors
-    ///
-    /// [`UsersError::Folder`] if the file can't be read or does not read.
-    pub async fn fresh<E: Env>(
-        self: &Arc<Self>,
+    /// [`UsersError::Folder`] if the folder can't be read; [`UsersError::Failed`] if the
+    /// server or the directory fails.
+    pub async fn load<E: urd_env::Env>(
         env: &E,
-        dir: &Path,
-        name: &UserName,
-    ) -> Result<Option<User>, UsersError> {
-        let (fs, dir, roster, name) = (
-            env.fs().clone(),
-            dir.to_path_buf(),
-            Arc::clone(self),
-            name.clone(),
-        );
-        env.blocking(move || {
-            let mut read = roster.read.lock().unwrap_or_else(PoisonError::into_inner);
-            roster.take(&mut read, &fs, &dir, &name);
-            match roster.entry(name.as_str()).as_deref() {
-                None => Ok(None),
-                Some(Entry::Read { user, .. }) => Ok(Some(user.clone())),
-                Some(Entry::Unread(why)) => Err(users::unread(&dir, &name, why.clone())),
-            }
-        })
-        .await
+        dir: &std::path::Path,
+    ) -> Result<Arc<Self>, crate::users::UsersError> {
+        crate::admin::roster(env, dir)
+            .await
+            .map_err(|error| match error {
+                crate::CommandError::Folder(error) => crate::users::UsersError::Folder(error),
+                error => crate::users::UsersError::Failed(error.to_string()),
+            })
     }
 
-    /// Reads the file of `name` in the data folder `dir`, and takes it if its bytes are not
-    /// those `read` records, which then records them; drops the user if there is no file. A
-    /// file that can't be read, or does not read, refuses the user's tokens until it reads;
-    /// one that can't be read is read again at the next look.
-    fn take<F: Fs>(
-        &self,
-        read: &mut BTreeMap<String, Vec<u8>>,
-        fs: &F,
-        dir: &Path,
-        name: &UserName,
-    ) {
-        let unread = |why: String| {
-            tracing::error!(
-                target: "urdd::users",
-                user = %name,
-                why,
-                "the user's file does not read: its tokens are refused"
-            );
-            Entry::Unread(why)
-        };
-        match users::read_bytes(fs, dir, name, &self.registry) {
-            Ok(None) => {
-                read.remove(name.as_str());
-                if self.entry(name.as_str()).is_some() {
-                    self.set(name.as_str(), None);
-                }
-            }
-            Ok(Some((bytes, parsed))) => {
-                if read.get(name.as_str()) == Some(&bytes) {
-                    return;
-                }
-                read.insert(name.as_str().to_owned(), bytes);
-                self.set(name.as_str(), Some(parsed.map_or_else(unread, Entry::of)));
-            }
-            Err(error) => {
-                read.remove(name.as_str());
-                self.set(name.as_str(), Some(unread(error.to_string())));
-            }
+    /// The user `name`, or why its entry does not read; `None` if there is none.
+    pub(crate) fn user(&self, name: &str) -> Option<Result<User, String>> {
+        match &*self.entry(name)? {
+            Entry::Read { user, .. } => Some(Ok(user.clone())),
+            Entry::Unread(why) => Some(Err(why.clone())),
         }
+    }
+
+    /// Makes `users` the roster's, and no other, in one step.
+    pub(crate) fn replace(&self, users: Vec<(String, Result<User, String>)>) {
+        let users = users
+            .into_iter()
+            .map(|(name, user)| (name, Arc::new(Entry::of(user))))
+            .collect();
+        *self.users.write().unwrap_or_else(PoisonError::into_inner) = users;
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Makes each user of `updates` as it says, or drops it for `None`, in one step.
+    pub(crate) fn update(&self, updates: Vec<(String, Option<Result<User, String>>)>) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
+        for (name, user) in updates {
+            match user {
+                Some(user) => users.insert(name, Arc::new(Entry::of(user))),
+                None => users.remove(&name),
+            };
+        }
+        drop(users);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Makes `user` the roster's, over the one of its name: for the tests and the
+    /// measures, as the copy of the registry takes a change.
+    #[doc(hidden)]
+    pub fn put(&self, user: &User) {
+        self.update(vec![(
+            user.name.as_str().to_owned(),
+            Some(Ok(user.clone())),
+        )]);
     }
 
     /// The entry of `name`, if the roster has one.
@@ -247,30 +163,6 @@ impl Roster {
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
             .cloned()
-    }
-
-    /// Makes `entry` that of `name`, or drops it for `None`, and moves the version on.
-    fn set(&self, name: &str, entry: Option<Entry>) {
-        let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
-        match entry {
-            Some(entry) => users.insert(name.to_owned(), Arc::new(entry)),
-            None => users.remove(name),
-        };
-        drop(users);
-        self.version.fetch_add(1, Ordering::Release);
-    }
-
-    /// Records that the server wrote `bytes` as the file of `user`, under the lock of the
-    /// users: the roster holds it from now on.
-    pub(crate) fn wrote(&self, user: &User, bytes: Vec<u8>) {
-        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
-        read.insert(user.name.as_str().to_owned(), bytes);
-        self.set(user.name.as_str(), Some(Entry::of(user.clone())));
-    }
-
-    /// The repositories, which name those of the users' files.
-    pub(crate) fn registry(&self) -> &Arc<Registry> {
-        &self.registry
     }
 
     /// The scope of `key` at this moment: the repositories its user made now in place of
@@ -293,7 +185,7 @@ impl Roster {
         scope
     }
 
-    /// `repo`, a repository of a user's file by its name, named by its id, with its name:
+    /// `repo`, a repository of a user's entry by its name, named by its id, with its name:
     /// the rights the roster gives reach a repository by any of its names, its old ones
     /// included, and never another repository that takes one of them. `*` stays.
     fn by_id(&self, repo: Repos) -> Repos {
@@ -329,20 +221,6 @@ impl Roster {
             .keys()
             .cloned()
             .collect()
-    }
-
-    /// Looks at the files of the data folder `dir` every [`LOOK_EVERY`], for ever: the task
-    /// of a server, which its stop ends.
-    ///
-    /// It sleeps on `tokio::time`, which is the environment's timer: in the simulation, the
-    /// simulated clock drives it, as every timer of the server (see [`urd_env`]).
-    pub(crate) async fn keep_looking<E: Env>(self: Arc<Self>, env: E, dir: PathBuf) {
-        loop {
-            tokio::time::sleep(LOOK_EVERY).await;
-            if let Err(error) = self.look(&env, &dir).await {
-                tracing::warn!(target: "urdd::users", %error, "can't look at the users");
-            }
-        }
     }
 }
 

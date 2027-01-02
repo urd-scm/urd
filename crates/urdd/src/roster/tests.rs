@@ -194,7 +194,7 @@ fn a_sign_in_allows_at_each_call_what_the_model_gives_in_every_case_of_the_world
     let mut cases = 0;
     // The same tokens, through every change of their user.
     for user in users(&keys) {
-        roster.wrote(&user, Vec::new());
+        roster.put(&user);
         for (key, token) in keys.iter().zip(&tokens) {
             for (repo, need) in calls() {
                 assert_eq!(
@@ -234,7 +234,7 @@ fn a_minted_token_allows_at_each_call_what_the_model_gives_in_every_case_of_the_
     }
     let mut cases = 0;
     for user in users(&[]) {
-        roster.wrote(&user, Vec::new());
+        roster.put(&user);
         for (asked, op, token) in &mints {
             for (repo, need) in calls() {
                 assert_eq!(
@@ -256,7 +256,7 @@ fn a_token_whose_user_or_key_is_gone_is_refused_at_the_next_call() {
     let (root, roster, verifier) = world();
     let keys = keys();
     let mut user = users(&keys).pop().unwrap();
-    roster.wrote(&user, Vec::new());
+    roster.put(&user);
     let first = token(&root, Via::Key(keys[0].line.key.fingerprint()), None);
     let read = Call {
         target: Target::Repo("a"),
@@ -269,7 +269,7 @@ fn a_token_whose_user_or_key_is_gone_is_refused_at_the_next_call() {
     };
     // The key taken away.
     user.remove_key(&keys[0].line.key.fingerprint()).unwrap();
-    roster.wrote(&user, Vec::new());
+    roster.put(&user);
     refused(&keys[0].line.key.fingerprint());
     // A key it never held.
     let stranger = token(&root, Via::Key(key(200).fingerprint()), None);
@@ -278,6 +278,6 @@ fn a_token_whose_user_or_key_is_gone_is_refused_at_the_next_call() {
         Err(Refusal::Unauthenticated(_))
     ));
     // The user gone.
-    roster.set("bob", None);
+    roster.update(vec![("bob".to_owned(), None)]);
     refused("bob");
 }

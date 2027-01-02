@@ -1,9 +1,9 @@
 //! The life of a repository, cut anywhere: a delete, a restore, a rename, a rename or a
 //! making that takes another repository's old name, and a purge, each by the command of the
-//! program on the folder, its file system cut at each change in turn. After the cut, and
-//! after the start that follows it: the repository is live, in the trash or gone, whole;
-//! never gone while a user's file still names it; never purged unless a purge was asked; a
-//! name never on two records. And the sweep of the trash, in simulated time: a repository
+//! program on the folder, its file system cut at each change in turn. After the start that
+//! follows the cut: the repository is live, in the trash or gone, whole; never gone while
+//! a user still names it; never purged unless a purge was asked; a name never on two
+//! records. And the sweep of the trash, in simulated time: a repository
 //! deleted is purged once it stayed the configured days, and not before; one restored
 //! before then is kept whole.
 
@@ -23,13 +23,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use common::cut::{Cut, CutEnv, copy_dir, entries};
+use common::cut::{Cut, CutEnv, copy_dir, entries, repo_ids};
 use common::signin::{list_trashed, restore_repo};
-use common::{Scratch, folder_with, read_file, run};
+use common::{Scratch, folder_with, run};
 use urd_auth::{Op, Repos};
 use urd_engine::RepoApi as _;
 use urd_env::sim::{SimBuilder, SimEnv};
-use urd_env::{Env as _, File as _, Fs as _, Net as _, OpenOptions, RealEnv};
+use urd_env::{Env as _, Net as _, RealEnv};
 use urd_rpc::RemoteClient;
 use urdd::registry::{Registry, RepoId};
 use urdd::users::{self, Access};
@@ -61,12 +61,14 @@ async fn records(dir: &Path) -> Registry {
     Registry::load(&RealEnv::new(), dir).await.unwrap()
 }
 
-/// The ids every user's file of the folder `dir` names.
-fn named(dir: &Path) -> BTreeSet<String> {
+/// The ids every user's entry of the folder `dir` names.
+async fn named(dir: &Path) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
-    for user in entries(&users::users_dir(dir)) {
-        let text = read_file(&users::users_dir(dir).join(user)).unwrap();
-        let text = String::from_utf8(text).unwrap();
+    for text in users::stored(&RealEnv::new(), dir)
+        .await
+        .unwrap()
+        .into_values()
+    {
         for word in text.split(|c: char| !c.is_ascii_hexdigit()) {
             if word.len() == 32 && word.parse::<RepoId>().is_ok() {
                 ids.insert(word.to_owned());
@@ -76,25 +78,17 @@ fn named(dir: &Path) -> BTreeSet<String> {
     ids
 }
 
-/// Checks what holds after a cut and after the start that follows: the records read, no
-/// user's file names a repository that is gone, and the start leaves `tmp/` empty and a
-/// directory for each record alone. Gives the table the start read.
-async fn check_whole(dir: &Path) -> Arc<Registry> {
-    records(dir).await;
-    let there: BTreeSet<String> = entries(&dir.join(folder::REPOS_DIR)).into_iter().collect();
-    for id in named(dir) {
-        assert!(
-            there.contains(&id),
-            "a user's file names {id}, which is gone"
-        );
-    }
-    let registry = folder::prepare(&RealEnv::new(), dir).await.unwrap();
+/// Checks what holds after the start that follows a cut: the records read, no user names
+/// a repository that is gone, `tmp/` is empty and there is a directory for each record
+/// alone. Gives the table the start read.
+async fn check_whole(dir: &Path) -> Registry {
+    let registry = records(dir).await;
     assert_eq!(entries(&dir.join(folder::TMP_DIR)), Vec::<String>::new());
-    let there: BTreeSet<String> = entries(&dir.join(folder::REPOS_DIR)).into_iter().collect();
-    for id in named(dir) {
+    let there: BTreeSet<String> = repo_ids(dir).into_iter().collect();
+    for id in named(dir).await {
         assert!(
             there.contains(&id),
-            "after the start, a user's file names {id}"
+            "after the start, a user names {id}, which is gone"
         );
     }
     let mut ids: Vec<String> = Vec::new();
@@ -103,7 +97,7 @@ async fn check_whole(dir: &Path) -> Arc<Registry> {
         ids.extend(listed.iter().map(|entry| entry.record.id.to_string()));
     }
     ids.sort_unstable();
-    assert_eq!(entries(&dir.join(folder::REPOS_DIR)), ids);
+    assert_eq!(repo_ids(dir), ids);
     registry
 }
 
@@ -132,8 +126,9 @@ where
             check(&registry, true);
             return n;
         }
-        assert!(answer.is_err(), "cut at {n}");
-        check(&registry, false);
+        // Answered done, the change holds: a cut past its transaction leaves only what the
+        // next start finishes.
+        check(&registry, answer.is_ok());
     }
     unreachable!()
 }
@@ -325,27 +320,6 @@ const AGO: Duration = Duration::from_mins(30 * 24 * 60 - 30);
 /// What the server of the simulation shares with its client: the token of its admin.
 type Shared = Arc<Mutex<Option<urd_auth::Token>>>;
 
-/// Rewrites the record of the repository `name` of the folder `dir` as deleted `ago` before
-/// now: as a folder whose repository stayed that long in the trash holds it.
-async fn deleted_ago(env: &SimEnv, dir: &Path, name: &str, ago: Duration) -> std::io::Result<()> {
-    let registry = Registry::load(env, dir)
-        .await
-        .map_err(std::io::Error::other)?;
-    let mut record = registry.get(name).unwrap().record.clone();
-    record.deleted = Some(record.deleted.unwrap() - ago.as_secs());
-    let file = dir
-        .join(folder::REPOS_DIR)
-        .join(record.id.to_string())
-        .join(urdd::registry::RECORD_FILE);
-    let (fs, text) = (env.fs().clone(), record.to_toml());
-    env.blocking(move || {
-        let out = fs.open(&file, &OpenOptions::create())?;
-        out.set_len(0)?;
-        out.write_all_at(text.as_bytes(), 0)
-    })
-    .await
-}
-
 /// The server of the trial of the sweep: a folder whose trash holds `web` and `kept`,
 /// deleted [`AGO`], and `young`, deleted now, served until the simulation ends.
 async fn sweeping_server(env: SimEnv, shared: Shared) -> std::io::Result<()> {
@@ -366,12 +340,14 @@ async fn sweeping_server(env: SimEnv, shared: Shared) -> std::io::Result<()> {
         admin::create(&env, &dir, name)
             .await
             .map_err(std::io::Error::other)?;
-        admin::delete(&env, &dir, name)
+    }
+    admin::delete(&env, &dir, "young")
+        .await
+        .map_err(std::io::Error::other)?;
+    for name in ["web", "kept"] {
+        urdd::older::delete_ago(&env, &dir, name, AGO)
             .await
             .map_err(std::io::Error::other)?;
-    }
-    for name in ["web", "kept"] {
-        deleted_ago(&env, &dir, name, AGO).await?;
     }
     let token = tokens::mint(&env, &dir, "trial", &Repos::All, Op::Admin, DAY)
         .await

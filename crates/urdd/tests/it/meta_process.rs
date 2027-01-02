@@ -184,8 +184,22 @@ impl Three {
         panic!("the three nodes never were voters of the directory: {last}");
     }
 
+    /// Stops the server `n` with SIGSTOP, as a machine cut off would seem, if `stopped`;
+    /// lets it go on with SIGCONT if not.
+    pub(crate) fn pause(&self, n: usize, stopped: bool) {
+        let pid = self.servers[n].as_ref().unwrap().id().to_string();
+        let signal = if stopped { "-STOP" } else { "-CONT" };
+        assert!(
+            Command::new("kill")
+                .args([signal, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
     /// Kills the server `n` with SIGKILL, as a crash would.
-    fn kill(&mut self, n: usize) {
+    pub(crate) fn kill(&mut self, n: usize) {
         let mut child = self.servers[n].take().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
@@ -212,6 +226,7 @@ impl Drop for Three {
     fn drop(&mut self) {
         for child in self.servers.iter_mut().filter_map(Option::take) {
             let mut child = child;
+            // A server stopped by SIGSTOP dies of SIGKILL all the same.
             child.kill().ok();
             child.wait().ok();
         }

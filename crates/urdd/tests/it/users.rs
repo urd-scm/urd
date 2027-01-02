@@ -469,8 +469,8 @@ fn the_commands_make_users_add_and_remove_keys_and_grant_repositories() {
             .unwrap()
             .unwrap();
         assert_eq!(read.keys, []);
-        // Each user's file is a file of the folder's `users/`, which a server reads whole at
-        // its start.
+        // Each user is an entry of the folder's directory, which a server reads whole at its
+        // start.
         let roster = Roster::load(&env, &dir).await.unwrap();
         assert_eq!(roster.names().len(), 2);
     });
@@ -504,44 +504,28 @@ fn a_key_added_with_a_cap_keeps_it_in_its_file() {
 }
 
 #[test]
-fn a_write_cut_short_leaves_the_user_as_it_was() {
+fn a_users_file_written_by_hand_is_read_no_more() {
     run(async {
         let env = RealEnv::new();
         let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
         users::add(&env, &dir, "ada", "urdd").await.unwrap();
-        let file = dir.join(users::USERS_DIR).join("ada.toml");
-        let before = common::read_file(&file).unwrap();
-        // A write cut short leaves its draft beside the file: neither the user, nor the
-        // list, nor a server at its start reads it, and the next write replaces it.
-        let draft = dir.join(users::USERS_DIR).join("ada.toml.new");
-        write_file(&draft, b"garbage, half written");
-        write_file(&dir.join(users::USERS_DIR).join("bob.toml.new"), b"x");
-        assert_eq!(common::read_file(&file).unwrap(), before);
-        assert_eq!(users::list(&env, &dir).await.unwrap(), ["ada"]);
-        let roster = Roster::load(&env, &dir).await.unwrap();
-        assert_eq!(roster.names(), ["ada"]);
         users::grant(&env, &dir, "ada", "mono", Access::Op(Op::Read), "urdd")
             .await
             .unwrap();
-        assert!(env.fs().metadata(&draft).is_err());
+        // The users are in the folder's directory: a file of `users/` is no user's, and
+        // changes none.
+        let users_dir = dir.join(users::USERS_DIR);
+        env.fs().create_dir_all(&users_dir).unwrap();
+        write_file(&users_dir.join("ada.toml"), b"[grants]\nmono = \"admin\"\n");
+        write_file(&users_dir.join("bob.toml"), b"");
+        assert_eq!(users::list(&env, &dir).await.unwrap(), ["ada"]);
         let read = users::read(&env, &dir, &name("ada"))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(read.grants.get("mono"), Some(&Op::Read));
-        // A file broken by hand is refused, and says which.
-        write_file(&file, b"[grants]\nmono = \"delete\"\n");
-        match users::read(&env, &dir, &name("ada")).await {
-            Err(error @ UsersError::Folder(_)) => {
-                assert!(error.to_string().contains("ada.toml"), "{error}");
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(Roster::load(&env, &dir).await.is_err());
-        // A file of another name is no user's.
-        write_file(&dir.join(users::USERS_DIR).join("Not A User.toml"), b"");
-        write_file(&file, b"");
-        assert_eq!(users::list(&env, &dir).await.unwrap(), ["ada"]);
+        let roster = Roster::load(&env, &dir).await.unwrap();
+        assert_eq!(roster.names(), ["ada"]);
     });
 }
 
@@ -551,6 +535,9 @@ fn writers_of_one_user_wait_for_each_other() {
         let env = RealEnv::new();
         let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
         users::add(&env, &dir, "ada", "urdd").await.unwrap();
+        // Through the server that holds the folder, each a change of the user conditional
+        // on what it read: made again after a conflict.
+        let running = common::Running::start(&dir).await;
         let mut tasks = tokio::task::JoinSet::new();
         for seed in 1..=16_u8 {
             let (env, dir) = (env.clone(), dir.clone());
@@ -569,5 +556,6 @@ fn writers_of_one_user_wait_for_each_other() {
             .unwrap()
             .unwrap();
         assert_eq!(ada.keys.len(), 16);
+        running.stop().await;
     });
 }

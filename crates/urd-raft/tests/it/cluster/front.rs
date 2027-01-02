@@ -1,6 +1,7 @@
 //! What the simulation's clients ask the meta nodes, over the same links as the nodes'
 //! messages, on a group id of its own: reads and conditional writes of one repository's
-//! metadata, the directory's changes, and the audit of a node's replicas.
+//! metadata and of entries of the directory's registry, the directory's changes, and the
+//! audit of a node's replicas.
 
 use std::io;
 use std::sync::Arc;
@@ -275,10 +276,19 @@ async fn repository(node: &MetaNode<SimEnv>) -> Option<RaftMeta<SimEnv>> {
     node.group(*map.repos.get(REPO)?)
 }
 
+/// The node's replica of the group that holds `key`: the directory for a key of its
+/// registry, the repository's group for any other.
+async fn holder(node: &MetaNode<SimEnv>, key: &[u8]) -> Option<RaftMeta<SimEnv>> {
+    if key.starts_with(urd_raft::directory::REGISTRY) {
+        return Some(node.directory().clone());
+    }
+    repository(node).await
+}
+
 async fn answer(node: &MetaNode<SimEnv>, ask: Ask) -> Answer {
     match ask {
         Ask::Read(key) => {
-            let Some(group) = repository(node).await else {
+            let Some(group) = holder(node, &key).await else {
                 return Answer::Failed("no replica of the repository here".to_owned());
             };
             match group.get(&key).await {
@@ -339,7 +349,7 @@ async fn write(
     version: Option<u64>,
     value: u64,
 ) -> Answer {
-    let Some(group) = repository(node).await else {
+    let Some(group) = holder(node, &key).await else {
         return Answer::NotApplied("no replica of the repository here".to_owned());
     };
     let conditions = match (cas, version) {

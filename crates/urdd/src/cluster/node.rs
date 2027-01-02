@@ -106,6 +106,9 @@ pub struct Node<E: Env> {
     /// What serves the messages of the groups that reach this node: its meta node, once
     /// open.
     inbound: RwLock<Option<Arc<dyn Inbound>>>,
+    /// The copies of the registry this node's server keeps, once it keeps them: what the
+    /// other nodes ask whether they hold a change.
+    copies: RwLock<Option<Arc<crate::copies::Copies>>>,
     /// This node's replica of the cluster's directory, which the metadata's calls wait for.
     directory: Arc<Directory<E>>,
     /// The list of revoked certificates as the folder held it when last read.
@@ -180,6 +183,7 @@ impl<E: Env> Node<E> {
             joins: Joins::new(),
             renewing: tokio::sync::Mutex::new(()),
             inbound: RwLock::new(None),
+            copies: RwLock::new(None),
             directory: Arc::new(Directory::new()),
             on_disk: Mutex::new(on_disk),
             from_directory: Mutex::new(BTreeMap::new()),
@@ -241,6 +245,21 @@ impl<E: Env> Node<E> {
     /// Serves the messages of the groups that reach this node with `inbound`, from now on.
     pub fn serve_groups(&self, inbound: Arc<dyn Inbound>) {
         *self.inbound.write().unwrap_or_else(PoisonError::into_inner) = Some(inbound);
+    }
+
+    /// Answers the other nodes' questions about the copies of the registry from `copies`,
+    /// and asks them its own through the links, from now on.
+    pub(crate) fn keep_copies(self: &Arc<Self>, copies: &Arc<crate::copies::Copies>) {
+        copies.ask_others(super::copied::OverLinks::new(self));
+        *self.copies.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(copies));
+    }
+
+    /// The copies of the registry this node's server keeps, if it keeps them yet.
+    pub(super) fn copies(&self) -> Option<Arc<crate::copies::Copies>> {
+        self.copies
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// What serves the messages of the groups that reach this node, if anything does yet.

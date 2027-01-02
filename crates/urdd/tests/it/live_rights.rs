@@ -1,8 +1,8 @@
 //! Rights read at each call, through a real server: a token of a sign-in or of a mint
 //! allows what its user may do at the call, within the key's scope and cap or what the mint
 //! asked; a grant taken away refuses the next call of a token held from before, a grant
-//! given lets the same token through, a key or a user taken away refuses its tokens; a
-//! change by hand to a user's file holds within seconds; a token's narrowings still narrow;
+//! given lets the same token through, a key taken away refuses its tokens; a change by a
+//! command of the program holds at the next call; a token's narrowings still narrow;
 //! and a token of written rights, as those made before, keeps them until it expires.
 
 #![allow(
@@ -23,7 +23,7 @@ use common::signin::{failure, grant, mint, remove_key, sign_in};
 use common::{Running, folder_with, run};
 use urd_auth::{Narrowing, Op, Repos, Rights, Token};
 use urd_engine::{Error, RepoApi, TransportKind};
-use urd_env::{Env as _, Fs as _, RealEnv};
+use urd_env::{Env as _, RealEnv};
 use urd_proto::auth::v1 as pa;
 use urd_rpc::RemoteClient;
 use urdd::users::{self, Access};
@@ -35,7 +35,7 @@ fn scope(repos: &[&str]) -> BTreeSet<String> {
 
 /// The most a client's token does on its repository now, as a word: `write`, `read`,
 /// `none`, or `unauthenticated: ` and why.
-async fn most(client: &RemoteClient) -> String {
+pub(crate) async fn most(client: &RemoteClient) -> String {
     let words = |result: Result<(), Error>| match result {
         Ok(()) => None,
         Err(error) => match failure(Err::<(), _>(error)) {
@@ -52,23 +52,6 @@ async fn most(client: &RemoteClient) -> String {
             None => "read".to_owned(),
             Some(refused) => refused,
         },
-    }
-}
-
-/// Waits until the most `client`'s token does is `wanted`, for 10 seconds at most: what a
-/// server takes to see a change by hand. Panics past them.
-async fn becomes(client: &RemoteClient, wanted: &str) -> Duration {
-    let begun = tokio::time::Instant::now();
-    loop {
-        let now = most(client).await;
-        if now.starts_with(wanted) {
-            return begun.elapsed();
-        }
-        assert!(
-            begun.elapsed() < Duration::from_secs(10),
-            "still {now:?}, not {wanted:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -187,30 +170,24 @@ fn the_scope_and_the_cap_of_a_key_bound_its_tokens_at_each_call() {
 }
 
 #[test]
-fn a_change_by_hand_holds_within_seconds() {
+fn a_change_by_a_command_holds_at_the_next_call() {
     run(async {
         let (_scratch, dir, running) = served().await;
         let env = RealEnv::new();
         let token = signed_in(&running, &laptop()).await;
         let ada = as_token(&running, "mono", &token);
         assert_eq!(most(&ada).await, "write");
-        // A command of the program, with no server.
+        // A command of the program, through the server that holds the folder: answered
+        // once the server holds it.
         users::grant(&env, &dir, "ada", "mono", Access::Op(Op::Read), "urdd")
             .await
             .unwrap();
-        let seen = becomes(&ada, "read").await;
-        assert!(seen < Duration::from_secs(5), "{seen:?}");
-        // A file broken by hand: nothing is allowed until it reads again.
-        let file = dir.join(users::USERS_DIR).join("ada.toml");
-        let good = common::read_file(&file).unwrap();
-        common::write_file(&file, b"[grants]\nmono = \"everything\"\n");
-        becomes(&ada, "unauthenticated").await;
-        common::write_file(&file, &good);
-        becomes(&ada, "read").await;
-        // A user's file removed: the user is gone.
-        env.fs().remove_file(&file).unwrap();
-        let gone = becomes(&ada, "unauthenticated").await;
-        assert!(gone < Duration::from_secs(5), "{gone:?}");
+        assert_eq!(most(&ada).await, "read");
+        // The key taken away: the token is refused at its next call.
+        users::remove_key(&env, &dir, "ada", &laptop().fingerprint(), "urdd")
+            .await
+            .unwrap();
+        assert!(most(&ada).await.starts_with("unauthenticated"));
     });
 }
 
@@ -285,10 +262,6 @@ fn a_minted_token_never_holds_more_than_its_user_holds_at_the_call() {
         // A token minted to read reads.
         let reads = as_token(&running, "mono", &minted(&forge, "read").await);
         assert_eq!(most(&reads).await, "read");
-        // Ada gone, it is refused.
-        let file = dir.join(users::USERS_DIR).join("ada.toml");
-        RealEnv::new().fs().remove_file(&file).unwrap();
-        becomes(&ada, "unauthenticated").await;
     });
 }
 

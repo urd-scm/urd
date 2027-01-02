@@ -1,6 +1,6 @@
 //! The tokens of a data folder's server: minted on the folder with its private key, with no
-//! server; checked by the server on every call; revoked by a list the server reads again on
-//! SIGHUP.
+//! server; checked by the server on every call; revoked by their ids in the registry
+//! (`urdd token revoke`), which every node refuses from the answer on.
 //!
 //! A token says who holds it (`--user`), which repositories it reaches (one, or `*` for
 //! every one), what it allows (`read`, `write` that also reads, or `admin` that allows
@@ -29,7 +29,7 @@
 //! trash too; it allows nothing else. `admin` holds it: an admin of a repository manages it.
 //!
 //! **A repository is named by its id**: `urdd token mint --repo <NAME>` writes the id the
-//! folder's records give the name ([`by_id`]), with the name beside it, so that the token
+//! registry gives the name ([`by_id`]), with the name beside it, so that the token
 //! reaches the repository by its new name after a rename, and never another repository that
 //! takes its old name. A name no repository has is refused. A token minted with a name
 //! before repositories had ids reaches what that name reaches.
@@ -44,9 +44,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use urd_auth::{Grant, Op, PublicKey, Repos, Rights, Token, TokenError, Verifier};
+use urd_auth::{Grant, Op, PublicKey, Repos, Rights, Token, TokenError};
 use urd_env::Env;
 
+use crate::copies::Copies;
 use crate::folder::{self, FolderError};
 use crate::names::{InvalidRepoName, RepoName};
 use crate::registry::Registry;
@@ -394,16 +395,17 @@ pub fn parse_ttl(text: &str) -> Result<Duration, TtlError> {
     Ok(ttl)
 }
 
-/// What reads the list of revoked tokens of a server's data folder again, so that the
-/// server refuses them from its next call: the program does on SIGHUP.
+/// What reads the revoked tokens of a server again: the program does on SIGHUP. They are
+/// in the registry, in the directory, since this version: `urdd token revoke` revokes a
+/// token, through the server, which refuses it from the answer on, on every node. A file
+/// of revoked tokens of an older version is imported once, then read no more.
 #[derive(Clone)]
-pub struct Revocations<E: Env> {
-    env: E,
+pub struct Revocations {
+    copies: Arc<Copies>,
     dir: PathBuf,
-    verifier: Arc<Verifier>,
 }
 
-impl<E: Env> fmt::Debug for Revocations<E> {
+impl fmt::Debug for Revocations {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Revocations")
             .field("dir", &self.dir)
@@ -411,27 +413,28 @@ impl<E: Env> fmt::Debug for Revocations<E> {
     }
 }
 
-impl<E: Env> Revocations<E> {
-    /// Reads the list of the data folder `dir` into `verifier`.
-    pub(crate) fn new(env: E, dir: &Path, verifier: Arc<Verifier>) -> Self {
+impl Revocations {
+    /// The revoked tokens of `copies`, of the data folder `dir`.
+    pub(crate) fn new(copies: Arc<Copies>, dir: &Path) -> Self {
         Self {
-            env,
+            copies,
             dir: dir.to_path_buf(),
-            verifier,
         }
     }
 
-    /// Reads the list again, and makes it the server's: how many ids it holds. A folder
-    /// without a list revokes nothing.
+    /// Reads the revoked tokens again from the directory: how many there are.
     ///
     /// # Errors
     ///
-    /// If the list can't be read, or a line is not an id: the list before stays the
-    /// server's.
+    /// If the directory can't be read: the tokens revoked before stay so.
     pub async fn reload(&self) -> Result<usize, FolderError> {
-        let revoked = folder::read_revoked(&self.env, &self.dir).await?;
-        let len = revoked.len();
-        self.verifier.revoke(revoked);
-        Ok(len)
+        self.copies
+            .sync()
+            .await
+            .map_err(|error| FolderError::Invalid {
+                file: self.dir.join(urd_ca::store::CLUSTER_DIR),
+                why: error.to_string(),
+            })?;
+        Ok(self.copies.view(|view| view.revoked().count()))
     }
 }

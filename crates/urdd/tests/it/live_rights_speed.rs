@@ -152,18 +152,15 @@ fn the_check_of_a_persons_token() {
         };
         let written_cold = timed(ROUNDS / 10, || cold(&written));
         let person_cold = timed(ROUNDS / 10, || cold(&person));
-        // Each check the first after a change of the people, by hand: the rights read
-        // again, and the engine run. The change and the look at it are not timed.
-        let file = dir.join(users::USERS_DIR).join("ada.toml");
-        let (one, two) = (common::read_file(&file).unwrap(), {
-            let mut more = common::read_file(&file).unwrap();
-            more.extend_from_slice(b"# changed\n");
-            more
-        });
+        // Each check the first after a change of the people, as the copy of the registry
+        // takes one: the rights read again, and the engine run. The change is not timed.
+        let ada = users::read(&env, &dir, &users::UserName::new("ada").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         let mut times = Vec::new();
-        for n in 0..ROUNDS / 10 {
-            common::write_file(&file, if n % 2 == 0 { &two } else { &one });
-            roster.look(&env, &dir).await.unwrap();
+        for _ in 0..ROUNDS / 10 {
+            roster.put(&ada);
             let begun = Instant::now();
             check(&person);
             times.push(begun.elapsed());

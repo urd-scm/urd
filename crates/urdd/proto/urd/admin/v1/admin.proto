@@ -1,6 +1,7 @@
 // The administration of a server: the repositories it serves, made, listed, renamed,
-// deleted to the trash, restored and purged; and the nodes of its cluster, removed and
-// shown.
+// deleted to the trash, restored and purged; its users and revoked tokens; and the nodes
+// of its cluster, removed and shown. The repositories, the users and the revoked tokens
+// are its cluster's: a change through one node holds on every other.
 //
 // It is served on a loopback address of its own, apart from the repositories, so that only
 // the server's own machine reaches it: `POST http://127.0.0.1:<port>/urd.admin.v1.Admin/<Method>`.
@@ -47,6 +48,30 @@ service Admin {
   // far behind its leader each node is: a server alone, a cluster of one. Fails with
   // `unavailable` before its directory is open.
   rpc ClusterStatus(ClusterStatusRequest) returns (ClusterStatusResponse);
+  // A user: its grants, the repositories whose users it manages, and its keys. Fails with
+  // `not_found` if there is none.
+  rpc GetUser(GetUserRequest) returns (GetUserResponse);
+  // The names of the users, in order.
+  rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
+  // Makes a user, with no key and no grant. Fails with `already_exists` if there is one of
+  // that name, and `invalid_argument` if the name is not one.
+  rpc AddUser(AddUserRequest) returns (AddUserResponse);
+  // Gives a user an access to a repository, or to every one (`*`): an operation, which
+  // replaces the one it had there, the users right beside it, or none. Answered once every
+  // node of the cluster holds it, when it takes rights away. Fails with `not_found` if
+  // there is no such user, and `invalid_argument` for an access that is not one.
+  rpc GrantUser(GrantUserRequest) returns (GrantUserResponse);
+  // Adds a key to a user. Fails with `not_found` if there is no such user,
+  // `already_exists` if it holds the key, and `invalid_argument` for a key or a scope that
+  // is not one.
+  rpc AddUserKey(AddUserKeyRequest) returns (AddUserKeyResponse);
+  // Removes a key from a user: answered once every node of the cluster holds it. Fails with
+  // `not_found` if there is no such user or key.
+  rpc RemoveUserKey(RemoveUserKeyRequest) returns (RemoveUserKeyResponse);
+  // Revokes tokens by their ids, as `urdd token mint` prints them: every token narrowed
+  // from one of them too. Answered once every node of the cluster refuses them. Fails with
+  // `invalid_argument` for an id that is not one.
+  rpc RevokeTokens(RevokeTokensRequest) returns (RevokeTokensResponse);
 }
 
 message CreateRepositoryRequest {
@@ -88,6 +113,9 @@ message Repository {
   // When the server purges it, in seconds since the Unix epoch, if it is in the trash; 0
   // otherwise.
   int64 purged = 5;
+  // Its record, as TOML: as `repo.toml` held it, with the node of the server that holds
+  // its data.
+  string record = 6;
 }
 
 message RenameRepositoryRequest {
@@ -187,4 +215,107 @@ message ClusterHeld {
   string name = 2;
   // The node of the server, in hexadecimal.
   string node = 3;
+}
+
+// A user, as the registry holds it.
+message User {
+  string name = 1;
+  // The most it may do on each repository, by name, `*` for every one.
+  repeated UserGrant grants = 2;
+  // The repositories whose users it manages, by name, `*` for every one.
+  repeated string users = 3;
+  repeated UserKey keys = 4;
+}
+
+message UserGrant {
+  string repository = 1;
+  // `read`, `write` or `admin`.
+  string op = 2;
+}
+
+// A key of a user.
+message UserKey {
+  // Its line of `authorized_keys`.
+  string line = 1;
+  // The repositories it reaches, by name; `*` for every one; `+created:<user>` for those
+  // the user made.
+  repeated string scope = 2;
+  // The most it does: `read`, `write` or `admin`; empty for no cap.
+  string max_op = 3;
+  // Who added it.
+  string added_by = 4;
+  // When, in seconds since the Unix epoch.
+  uint64 added = 5;
+}
+
+message GetUserRequest {
+  string name = 1;
+}
+
+message GetUserResponse {
+  User user = 1;
+}
+
+message ListUsersRequest {}
+
+message ListUsersResponse {
+  repeated string names = 1;
+}
+
+message AddUserRequest {
+  string name = 1;
+  // Who adds it, for the log.
+  string by = 2;
+}
+
+message AddUserResponse {
+  User user = 1;
+}
+
+message GrantUserRequest {
+  string name = 1;
+  // A repository's name, or `*`.
+  string repository = 2;
+  // `read`, `write`, `admin`, `users` or `none`.
+  string access = 3;
+  // Who grants, for the log.
+  string by = 4;
+}
+
+message GrantUserResponse {
+  User user = 1;
+}
+
+message AddUserKeyRequest {
+  string name = 1;
+  UserKey key = 2;
+}
+
+message AddUserKeyResponse {
+  UserKey key = 1;
+}
+
+message RemoveUserKeyRequest {
+  string name = 1;
+  // The key's fingerprint, `SHA256:...`.
+  string fingerprint = 2;
+  // Who removes it, for the log.
+  string by = 3;
+}
+
+message RemoveUserKeyResponse {
+  UserKey key = 1;
+}
+
+message RevokeTokensRequest {
+  // The ids, in hexadecimal.
+  repeated string ids = 1;
+  // When the tokens expire, in seconds since the Unix epoch, after which the directory may
+  // forget them; 0 if unknown: kept for ever.
+  uint64 expires = 2;
+}
+
+message RevokeTokensResponse {
+  // How many ids were not revoked before.
+  uint32 revoked = 1;
 }

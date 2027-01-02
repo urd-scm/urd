@@ -93,10 +93,10 @@ use std::time::Duration;
 
 use openraft::{ChangeMembers, Precondition};
 use urd_env::{EntryKind, Env, Fs as _, OpenOptions};
-use urd_meta::{KeyRange, MetaBackend as _, MetaError, Outcome, Txn};
+use urd_meta::{MetaBackend as _, MetaError, Outcome, Txn};
 
 use crate::clock;
-use crate::directory::{ClusterMap, DIRECTORY, Member};
+use crate::directory::{self, ClusterMap, DIRECTORY, Member};
 use crate::group::{ClusterLinks, GroupOptions, GroupStatus, RaftMeta, Start, internal, lock};
 use crate::links::{GroupId, Inbound, Links, NoLinks, Peer, Reply};
 use crate::node::NodeInfo;
@@ -313,7 +313,7 @@ impl<E: Env> MetaNode<E> {
         let read = self
             .inner
             .directory
-            .scan(KeyRange::all(), usize::MAX)
+            .scan(directory::map_range(), usize::MAX)
             .await?;
         ClusterMap::decode(read.revision, &read.value).map_err(disk)
     }
@@ -327,7 +327,7 @@ impl<E: Env> MetaNode<E> {
         let read = self
             .inner
             .directory
-            .scan_linearizable(KeyRange::all(), usize::MAX)
+            .scan_linearizable(directory::map_range(), usize::MAX)
             .await?;
         ClusterMap::decode(read.revision, &read.value).map_err(disk)
     }

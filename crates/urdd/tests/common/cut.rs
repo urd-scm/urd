@@ -221,6 +221,14 @@ pub fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     files
 }
 
+/// The ids of the repositories of the data folder `dir`: the entries of its `repos/` but
+/// the note an import leaves there.
+pub fn repo_ids(dir: &Path) -> Vec<String> {
+    let mut ids = entries(&dir.join(folder::REPOS_DIR));
+    ids.retain(|name| name != "README");
+    ids
+}
+
 /// The names of the entries of the directory `dir`, in order; none if it is not there.
 pub fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = RealEnv::new().fs().read_dir(dir).map_or_else(

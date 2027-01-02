@@ -42,6 +42,13 @@ impl Revoked {
         Ok(Self { ids })
     }
 
+    /// The list of the ids `ids`, as bytes.
+    pub fn of(ids: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        Self {
+            ids: ids.into_iter().collect(),
+        }
+    }
+
     /// The same list, with the id `id`, in hexadecimal.
     ///
     /// # Errors
@@ -61,6 +68,11 @@ impl Revoked {
     /// Whether it holds none.
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
+    }
+
+    /// The ids it holds, as bytes, in their order.
+    pub fn ids(&self) -> impl Iterator<Item = &[u8]> {
+        self.ids.iter().map(Vec::as_slice)
     }
 
     /// Whether it holds the id `id`.

@@ -31,10 +31,13 @@
 //!
 //! The repositories held are keyed by their ids: a call reaches the one the server found
 //! for its name ([`crate::found`]), by its id, so a rename changes nothing of what is open.
-//! **A repository deleted or purged** is closed as at the stop, alone: no call reaches it
-//! from the change of the table on, its watches end, the calls in flight on it end, up to
-//! the time a stop waits for them, then it closes with a last barrier, its locks and its
-//! group's files freed, so that its directory can be removed on every system.
+//! A server opens only the repositories whose records name its node as their holder: the
+//! data of the others is in other folders. **A repository deleted or purged**, through
+//! this server or another, is closed as at the stop, alone: no call reaches it from the
+//! change of the table on, its watches end, the calls in flight on it end, up to the time
+//! a stop waits for them, then it closes with a last barrier, its locks and its group's
+//! files freed, so that its directory can be removed on every system. The server that
+//! holds a repository whose purge began finishes it, wherever it began ([`Repos::hold`]).
 //!
 //! Each repository held has a feed of the moves of its refs, for the watches of its refs:
 //! the server's calls are the only way its refs move while it is held, as its lock keeps
@@ -59,14 +62,14 @@ use urd_env::{Env, Fs, LockKind, LockOf};
 use urd_local::{Local, OPEN_BUBBLES, OpenError as LocalOpenError, Options};
 use urd_rpc::{ObjectStore, RefFeed, Resolve, WorkspaceFeed};
 
+use crate::copies::Copies;
 use crate::durable::{Coalescer, Durability};
 use crate::folder::{self, SERVED_FILE, STORE_DIR};
 use crate::lifecycle::{self, LifeError};
 use crate::log::CallName;
 use crate::making::{self, MakeError, Making};
 use crate::names::RepoName;
-use crate::registry::{Entry, Record, Registry, RepoId};
-use crate::roster::Roster;
+use crate::registry::{Record, Registry, RepoId};
 use crate::tasks::Tasks;
 
 /// The engine over a repository's store, opening: what makes a repository of the server.
@@ -97,8 +100,8 @@ pub(crate) struct Repos<E: Env, A> {
     node: u64,
     /// The table of the repositories' names, which says where each is.
     registry: Arc<Registry>,
-    /// The users, whom the first grants of a repository made are given to.
-    roster: Arc<Roster>,
+    /// The copies of the registry, through which each change of a repository is made.
+    copies: Arc<Copies>,
     open: Mutex<BTreeMap<RepoId, Arc<Held<E, A>>>>,
     /// How long a repository closed alone waits for its calls in flight: as a stop does.
     stop_time: Duration,
@@ -108,9 +111,11 @@ pub(crate) struct Repos<E: Env, A> {
     /// Taken by each opening, each closing alone as it takes the repository out of the
     /// table, and the stop, one at a time.
     one: tokio::sync::Mutex<()>,
-    /// Taken by each making, change and beginning of a purge, one at a time, and by the
-    /// stop, before `one`.
+    /// Taken by each making and each purge spawned, one at a time, and by the stop, before
+    /// `one`.
     making: tokio::sync::Mutex<()>,
+    /// The repositories whose purge runs on a task of the set.
+    purging: Mutex<std::collections::BTreeSet<RepoId>>,
     /// Set at the stop: nothing opens after it.
     stopping: AtomicBool,
     /// Set at the start of the stop: the feed of a repository opened after is closed.
@@ -162,6 +167,8 @@ pub(crate) struct InFlight(
 pub(crate) enum OpenFailure {
     /// The folder holds no repository of that name.
     NoRepository,
+    /// Another server holds its data: that of this node.
+    Elsewhere(u64),
     /// Another program holds it.
     Busy,
     /// The server is stopping.
@@ -171,12 +178,13 @@ pub(crate) enum OpenFailure {
 }
 
 impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
-    /// The repositories of the data folder `dir`, which `registry` names, none open yet,
-    /// the server being the node `node` of the group of each, whose engines `engine` opens over the stores of their coalescers, and `acting` gives
-    /// acting for a caller; the first grants of those made go to the users of `roster`.
+    /// The repositories of the data folder `dir`, which the registry of `copies` names,
+    /// none open yet, the server being the node `node` of the group of each, whose engines
+    /// `engine` opens over the stores of their coalescers, and `acting` gives acting for a
+    /// caller.
     pub(crate) fn new(
         (env, dir, node): (E, &Path, u64),
-        (registry, roster): (Arc<Registry>, Arc<Roster>),
+        copies: Arc<Copies>,
         engine: OpenEngine<E, A>,
         acting: fn(&A, &str, bool) -> A,
         in_workspace: fn(&A, &WorkspaceName) -> A,
@@ -185,13 +193,14 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             env,
             dir: dir.to_path_buf(),
             node,
-            registry,
-            roster,
+            registry: Arc::clone(copies.registry()),
+            copies,
             open: Mutex::default(),
             stop_time: crate::config::Limits::default().stop_time,
             tasks: Tasks::new(),
             one: tokio::sync::Mutex::new(()),
             making: tokio::sync::Mutex::new(()),
+            purging: Mutex::default(),
             stopping: AtomicBool::new(false),
             watches_ended: AtomicBool::new(false),
             engine,
@@ -326,6 +335,9 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             .by_id(id)
             .filter(|entry| entry.is_live())
             .ok_or(OpenFailure::NoRepository)?;
+        if entry.record.holder != self.node {
+            return Err(OpenFailure::Elsewhere(entry.record.holder));
+        }
         let name = &entry.record.name;
         let dir = folder::repo_dir(&self.dir, entry.record.id);
         let (fs, served) = (self.env.fs().clone(), dir.join(SERVED_FILE));
@@ -401,50 +413,39 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(MakeError::Failed("the server is stopping".to_owned()));
         }
-        making::make(
-            &self.env,
-            &self.dir,
-            &self.registry,
-            Some(&self.roster),
-            making,
-        )
-        .await
+        making::make(&self.env, &self.dir, &self.copies, making).await
     }
 
-    /// Makes the repository `id`, which is live, public or private: its record written,
-    /// then the table changed, so that the next call reads it so. One at a time, as the
-    /// makings.
+    /// Makes the repository `id`, which is live, public or private
+    /// ([`lifecycle::set_public`]): the next call reads it so, on every node once it is
+    /// made private.
     ///
     /// # Errors
     ///
-    /// [`MakeError::Failed`] if the disk fails, or the repository is gone.
+    /// [`MakeError::Failed`] if the directory fails, or the repository is gone.
     pub(crate) async fn set_public(&self, id: RepoId, public: bool) -> Result<(), MakeError> {
-        let _making = self.making.lock().await;
-        let entry = self
-            .registry
-            .by_id(id)
-            .filter(|entry| entry.is_live())
-            .ok_or_else(|| MakeError::Failed("the repository is gone".to_owned()))?;
-        if entry.record.public == public {
-            return Ok(());
-        }
-        let record = Record {
-            public,
-            ..entry.record.clone()
-        };
-        folder::write_record(&self.env, &self.dir, &record)
+        lifecycle::set_public(&self.copies, id, public)
             .await
-            .map_err(|error| MakeError::Failed(error.to_string()))?;
-        self.registry.insert(Entry {
-            record,
-            pending: false,
-        });
-        Ok(())
+            .map(drop)
+            .map_err(|error| match error {
+                LifeError::NotFound => MakeError::Failed("the repository is gone".to_owned()),
+                error => MakeError::Failed(error.to_string()),
+            })
     }
 
     /// The table of the repositories' names.
     pub(crate) fn registry(&self) -> &Arc<Registry> {
         &self.registry
+    }
+
+    /// The copies of the registry.
+    pub(crate) fn copies(&self) -> &Arc<Copies> {
+        &self.copies
+    }
+
+    /// The environment.
+    pub(crate) fn env(&self) -> &E {
+        &self.env
     }
 
     /// Closes every repository, each with a last barrier, so that what it holds back is
@@ -549,14 +550,6 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         Self::shut(&held, until).await;
     }
 
-    /// Reads the users' files again, once a change of a repository moved names: the
-    /// rights the next call reads name each repository as the table does.
-    async fn names_moved(&self) {
-        if let Err(error) = self.roster.look(&self.env, &self.dir).await {
-            tracing::warn!(target: "urdd::users", %error, "can't look at the users");
-        }
-    }
-
     /// Deletes the repository `id`, live, to the trash ([`lifecycle::delete`]), then
     /// closes it once its calls in flight end. One change at a time, as the makings.
     ///
@@ -564,10 +557,9 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     ///
     /// [`LifeError`].
     pub(crate) async fn delete(self: &Arc<Self>, id: RepoId) -> Result<Record, LifeError> {
-        let _making = self.making.lock().await;
-        let record = lifecycle::delete(&self.env, &self.dir, &self.registry, id).await?;
+        let now = crate::users::seconds(&self.env);
+        let record = lifecycle::delete(&self.copies, id, now).await?;
         self.close(id).await;
-        self.names_moved().await;
         Ok(record)
     }
 
@@ -577,10 +569,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     ///
     /// [`LifeError`].
     pub(crate) async fn restore(&self, id: RepoId) -> Result<Record, LifeError> {
-        let _making = self.making.lock().await;
-        let record = lifecycle::restore(&self.env, &self.dir, &self.registry, id).await?;
-        self.names_moved().await;
-        Ok(record)
+        lifecycle::restore(&self.copies, id).await
     }
 
     /// Renames the repository `id`, live, `to` ([`lifecycle::rename`]).
@@ -589,13 +578,10 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     ///
     /// [`LifeError`].
     pub(crate) async fn rename(&self, id: RepoId, to: &RepoName) -> Result<Record, LifeError> {
-        let _making = self.making.lock().await;
         if self.stopping.load(Ordering::SeqCst) {
             return Err(LifeError::Failed("the server is stopping".to_owned()));
         }
-        let record = lifecycle::rename(&self.env, &self.dir, &self.registry, id, to).await?;
-        self.names_moved().await;
-        Ok(record)
+        lifecycle::rename(&self.copies, id, to).await
     }
 
     /// Purges the repository `id`, live or in the trash: begins its purge
@@ -609,43 +595,76 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         self.begin_purge(id).await.map(|(record, _)| record)
     }
 
-    /// Begins the purge of the repository `id`, and finishes it on a task of its own, which
-    /// the stop waits for: its record, and what tells once the purge ended.
+    /// Begins the purge of the repository `id`, and, if this server holds it, finishes it
+    /// on a task of its own, which the stop waits for: its record, and what tells once the
+    /// purge ended. The server that holds another finishes it ([`Repos::hold`]).
     async fn begin_purge(
         self: &Arc<Self>,
         id: RepoId,
     ) -> Result<(Record, oneshot::Receiver<()>), LifeError> {
-        let _making = self.making.lock().await;
         if self.stopping.load(Ordering::SeqCst) {
             return Err(LifeError::Failed("the server is stopping".to_owned()));
         }
-        let record = lifecycle::begin_purge(&self.env, &self.dir, &self.registry, id).await?;
+        let record = lifecycle::begin_purge(&self.copies, id).await?;
         let (done, ended) = oneshot::channel();
-        let repos = Arc::clone(self);
-        // Spawned with the makings held, which the stop takes before it waits for the set:
-        // so the set, still open, takes it, and the stop waits for it.
-        self.tasks.spawn(async move {
-            repos.finish_purge(id).await;
-            let _ = done.send(());
-        });
+        if record.holder == self.node {
+            self.purge_here(id, done).await;
+        }
         Ok((record, ended))
     }
 
+    /// Finishes the purge of the repository `id`, which this server holds, on a task of the
+    /// repositories' set, unless one does already; tells `done` once it ended.
+    async fn purge_here(self: &Arc<Self>, id: RepoId, done: oneshot::Sender<()>) {
+        // One at a time with the stop, which takes it before it waits for the set: so the
+        // set, still open, takes the task, and the stop waits for it.
+        let _making = self.making.lock().await;
+        if !lock(&self.purging).insert(id) {
+            return;
+        }
+        let repos = Arc::clone(self);
+        self.tasks.spawn(async move {
+            repos.finish_purge(id).await;
+            lock(&repos.purging).remove(&id);
+            let _ = done.send(());
+        });
+    }
+
     /// Closes the repository `id`, whose purge began, and finishes its purge
-    /// ([`lifecycle::finish_purge`]); a failure is left for the next start, logged. On a
-    /// task of the repositories' set.
+    /// ([`lifecycle::finish_purge`]); a failure is left for the next change of the registry,
+    /// or the next start, logged. On a task of the repositories' set.
     async fn finish_purge(&self, id: RepoId) {
         self.close_now(id).await;
-        if let Err(error) = lifecycle::finish_purge(&self.env, &self.dir, &self.registry, id).await
-        {
+        if let Err(error) = lifecycle::finish_purge(&self.env, &self.dir, &self.copies, id).await {
             tracing::error!(
                 target: "urdd::lifecycle",
                 id = %id,
                 %error,
-                "can't finish the purge: the next start finishes it"
+                "can't finish the purge: tried again at the next change, or start"
             );
         }
-        self.names_moved().await;
+    }
+
+    /// Follows the registry for the repositories this server holds, for ever: closes each
+    /// one open that is no longer live, and finishes the purge of each whose purge began,
+    /// wherever the change was made. The task of a server, which its stop ends.
+    pub(crate) async fn hold(self: Arc<Self>) {
+        loop {
+            let changed = self.copies.changed();
+            let open: Vec<RepoId> = lock(&self.open).keys().copied().collect();
+            for id in open {
+                let live = self.registry.by_id(id).is_some_and(|entry| entry.is_live());
+                if !live {
+                    self.close(id).await;
+                }
+            }
+            for id in crate::holding::purging(&self.copies) {
+                let (done, _) = oneshot::channel();
+                self.purge_here(id, done).await;
+            }
+            // A change made while the above ran is seen at the next lease at the latest.
+            let _ = tokio::time::timeout(self.copies.lease(), changed).await;
+        }
     }
 
     /// Purges, one at a time, the repositories in the trash for `days` days or more, at the
@@ -662,7 +681,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         loop {
             every.tick().await;
             let now = crate::users::seconds(&self.env);
-            for id in lifecycle::expired(&self.registry, days, now) {
+            for id in lifecycle::expired(&self.registry, self.node, days, now) {
                 tracing::info!(
                     target: "urdd::lifecycle",
                     id = %id,
@@ -679,6 +698,11 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             }
         }
     }
+}
+
+/// The value of `mutex`, even if a holder panicked.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What finds the repository of each call: the one [`Opener`] opened.
@@ -762,6 +786,10 @@ impl<E: Env, A: RepoApi + 'static> Interceptor for Opener<E, A> {
                 Ok(())
             }
             Err(OpenFailure::NoRepository) => Err(not_found()),
+            Err(OpenFailure::Elsewhere(node)) => Err(ConnectError::unavailable(format!(
+                "the repository {asked:?} is held by the node {node:x} of the cluster: call \
+                 that node"
+            ))),
             Err(OpenFailure::Busy) => Err(ConnectError::unavailable(format!(
                 "the repository {asked:?} is in use by another program"
             ))),

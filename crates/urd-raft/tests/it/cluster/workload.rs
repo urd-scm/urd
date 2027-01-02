@@ -2,7 +2,9 @@
 //!
 //! Each client makes calls on random nodes: linearizable reads, conditional ref moves (a
 //! write conditional on the version it last saw) and workspace updates (writes with no
-//! condition), each writing a value of its own. A write whose answer was lost is recorded
+//! condition), each writing a value of its own; and conditional writes of entries of the
+//! directory's registry, as a server's users and repositories are, beside the map that
+//! the membership changes write. A write whose answer was lost is recorded
 //! with no answer, and a conditional one is tried again with the same condition, as a
 //! caller does after a leader change.
 
@@ -19,7 +21,9 @@ use urd_raft::sim::{LinkFaults, SimLinks, SimNetwork};
 use super::front::{Answer, Ask, CLIENT, decode_answer, encode_ask};
 use super::{Scripted, Setup, SharedRef, host};
 
-/// The keys of refs, moved by conditional writes, and of workspaces, updated without.
+/// The keys of refs, moved by conditional writes, and of workspaces, updated without; then
+/// the keys of the directory's registry, changed by conditional writes, as many as the
+/// setup says.
 const REFS: u64 = 4;
 const WORKSPACES: u64 = 2;
 
@@ -32,8 +36,12 @@ const CLIENT_IDS: u64 = 1_000;
 fn key_name(key: u64) -> Vec<u8> {
     if key < REFS {
         format!("ref/{key}").into_bytes()
-    } else {
+    } else if key < REFS + WORKSPACES {
         format!("ws/{key}").into_bytes()
+    } else {
+        let mut name = urd_raft::directory::REGISTRY.to_vec();
+        name.extend_from_slice(format!("u/sim{key}").as_bytes());
+        name
     }
 }
 
@@ -122,12 +130,13 @@ pub(crate) fn client(
 ) {
     let (network, shared) = (network.clone(), shared.clone());
     let (nodes, calls) = (setup.founders + setup.spares, setup.calls);
+    let keys = REFS + WORKSPACES + setup.registry;
     let mut rng = sim.rng(&format!("client {client}"));
     sim.client(&format!("client-{client}"), move |env| async move {
         let links = network.links(CLIENT_IDS + 1 + client, Roles::API);
         let mut known = Known::new();
         for call in 0..calls {
-            let key = rng.below(REFS + WORKSPACES);
+            let key = rng.below(keys);
             let value = ((client + 1) << 40) | (call + 1);
             let node = 1 + rng.below(nodes);
             if rng.chance(0.4) {
@@ -188,11 +197,12 @@ struct Tries<'a> {
 }
 
 impl Tries<'_> {
-    /// Writes `value` to `key`: conditional on what the client knows for a ref, with no
-    /// condition for a workspace. Tried again on another node while not applied, and once
-    /// more, with the same condition, after an unknown outcome for a ref.
+    /// Writes `value` to `key`: conditional on what the client knows for a ref or an entry
+    /// of the registry, with no condition for a workspace. Tried again on another node
+    /// while not applied, and once more, with the same condition, after an unknown outcome
+    /// for a conditional write.
     async fn write(&mut self, known: &mut Known, key: u64, value: u64) {
-        let cas = key < REFS;
+        let cas = !(REFS..REFS + WORKSPACES).contains(&key);
         let expected = known.get(&key).copied();
         let question = Ask::Write {
             key: key_name(key),
@@ -269,10 +279,11 @@ pub(crate) fn final_reads(
 ) {
     let (network, shared) = (network.clone(), shared.clone());
     let nodes = setup.founders + setup.spares;
+    let keys = REFS + WORKSPACES + setup.registry;
     sim.client("final reads", move |env| async move {
         let links = network.links(CLIENT_IDS - 1, Roles::API);
         let mut known = Known::new();
-        for key in 0..REFS + WORKSPACES {
+        for key in 0..keys {
             let mut answered = false;
             for round in 0..20 {
                 let node = 1 + (key + round) % nodes;
