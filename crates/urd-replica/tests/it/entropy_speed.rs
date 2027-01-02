@@ -154,6 +154,16 @@ async fn fill(nodes: &[&StoreNode<RealEnv>], from: u64, to: u64) {
     }
 }
 
+/// Waits until the stores of `nodes` have indexed every object they hold, so that their
+/// work in the background does not count in what comes next.
+async fn settle(nodes: &[&StoreNode<RealEnv>]) {
+    for on in nodes {
+        if let Some(local) = on.repository(&repo(), false).await.unwrap() {
+            local.index_now(Namespace::PUBLIC).await.unwrap();
+        }
+    }
+}
+
 /// Rounds between two nodes that share `shared` objects: in sync, then with 1,000 missing
 /// on one side; the trees' memory and disk.
 async fn rounds(root: &Path, shared: u64) {
@@ -161,14 +171,27 @@ async fn rounds(root: &Path, shared: u64) {
     let (one, two) = (&nodes[0], &nodes[1]);
     let start = Instant::now();
     fill(&[one, two], 0, shared).await;
+    settle(&[one, two]).await;
     println!(
-        "{shared} objects put on both nodes in {:?}",
+        "{shared} objects put on both nodes, and indexed, in {:?}",
         start.elapsed()
     );
     let start = Instant::now();
     let first = one.round(node(2)).await.unwrap();
     println!(
-        "the first round, which builds the trees of both by a scan: {:?}, {first:?}",
+        "the first round, which builds the trees of both nodes by a scan: {:?}, {} bytes exchanged",
+        start.elapsed(),
+        first.exchanged
+    );
+    let start = Instant::now();
+    let service = StoreService::new(one.clone());
+    let audit = service.handle(urd_replica::Request::Audit).await;
+    assert!(
+        matches!(audit, urd_replica::Response::Audit(ref d) if d.is_empty()),
+        "{audit:?}"
+    );
+    println!(
+        "an audit of one node, with a build of its trees by a scan: {:?}",
         start.elapsed()
     );
     let (mut times, mut sent) = (Vec::new(), Vec::new());
@@ -188,6 +211,7 @@ async fn rounds(root: &Path, shared: u64) {
     for run in 0..20u64 {
         let first = 100_000_000 + run * 1000;
         fill(&[two], first, first + 1000).await;
+        settle(&[one, two]).await;
         let start = Instant::now();
         let round = one.round(node(2)).await.unwrap();
         times.push(start.elapsed());
@@ -262,9 +286,9 @@ async fn reads_under_pulls(root: &Path) {
         two.put(&repo(), &ns, &frames, None).await.unwrap();
     }
     one.round(node(2)).await.unwrap();
+    settle(&[one, two]).await;
     let (mut quiet, mut busy) = (Vec::new(), Vec::new());
     for run in 0..20u64 {
-        quiet.push(reads(one, &held, 2000).await);
         let missing: Vec<Object> = (0..8000)
             .map(|n| Object::numbered(300_000_000 + run * 10_000 + n, 4096))
             .collect();
@@ -272,12 +296,15 @@ async fn reads_under_pulls(root: &Path) {
             let frames: Vec<Arc<[u8]>> = chunk.iter().map(Object::frame).collect();
             two.put(&repo(), &ns, &frames, None).await.unwrap();
         }
+        settle(&[one, two]).await;
+        quiet.push(reads(one, &held, 2000).await);
         let puller = one.clone();
         let round = tokio::spawn(async move { puller.round(node(2)).await.unwrap() });
         tokio::time::sleep(Duration::from_millis(50)).await;
         busy.push(reads(one, &held, 2000).await);
         let round = round.await.unwrap();
         assert_eq!(round.pulled.kept, 8000);
+        settle(&[one, two]).await;
     }
     let (quiet, busy) = (median(&mut quiet), median(&mut busy));
     println!(
