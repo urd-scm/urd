@@ -9,6 +9,10 @@
 )]
 
 mod contract;
+mod cuts;
+mod digest;
+mod entropy;
+mod entropy_speed;
 mod node;
 mod placement;
 mod quorum;

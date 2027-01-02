@@ -7,16 +7,19 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use urd_env::sim::{SimBuilder, SimEnv};
 use urd_local::Options;
+use urd_replica::digest::Secret;
 use urd_replica::{
-    BoardTransport, Config, Cut, FixedMap, Key, Map, Member, NodeId, ReplicatedObjects, RepoKey,
-    StoreNode, StoreService, Switchboard,
+    BoardTransport, Config, Cut, Entropy, FixedMap, Key, Map, Member, NodeId, ReplicatedObjects,
+    RepoKey, StoreNode, StoreService, Switchboard,
 };
 use urd_store::Namespace;
 use urd_types::Hash;
+use urd_types::frame::{self, Codec, Frame};
 use urd_types::object::ObjectType;
 
 /// An object: its type, bytes and id.
@@ -45,6 +48,31 @@ impl Object {
             id: ty.hash(&bytes),
             bytes,
         }
+    }
+
+    /// Its frame, whole, not compressed.
+    pub(crate) fn frame(&self) -> Arc<[u8]> {
+        let frame = Frame {
+            id: self.id,
+            tag: self.ty.tag(),
+            codec: Codec::None,
+            raw_len: u32::try_from(self.bytes.len()).unwrap(),
+            payload: &self.bytes,
+        };
+        let mut out = Vec::new();
+        frame::encode(&frame, &mut out).unwrap();
+        out.into()
+    }
+}
+
+/// The settings of anti-entropy of the tests: the same secret on every node, rounds every
+/// five seconds, and no scrubber unless a test runs it.
+pub(crate) fn entropy() -> Entropy {
+    Entropy {
+        every: Duration::from_secs(5),
+        timeout: Duration::from_secs(5),
+        scrub: false,
+        ..Entropy::new(Secret::from_bytes([9; 32]))
     }
 }
 
@@ -108,18 +136,37 @@ pub(crate) struct Cluster {
 impl Cluster {
     /// `count` store nodes, numbered from 1, node `i` in the failure domain `d{i % domains}`.
     pub(crate) async fn start(env: &SimEnv, count: u64, domains: u64) -> Self {
+        Self::start_in(env, "/nodes", count, domains, None).await
+    }
+
+    /// `count` store nodes, as [`Cluster::start`] makes them, in folders under `top`, each
+    /// running anti-entropy with `entropy` if given (its rounds run when a test calls them).
+    pub(crate) async fn start_in(
+        env: &SimEnv,
+        top: &str,
+        count: u64,
+        domains: u64,
+        entropy: Option<Entropy>,
+    ) -> Self {
         let board = Switchboard::new();
+        let members = (1..=count)
+            .map(|n| Member::store(node(n), 100, format!("d{}", n % domains)))
+            .collect();
+        let map = FixedMap::new(Map::new(1, members).unwrap());
         let mut nodes = Vec::new();
-        let mut members = Vec::new();
         for n in 1..=count {
-            let root = PathBuf::from(format!("/nodes/n{n}"));
+            let root = PathBuf::from(format!("{top}/n{n}"));
             let store = StoreNode::open(env.clone(), node(n), &root, Options::default())
                 .await
                 .unwrap();
-            members.push(Member::store(node(n), 100, format!("d{}", n % domains)));
+            let store = match &entropy {
+                Some(config) => {
+                    store.with_entropy(map.clone(), board.transport(node(n)), config.clone())
+                }
+                None => store,
+            };
             nodes.push(store);
         }
-        let map = FixedMap::new(Map::new(1, members).unwrap());
         let cluster = Self {
             env: env.clone(),
             board,
@@ -135,6 +182,15 @@ impl Cluster {
     /// The store node numbered `id`.
     pub(crate) fn node(&self, id: NodeId) -> &StoreNode<SimEnv> {
         self.nodes.iter().find(|n| n.id() == id).unwrap()
+    }
+
+    /// Puts `node` in place of the node of the same number, and brings it up.
+    pub(crate) fn replace(&mut self, node: StoreNode<SimEnv>) {
+        let id = node.id();
+        self.board.detach(id);
+        let at = self.nodes.iter().position(|n| n.id() == id).unwrap();
+        self.nodes[at] = node;
+        self.up(id);
     }
 
     /// The store of the repository of the tests over the cluster, with `config`.

@@ -1,7 +1,9 @@
 //! The checks of the simulation once the chaos ends: the hints drain, every acknowledged
 //! copy is where its write said, the owners hold what their hints named, no record holds
-//! two values and each call's records are a prefix; then every acknowledged object and
-//! record is read back with each node down in turn, and after a node is lost with its disk.
+//! two values and each call's records are a prefix; a few rounds bring every acknowledged
+//! object and record to all its owners, and each digest equals a scan; then every
+//! acknowledged object and record is read back with each node down in turn, and after a
+//! node is lost with its disk, which rounds fill back.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -11,8 +13,8 @@ use std::time::Duration;
 
 use urd_env::sim::{Sim, SimEnv};
 use urd_replica::{
-    BoardTransport, Cut, FixedMap, NodeId, ReplicatedObjects, Request, Response, Switchboard,
-    Transport,
+    BoardTransport, ClusterMap, Cut, FixedMap, Key, NodeId, Placement, ReplicatedObjects, Request,
+    Response, Switchboard, Transport,
 };
 use urd_store::{Namespace, ObjectBackend};
 use urd_types::Hash;
@@ -24,6 +26,10 @@ type Boot = Pin<Box<dyn Future<Output = std::io::Result<()>>>>;
 
 /// The copies a write needs.
 const W: usize = 2;
+/// The owners of each key.
+const R: usize = 3;
+/// How long the rounds have to bring every owner to the full set: five rounds.
+const ROUNDS_WAIT: Duration = Duration::from_secs(10);
 
 /// Runs the checks: lets the writer finish, then the first checks in a client, then loses
 /// a node with its disk, and reads everything back.
@@ -58,9 +64,19 @@ pub(super) fn after_chaos(sim: &mut Sim<'_>, world: &World, board: &Switchboard,
     sim.client("check-after-loss", move |_env: SimEnv| -> Boot {
         Box::pin(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let store =
-                ReplicatedObjects::new(repo(), board.transport(node(CHECKER)), map, config());
-            read_back(&world, &store, &format!("after {lost} was lost")).await;
+            let store = ReplicatedObjects::new(
+                repo(),
+                board.transport(node(CHECKER)),
+                map.clone(),
+                config(),
+            );
+            let when = format!("after {lost} was lost");
+            read_back(&world, &store, &when).await;
+            if world.borrow().setup.entropy {
+                let transport = board.transport(node(CHECKER));
+                on_all_owners(&world, &transport, &map, &when).await;
+                audit(&world, &transport).await;
+            }
             Ok(())
         })
     })
@@ -76,6 +92,10 @@ fn checks(world: World, board: Switchboard, map: FixedMap) -> impl FnOnce(SimEnv
             drain(&world, &transport).await;
             copies(&world, &transport).await;
             records(&world, &transport).await;
+            if world.borrow().setup.entropy {
+                on_all_owners(&world, &transport, &map, "once healed").await;
+                audit(&world, &transport).await;
+            }
             let nodes = world.borrow().setup.nodes;
             for n in (1..=nodes).map(node) {
                 board.cut(node(CHECKER), n, Cut::Refused);
@@ -248,4 +268,114 @@ async fn read_back(world: &World, store: &ReplicatedObjects<BoardTransport, Fixe
         }
     }
     world.borrow_mut().log.push(format!("read back {when}"));
+}
+
+/// What of the acknowledged objects and records some owner lacks: for the eyes of people,
+/// the first few, and how many in all.
+async fn short(world: &World, transport: &BoardTransport, map: &FixedMap) -> Vec<String> {
+    let placement = Placement::new(&map.current());
+    let mut asks: BTreeMap<NodeId, Vec<Hash>> = BTreeMap::new();
+    for write in &world.borrow().objects {
+        let id = write.object.id;
+        for n in placement.place(&repo(), Key::Object(id), R, 0).owners {
+            asks.entry(n).or_default().push(id);
+        }
+    }
+    let mut lacks = Vec::new();
+    for (n, ids) in asks {
+        let held = has(transport, n, &ids).await;
+        for (id, yes) in ids.iter().zip(held) {
+            if !yes {
+                lacks.push(format!("the owner {n} lacks the acknowledged {id}"));
+            }
+        }
+    }
+    let batches = world.borrow().batches.clone();
+    let mut keys: BTreeMap<NodeId, Vec<Vec<u8>>> = BTreeMap::new();
+    for (records, _) in batches.iter().filter(|(_, acked)| *acked) {
+        for (key, _) in records {
+            for n in placement.place(&repo(), Key::Record(key), R, 0).owners {
+                keys.entry(n).or_default().push(key.clone());
+            }
+        }
+    }
+    for (n, keys) in keys {
+        for chunk in keys.chunks(1024) {
+            let request = Request::GetRecords {
+                repo: repo(),
+                keys: chunk.to_vec(),
+            };
+            let Ok(Response::Records(values)) = transport.call(n, request).await else {
+                panic!("node {n} did not answer a check");
+            };
+            for (key, value) in chunk.iter().zip(values) {
+                if value.is_none() {
+                    let key = String::from_utf8_lossy(key);
+                    lacks.push(format!("the owner {n} lacks the acknowledged record {key}"));
+                }
+            }
+        }
+    }
+    lacks
+}
+
+/// Checks that rounds bring every acknowledged object and record to all its `R` owners,
+/// within [`ROUNDS_WAIT`], as `when` says.
+async fn on_all_owners(world: &World, transport: &BoardTransport, map: &FixedMap, when: &str) {
+    let start = tokio::time::Instant::now();
+    loop {
+        let lacks = short(world, transport, map).await;
+        if lacks.is_empty() {
+            let took = start.elapsed();
+            world
+                .borrow_mut()
+                .log
+                .push(format!("{when}, every owner holds all within {took:?}"));
+            return;
+        }
+        if start.elapsed() > ROUNDS_WAIT {
+            world.borrow_mut().broke(format!(
+                "{when}, rounds left owners short: {} of {:?}",
+                lacks.len(),
+                &lacks[..lacks.len().min(3)]
+            ));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Checks that each node's digests equal a scan, and that no pull handed its store a frame
+/// it had not checked.
+async fn audit(world: &World, transport: &BoardTransport) {
+    for n in nodes(world) {
+        let answer =
+            tokio::time::timeout(Duration::from_secs(30), transport.call(n, Request::Audit));
+        match answer.await {
+            Ok(Ok(Response::Audit(differ))) => {
+                for what in differ {
+                    world.borrow_mut().broke(what);
+                }
+            }
+            other => world
+                .borrow_mut()
+                .broke(format!("node {n} answered an audit with {other:?}")),
+        }
+        let answer = transport.call(n, Request::Entropy).await;
+        match answer {
+            Ok(Response::Entropy(metrics)) if metrics.store_refused > 0 => {
+                world.borrow_mut().broke(format!(
+                    "node {n} pulled {} frames the store refused: not checked first",
+                    metrics.store_refused
+                ));
+            }
+            Ok(Response::Entropy(metrics)) => world.borrow_mut().log.push(format!(
+                "node {n}: {} rounds, {} clean, {} pulled, {} damaged",
+                metrics.rounds, metrics.clean_rounds, metrics.objects_pulled, metrics.damaged_found
+            )),
+            other => world
+                .borrow_mut()
+                .broke(format!("node {n} answered for its metrics with {other:?}")),
+        }
+    }
 }
