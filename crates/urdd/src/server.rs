@@ -14,7 +14,35 @@
 //! listening socket's queue until one ends; the log says so, and says when a connection
 //! could not be accepted, at most once a minute each.
 //!
-//! How the server stops is described on [`Server`].
+//! # The stop
+//!
+//! What the stop does, as a client sees it, is described on [`Server`]. Inside, it keeps
+//! one rule: **once [`Server::run`] returns, nothing of the server runs, and every
+//! repository's store is closed, its lock free**, so that the process may end, or open the
+//! folder again. So it ends every task that holds a repository, in this order:
+//!
+//! 1. **It stops accepting.** The listeners close, `GET /healthz` answers 503, the tasks of
+//!    the server's own (the look at the users, the sweep of the trash, the cluster's) are
+//!    cut and waited for; a purge the sweep began goes on, on a task of its own.
+//! 2. **The watches end**, as the feeds of every repository close.
+//! 3. **The calls drain, or are cut.** Each connection is asked to end once its calls are
+//!    answered, and the stop waits for the connections and for every call, counted wherever
+//!    it runs ([`calls`](crate::calls): hyper runs each call of HTTP/2 on a task of its own,
+//!    which outlives its connection), up to the stop's time limit (`limits.stop_ms`). Past
+//!    it, it cuts the connections and the calls left, and waits for them to end.
+//! 4. **The repositories' openings, closings and purges end**, whole: each runs on a task of
+//!    its own, which a call cut did not cut (see [`repos`](crate::repos)). None begins
+//!    after.
+//! 5. **Each repository's own tasks end**: its work in the background is cut at once, and
+//!    goes on at the next opening; its lands and the moves of its workspaces told to its
+//!    watches are waited for up to the stop's time limit, then cut.
+//! 6. **Each store closes, with its last barrier**, so that what it held back is durable,
+//!    and its lock is freed.
+//! 7. **The folder is freed**: the file that says where the server serves is removed, and
+//!    the folder's lock freed as the server is dropped; `run` returns.
+//!
+//! So a stop ends within its time limit, plus the time the openings under way and the last
+//! barriers take.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -41,6 +69,7 @@ use urd_types::changeset::Person;
 
 use crate::accounts;
 use crate::admin;
+use crate::calls::{Calls, Tracked};
 use crate::catalog;
 use crate::cluster;
 use crate::config::{Config, Land};
@@ -54,6 +83,7 @@ use crate::login::{self, Login};
 use crate::minting::{self, Minter};
 use crate::repos::{Opened, Opener, Opening, Repos, Resolver};
 use crate::roster::Roster;
+use crate::tasks::Tasks;
 use crate::tls;
 use crate::tokens::Revocations;
 use crate::users::{self, UsersError};
@@ -138,11 +168,15 @@ impl From<FolderError> for ServeError {
 /// 2. asks each connection to end once its calls are answered: HTTP/2 sends GOAWAY, an idle
 ///    HTTP/1.1 connection closes;
 /// 3. waits for the calls in flight up to the stop's time limit (`limits.stop_ms`), then
-///    cuts those left: their clients see the connection break, and what a cut call did
-///    is what [`RepoApi`] allows of a call that fails;
+///    cuts those left: their clients see the connection break, or the call fail as
+///    `unavailable`, and what a cut call did is what [`RepoApi`] allows of a call that
+///    fails;
 /// 4. closes every repository, with a last barrier, so that what it holds back is durable
-///    and its locks free;
+///    and its locks free: nothing it started runs on, a land it began within the time limit
+///    left, then cut;
 /// 5. frees the data folder.
+///
+/// The order inside, and what it waits for, is in the documentation of the module.
 pub struct Server<E: Env> {
     env: E,
     dir: PathBuf,
@@ -347,11 +381,10 @@ impl<E: Env> Server<E> {
             Repos::new(
                 (self.env.clone(), &self.dir, self.node),
                 (Arc::clone(self.roster.registry()), Arc::clone(&self.roster)),
-                Box::new(move |env, coalescer, workspaces| {
+                Box::new(move |env, coalescer, workspaces, tasks| {
                     open_engine(
                         env,
-                        &coalescer,
-                        workspaces,
+                        (&coalescer, workspaces, tasks),
                         committer.clone(),
                         &land,
                         Arc::clone(&merger),
@@ -562,21 +595,15 @@ impl<E: Env> Server<E> {
         };
         self.announce(&listen, &admin_at, cluster_at.as_deref())
             .await?;
-        let per_connection = limits.calls_per_connection;
-        // A connection may open more streams than it may have calls in flight, so that a
-        // call past its limit is refused rather than held back by HTTP/2.
-        let config = ConnectionConfig::new()
-            .with_max_concurrent_streams(per_connection.saturating_mul(2).max(1));
-        // Closed at the stop: each connection waits on it to wind down, as a semaphore that
-        // never gives a permit wakes every waiter once closed.
-        let winding = Arc::new(Semaphore::new(0));
-        // Changes by hand to the users, seen within seconds, until the stop.
-        let looking =
-            tokio::spawn(Arc::clone(&self.roster).keep_looking(self.env.clone(), self.dir.clone()));
-        // The trash, swept of what stayed there too long, until the stop.
-        let sweeping = tokio::spawn(Arc::clone(&repos).sweep(self.config.trash.days));
-        // The cluster, its renewals and its revoked certificates, until the stop.
-        let clustering = self.serve_cluster(cluster, cluster_at.as_deref());
+        let serving = Serving::new(limits.calls_per_connection);
+        // The server's own tasks, until the stop: the changes by hand to the users, seen
+        // within seconds; the sweep of the trash; the cluster, its renewals and its revoked
+        // certificates.
+        let mut own = vec![
+            tokio::spawn(Arc::clone(&self.roster).keep_looking(self.env.clone(), self.dir.clone())),
+            tokio::spawn(Arc::clone(&repos).sweep(self.config.trash.days)),
+        ];
+        own.extend(self.serve_cluster(cluster, cluster_at.as_deref()));
         let mut connections = JoinSet::new();
         let mut accepting_repos = Accepting::new(limits.connections);
         tokio::pin!(stop);
@@ -586,19 +613,11 @@ impl<E: Env> Server<E> {
                 () = &mut stop => break,
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 (slot, accepted) = accepting_repos.next(&listener) => match accepted {
-                    Ok((stream, peer)) => {
-                        let serving = connection(
-                            stream,
-                            peer,
-                            repos_router.clone(),
-                            self.tls.clone(),
-                            config.clone(),
-                            per_connection,
-                            Arc::clone(&winding),
-                        );
+                    Ok(accepted) => {
+                        let served = serving.connection(accepted, &repos_router, self.tls.clone());
                         // The slot is the connection's until it ends.
                         connections.spawn(async move {
-                            serving.await;
+                            served.await;
                             drop(slot);
                         });
                     }
@@ -608,39 +627,96 @@ impl<E: Env> Server<E> {
                     }
                 },
                 accepted = admin.accept() => match accepted {
-                    Ok((stream, peer)) => {
-                        connections.spawn(connection(
-                            stream,
-                            peer,
-                            admin_router.clone(),
-                            None,
-                            config.clone(),
-                            per_connection,
-                            Arc::clone(&winding),
-                        ));
+                    Ok(accepted) => {
+                        connections.spawn(serving.connection(accepted, &admin_router, None));
                     }
                     Err(_) => tokio::time::sleep(ACCEPT_PAUSE).await,
                 },
             }
         }
         accepting.store(false, Ordering::SeqCst);
-        looking.abort();
-        sweeping.abort();
-        for task in clustering {
-            task.abort();
-        }
         drop((listener, admin));
+        self.stop(&repos, own, &mut connections, &serving).await;
+        Ok(())
+    }
+
+    /// Stops, once it accepts no more connections, in the order of the module's
+    /// documentation: its own tasks `own` cut and waited for, the watches of `repos` ended,
+    /// the calls of `connections` and `serving` drained or cut, every repository closed,
+    /// and the folder freed.
+    async fn stop<A: RepoApi + 'static>(
+        &self,
+        repos: &Repos<E, A>,
+        own: Vec<tokio::task::JoinHandle<()>>,
+        connections: &mut JoinSet<()>,
+        serving: &Serving,
+    ) {
+        let until = tokio::time::Instant::now() + self.config.limits.stop_time;
+        for task in own {
+            task.abort();
+            let _ = task.await;
+        }
         // A watch lasts until it is ended: ended now, it holds up no connection.
         repos.end_watches();
         tracing::info!(
             connections = connections.len(),
+            calls = serving.calls.len(),
             "stopping: no new connection, waiting for the calls in flight"
         );
-        wind_down(&mut connections, &winding, limits.stop_time).await;
-        repos.close_all().await;
+        wind_down(connections, &serving.calls, &serving.winding, until).await;
+        repos.close_all(until).await;
         folder::remove_serving(&self.env, &self.dir).await;
         tracing::info!("stopped");
-        Ok(())
+    }
+}
+
+/// What the connections of a server share: their settings, the count of their calls, and
+/// what tells them to wind down.
+struct Serving {
+    config: ConnectionConfig,
+    /// The calls one connection may have in flight.
+    per_connection: u32,
+    /// Every call of every connection, wherever it runs.
+    calls: Arc<Calls>,
+    /// Closed at the stop: each connection waits on it to wind down, as a semaphore that
+    /// never gives a permit wakes every waiter once closed.
+    winding: Arc<Semaphore>,
+}
+
+impl Serving {
+    /// The connections of a server, each with at most `per_connection` calls in flight.
+    fn new(per_connection: u32) -> Self {
+        Self {
+            // A connection may open more streams than it may have calls in flight, so that
+            // a call past its limit is refused rather than held back by HTTP/2.
+            config: ConnectionConfig::new()
+                .with_max_concurrent_streams(per_connection.saturating_mul(2).max(1)),
+            per_connection,
+            calls: Calls::new(),
+            winding: Arc::new(Semaphore::new(0)),
+        }
+    }
+
+    /// Serves the connection `stream` of `peer` with `router`, its calls counted, after the
+    /// handshake of TLS if `tls` is given.
+    fn connection<S>(
+        &self,
+        (stream, peer): (S, SocketAddr),
+        router: &Logged<Metered<axum::Router>>,
+        tls: Option<TlsAcceptor>,
+    ) -> impl Future<Output = ()> + Send + 'static
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        connection(
+            stream,
+            peer,
+            Tracked::new(router.clone(), Arc::clone(&self.calls)),
+            tls,
+            self.config.clone(),
+            self.per_connection,
+            Arc::clone(&self.winding),
+        )
     }
 }
 
@@ -776,20 +852,30 @@ fn said_now(last: &mut Option<tokio::time::Instant>) -> bool {
 }
 
 /// Asks each connection of `connections` to end once its calls in flight are answered, and
-/// waits for them up to `stop_time`; then cuts those left.
-async fn wind_down(connections: &mut JoinSet<()>, winding: &Semaphore, stop_time: Duration) {
+/// waits for them and for every call of `calls` until `until`; then cuts those left, and
+/// waits for them to end.
+async fn wind_down(
+    connections: &mut JoinSet<()>,
+    calls: &Calls,
+    winding: &Semaphore,
+    until: tokio::time::Instant,
+) {
     winding.close();
-    let drained = tokio::time::timeout(stop_time, async {
+    let drained = tokio::time::timeout_at(until, async {
         while connections.join_next().await.is_some() {}
+        calls.ended().await;
     })
     .await;
     if drained.is_err() {
         tracing::warn!(
             connections = connections.len(),
+            calls = calls.len(),
             "calls still in flight at the stop's time limit: cut"
         );
+        calls.cut();
         connections.abort_all();
         while connections.join_next().await.is_some() {}
+        calls.ended().await;
     }
 }
 
@@ -815,7 +901,8 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
 
 /// The engine over the stores of `coalescer`, opening: telling `workspaces` of each move of a
 /// workspace once a barrier made it durable, so that the watches never wait at a barrier
-/// for it, nor make one; committing what it lands and grafts as `committer`, within the
+/// for it, nor make one, and landing, each on a task of `tasks`, the repository's set,
+/// which its closing ends; committing what it lands and grafts as `committer`, within the
 /// bounds `land`, its lands onto each ref in batches, each batch answered once one barrier
 /// made it durable, the files both a stack and its ref changed merged with `merger`; with
 /// each removal of a region that stopped half way finished first, or left for the next
@@ -826,8 +913,7 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
 /// a workspace's bubble `trash_days` days.
 fn open_engine<E: Env>(
     env: E,
-    coalescer: &Arc<Coalescer<E>>,
-    workspaces: WorkspaceFeed,
+    (coalescer, workspaces, tasks): (&Arc<Coalescer<E>>, WorkspaceFeed, Arc<Tasks>),
     committer: Person,
     land: &Land,
     merger: Arc<dyn LandMerger>,
@@ -848,6 +934,7 @@ fn open_engine<E: Env>(
         let woken = Arc::clone(&wake);
         let lessons = Arc::new(Notify::new());
         let taught = Arc::clone(&lessons);
+        let telling = Arc::clone(&tasks);
         let engine = Engine::open(env, objects, meta).await?;
         let engine = engine
             .on_region_copy(move || woken.notify_one())
@@ -856,7 +943,7 @@ fn open_engine<E: Env>(
                 // reads what lies between from the log.
                 let (feed, settled) = (workspaces.clone(), Arc::clone(&settled));
                 let (name, entry) = (name.clone(), entry.clone());
-                tokio::spawn(async move {
+                telling.spawn(async move {
                     if settled.durable().await.is_ok() {
                         feed.moved(&name, &entry);
                     }
@@ -866,7 +953,7 @@ fn open_engine<E: Env>(
             .with_committer(committer)
             .with_land_limits(limits)
             .with_merger(merger)
-            .with_lander(Arc::new(Landers::new(batch, Some(durable))))
+            .with_lander(Arc::new(Landers::new(batch, Some(durable), Some(tasks))))
             .with_trash_days(trash_days)
             .serving();
         match engine.finish_region_removals().await {
@@ -1038,7 +1125,7 @@ async fn wound(winding: Arc<Semaphore>) {
 async fn connection<S>(
     stream: S,
     peer: SocketAddr,
-    service: Logged<Metered<axum::Router>>,
+    service: Tracked<Logged<Metered<axum::Router>>>,
     tls: Option<TlsAcceptor>,
     config: ConnectionConfig,
     per_connection: u32,

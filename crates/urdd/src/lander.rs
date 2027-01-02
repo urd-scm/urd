@@ -21,6 +21,9 @@
 //!
 //! The queues are not bounded here: each land that waits is a call in flight, and the
 //! server bounds those.
+//!
+//! The tasks run in the repository's set of [`Tasks`], so that its closing waits for the
+//! batch under way, or cuts it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,6 +35,7 @@ use urd_meta::MetaBackend;
 use urd_store::ObjectBackend;
 
 use crate::durable::Coalescer;
+use crate::tasks::Tasks;
 
 /// A land waiting in the queue of its ref, and where its answer goes.
 struct Waiting<E, O, M> {
@@ -53,6 +57,8 @@ struct Shared<E: Env, O, M> {
     batch: usize,
     /// What makes a batch's writes durable before it is answered, if anything does.
     durable: Option<Arc<Coalescer<E>>>,
+    /// The set the tasks run in, if any.
+    tasks: Option<Arc<Tasks>>,
     /// The queue of each ref whose task runs.
     queues: Mutex<BTreeMap<RefName, Queue<E, O, M>>>,
     /// How many batches of each size were landed.
@@ -61,12 +67,18 @@ struct Shared<E: Env, O, M> {
 
 impl<E: Env, O, M> Landers<E, O, M> {
     /// Landers that land at most `batch` lands in one transaction (at least one), and
-    /// answer a batch once `durable` made what it wrote durable, if given.
-    pub(crate) fn new(batch: usize, durable: Option<Arc<Coalescer<E>>>) -> Self {
+    /// answer a batch once `durable` made what it wrote durable, if given, their tasks in
+    /// `tasks` if given.
+    pub(crate) fn new(
+        batch: usize,
+        durable: Option<Arc<Coalescer<E>>>,
+        tasks: Option<Arc<Tasks>>,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 batch: batch.max(1),
                 durable,
+                tasks,
                 queues: Mutex::default(),
                 sizes: Mutex::default(),
             }),
@@ -124,7 +136,17 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Shared<E, O, M> {
         }
         queues.insert(onto.clone(), queue);
         drop(queues);
-        tokio::spawn(Self::run(Arc::clone(shared), onto, taken));
+        let run = Self::run(Arc::clone(shared), onto, taken);
+        match &shared.tasks {
+            // Refused once the repository closes: the land, never taken, is answered as one
+            // whose task stopped.
+            Some(tasks) => {
+                tasks.spawn(run);
+            }
+            None => {
+                tokio::spawn(run);
+            }
+        }
     }
 
     /// The task of the ref `onto`: lands what waits in `taken`, a batch at a time, until
@@ -332,7 +354,7 @@ mod tests {
     fn lands_queued_at_once_land_in_one_batch_each_answered_alone() {
         simulated(|env| async move {
             let (engine, root) = repository(&env).await;
-            let landers = Arc::new(Landers::new(64, None));
+            let landers = Arc::new(Landers::new(64, None, None));
             let engine = engine.with_lander(landers.clone());
             let mut requests = Vec::new();
             for n in 1..=4 {
@@ -383,7 +405,7 @@ mod tests {
     fn a_batch_takes_at_most_its_size_and_a_lander_left_idle_is_gone_then_made_again() {
         simulated(|env| async move {
             let (engine, root) = repository(&env).await;
-            let landers = Arc::new(Landers::new(3, None));
+            let landers = Arc::new(Landers::new(3, None, None));
             let engine = engine.with_lander(landers.clone());
             let mut requests = Vec::new();
             for n in 1..=7 {
@@ -449,7 +471,7 @@ mod tests {
         simulated(|env| async move {
             const MERGE: std::time::Duration = std::time::Duration::from_secs(10);
             let (engine, root) = repository(&env).await;
-            let landers = Arc::new(Landers::new(64, None));
+            let landers = Arc::new(Landers::new(64, None, None));
             let engine = engine
                 .with_lander(landers.clone())
                 .with_merger(Arc::new(Slow(MERGE)));
