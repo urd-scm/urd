@@ -61,6 +61,8 @@ pub(crate) struct Setup {
     pub(crate) ballast: usize,
     /// What happens at given times after the clients start, in ms, besides the faults.
     pub(crate) script: Vec<(u64, Scripted)>,
+    /// How often each node listed applies the directory, in ms, by id; 50 ms for the others.
+    pub(crate) ticks: BTreeMap<u64, u64>,
 }
 
 /// What a script does.
@@ -112,6 +114,7 @@ impl Setup {
             },
             ballast: 0,
             script: Vec::new(),
+            ticks: BTreeMap::new(),
         }
     }
 }
@@ -227,6 +230,8 @@ pub(crate) struct Run {
     pub(crate) fewest_voters: BTreeMap<u64, usize>,
     /// As [`checks::Memory::relisted`].
     pub(crate) relisted: u64,
+    /// As [`checks::Memory::deleted_voting`].
+    pub(crate) deleted_voting: Vec<(u64, String)>,
 }
 
 impl PartialEq for NodeReport {
@@ -270,7 +275,7 @@ fn options(setup: &Setup, node: u64, links: Arc<urd_raft::sim::SimLinks>) -> Nod
             bug: setup.bug,
             ..GroupOptions::new(node)
         },
-        tick: Duration::from_millis(50),
+        tick: Duration::from_millis(setup.ticks.get(&node).copied().unwrap_or(50)),
         catch_up: 20,
         ..NodeOptions::new(node, member(setup, node), data(), links)
     }
@@ -444,6 +449,7 @@ impl World {
             end: borrowed.reports.clone(),
             fewest_voters: borrowed.memory.fewest_voters.clone(),
             relisted: borrowed.memory.relisted,
+            deleted_voting: borrowed.memory.deleted_voting.clone(),
         }
     }
 }

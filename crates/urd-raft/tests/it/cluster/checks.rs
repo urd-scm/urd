@@ -34,6 +34,10 @@ pub(crate) struct Memory {
     /// The last committed membership of each group that a report showed, and its voters,
     /// in every configuration if joint: group → them.
     committed: BTreeMap<u64, (LogId, BTreeSet<u64>)>,
+    /// The replicas deleted while the last committed membership of their group seen counted
+    /// their node a voter: group, and what was seen. A group removed deletes every replica
+    /// as it is: the end's checks leave those out.
+    pub(crate) deleted_voting: Vec<(u64, String)>,
 }
 
 /// Checks the report the node `node` just made: one leader per leader id, and no node
@@ -53,7 +57,9 @@ pub(crate) fn sample(shared: &SharedRef, node: u64) {
     let memory = &mut borrowed.memory;
     let mut found = reopened(memory, node, &report);
     // What this report shows committed counts from the next report on: the deletions it
-    // shows are weighed against what the reports before showed.
+    // shows are weighed against what the reports before showed. The leader of a group
+    // reports what it commits within 5 ms, long before a report of its group to the
+    // directory lets a node delete its replica.
     for (&group, status) in &report.groups {
         remember_committed(memory, group, status);
     }
@@ -92,10 +98,11 @@ fn reopened(memory: &mut Memory, node: u64, report: &NodeReport) -> Vec<String> 
     let groups: BTreeSet<u64> = report.groups.keys().copied().collect();
     let gone: Vec<u64> = ran.difference(&groups).copied().collect();
     *ran = groups;
-    let mut found = Vec::new();
     for gone in gone {
         memory.deleted.insert((gone, node), (boot, round));
-        found.extend(deleted_as_voter(memory, gone, node));
+        if let Some(why) = deleted_as_voter(memory, gone, node) {
+            memory.deleted_voting.push((gone, why));
+        }
     }
     if let Some(map) = &report.map {
         // Read after the deletion was found, in this boot or a later one.
@@ -107,14 +114,12 @@ fn reopened(memory: &mut Memory, node: u64, report: &NodeReport) -> Vec<String> 
             .filter(|&(&(group, at), found)| at == node && fresh(found) && holds(group));
         memory.relisted += u64::try_from(relisted.count()).unwrap_or(u64::MAX);
     }
-    found.extend(
-        memory.running[&node]
-            .2
-            .iter()
-            .filter(|&&group| memory.deleted.contains_key(&(group, node)))
-            .map(|group| format!("group {group}: node {node} runs a replica it deleted before")),
-    );
-    found
+    memory.running[&node]
+        .2
+        .iter()
+        .filter(|&&group| memory.deleted.contains_key(&(group, node)))
+        .map(|group| format!("group {group}: node {node} runs a replica it deleted before"))
+        .collect()
 }
 
 /// Remembers the committed membership of `group` in `status`, if it is the last one seen.
@@ -268,7 +273,21 @@ pub(crate) fn problems(setup: &Setup, run: &Run) -> Vec<String> {
     problems.extend(disagreements(run));
     problems.extend(stragglers(run));
     problems.extend(memberships(setup, run));
+    problems.extend(deleted_voters(run));
     problems
+}
+
+/// The replicas deleted while a voter, as [`Memory::deleted_voting`] found them, of groups
+/// that were not removed.
+fn deleted_voters(run: &Run) -> Vec<String> {
+    let removed = leader_status(&run.end, 0)
+        .and_then(|directory| run.end.get(&directory.node)?.map.clone())
+        .map_or_else(BTreeSet::new, |map| map.removed);
+    run.deleted_voting
+        .iter()
+        .filter(|(group, _)| !removed.contains(group))
+        .map(|(_, why)| why.clone())
+        .collect()
 }
 
 /// Once quiet, each group's leader has replicated its whole log to every node of its
