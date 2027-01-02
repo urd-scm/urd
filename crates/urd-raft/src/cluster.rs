@@ -33,9 +33,9 @@
 //! by failure domain then by joining order, its learners the other active meta members
 //! (see [`ClusterMap::voters`]). The directory keeps a leaving member as a learner until no
 //! group holds it, and every group's record says so, written after it was marked leaving:
-//! a node leaves the directory last. The leader of a group makes one
-//! change at a time, each through openraft's joint consensus, each conditional on the
-//! membership it read (openraft's `LastMembershipLogId` precondition), in this order:
+//! a node leaves the directory last. The leader of a group makes one change at a time,
+//! each through openraft's joint consensus, each conditional on the membership it read
+//! (openraft's `LastMembershipLogId` precondition), in this order:
 //!
 //! 1. finish a joint membership left by a leader that stopped mid-change;
 //! 2. wait while the last membership is not committed;
