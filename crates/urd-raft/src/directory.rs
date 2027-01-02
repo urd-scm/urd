@@ -11,15 +11,34 @@
 //!                  ‖ joined (u64: the epoch it joined at) ‖ leaving (1)
 //! c/f/<id>         a member forgotten (kept for ever: a node that left never joins again
 //!                  under its id)
+//! c/r/<id>         a node removed: every certificate that names it is refused, and these
+//!                  serials with them (u32 ‖ { serial (bytes) }); kept for ever
 //! c/next           the next group id (u64)
 //! g/<group>        a group: repository (bytes) ‖ first voters (u32 ‖ { id (u64) ‖ node })
 //!                  ‖ voters (u32 ‖ { id (u64) }) ‖ learners (u32 ‖ { id (u64) })
-//! r/<repository>   the group of a repository (u64)
+//! r/<repository>   the group of a repository (u64); or, for a repository whose metadata
+//!                  is a group of one on the server that holds it: 0 (u64) ‖ that server's
+//!                  node (u64) ‖ the repository's name (bytes)
 //! x/<group>        a group removed (kept for ever, so that a replica is deleted only
 //!                  once the directory says so)
 //! ```
 //!
 //! where `node := address (bytes) ‖ roles (1)` as in the log.
+//!
+//! # Nodes removed
+//!
+//! A node removed from the cluster is written in `c/r/`, in the same change that marks it
+//! leaving: every node reads the list as its replica applies the directory, and refuses
+//! the node's links from then on, whatever certificate it shows. A node that holds the
+//! cluster's authority keeps its own list on its disk too, which its joins and renewals
+//! read.
+//!
+//! # Repositories held by a server
+//!
+//! A server's repositories keep their metadata as groups of one on the server, in their
+//! own folders: the directory records each (`r/`, with no group) as it is made, renamed and
+//! purged, so that the cluster knows them and their names. No meta node runs a replica of
+//! such a repository's group.
 //!
 //! Every change is one transaction, conditional on the epoch it read and raising it: the
 //! directory changes one step at a time, each made from the state it read, and a step made
@@ -73,6 +92,7 @@ const GROUP: &[u8] = b"g/";
 const REPO: &[u8] = b"r/";
 const REMOVED: &[u8] = b"x/";
 const FORGOTTEN: &[u8] = b"c/f/";
+const REVOKED: &[u8] = b"c/r/";
 
 /// A member of a cluster.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +144,16 @@ impl GroupRecord {
     }
 }
 
+/// A repository whose metadata is a group of one on the server that holds it, as the
+/// directory records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldRepo {
+    /// The node of the server that holds it.
+    pub holder: u64,
+    /// Its name.
+    pub name: Vec<u8>,
+}
+
 /// The directory's state, as read from a replica.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClusterMap {
@@ -141,6 +171,11 @@ pub struct ClusterMap {
     pub removed: BTreeSet<GroupId>,
     /// The members forgotten: they never join again under their id.
     pub forgotten: BTreeSet<u64>,
+    /// The nodes removed, each with the serials of the certificates revoked with it: every
+    /// certificate that names such a node is refused.
+    pub revoked: BTreeMap<u64, BTreeSet<Vec<u8>>>,
+    /// The repositories held by a server, each a group of one there, by repository.
+    pub held: BTreeMap<Vec<u8>, HeldRepo>,
     /// The next group id.
     pub next_group: GroupId,
     /// The revision of the replica the map was read from.
@@ -158,6 +193,8 @@ impl Default for ClusterMap {
             repos: BTreeMap::new(),
             removed: BTreeSet::new(),
             forgotten: BTreeSet::new(),
+            revoked: BTreeMap::new(),
+            held: BTreeMap::new(),
             next_group: DIRECTORY + 1,
             revision: 0,
         }
@@ -193,11 +230,16 @@ impl ClusterMap {
         } else if let Some(id) = key.strip_prefix(GROUP) {
             self.groups.insert(id_of(id)?, decode_group(value)?);
         } else if let Some(repo) = key.strip_prefix(REPO) {
-            self.repos.insert(repo.to_vec(), u64_of(value)?);
+            match decode_repo(value)? {
+                Ok(group) => self.repos.insert(repo.to_vec(), group).map(drop),
+                Err(held) => self.held.insert(repo.to_vec(), held).map(drop),
+            };
         } else if let Some(id) = key.strip_prefix(REMOVED) {
             self.removed.insert(id_of(id)?);
         } else if let Some(id) = key.strip_prefix(FORGOTTEN) {
             self.forgotten.insert(id_of(id)?);
+        } else if let Some(id) = key.strip_prefix(REVOKED) {
+            self.revoked.insert(id_of(id)?, decode_serials(value)?);
         } else {
             return Err(codec::corrupt("a key the directory does not write"));
         }
@@ -252,11 +294,11 @@ impl ClusterMap {
     }
 
     /// The change that adds `member` as `node`, joining at the next epoch: `None` if it is
-    /// a member already, with the same address and roles, if it was forgotten (a node that
-    /// left never joins again under its id), or if the cluster has no member yet (its
-    /// founders come first).
+    /// a member already, with the same address and roles, if it was forgotten or removed (a
+    /// node that left never joins again under its id), or if the cluster has no member yet
+    /// (its founders come first).
     pub fn join(&self, node: u64, member: &Member) -> Option<Txn> {
-        if self.members.is_empty() || self.forgotten.contains(&node) {
+        if self.members.is_empty() || self.left(node) {
             return None;
         }
         if let Some(known) = self.members.get(&node)
@@ -371,6 +413,64 @@ impl ClusterMap {
         Some(Txn::new(vec![condition], vec![raise, put]))
     }
 
+    /// Whether `node` left the cluster once: forgotten, or removed. It never joins again
+    /// under its id.
+    pub fn left(&self, node: u64) -> bool {
+        self.forgotten.contains(&node) || self.revoked.contains_key(&node)
+    }
+
+    /// The change that removes `node` from the cluster: written in the list of nodes
+    /// removed with the serials `serials` of its certificates, and marked leaving if it is a
+    /// member, so that the leaders remove it from every group, the directory last, and the
+    /// directory then forgets it. `None` if it is removed already with these serials, and
+    /// leaving or no member.
+    pub fn remove_node(&self, node: u64, serials: &BTreeSet<Vec<u8>>) -> Option<Txn> {
+        let known = self.revoked.get(&node);
+        let mut all = known.cloned().unwrap_or_default();
+        all.extend(serials.iter().cloned());
+        let member = self.members.get(&node).filter(|member| !member.leaving);
+        if known == Some(&all) && member.is_none() {
+            return None;
+        }
+        let (condition, raise) = self.step();
+        let mut writes = vec![raise, Write::Put(revoked_key(node), encode_serials(&all))];
+        if let Some(member) = member {
+            let leaving = Member {
+                leaving: true,
+                ..member.clone()
+            };
+            writes.push(Write::Put(member_key(node), encode_member(&leaving)));
+        }
+        Some(Txn::new(vec![condition], writes))
+    }
+
+    /// The change that records `repo`, named `name`, as held by the server of `holder`, a
+    /// group of one there: `None` if the directory has it so, or gives it a group of the
+    /// cluster.
+    pub fn hold_repo(&self, repo: &[u8], holder: u64, name: &[u8]) -> Option<Txn> {
+        let held = HeldRepo {
+            holder,
+            name: name.to_vec(),
+        };
+        if self.repos.contains_key(repo) || self.held.get(repo) == Some(&held) {
+            return None;
+        }
+        let (condition, raise) = self.step();
+        let put = Write::Put(repo_key(repo), encode_held(&held));
+        Some(Txn::new(vec![condition], vec![raise, put]))
+    }
+
+    /// The change that forgets `repo`, held by a server, once purged: `None` if the
+    /// directory does not record it as held.
+    pub fn drop_repo(&self, repo: &[u8]) -> Option<Txn> {
+        self.held.get(repo)?;
+        let (condition, raise) = self.step();
+        Some(Txn::new(
+            vec![condition],
+            vec![raise, Write::Delete(repo_key(repo))],
+        ))
+    }
+
     /// The change that writes the founders of a new cluster, each joining in the order of
     /// its id: `None` once the directory has a member.
     pub fn found(&self, founders: &BTreeMap<u64, Member>) -> Option<Txn> {
@@ -409,6 +509,52 @@ fn removed_key(group: GroupId) -> Key {
 
 fn forgotten_key(node: u64) -> Key {
     [FORGOTTEN, &node.to_be_bytes()].concat()
+}
+
+fn revoked_key(node: u64) -> Key {
+    [REVOKED, &node.to_be_bytes()].concat()
+}
+
+/// The value of `r/<repository>`: its group, or, if it has none, the server that holds it.
+fn decode_repo(bytes: &[u8]) -> io::Result<Result<GroupId, HeldRepo>> {
+    if bytes.len() == 8 {
+        return u64_of(bytes).map(Ok);
+    }
+    let mut reader = Reader::new(bytes);
+    if reader.u64()? != 0 {
+        return Err(codec::corrupt("a repository with a group and a holder"));
+    }
+    let holder = reader.u64()?;
+    let name = reader.bytes()?;
+    reader.end()?;
+    Ok(Err(HeldRepo { holder, name }))
+}
+
+fn encode_held(held: &HeldRepo) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0_u64.to_le_bytes());
+    out.extend_from_slice(&held.holder.to_le_bytes());
+    codec::put_bytes(&mut out, &held.name);
+    out
+}
+
+fn encode_serials(serials: &BTreeSet<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    codec::put_count(&mut out, serials.len());
+    for serial in serials {
+        codec::put_bytes(&mut out, serial);
+    }
+    out
+}
+
+fn decode_serials(bytes: &[u8]) -> io::Result<BTreeSet<Vec<u8>>> {
+    let mut reader = Reader::new(bytes);
+    let count = reader.u32()?;
+    let serials = (0..count)
+        .map(|_| reader.bytes())
+        .collect::<io::Result<_>>()?;
+    reader.end()?;
+    Ok(serials)
 }
 
 fn id_of(bytes: &[u8]) -> io::Result<u64> {
@@ -572,5 +718,81 @@ mod tests {
             learners: BTreeSet::from([3]),
         };
         assert_eq!(decode_group(&encode_group(&record)).unwrap(), record);
+    }
+
+    /// Applies `txn`'s puts and deletes to `entries`, as a store would, and reads the map.
+    fn applied(entries: &mut BTreeMap<Key, Vec<u8>>, txn: &Txn) -> ClusterMap {
+        for write in &txn.writes {
+            match write {
+                Write::Put(key, value) => drop(entries.insert(key.clone(), value.clone())),
+                Write::Delete(key) => drop(entries.remove(key)),
+                Write::Append { .. } => unreachable!("the directory appends nothing"),
+            }
+        }
+        let read: Vec<(Key, Entry)> = entries
+            .iter()
+            .map(|(key, value)| {
+                let entry = Entry {
+                    value: value.clone(),
+                    version: 1,
+                };
+                (key.clone(), entry)
+            })
+            .collect();
+        ClusterMap::decode(1, &read).unwrap()
+    }
+
+    #[test]
+    fn a_node_removed_is_refused_at_its_join_with_its_serials_kept() {
+        let mut entries = BTreeMap::new();
+        let founders = BTreeMap::from([(1, member("a")), (2, member("b"))]);
+        let map = applied(
+            &mut entries,
+            &ClusterMap::default().found(&founders).unwrap(),
+        );
+        let serials = BTreeSet::from([vec![1, 2, 3]]);
+        let map = applied(&mut entries, &map.remove_node(2, &serials).unwrap());
+        assert!(map.members[&2].leaving);
+        assert_eq!(map.revoked[&2], serials);
+        assert!(map.left(2));
+        assert!(map.remove_node(2, &serials).is_none(), "removed twice");
+        assert!(
+            map.join(2, &member("b")).is_none(),
+            "a node removed joined again"
+        );
+        let more = BTreeSet::from([vec![4]]);
+        let map = applied(&mut entries, &map.remove_node(2, &more).unwrap());
+        assert_eq!(map.revoked[&2], BTreeSet::from([vec![1, 2, 3], vec![4]]));
+        // A node the cluster never had is refused from the first.
+        let map = applied(&mut entries, &map.remove_node(9, &more).unwrap());
+        assert!(map.join(9, &member("c")).is_none());
+        assert!(!map.members.contains_key(&9));
+    }
+
+    #[test]
+    fn a_repository_held_by_a_server_is_recorded_renamed_and_dropped() {
+        let mut entries = BTreeMap::new();
+        let founders = BTreeMap::from([(1, member("a"))]);
+        let map = applied(
+            &mut entries,
+            &ClusterMap::default().found(&founders).unwrap(),
+        );
+        let map = applied(&mut entries, &map.hold_repo(b"id", 1, b"one").unwrap());
+        let held = HeldRepo {
+            holder: 1,
+            name: b"one".to_vec(),
+        };
+        assert_eq!(map.held.get(b"id".as_slice()), Some(&held));
+        assert!(map.repos.is_empty() && map.groups.is_empty());
+        assert!(map.hold_repo(b"id", 1, b"one").is_none());
+        let map = applied(&mut entries, &map.hold_repo(b"id", 1, b"two").unwrap());
+        assert_eq!(map.held[b"id".as_slice()].name, b"two");
+        let map = applied(&mut entries, &map.drop_repo(b"id").unwrap());
+        assert!(map.held.is_empty());
+        assert!(map.drop_repo(b"id").is_none());
+        // A repository with a group of the cluster is not recorded as held.
+        let (_, made) = map.make_group(b"other").unwrap();
+        let map = applied(&mut entries, &made.unwrap());
+        assert!(map.hold_repo(b"other", 1, b"other").is_none());
     }
 }

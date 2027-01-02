@@ -64,7 +64,15 @@
 //!   restarted receiver no longer knows the snapshot (the file was renamed into place), so
 //!   the sender, asking, sends it whole again; the consensus skips an install of what it
 //!   already holds, and the file stays under its receiving name until a chunk of the next
-//!   snapshot removes it.
+//!   snapshot, or the next opening, removes it.
+//!
+//! # At the opening
+//!
+//! The opening of a group removes each file a crash left under a receiving name, unless
+//! its header reads and names an entry after the last the store applied: that one is of a
+//! snapshot the node still needs, and its transfer resumes from what the file holds. Any
+//! other, of a snapshot the store holds already, or too short to say, is of no use, and
+//! would stay until the next snapshot sent to the node (see `tidy`).
 
 use std::fmt::Write as _;
 use std::io;
@@ -80,7 +88,7 @@ use crate::links::{GroupId, LinkError, Links};
 use crate::machine::GroupSnapshot;
 use crate::network::SnapshotSending;
 use crate::snapshot::{self, Header};
-use crate::types::Vote;
+use crate::types::{LogId, Vote};
 use crate::wire::{self, Chunk, Reply, Request};
 
 /// The start of the name of a snapshot being received.
@@ -367,6 +375,29 @@ pub(crate) enum Received {
     Have(u64),
     /// The snapshot is installed, and its install answered this vote.
     Installed(Vote),
+}
+
+/// Removes each file of a snapshot being received in `dir`, a group's directory, unless
+/// its header reads and names an entry after `applied`, the last the store applied: see
+/// the [module documentation](self#at-the-opening).
+pub(crate) fn tidy<F: urd_env::Fs>(fs: &F, dir: &Path, applied: Option<LogId>) -> io::Result<()> {
+    let entries = match fs.read_dir(dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        listed => listed?,
+    };
+    for entry in entries {
+        let name = entry.name.to_string_lossy();
+        if entry.kind != EntryKind::File || !name.starts_with(RECEIVING) {
+            continue;
+        }
+        let path = dir.join(&entry.name);
+        let ahead = snapshot::read_header(fs, &path)
+            .is_ok_and(|header| header.last_applied.is_some() && header.last_applied > applied);
+        if !ahead {
+            fs.remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// The name of the file of the snapshot `id` being received.

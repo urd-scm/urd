@@ -68,10 +68,12 @@
 //!   change that removed the node: it would grant that candidate its vote, which its old
 //!   log would have refused, and the candidate could win without entries committed.
 //!   A crash before the mark leaves the replica whole, and the next pass marks it; a crash
-//!   after it, in the middle of the deletion, leaves a part, which the next pass deletes,
-//!   as it deletes what is left of every group marked. No group wants a replica of a node
-//!   marked again: a leaving node is never added to a group, and once forgotten it never
-//!   joins again under its id (see [`crate::directory`]).
+//!   after it, in the middle of the deletion, leaves a part, which the next opening
+//!   deletes: it reads the marks once, deletes what is left of the replica of each group
+//!   marked, and keeps the marks in memory from then on, adding each new one once it is
+//!   durable. No group wants a replica of a node marked again: a leaving node is never
+//!   added to a group, and once forgotten it never joins again under its id (see
+//!   [`crate::directory`]).
 //! - A replica's folder, and each folder above it up to the node's, is made durable in its
 //!   parent before the replica opens: a power cut cannot take away a replica that voted,
 //!   which would come back empty and vote again in a term it voted in.
@@ -127,7 +129,13 @@ pub struct NodeOptions {
     pub tick: Duration,
     /// How many entries behind its leader a learner may be and be promoted to voter.
     pub catch_up: u64,
+    /// Told the directory as this node's replica applied it, at each pass: for a caller
+    /// that follows it, such as the list of nodes removed that its links refuse.
+    pub on_map: Option<OnMap>,
 }
+
+/// What a node tells of the directory at each pass: see [`NodeOptions::on_map`].
+pub type OnMap = Arc<dyn Fn(&ClusterMap) + Send + Sync>;
 
 impl fmt::Debug for NodeOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -153,6 +161,7 @@ impl NodeOptions {
             group: GroupOptions::new(node),
             tick: Duration::from_millis(100),
             catch_up: 100,
+            on_map: None,
         }
     }
 }
@@ -185,6 +194,12 @@ struct NodeInner<E: Env> {
     options: NodeOptions,
     directory: RaftMeta<E>,
     groups: Mutex<BTreeMap<GroupId, RaftMeta<E>>>,
+    /// The groups whose replica this node deleted: the marks of `left/`, read once at the
+    /// opening, each new one added once durable.
+    left: Mutex<BTreeSet<GroupId>>,
+    /// The groups whose replica is deleted whole, or that the directory removed and this
+    /// node has no replica of: never looked at again, as no replica of either is opened.
+    settled: Mutex<BTreeSet<GroupId>>,
     /// One pass at a time.
     pass: tokio::sync::Mutex<()>,
     stopped: AtomicBool,
@@ -219,6 +234,8 @@ impl<E: Env> MetaNode<E> {
         let group_options = group_options(&options, DIRECTORY, start);
         let dir = options.dir.join("directory");
         make_dir_durably(&env, &options.dir, &dir).await?;
+        let left = read_left(&env, &options.dir).await?;
+        delete_leftovers(&env, &options.dir, &left).await?;
         let directory = RaftMeta::open(env.clone(), &dir, group_options).await?;
         let node = Self {
             inner: Arc::new(NodeInner {
@@ -226,6 +243,8 @@ impl<E: Env> MetaNode<E> {
                 options,
                 directory,
                 groups: Mutex::new(BTreeMap::new()),
+                settled: Mutex::new(left.clone()),
+                left: Mutex::new(left),
                 pass: tokio::sync::Mutex::new(()),
                 stopped: AtomicBool::new(false),
             }),
@@ -303,7 +322,7 @@ impl<E: Env> MetaNode<E> {
         let read = self
             .inner
             .directory
-            .scan_linearizable(KeyRange::all())
+            .scan_linearizable(KeyRange::all(), usize::MAX)
             .await?;
         ClusterMap::decode(read.revision, &read.value).map_err(disk)
     }
@@ -318,16 +337,53 @@ impl<E: Env> MetaNode<E> {
     /// `node` left it: a node that left never joins again under its id.
     pub async fn join(&self, node: u64, member: Member) -> Result<(), MetaError> {
         let map = self.change(|map| map.join(node, &member)).await?;
-        if map.members.contains_key(&node) {
+        if map.left(node) {
+            Err(left_error(node))
+        } else if map.members.contains_key(&node) {
             Ok(())
-        } else if map.forgotten.contains(&node) {
-            Err(internal(format!(
-                "node {node} left the cluster: it joins again only under a new id, with an \
-                 empty folder"
-            )))
         } else {
             Err(internal("the cluster has no member to join yet"))
         }
+    }
+
+    /// Removes `node` from the cluster: written in the directory's list of nodes removed,
+    /// with the serials `serials` of its certificates, so that every node refuses it, and
+    /// marked leaving, so that the leaders of the groups remove it, the directory's last,
+    /// and the directory then forgets it. It never joins again under its id.
+    ///
+    /// # Errors
+    ///
+    /// If the directory could not be changed in time.
+    pub async fn remove_node(
+        &self,
+        node: u64,
+        serials: BTreeSet<Vec<u8>>,
+    ) -> Result<(), MetaError> {
+        self.change(|map| map.remove_node(node, &serials))
+            .await
+            .map(drop)
+    }
+
+    /// Records `repo`, named `name`, as a repository this node holds, its metadata a group
+    /// of one here: see [`crate::directory`].
+    ///
+    /// # Errors
+    ///
+    /// If the directory could not be changed in time.
+    pub async fn hold_repo(&self, repo: &[u8], name: &[u8]) -> Result<(), MetaError> {
+        let node = self.node();
+        self.change(|map| map.hold_repo(repo, node, name))
+            .await
+            .map(drop)
+    }
+
+    /// Forgets `repo`, a repository a server held, once it is purged.
+    ///
+    /// # Errors
+    ///
+    /// If the directory could not be changed in time.
+    pub async fn drop_repo(&self, repo: &[u8]) -> Result<(), MetaError> {
+        self.change(|map| map.drop_repo(repo)).await.map(drop)
     }
 
     /// Marks `node` as leaving: the leaders of the groups remove it, the directory's last,
@@ -433,6 +489,9 @@ impl<E: Env> MetaNode<E> {
     /// One pass: see the [module documentation](self).
     async fn apply(&self) -> Result<(), MetaError> {
         let map = self.map().await?;
+        if let Some(told) = &self.inner.options.on_map {
+            told(&map);
+        }
         let directory = self.inner.directory.status();
         if directory.leading
             && let Some(txn) = map.found(&self.inner.options.founders)
@@ -450,9 +509,8 @@ impl<E: Env> MetaNode<E> {
         {
             let _ = self.inner.directory.write(txn).await;
         }
-        let left = self.left().await?;
-        self.open_listed(&map, &left).await?;
-        self.delete_removed(&map, &left).await?;
+        self.open_listed(&map).await?;
+        self.delete_removed(&map).await?;
         if directory.leading {
             self.lead_directory(&map, &directory).await;
         }
@@ -466,12 +524,8 @@ impl<E: Env> MetaNode<E> {
     }
 
     /// Opens the replica of each group listed that this node should run and does not, and
-    /// never one of a group it `left`.
-    async fn open_listed(
-        &self,
-        map: &ClusterMap,
-        left: &BTreeSet<GroupId>,
-    ) -> Result<(), MetaError> {
+    /// never one of a group it left.
+    async fn open_listed(&self, map: &ClusterMap) -> Result<(), MetaError> {
         let me = self.node();
         let Some(member) = map.members.get(&me) else {
             return Ok(());
@@ -479,7 +533,8 @@ impl<E: Env> MetaNode<E> {
         for (&id, record) in &map.groups {
             let running = lock(&self.inner.groups).contains_key(&id);
             let wanted = !member.leaving || record.holds(me);
-            if running || !wanted || map.removed.contains(&id) || left.contains(&id) {
+            let left = lock(&self.inner.left).contains(&id);
+            if running || !wanted || map.removed.contains(&id) || left {
                 continue;
             }
             let start = if record.first.contains_key(&me) {
@@ -497,13 +552,9 @@ impl<E: Env> MetaNode<E> {
     }
 
     /// Deletes the replica of each group removed, and, on a leaving node, of each group
-    /// that no longer holds it, each marked first as `left`; and what is left of the
-    /// replica of each group marked, whose deletion a crash cut short.
-    async fn delete_removed(
-        &self,
-        map: &ClusterMap,
-        left: &BTreeSet<GroupId>,
-    ) -> Result<(), MetaError> {
+    /// that no longer holds it, each marked first as left. A group whose replica is deleted
+    /// whole, or removed and found with no replica here, is not looked at again.
+    async fn delete_removed(&self, map: &ClusterMap) -> Result<(), MetaError> {
         let me = self.node();
         let leaving = map.members.get(&me).is_some_and(|member| member.leaving);
         let mut doomed: BTreeSet<GroupId> = map.removed.clone();
@@ -511,8 +562,10 @@ impl<E: Env> MetaNode<E> {
             let gone = map.groups.iter().filter(|(_, record)| !record.holds(me));
             doomed.extend(gone.map(|(&id, _)| id));
         }
-        doomed.extend(left);
         for id in doomed {
+            if lock(&self.inner.settled).contains(&id) {
+                continue;
+            }
             let dir = self.group_dir(id);
             let closing = lock(&self.inner.groups).remove(&id);
             if let Some(group) = closing {
@@ -531,9 +584,12 @@ impl<E: Env> MetaNode<E> {
                 .await
                 .map_err(disk)?;
             if !present {
+                if map.removed.contains(&id) {
+                    lock(&self.inner.settled).insert(id);
+                }
                 continue;
             }
-            if !left.contains(&id) {
+            if !lock(&self.inner.left).contains(&id) {
                 self.mark_left(id).await?;
             }
             let fs = self.inner.env.fs().clone();
@@ -542,6 +598,7 @@ impl<E: Env> MetaNode<E> {
                 .blocking(move || remove_tree(&fs, &dir))
                 .await
                 .map_err(disk)?;
+            lock(&self.inner.settled).insert(id);
         }
         Ok(())
     }
@@ -549,24 +606,6 @@ impl<E: Env> MetaNode<E> {
     /// The folder of the marks of the groups this node left.
     fn left_dir(&self) -> PathBuf {
         self.inner.options.dir.join(LEFT_DIR)
-    }
-
-    /// The groups this node left, as its marks say.
-    async fn left(&self) -> Result<BTreeSet<GroupId>, MetaError> {
-        let (fs, dir) = (self.inner.env.fs().clone(), self.left_dir());
-        let entries = self
-            .inner
-            .env
-            .blocking(move || match fs.read_dir(&dir) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-                listed => listed,
-            })
-            .await
-            .map_err(disk)?;
-        Ok(entries
-            .iter()
-            .filter_map(|entry| u64::from_str_radix(entry.name.to_str()?, 16).ok())
-            .collect())
     }
 
     /// Marks `group` as left, durably, before its replica is deleted: see the
@@ -582,15 +621,13 @@ impl<E: Env> MetaNode<E> {
                 fs.sync_dir(&dir)
             })
             .await
-            .map_err(disk)
+            .map_err(disk)?;
+        lock(&self.inner.left).insert(group);
+        Ok(())
     }
 
     fn group_dir(&self, group: GroupId) -> PathBuf {
-        self.inner
-            .options
-            .dir
-            .join("groups")
-            .join(format!("{group:016x}"))
+        group_dir_in(&self.inner.options.dir, group)
     }
 
     /// One step of the directory's own membership, led by this node: leaving members stay
@@ -813,6 +850,49 @@ impl<E: Env> Inbound for MetaNode<E> {
 
 fn disk(error: io::Error) -> MetaError {
     MetaError::Io(Arc::new(error))
+}
+
+/// The refusal of a node that left the cluster, which never joins again under its id.
+fn left_error(node: u64) -> MetaError {
+    internal(format!(
+        "node {node:016x} left the cluster: it joins again only under a new id, with an empty \
+         folder"
+    ))
+}
+
+/// The groups the node whose folder is `dir` left, as its marks in `left/` say.
+async fn read_left<E: Env>(env: &E, dir: &Path) -> Result<BTreeSet<GroupId>, MetaError> {
+    let (fs, dir) = (env.fs().clone(), dir.join(LEFT_DIR));
+    let entries = env
+        .blocking(move || match fs.read_dir(&dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            listed => listed,
+        })
+        .await
+        .map_err(disk)?;
+    Ok(entries
+        .iter()
+        .filter_map(|entry| u64::from_str_radix(entry.name.to_str()?, 16).ok())
+        .collect())
+}
+
+/// Deletes what is left of the replica of each group of `left`, in the folder `dir` of a
+/// node: a deletion a crash cut short after its mark.
+async fn delete_leftovers<E: Env>(
+    env: &E,
+    dir: &Path,
+    left: &BTreeSet<GroupId>,
+) -> Result<(), MetaError> {
+    let fs = env.fs().clone();
+    let dirs: Vec<PathBuf> = left.iter().map(|&id| group_dir_in(dir, id)).collect();
+    env.blocking(move || dirs.iter().try_for_each(|dir| remove_tree(&fs, dir)))
+        .await
+        .map_err(disk)
+}
+
+/// The folder of the replica of `group` in the folder `dir` of a node.
+fn group_dir_in(dir: &Path, group: GroupId) -> PathBuf {
+    dir.join("groups").join(format!("{group:016x}"))
 }
 
 /// Makes `dir`, a folder under `root`, with its missing parents, and syncs the parent of
