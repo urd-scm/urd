@@ -23,7 +23,9 @@
 //! server bounds those.
 //!
 //! The tasks run in the repository's set of [`Tasks`], so that its closing waits for the
-//! batch under way, or cuts it.
+//! batch under way, or cuts it. A task cut, or never run as the set ended, takes its queue
+//! out of the map: the lands in it are dropped with it, each answered as one whose task
+//! stopped, and the next land of the ref makes a queue again.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -45,6 +47,26 @@ struct Waiting<E, O, M> {
 
 /// The queue of a ref, where its task takes the lands waiting.
 type Queue<E, O, M> = mpsc::UnboundedSender<Waiting<E, O, M>>;
+
+/// Owned by the task of a ref, and dropped with it however it ends: takes the ref's queue
+/// out of the map, unless another task's queue is there now.
+struct Leaving<E: Env, O, M> {
+    shared: Arc<Shared<E, O, M>>,
+    onto: RefName,
+    queue: Queue<E, O, M>,
+}
+
+impl<E: Env, O, M> Drop for Leaving<E, O, M> {
+    fn drop(&mut self) {
+        let mut queues = lock(&self.shared.queues);
+        if queues
+            .get(&self.onto)
+            .is_some_and(|queue| queue.same_channel(&self.queue))
+        {
+            queues.remove(&self.onto);
+        }
+    }
+}
 
 /// The landers of one repository: see the [module documentation](self).
 pub(crate) struct Landers<E: Env, O, M> {
@@ -134,12 +156,17 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Shared<E, O, M> {
             // The receiver is right here: never.
             return;
         }
-        queues.insert(onto.clone(), queue);
+        queues.insert(onto.clone(), queue.clone());
         drop(queues);
-        let run = Self::run(Arc::clone(shared), onto, taken);
+        let leaving = Leaving {
+            shared: Arc::clone(shared),
+            onto,
+            queue,
+        };
+        let run = Self::run(leaving, taken);
         match &shared.tasks {
             // Refused once the repository closes: the land, never taken, is answered as one
-            // whose task stopped.
+            // whose task stopped, and the queue leaves the map, as `run` is dropped.
             Some(tasks) => {
                 tasks.spawn(run);
             }
@@ -149,13 +176,10 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Shared<E, O, M> {
         }
     }
 
-    /// The task of the ref `onto`: lands what waits in `taken`, a batch at a time, until
-    /// nothing waits.
-    async fn run(
-        shared: Arc<Self>,
-        onto: RefName,
-        mut taken: mpsc::UnboundedReceiver<Waiting<E, O, M>>,
-    ) {
+    /// The task of the ref of `leaving`: lands what waits in `taken`, a batch at a time,
+    /// until nothing waits.
+    async fn run(leaving: Leaving<E, O, M>, mut taken: mpsc::UnboundedReceiver<Waiting<E, O, M>>) {
+        let (shared, onto) = (&leaving.shared, &leaving.onto);
         // What waits, out of the queue: so that a land back from merging is taken first.
         let mut waiting = VecDeque::new();
         loop {
@@ -166,7 +190,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Shared<E, O, M> {
                 let mut queues = lock(&shared.queues);
                 // A land queued after the last look, before the lock.
                 let Ok(one) = taken.try_recv() else {
-                    queues.remove(&onto);
+                    queues.remove(onto);
                     return;
                 };
                 waiting.push_back(one);
@@ -182,7 +206,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Shared<E, O, M> {
             let Some(engine) = members.first().map(|member| member.engine.clone()) else {
                 continue;
             };
-            let results = engine.land_batch(&onto, members).await;
+            let results = engine.land_batch(onto, members).await;
             if let Some(durable) = &shared.durable {
                 // A failed barrier fails each answer where it waits in turn.
                 drop(durable.settle().await);
