@@ -12,7 +12,90 @@ use urd_store::{BubbleId, Namespace, Put, RegionId, SetOnce, StoreError};
 use urd_types::Hash;
 
 use crate::RepoKey;
+use crate::digest::{Node, Short};
+use crate::entropy::Metrics;
 use crate::map::NodeId;
+
+/// A set two store nodes compare in a round of anti-entropy (see [`crate::entropy`]): the
+/// objects of a namespace of a repository, or its records.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Set {
+    /// The objects of a namespace.
+    Objects(Namespace),
+    /// The records of a namespace: those whose keys start with the prefix of a region's
+    /// ([`urd_store::region_records_prefix`]) or a bubble's
+    /// ([`urd_store::bubble_records_prefix`]) records; the public namespace's are all the
+    /// others.
+    Records(Namespace),
+}
+
+impl Set {
+    /// Its namespace.
+    pub fn namespace(&self) -> &Namespace {
+        match self {
+            Self::Objects(ns) | Self::Records(ns) => ns,
+        }
+    }
+}
+
+/// A set a node holds live, with the root of its tree for the node that asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetRoot {
+    /// The repository.
+    pub repo: RepoKey,
+    /// The set.
+    pub set: Set,
+    /// The digest of what the node holds of it that the asker owns too.
+    pub root: Short,
+}
+
+/// What a node holds in leaves of a set, as a [`Request::Ids`] asks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Listing {
+    /// For each leaf asked, in order, the ids of the objects, in order.
+    Objects(Vec<Vec<Hash>>),
+    /// For each leaf asked, in order, the records: each key with the hash of its value
+    /// ([`crate::digest::value_hash`]), in the order of the keys.
+    Records(Vec<Vec<(Vec<u8>, Hash)>>),
+}
+
+/// What a [`Request::Pull`] asks a node to take from another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    /// Objects, by their ids.
+    Objects(Vec<Hash>),
+    /// Records, by their keys, each with the hash of the value to take.
+    Records(Vec<(Vec<u8>, Hash)>),
+}
+
+/// What a pull did, as a node answers a [`Request::Pull`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pulled {
+    /// The objects or records it now holds durably, among those asked.
+    pub kept: u64,
+    /// The bytes of the frames it kept.
+    pub bytes: u64,
+    /// Those the other node sent damaged, or not as asked: not kept.
+    pub refused: u64,
+    /// Those it did not get: the other node lacked them, did not answer, or the namespace
+    /// is not live on either side.
+    pub missed: u64,
+    /// Records the node holds with another value: left as they are.
+    pub disagreements: u64,
+    /// The bytes of the messages of the pull, beyond the frames of the objects.
+    pub exchanged: u64,
+}
+
+impl std::ops::AddAssign for Pulled {
+    fn add_assign(&mut self, other: Self) {
+        self.kept += other.kept;
+        self.bytes += other.bytes;
+        self.refused += other.refused;
+        self.missed += other.missed;
+        self.disagreements += other.disagreements;
+        self.exchanged += other.exchanged;
+    }
+}
 
 /// What a caller asks a store node.
 #[derive(Clone, Debug)]
@@ -142,6 +225,59 @@ pub enum Request {
     /// How many hints the node holds, for each owner, in every repository. Answered with
     /// [`Response::Hints`].
     Hints,
+    /// The sets the node holds live, each with the root of its tree for `peer`, the node
+    /// that asks: the first step of a round. Answered with [`Response::Sets`].
+    Sets {
+        /// The node that asks.
+        peer: NodeId,
+        /// The epoch of the map it computed its digests in: a node of another epoch owns
+        /// other objects, and refuses.
+        epoch: u64,
+    },
+    /// The digests of the children of nodes of the tree of a set, for `peer`: each node's
+    /// [`FANOUT`](crate::digest::FANOUT) children, left to right, one node after the other.
+    /// Answered with [`Response::Digests`].
+    Digest {
+        /// The repository.
+        repo: RepoKey,
+        /// The set.
+        set: Set,
+        /// The node that asks.
+        peer: NodeId,
+        /// The nodes of the tree, none of them a leaf.
+        nodes: Vec<Node>,
+    },
+    /// What the node holds, that `peer` owns too, in leaves of a set. Answered with
+    /// [`Response::Ids`].
+    Ids {
+        /// The repository.
+        repo: RepoKey,
+        /// The set.
+        set: Set,
+        /// The node that asks.
+        peer: NodeId,
+        /// The leaves.
+        leaves: Vec<u16>,
+    },
+    /// Asks the node to take from `from` what it lacks of a set, as a round found: the
+    /// node pulls, checks each object or record, and answers once what it kept is durable.
+    /// Nothing is pushed: the node asks `from` for what it takes. Answered with
+    /// [`Response::Pulled`].
+    Pull {
+        /// The repository.
+        repo: RepoKey,
+        /// The set.
+        set: Set,
+        /// The node to take them from.
+        from: NodeId,
+        /// What to take.
+        wanted: Wanted,
+    },
+    /// What the node's anti-entropy did so far. Answered with [`Response::Entropy`].
+    Entropy,
+    /// Compares each digest the node keeps with one computed again from what it holds.
+    /// Answered with [`Response::Audit`].
+    Audit,
 }
 
 impl Request {
@@ -156,7 +292,58 @@ impl Request {
                 | Self::DropBubbles { .. }
                 | Self::RestoreBubble { .. }
                 | Self::RemoveBubbles { .. }
+                | Self::Pull { .. }
         )
+    }
+
+    /// About how many bytes it takes on the wire: its ids, digests, keys and frames, and a
+    /// few bytes for each field and element, as a protocol buffer would. For the counts of
+    /// what a round exchanges.
+    pub fn wire_size(&self) -> usize {
+        const FIELD: usize = 2;
+        let ns = |ns: &Namespace| FIELD + namespace_size(ns);
+        let set = |set: &Set| FIELD + 1 + namespace_size(set.namespace());
+        let repo = FIELD + RepoKey::LEN;
+        match self {
+            Self::Put { ns: n, frames, .. } => {
+                repo + ns(n) + frames.iter().map(|f| FIELD + f.len()).sum::<usize>() + 10
+            }
+            Self::Get { ns: n, ids, .. } | Self::Has { ns: n, ids, .. } => {
+                repo + ns(n) + ids.len() * (FIELD + Hash::LEN)
+            }
+            Self::SetRecords { records, .. } => {
+                repo + records
+                    .iter()
+                    .map(|(k, v)| 3 * FIELD + k.len() + v.len())
+                    .sum::<usize>()
+            }
+            Self::GetRecords { keys, .. } => {
+                repo + keys.iter().map(|k| FIELD + k.len()).sum::<usize>()
+            }
+            Self::Sets { .. } => 2 * (FIELD + 8),
+            Self::Digest { set: s, nodes, .. } => repo + set(s) + 10 + nodes.len() * 7,
+            Self::Ids { set: s, leaves, .. } => repo + set(s) + 10 + leaves.len() * 3,
+            Self::Pull { set: s, wanted, .. } => repo + set(s) + 10 + wanted_size(wanted),
+            _ => repo + 80,
+        }
+    }
+}
+
+/// About how many bytes `ns` takes on the wire.
+fn namespace_size(ns: &Namespace) -> usize {
+    match ns {
+        Namespace::Public => 1,
+        Namespace::Region(region) => 2 + region.as_str().len(),
+        Namespace::Bubble(_) => 2 + BubbleId::LEN,
+        Namespace::BubbleRegion(_, region) => 4 + BubbleId::LEN + region.as_str().len(),
+    }
+}
+
+/// About how many bytes `wanted` takes on the wire.
+fn wanted_size(wanted: &Wanted) -> usize {
+    match wanted {
+        Wanted::Objects(ids) => ids.len() * (2 + Hash::LEN),
+        Wanted::Records(keys) => keys.iter().map(|(key, _)| 6 + key.len() + Hash::LEN).sum(),
     }
 }
 
@@ -191,7 +378,59 @@ pub enum Response {
     /// The hints a [`Request::Hints`] asked for: each owner with how many it has, in the
     /// order of their numbers.
     Hints(Vec<(NodeId, u64)>),
+    /// The sets a [`Request::Sets`] asked for, in their order.
+    Sets(Vec<SetRoot>),
+    /// The digests a [`Request::Digest`] asked for: of the children of its nodes, in order.
+    Digests(Vec<Short>),
+    /// What a [`Request::Ids`] asked for.
+    Ids(Listing),
+    /// What a [`Request::Pull`] did, once what it kept is durable.
+    Pulled(Pulled),
+    /// What a [`Request::Entropy`] asked for.
+    Entropy(Box<Metrics>),
+    /// For a [`Request::Audit`]: each digest that differs from one computed again, said
+    /// for the eyes of people; none if all agree.
+    Audit(Vec<String>),
     /// The request failed as a whole, or was refused: a store that failed, a namespace in
     /// the trash, a request the node can't read.
     Failed(StoreError),
+}
+
+impl Response {
+    /// About how many bytes it takes on the wire, as [`Request::wire_size`] counts.
+    pub fn wire_size(&self) -> usize {
+        const FIELD: usize = 2;
+        match self {
+            Self::Frames(frames) => frames
+                .iter()
+                .map(|f| FIELD + f.as_ref().map_or(1, |f| f.as_ref().map_or(1, Vec::len)))
+                .sum(),
+            Self::Held(held) => held.len() + FIELD,
+            Self::Records(values) => values
+                .iter()
+                .map(|v| FIELD + v.as_ref().map_or(1, Vec::len))
+                .sum(),
+            Self::Sets(sets) => sets
+                .iter()
+                .map(|s| 3 * FIELD + RepoKey::LEN + 1 + namespace_size(s.set.namespace()) + 16)
+                .sum(),
+            Self::Digests(digests) => digests.len() * (FIELD + 16),
+            Self::Ids(Listing::Objects(leaves)) => leaves
+                .iter()
+                .map(|ids| FIELD + ids.len() * (FIELD + Hash::LEN))
+                .sum(),
+            Self::Ids(Listing::Records(leaves)) => leaves
+                .iter()
+                .map(|records| {
+                    FIELD
+                        + records
+                            .iter()
+                            .map(|(key, _)| 3 * FIELD + key.len() + Hash::LEN)
+                            .sum::<usize>()
+                })
+                .sum(),
+            Self::Pulled(_) => 6 * (FIELD + 4),
+            _ => 16,
+        }
+    }
 }

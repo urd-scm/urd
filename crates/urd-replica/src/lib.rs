@@ -54,6 +54,9 @@ macro_rules! planted {
     };
 }
 
+mod bucket;
+pub mod digest;
+pub mod entropy;
 mod hints;
 mod latency;
 pub mod map;
@@ -65,11 +68,15 @@ mod read;
 mod records;
 pub mod replicated;
 mod repo;
+mod round;
+mod scrub;
 pub mod service;
+mod sets;
 mod spaces;
 pub mod transport;
 mod write;
 
+pub use entropy::{Entropy, Metrics, Round};
 pub use hints::{Handoff, hand_off_every};
 pub use map::{ClusterMap, FixedMap, Map, MapError, Member, NodeId, Role};
 pub use message::{Request, Response};
@@ -77,6 +84,7 @@ pub use node::StoreNode;
 pub use place::{Key, Placed, Placement};
 pub use replicated::{Config, ReplicatedObjects, Written};
 pub use repo::{InvalidRepoKey, RepoKey};
+pub use scrub::Scrubbed;
 pub use service::StoreService;
 pub use transport::{BoardTransport, Cut, Line, Switchboard, Transport, Unreachable, serve};
 
@@ -98,4 +106,12 @@ pub enum Bug {
     /// The runs of a call of `set_records` are written all at once, not each once the one
     /// before is durable.
     RunsAtOnce,
+    /// A write that stores an object, or sets a record, leaves the digests as they were.
+    DigestNotUpdated,
+    /// A pull hands the frames it took to the store without checking their hashes.
+    PullUnverified,
+    /// A round compares, and pulls into, namespaces that are not live on both nodes.
+    Resurrects,
+    /// The scrubber counts a damaged copy, and leaves it served and in the digests.
+    ScrubKeepsDamaged,
 }
