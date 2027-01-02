@@ -3938,6 +3938,7 @@ dependencies = [
  "http",
  "http-body",
  "hyper-util",
+ "proptest",
  "protox",
  "rustix",
  "rustls",

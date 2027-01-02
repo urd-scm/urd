@@ -1,5 +1,6 @@
 // The service the nodes of a cluster speak to each other: the join of a new node, the
-// renewal of a node's certificate, and a greeting.
+// renewal of a node's certificate, a greeting, the messages of the groups' consensus
+// between meta nodes, and the entry of a node into the cluster's directory.
 //
 // It is served on a node's cluster address (`cluster.listen`), over TLS 1.3 alone:
 //
@@ -31,6 +32,16 @@ service Cluster {
   rpc Renew(RenewRequest) returns (RenewResponse);
   // Says which node answers, and which node it sees calling: on a link.
   rpc Hello(HelloRequest) returns (HelloResponse);
+  // Hands a message of a group's consensus to this node's replica of the group, and
+  // answers its reply: on a link, from a node with the `meta` role. Fails with
+  // `permission_denied` if the calling node has no `meta` role, and `failed_precondition`
+  // if this node runs no groups yet: either way, no group saw the message.
+  rpc Message(MessageRequest) returns (MessageResponse);
+  // Adds the calling node to the cluster's directory, at the address it gives, with the
+  // roles of its certificate: the leaders of the groups then add a meta node to theirs.
+  // On a link, to a member of the directory. Fails with `failed_precondition` if the node
+  // left the cluster once: it joins again only under a new number, with an empty folder.
+  rpc Admit(AdmitRequest) returns (AdmitResponse);
 }
 
 message JoinRequest {
@@ -82,3 +93,24 @@ message HelloResponse {
   string caller_roles = 4;
   string caller_serial = 5;
 }
+
+message MessageRequest {
+  // The group, 0 for the directory.
+  uint64 group = 1;
+  // The message, as the groups encode them.
+  bytes message = 2;
+}
+
+message MessageResponse {
+  // The reply, as the groups encode them.
+  bytes reply = 1;
+}
+
+message AdmitRequest {
+  // The calling node's cluster address, `host:port`, which the other nodes dial.
+  string address = 1;
+  // Its failure domain: nodes that may fail together, as the machines of a rack.
+  string domain = 2;
+}
+
+message AdmitResponse {}

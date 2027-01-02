@@ -57,22 +57,22 @@ const COMMAND_TTL: Duration = Duration::from_mins(5);
 pub(crate) struct Service<E: Env, A> {
     repos: Arc<Repos<E, A>>,
     trash_days: u32,
-    /// Who removes a node from the server's cluster.
-    removals: crate::cluster::Removals<E>,
+    /// What removes a node from the server's cluster, and shows it.
+    cluster: crate::cluster::ClusterAdmin<E>,
 }
 
 /// The router of the admin service: the service, with `interceptors` after the check of the
 /// peer, each call cut at `time_limit`; the repositories kept in the trash `trash_days`
-/// days; the nodes of the cluster removed by `removals`.
+/// days; the nodes of the cluster removed and shown by `cluster`.
 pub(crate) fn router<E: Env, A: RepoApi + 'static>(
-    (repos, removals): (Arc<Repos<E, A>>, crate::cluster::Removals<E>),
+    (repos, cluster): (Arc<Repos<E, A>>, crate::cluster::ClusterAdmin<E>),
     interceptors: &[Arc<dyn Interceptor>],
     (time_limit, trash_days): (Duration, u32),
 ) -> axum::Router {
     let service = Service {
         repos,
         trash_days,
-        removals,
+        cluster,
     };
     let mut service = ConnectRpcService::new(pb::AdminServer::new(service))
         .with_deadline_policy(
@@ -249,12 +249,20 @@ impl<E: Env, A: RepoApi + 'static> pb::Admin for Service<E, A> {
                 .node
                 .parse()
                 .map_err(|error| ConnectError::invalid_argument(format!("the node: {error}")))?;
-            let revoked = self.removals.remove(node).await.map_err(removal_refused)?;
+            let revoked = self.cluster.remove(node).await.map_err(removal_refused)?;
             Response::ok(pb::RemoveNodeResponse {
                 revoked: u32::try_from(revoked).unwrap_or(u32::MAX),
                 ..Default::default()
             })
         }
+    }
+
+    async fn cluster_status(
+        &self,
+        _: RequestContext,
+        _: ServiceRequest<'_, pb::ClusterStatusRequest>,
+    ) -> ServiceResult<pb::ClusterStatusResponse> {
+        Response::ok(self.cluster.status().await?)
     }
 }
 
@@ -583,6 +591,23 @@ impl AdminClient {
             .await?
             .into_owned();
         Ok(usize::try_from(answer.revoked).unwrap_or(usize::MAX))
+    }
+}
+
+impl AdminClient {
+    /// The server's cluster: its members, and each group's leader, voters, learners and
+    /// lags.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError`] with the server's code: `unavailable` before its directory is open; or
+    /// that of a failure of the network.
+    pub async fn cluster_status(&self) -> Result<pb::ClusterStatusResponse, AdminError> {
+        Ok(self
+            .client
+            .cluster_status(pb::ClusterStatusRequest::default())
+            .await?
+            .into_owned())
     }
 }
 

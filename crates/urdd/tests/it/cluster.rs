@@ -243,37 +243,39 @@ fn a_text_that_is_no_token_is_refused_by_the_node_that_joins() {
 }
 
 #[test]
-fn a_node_that_holds_a_certificate_joins_again_once_removed() {
+fn a_join_is_under_a_new_node_and_a_removed_node_never_joins_again_under_its_own() {
     let scratch = Scratch::new();
     let env = RealEnv::new();
     run(async {
-        let (a, node, address) = cluster_in(&env, &scratch).await;
+        let (a, _node, address) = cluster_in(&env, &scratch).await;
         let mint = || cluster::join_token(&env, &a, roles("store"), Duration::from_hours(1));
         let b = made(&env, &scratch, "b").await;
         let joined = cluster::join(&env, &b, &address, &mint().await.unwrap(), Roles::NONE)
             .await
             .unwrap();
-        // Another folder of the same node: as a node that lost its files would be.
+        assert_eq!(cluster::show(&env, &b).await.unwrap().node, joined.node);
+        assert_eq!(
+            cluster::remove_node(&env, &a, joined.node).await.unwrap().0,
+            1
+        );
+        // Another folder of the same node, as a node that lost its files would be: it
+        // joins, under a node of its own.
         let again = made(&env, &scratch, "again").await;
         common::write_file(
             &again.join(folder::NODE_FILE),
             format!("{:x}\n", joined.node.get()).as_bytes(),
         );
-        let token = mint().await.unwrap();
-        let (code, message) =
-            refused(cluster::join(&env, &again, &address, &token, Roles::NONE).await);
-        assert_eq!(code, ErrorCode::AlreadyExists, "{message}");
-        assert_eq!(
-            cluster::remove_node(&env, &a, joined.node).await.unwrap().0,
-            1
-        );
-        node.look_at_revoked().await.unwrap();
-        // The refusal left the token unused.
-        let rejoined = cluster::join(&env, &again, &address, &token, Roles::NONE)
+        let rejoined = cluster::join(&env, &again, &address, &mint().await.unwrap(), Roles::NONE)
             .await
             .unwrap();
-        assert_eq!(rejoined.node, joined.node);
-        assert_ne!(rejoined.serial, joined.serial);
+        assert_ne!(rejoined.node, joined.node);
+        assert_eq!(
+            folder::node(&env, &again).await.unwrap(),
+            rejoined.node.get()
+        );
+        let list = urd_ca::Files::new(env.clone(), &a).revoked().await.unwrap();
+        assert!(list.contains_node(joined.node));
+        assert!(!list.contains_node(rejoined.node));
         let own = cluster::show(&env, &a).await.unwrap().node;
         assert!(matches!(
             cluster::remove_node(&env, &a, own).await,
@@ -283,6 +285,45 @@ fn a_node_that_holds_a_certificate_joins_again_once_removed() {
             cluster::remove_node(&env, &b, own).await,
             Err(ClusterError::NotAuthority { .. })
         ));
+    });
+}
+
+#[test]
+fn a_folder_with_repositories_never_joins_another_cluster() {
+    let scratch = Scratch::new();
+    let env = RealEnv::new();
+    run(async {
+        let (a, _node, address) = cluster_in(&env, &scratch).await;
+        let token = cluster::join_token(&env, &a, roles("meta"), Duration::from_hours(1))
+            .await
+            .unwrap();
+        // A server alone, which serves no cluster.
+        let b = scratch.dir.join("b");
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            admin: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        folder::init(&env, &b, &config).await.unwrap();
+        let node = folder::node(&env, &b).await.unwrap();
+        let running = common::Running::start(&b).await;
+        running.admin().create("kept").await.unwrap();
+        // Held by its server.
+        assert!(matches!(
+            cluster::join(&env, &b, &address, &token, Roles::NONE).await,
+            Err(ClusterError::Folder(folder::FolderError::Busy { .. }))
+        ));
+        running.stop().await;
+        match cluster::join(&env, &b, &address, &token, Roles::NONE).await {
+            Err(ClusterError::Invalid(why)) => assert!(why.contains("empty data folder"), "{why}"),
+            other => panic!("joined with a repository: {other:?}"),
+        }
+        // Nothing changed, and the token is still unused.
+        assert_eq!(folder::node(&env, &b).await.unwrap(), node);
+        let c = made(&env, &scratch, "c").await;
+        cluster::join(&env, &c, &address, &token, Roles::NONE)
+            .await
+            .unwrap();
     });
 }
 
@@ -587,11 +628,11 @@ fn run_logged<T>(log: &Written, future: impl Future<Output = T>) -> T {
 }
 
 #[test]
-fn a_removed_node_joins_again_with_a_new_token_only_and_the_log_says_so() {
+fn a_removed_node_stays_refused_and_its_folder_joins_as_a_new_node_the_log_says_so() {
     let scratch = Scratch::new();
     let env = RealEnv::new();
     let log = Written::default();
-    let (removed, token) = run_logged(&log, async {
+    let (removed, rejoined, token) = run_logged(&log, async {
         let (a, node_a, address_a) = cluster_in(&env, &scratch).await;
         let first = cluster::join_token(&env, &a, roles("store"), Duration::from_hours(1))
             .await
@@ -602,7 +643,18 @@ fn a_removed_node_joins_again_with_a_new_token_only_and_the_log_says_so() {
             .unwrap();
         cluster::remove_node(&env, &a, joined.node).await.unwrap();
         node_a.look_at_revoked().await.unwrap();
-        // The same node, from a folder of its own.
+        // The removed node's own certificate opens no link.
+        let old = Node::open(env.clone(), &b, urd_ca::NODE_LIFETIME)
+            .await
+            .unwrap();
+        assert!(
+            old.client(&address_a, None)
+                .unwrap()
+                .hello(pb::HelloRequest::default())
+                .await
+                .is_err()
+        );
+        // Its folder, emptied of the cluster, joins with a new token only, as a new node.
         let again = made(&env, &scratch, "again").await;
         common::write_file(
             &again.join(folder::NODE_FILE),
@@ -621,8 +673,7 @@ fn a_removed_node_joins_again_with_a_new_token_only_and_the_log_says_so() {
         let rejoined = cluster::join(&env, &again, &address_a, &second, Roles::NONE)
             .await
             .unwrap();
-        assert_eq!(rejoined.node, joined.node);
-        // Its certificate opens links at once: the node of the authority took it back.
+        assert_ne!(rejoined.node, joined.node);
         let node = Node::open(env.clone(), &again, urd_ca::NODE_LIFETIME)
             .await
             .unwrap();
@@ -631,16 +682,18 @@ fn a_removed_node_joins_again_with_a_new_token_only_and_the_log_says_so() {
             .hello(pb::HelloRequest::default())
             .await
             .unwrap();
-        // Every certificate it held before stays refused.
+        // The removed node stays refused, whatever certificate it shows.
         let list = urd_ca::Files::new(env.clone(), &a).revoked().await.unwrap();
         assert!(list.contains(&joined.serial));
-        assert!(!list.contains_node(joined.node));
-        (joined.node, second.id())
+        assert!(list.contains_node(joined.node));
+        (joined.node, rejoined.node, second.id())
     });
-    let lines = log.lines_with("joined the cluster again");
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].contains(&removed.to_string()), "{lines:?}");
-    assert!(lines[0].contains(&token.to_string()), "{lines:?}");
+    let lines = log.lines_with("a node joined the cluster");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].contains(&rejoined.to_string()), "{lines:?}");
+    assert!(lines[1].contains(&token.to_string()), "{lines:?}");
+    assert_eq!(log.lines_with("joined the cluster again").len(), 0);
+    assert!(!lines[1].contains(&removed.to_string()), "{lines:?}");
 }
 
 #[test]

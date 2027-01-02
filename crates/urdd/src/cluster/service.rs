@@ -1,5 +1,5 @@
 //! The cluster's service, as a node serves it: `Join` on a join connection to the
-//! authority's node, `Renew` and `Hello` on a link.
+//! authority's node; `Renew`, `Hello`, `Message` and `Admit` on a link.
 //!
 //! A join is checked as [the module](super#a-join-on-the-authoritys-node) says; a renewal
 //! gives the node of the link's certificate a new certificate of the same node and roles,
@@ -13,7 +13,7 @@ use connectrpc::server::PeerAddr;
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
 use tokio::time::Instant;
 use urd_ca::store::TokenError;
-use urd_ca::{Authority, JoinToken, NodeId, Peer, PublicKey, Roles, Validity};
+use urd_ca::{Authority, JoinToken, NodeId, Peer, PublicKey, Role, Roles, Validity};
 use urd_env::Env;
 use zeroize::Zeroize as _;
 
@@ -138,6 +138,66 @@ impl<E: Env> pb::Cluster for Service<E> {
         }
     }
 
+    fn message(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::MessageRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::MessageResponse>> + Send {
+        let peer = ctx.extensions().get::<Peer>().cloned();
+        let (group, message) = (request.group, request.message.to_vec());
+        let inbound = self.node.inbound();
+        async move {
+            let peer =
+                peer.ok_or_else(|| ConnectError::unauthenticated("a message comes on a link"))?;
+            if !peer.roles.contains(Role::Meta) {
+                return Err(ConnectError::permission_denied(
+                    "the messages of the groups come from the nodes with the role meta",
+                ));
+            }
+            let inbound = inbound
+                .ok_or_else(|| ConnectError::failed_precondition("this node runs no groups yet"))?;
+            let from = urd_raft::Peer {
+                id: peer.node.get(),
+                roles: super::raft_roles(peer.roles),
+            };
+            // A refusal says that the message never reached its group, as the caller's
+            // links read it back; anything else may have.
+            let reply =
+                inbound
+                    .handle(from, group, message)
+                    .await
+                    .map_err(|error| match error {
+                        urd_raft::LinkError::Refused(why)
+                        | urd_raft::LinkError::Unreachable(why) => {
+                            ConnectError::failed_precondition(why)
+                        }
+                        urd_raft::LinkError::Timeout => {
+                            ConnectError::deadline_exceeded("no reply from the group in time")
+                        }
+                        urd_raft::LinkError::BadReply(why) => ConnectError::internal(why),
+                    })?;
+            Response::ok(pb::MessageResponse {
+                reply,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn admit(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::AdmitRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::AdmitResponse>> + Send {
+        let peer = ctx.extensions().get::<Peer>().cloned();
+        let request = request.to_owned_message();
+        async move {
+            let peer =
+                peer.ok_or_else(|| ConnectError::unauthenticated("an entry comes on a link"))?;
+            admit(&self.node, &peer, &request).await?;
+            Response::ok(pb::AdmitResponse::default())
+        }
+    }
+
     fn hello(
         &self,
         ctx: RequestContext,
@@ -158,6 +218,52 @@ impl<E: Env> pb::Cluster for Service<E> {
             })
         }
     }
+}
+
+/// How long an entry into the directory waits for it to open.
+const ADMIT_WAIT: Duration = Duration::from_secs(30);
+
+/// Adds the node `peer`, which called on a link, to the directory of `node`, at the
+/// address `request` gives, with the roles of its certificate: unless it left the cluster
+/// once.
+async fn admit<E: Env>(
+    node: &Node<E>,
+    peer: &Peer,
+    request: &pb::AdmitRequest,
+) -> Result<(), ConnectError> {
+    super::split_address(&request.address)
+        .map_err(|error| ConnectError::invalid_argument(error.to_string()))?;
+    let directory = node.directory().wait(ADMIT_WAIT).await?;
+    let id = peer.node.get();
+    let map = directory
+        .fresh_map()
+        .await
+        .map_err(|error| ConnectError::unavailable(error.to_string()))?;
+    if map.left(id) {
+        return Err(ConnectError::failed_precondition(left(peer.node)));
+    }
+    let info = urd_raft::NodeInfo::new(request.address.clone(), super::raft_roles(peer.roles));
+    let member = urd_raft::Member::new(info, request.domain.clone());
+    directory
+        .join(id, member)
+        .await
+        .map_err(|error| ConnectError::unavailable(error.to_string()))?;
+    tracing::info!(
+        target: "urdd::cluster",
+        node = %peer.node,
+        roles = %peer.roles,
+        address = %request.address,
+        "a node entered the directory of the cluster"
+    );
+    Ok(())
+}
+
+/// Why the node `node`, which left the cluster once, is refused.
+pub(crate) fn left(node: NodeId) -> String {
+    format!(
+        "the node {node} left the cluster: it joins again only under a new number, with an \
+         empty data folder"
+    )
 }
 
 /// Joins the node `request` names to the cluster of `node`, as the [module](self) says.
@@ -200,7 +306,7 @@ async fn join<E: Env>(
              cluster first, on the node of the authority"
         )));
     }
-    let again = readmit(node, joiner).await?;
+    refuse_left(node, joiner).await?;
     let roles = tokens.consume(granted).await.map_err(token_refused)?;
     let issued = authority
         .issue(
@@ -215,25 +321,14 @@ async fn join<E: Env>(
         .record_issued(&issued, joiner, roles, "join")
         .await
         .map_err(internal)?;
-    if again {
-        tracing::info!(
-            target: "urdd::cluster",
-            node = %joiner,
-            %roles,
-            serial = %issued.serial,
-            token = %token.id(),
-            "a node removed before joined the cluster again"
-        );
-    } else {
-        tracing::info!(
-            target: "urdd::cluster",
-            node = %joiner,
-            %roles,
-            serial = %issued.serial,
-            token = %token.id(),
-            "a node joined the cluster"
-        );
-    }
+    tracing::info!(
+        target: "urdd::cluster",
+        node = %joiner,
+        %roles,
+        serial = %issued.serial,
+        token = %token.id(),
+        "a node joined the cluster"
+    );
     Ok(pb::JoinResponse {
         cert: issued.cert.to_vec(),
         not_before: unix(issued.validity.not_before),
@@ -243,40 +338,28 @@ async fn join<E: Env>(
     })
 }
 
-/// Takes the node `joiner` back, if it was removed, for its join with a new token: out
-/// of the list of revoked certificates, every certificate made for it before revoked, and
-/// the list read again, so that its new certificate opens links at once. Gives whether it
-/// was removed.
-async fn readmit<E: Env>(node: &Node<E>, joiner: NodeId) -> Result<bool, ConnectError> {
-    if !node
+/// Refuses the node `joiner` if it left the cluster once: removed, as the list of revoked
+/// certificates on the disk says, or forgotten by the directory, if it is open. A node that
+/// left never joins again under its number.
+async fn refuse_left<E: Env>(node: &Node<E>, joiner: NodeId) -> Result<(), ConnectError> {
+    let removed = node
         .files
         .revoked()
         .await
         .map_err(internal)?
-        .contains_node(joiner)
-    {
-        return Ok(false);
+        .contains_node(joiner);
+    let forgotten = match node.directory().get() {
+        Some(directory) => directory
+            .map()
+            .await
+            .is_ok_and(|map| map.left(joiner.get())),
+        None => false,
+    };
+    if removed || forgotten {
+        tracing::info!(target: "urdd::cluster", node = %joiner, "a join refused: the node left the cluster once");
+        return Err(ConnectError::failed_precondition(left(joiner)));
     }
-    let before: Vec<_> = node
-        .files
-        .issued()
-        .await
-        .map_err(internal)?
-        .into_iter()
-        .filter(|record| record.node == joiner)
-        .map(|record| {
-            (
-                record.serial,
-                format!("node {joiner}, before it joined again"),
-            )
-        })
-        .collect();
-    node.files
-        .readmit_node(joiner, before)
-        .await
-        .map_err(internal)?;
-    node.look_at_revoked().await.map_err(internal)?;
-    Ok(true)
+    Ok(())
 }
 
 /// Gives the node `peer`, which called on a link, a new certificate for the key `request`

@@ -31,7 +31,7 @@ use tokio::io::AsyncReadExt as _;
 use urd_env::{Env as _, Net as _, RealEnv};
 
 /// The program, with `args`, to its end.
-fn urdd(args: &[&str]) -> Output {
+pub(crate) fn urdd(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_urdd"))
         .args(args)
         .stdin(Stdio::null())
@@ -41,11 +41,11 @@ fn urdd(args: &[&str]) -> Output {
 
 /// What every command said, on either output but the token's, for the check of the logs.
 #[derive(Default)]
-struct Said(String);
+pub(crate) struct Said(pub(crate) String);
 
 impl Said {
     /// Runs the program with `args`, keeps what it said, and gives its outcome.
-    fn urdd(&mut self, args: &[&str]) -> Output {
+    pub(crate) fn urdd(&mut self, args: &[&str]) -> Output {
         let output = urdd(args);
         self.0.push_str(&String::from_utf8_lossy(&output.stdout));
         self.0.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -55,7 +55,7 @@ impl Said {
 
 /// A data folder `name` in `scratch`, made by the program, that serves its cluster: every
 /// address on a port of the loopback the system picks.
-fn made(scratch: &Scratch, name: &str) -> PathBuf {
+pub(crate) fn made(scratch: &Scratch, name: &str) -> PathBuf {
     let dir = scratch.dir.join(name);
     let made = urdd(&[
         "init",
@@ -74,7 +74,7 @@ fn made(scratch: &Scratch, name: &str) -> PathBuf {
 }
 
 /// The program serving the folder `dir`, with `more` arguments, its log kept.
-fn serve(dir: &Path, more: &[&str]) -> Child {
+pub(crate) fn serve(dir: &Path, more: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_urdd"))
         .arg("serve")
         .arg(dir)
@@ -87,7 +87,7 @@ fn serve(dir: &Path, more: &[&str]) -> Child {
 }
 
 /// The cluster address of the server of `dir`, once it says it serves.
-fn cluster_address(dir: &Path, server: &mut Child) -> String {
+pub(crate) fn cluster_address(dir: &Path, server: &mut Child) -> String {
     for _ in 0..3000 {
         if let Some(status) = server.try_wait().unwrap() {
             let mut log = String::new();
@@ -114,7 +114,7 @@ fn cluster_address(dir: &Path, server: &mut Child) -> String {
 }
 
 /// Stops `child`, a process this test started, with SIGTERM, and gives its log.
-fn stopped(child: Child) -> String {
+pub(crate) fn stopped(child: Child) -> String {
     let pid = child.id().to_string();
     assert!(
         Command::new("kill")
@@ -128,7 +128,7 @@ fn stopped(child: Child) -> String {
 }
 
 /// The node the folder `dir` is, as `urdd cluster show` says.
-fn node_of(said: &mut Said, dir: &Path) -> String {
+pub(crate) fn node_of(said: &mut Said, dir: &Path) -> String {
     let shown = said.urdd(&["cluster", "show", "--dir", dir.to_str().unwrap()]);
     assert!(shown.status.success(), "{shown:?}");
     String::from_utf8(shown.stdout)

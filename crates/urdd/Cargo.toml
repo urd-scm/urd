@@ -93,10 +93,14 @@ connectrpc-build.workspace = true
 ed25519-dalek.workspace = true
 sha2.workspace = true
 protox.workspace = true
+# The generators of the store's own tests, run against the metadata a cluster serves.
+proptest.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 # A local command on a repository a server holds.
 urd-cli = { path = "../urd-cli" }
 urd-env = { workspace = true, features = ["sim"] }
+# The checker of linearizability, for the history of a cluster whose leader is killed.
+urd-raft = { workspace = true, features = ["sim"] }
 
 [lints]
 workspace = true

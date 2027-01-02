@@ -604,6 +604,18 @@ impl Registry {
             .map(|entry| entry.record.name.as_str().to_owned())
     }
 
+    /// The id and the name of every repository made, live or in the trash, whose purge did
+    /// not begin: those a server holds.
+    pub fn held(&self) -> Vec<(RepoId, String)> {
+        let table = self.read();
+        table
+            .by_name
+            .values()
+            .filter(|entry| !entry.pending && !entry.record.purging)
+            .map(|entry| (entry.record.id, entry.record.name.as_str().to_owned()))
+            .collect()
+    }
+
     /// Puts `entry` in the table, over the repository of its id if there is one, its name
     /// and its old names with it, and moves the version on. An old name of another
     /// repository that `entry` holds is that repository's no longer: the caller drops it

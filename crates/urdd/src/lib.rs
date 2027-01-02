@@ -80,6 +80,7 @@ mod linger;
 mod log;
 pub mod login;
 pub mod making;
+pub mod meta;
 pub mod minting;
 mod names;
 pub mod open_files;
