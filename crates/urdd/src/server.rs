@@ -98,6 +98,12 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 /// could not be accepted.
 const SAID_EVERY: Duration = Duration::from_secs(60);
 
+/// How long a connection of HTTP/2 may stay quiet before the server pings it, as servers of
+/// gRPC do by default: one whose client does not answer within 20 seconds is closed. It also
+/// gives hyper tokio's clock, which the simulation drives: without it, hyper would time the
+/// pings that size a connection's windows by the system's clock.
+const KEEP_ALIVE: Duration = Duration::from_hours(2);
+
 /// What a server is told at its start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -595,7 +601,7 @@ impl<E: Env> Server<E> {
         };
         self.announce(&listen, &admin_at, cluster_at.as_deref())
             .await?;
-        let serving = Serving::new(limits.calls_per_connection);
+        let serving = Serving::new(self.env.clone(), limits.calls_per_connection);
         // The server's own tasks, until the stop: the changes by hand to the users, seen
         // within seconds; the sweep of the trash; the cluster, its renewals and its revoked
         // certificates.
@@ -649,7 +655,7 @@ impl<E: Env> Server<E> {
         repos: &Repos<E, A>,
         own: Vec<tokio::task::JoinHandle<()>>,
         connections: &mut JoinSet<()>,
-        serving: &Serving,
+        serving: &Serving<E>,
     ) {
         let until = tokio::time::Instant::now() + self.config.limits.stop_time;
         for task in own {
@@ -672,7 +678,8 @@ impl<E: Env> Server<E> {
 
 /// What the connections of a server share: their settings, the count of their calls, and
 /// what tells them to wind down.
-struct Serving {
+struct Serving<E> {
+    env: E,
     config: ConnectionConfig,
     /// The calls one connection may have in flight.
     per_connection: u32,
@@ -683,14 +690,17 @@ struct Serving {
     winding: Arc<Semaphore>,
 }
 
-impl Serving {
-    /// The connections of a server, each with at most `per_connection` calls in flight.
-    fn new(per_connection: u32) -> Self {
+impl<E: Env> Serving<E> {
+    /// The connections of a server in `env`, each with at most `per_connection` calls in
+    /// flight.
+    fn new(env: E, per_connection: u32) -> Self {
         Self {
+            env,
             // A connection may open more streams than it may have calls in flight, so that
             // a call past its limit is refused rather than held back by HTTP/2.
             config: ConnectionConfig::new()
-                .with_max_concurrent_streams(per_connection.saturating_mul(2).max(1)),
+                .with_max_concurrent_streams(per_connection.saturating_mul(2).max(1))
+                .with_http2_keepalive_interval(KEEP_ALIVE),
             per_connection,
             calls: Calls::new(),
             winding: Arc::new(Semaphore::new(0)),
@@ -711,7 +721,7 @@ impl Serving {
         connection(
             stream,
             peer,
-            Tracked::new(router.clone(), Arc::clone(&self.calls)),
+            Tracked::new(self.env.clone(), router.clone(), Arc::clone(&self.calls)),
             tls,
             self.config.clone(),
             self.per_connection,
@@ -1052,6 +1062,7 @@ async fn copies<E: Env, O: ObjectBackend, M: MetaBackend>(
                      {error}"
                 );
                 tokio::select! {
+                    biased;
                     () = wake.notified() => {}
                     () = tokio::time::sleep(COPY_RETRY) => {}
                 }
@@ -1122,10 +1133,10 @@ async fn wound(winding: Arc<Semaphore>) {
 /// Serves one connection with `service`, after the handshake of TLS if `tls` is given, until
 /// it closes, or ends its calls once `winding` is closed; then lingers on it if its client
 /// had not ended its side.
-async fn connection<S>(
+async fn connection<E: Env, S>(
     stream: S,
     peer: SocketAddr,
-    service: Tracked<Logged<Metered<axum::Router>>>,
+    service: Tracked<E, Logged<Metered<axum::Router>>>,
     tls: Option<TlsAcceptor>,
     config: ConnectionConfig,
     per_connection: u32,
