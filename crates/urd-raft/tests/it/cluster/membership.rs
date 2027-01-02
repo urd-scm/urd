@@ -117,6 +117,21 @@ fn a_node_replaced_keeps_its_vote_until_its_replacement_catches_up() {
     }
 }
 
+/// A leaving node deletes its replica of a group that no longer holds it; its replica of
+/// the directory then lists it in the group again, as it was before: it must not open a
+/// replica of it anew, empty, whose vote a candidate with the group's old membership would
+/// count. Seed 4413 of the sweep comes to that; should a change of the simulation take it
+/// elsewhere, the assertion says so, and a seed whose sweep line says `relisted` should
+/// take its place.
+#[test]
+fn a_node_never_opens_again_a_group_whose_replica_it_deleted() {
+    let run = run_and_check(&super::sweep::setup(4413));
+    assert!(
+        run.relisted > 0,
+        "the directory never listed the group again"
+    );
+}
+
 #[test]
 fn changes_resume_after_the_leaders_lose_their_power_mid_change() {
     for seed in 0..3 {
