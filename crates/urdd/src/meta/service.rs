@@ -283,25 +283,29 @@ impl<E: Env> pb::Meta for Service<E> {
 }
 
 /// The group of `repository`, made if it has none: once the directory of `node` has a meta
-/// member to hold it, as it has within a pass of its founding.
+/// member to hold it, as it has within a pass of its founding. A making that fails once the
+/// directory was seen with one fails for another reason, and says it.
 async fn made<E: Env>(node: &MetaNode<E>, repository: &[u8]) -> Result<u64, ConnectError> {
     let deadline = Instant::now() + OPENING_WAIT;
+    let mut founded = false;
     loop {
         let error = match node.make_group(repository).await {
             Ok(group) => return Ok(group),
             Err(error) => error,
         };
-        let founded = node
+        if founded || Instant::now() >= deadline {
+            return Err(failed(&error));
+        }
+        founded = node
             .fresh_map()
             .await
             .map_err(|e| failed(&e))?
             .members
             .values()
             .any(|member| member.info.roles.contains(Roles::META) && !member.leaving);
-        if founded || Instant::now() >= deadline {
-            return Err(failed(&error));
+        if !founded {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
