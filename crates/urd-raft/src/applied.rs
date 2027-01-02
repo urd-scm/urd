@@ -62,6 +62,31 @@ impl Applied {
         }
     }
 
+    /// Waits until the group applied an entry after the one of index `index` (any entry,
+    /// if `None`); gives the index of the last entry applied then.
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`] if the consensus stopped first.
+    pub(crate) async fn wait_past(&self, index: Option<u64>) -> Result<Option<u64>, Stopped> {
+        loop {
+            // Registered before the check, so that no change between the two is missed.
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+            {
+                let state = self.lock();
+                let last = state.last.map(|id| id.index);
+                if last > index {
+                    return Ok(last);
+                }
+                if state.stopped {
+                    return Err(Stopped);
+                }
+            }
+            changed.await;
+        }
+    }
+
     /// Whether the consensus stopped, as the metrics last said. Reads memory only.
     pub(crate) fn stopped(&self) -> bool {
         self.lock().stopped

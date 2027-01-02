@@ -15,7 +15,7 @@ use std::time::Duration;
 use openraft::async_runtime::WatchReceiver as _;
 use openraft::impls::ProgressResponder;
 use openraft::raft::ClientWriteResult;
-use openraft::storage::{LogState, RaftLogStorage as _};
+use openraft::storage::{LogState, RaftLogStorage as _, RaftStateMachine as _};
 use openraft::type_config::alias::OneshotReceiverOf;
 use openraft::{ChangeMembers, Config, Raft, ServerState, SnapshotPolicy};
 use tokio::sync::mpsc;
@@ -327,7 +327,13 @@ impl<E: Env> RaftMeta<E> {
         let log = LogStore::open(env.clone(), &group_dir)
             .await
             .map_err(disk)?;
-        let machine = StateMachine::new(env.clone(), meta.clone(), group_dir.clone())
+        let mut machine = StateMachine::new(env.clone(), meta.clone(), group_dir.clone())
+            .await
+            .map_err(disk)?;
+        // What a crash left of snapshots being received, of no use now, goes.
+        let (applied, _) = machine.applied_state().await.map_err(disk)?;
+        let (fs, at) = (env.fs().clone(), group_dir.clone());
+        env.blocking(move || crate::transfer::tidy(&fs, &at, applied))
             .await
             .map_err(disk)?;
         #[cfg(feature = "bugs")]
@@ -520,7 +526,9 @@ impl<E: Env> RaftMeta<E> {
     }
 
     /// Asks for a snapshot now, and waits until one holds the last entry applied: for the
-    /// tests, and for a caller that wants the log short.
+    /// tests, and for a caller that wants the log short. The metrics may lag the state
+    /// machine, so the snapshot may hold entries past the one they named: any snapshot
+    /// from that entry on will do.
     ///
     /// # Errors
     ///
@@ -533,7 +541,14 @@ impl<E: Env> RaftMeta<E> {
             return Ok(());
         };
         raft.wait(Some(READY_WAIT))
-            .snapshot(applied, "a snapshot of the last entry applied")
+            .metrics(
+                |metrics| {
+                    metrics
+                        .snapshot
+                        .is_some_and(|held| held.index >= applied.index)
+                },
+                "a snapshot of the last entry applied",
+            )
             .await
             .map(drop)
             .map_err(internal)

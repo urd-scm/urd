@@ -145,8 +145,8 @@ mod wire;
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
 pub use clock::{Instant, Skew};
-pub use cluster::{MetaNode, NodeOptions};
-pub use directory::{ClusterMap, GroupRecord, Member};
+pub use cluster::{MetaNode, NodeOptions, OnMap};
+pub use directory::{ClusterMap, GroupRecord, HeldRepo, Member};
 pub use group::{
     ClusterLinks, GROUP_DIR, GroupOptions, GroupStatus, LEASE_MARGIN, RaftMeta, Start, Timing,
 };

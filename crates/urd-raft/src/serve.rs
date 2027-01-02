@@ -238,8 +238,8 @@ impl<E: Env> RaftMeta<E> {
         Ok(Stale { applied, read })
     }
 
-    /// Reads the keys of `range` as a linearizable read: it sees every transaction
-    /// answered before it was asked.
+    /// Reads the first `limit` keys of `range` as a linearizable read: it sees every
+    /// transaction answered before it was asked.
     ///
     /// # Errors
     ///
@@ -247,9 +247,60 @@ impl<E: Env> RaftMeta<E> {
     pub async fn scan_linearizable(
         &self,
         range: KeyRange,
+        limit: usize,
     ) -> Result<Read<Vec<(Key, Entry)>>, MetaError> {
         self.linearize().await?;
-        self.inner.meta.scan(range, usize::MAX).await
+        self.inner.meta.scan(range, limit).await
+    }
+
+    /// Reads the first `limit` keys of `range` from the store as this replica applied it,
+    /// without asking the group: a stale read, as [`RaftMeta::get_stale`].
+    ///
+    /// # Errors
+    ///
+    /// If the store fails.
+    pub async fn scan_stale(
+        &self,
+        range: KeyRange,
+        limit: usize,
+    ) -> Result<Stale<Vec<(Key, Entry)>>, MetaError> {
+        let applied = self.status().applied.map(|id| id.index);
+        let read = self.inner.meta.scan(range, limit).await?;
+        Ok(Stale { applied, read })
+    }
+
+    /// Waits until this replica applied an entry after the one of index `index` (any
+    /// entry, if `None`), or `timeout` passed; gives the index of the last entry applied
+    /// then, as it was when this was called if the time ran out.
+    ///
+    /// # Errors
+    ///
+    /// If the group stopped, or is closed.
+    pub async fn applied_after(
+        &self,
+        index: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Option<u64>, MetaError> {
+        let now = self.status().applied.map(|id| id.index);
+        match tokio::time::timeout(timeout, self.inner.applied.wait_past(index)).await {
+            Ok(Ok(last)) => Ok(last),
+            Ok(Err(_)) if lock(&self.inner.queue).is_none() => Err(MetaError::Closed),
+            Ok(Err(_)) => Err(MetaError::Internal("the group stopped".to_owned())),
+            Err(_) => Ok(now),
+        }
+    }
+
+    /// The leader of the group this replica knows, if any, and what its membership says of
+    /// it: its address and roles.
+    pub fn leader(&self) -> Option<(u64, crate::NodeInfo)> {
+        let status = self.status();
+        let leader = status.leader?;
+        let info = status
+            .membership
+            .get_node(&leader)
+            .cloned()
+            .unwrap_or_default();
+        Some((leader, info))
     }
 
     /// Answers `request`, a message of the group from `from`, encoded: see the
