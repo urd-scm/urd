@@ -1,6 +1,7 @@
 //! A stop frees every repository, whatever it cut: once the server's run returns, the store
 //! of each repository opens at once, its lock free, and nothing of the server touches the
-//! disk any more.
+//! disk any more: nor the replica of the cluster's directory, which is closed. The data
+//! folder's lock is freed last: nothing of the server touches the disk after it.
 //!
 //! Each test stops a server, in the simulation, at every moment of one call in turn, a
 //! millisecond apart: on a disk where every operation takes a millisecond, so that the
@@ -25,7 +26,7 @@ use std::time::{Duration, SystemTime};
 use common::signin::delete_repo;
 use urd_auth::{Op, Repos, Token};
 use urd_engine::RepoApi as _;
-use urd_env::sim::{DiskFaults, EventKind, SimBuilder, SimEnv};
+use urd_env::sim::{DiskFaults, Event, EventKind, SimBuilder, SimEnv};
 use urd_env::{Env, Net};
 use urd_local::{Local, Options as LocalOptions};
 use urd_rpc::RemoteClient;
@@ -42,8 +43,10 @@ const REPO: &str = "mono";
 /// The start of the simulations' wall clock.
 const EPOCH: SystemTime = SystemTime::UNIX_EPOCH;
 
-/// How long after its run returned the server is watched for a touch of its disk.
-const QUIET: Duration = Duration::from_millis(500);
+/// How long after its run returned the server is watched for a touch of its disk: longer
+/// than the tick of the replica of the cluster's directory, a second, at each of which it
+/// reads the directory while it is open.
+const QUIET: Duration = Duration::from_secs(3);
 
 /// The most moments a test tries: past them, the call was never answered.
 const MOMENTS: u64 = 2_000;
@@ -85,6 +88,11 @@ fn slow() -> DiskFaults {
 /// The data folder on the server's disk.
 fn data() -> PathBuf {
     PathBuf::from("/data")
+}
+
+/// Where the server keeps its replica of the cluster's directory.
+fn cluster() -> PathBuf {
+    data().join(urd_ca::store::CLUSTER_DIR)
 }
 
 /// Makes the data folder, its repository and a token of an administrator.
@@ -214,22 +222,47 @@ where
     let mut violations = std::mem::take(&mut shared.violations);
     let (returned, watched) = shared.quiet.expect("the server never stopped");
     let (from, to) = (since(returned), since(watched));
-    let touched: Vec<String> = trace
+    let (directory, touched): (Vec<String>, Vec<String>) = trace
         .events()
         .iter()
         .filter(|event| event.host == SERVER && event.kind == EventKind::Disk)
         .filter(|event| event.at > from && event.at < to)
         .map(ToString::to_string)
-        .collect();
+        .partition(|event| event.contains(&format!("{}/", cluster().display())));
+    if !directory.is_empty() {
+        violations.push(format!(
+            "the replica of the cluster's directory was not closed when the run returned: \
+             {directory:#?}"
+        ));
+    }
     if !touched.is_empty() {
         violations.push(format!(
             "the disk was touched after the run returned: {touched:#?}"
         ));
     }
+    violations.extend(after_freed(trace.events(), from));
     Found {
         violations,
         answered: shared.answered.unwrap_or(false),
     }
+}
+
+/// What the server did to its disk, in `events`, once it freed its data folder's lock, up to
+/// `returned`, when its run returned: nothing, as the folder is freed last, so that no other
+/// server takes it while a store of this one is open.
+fn after_freed(events: &[Event], returned: Duration) -> Option<String> {
+    let freed = format!("unlock {} ", data().join(folder::LOCK_FILE).display());
+    let mine: Vec<&Event> = events
+        .iter()
+        .filter(|event| event.host == SERVER && event.kind == EventKind::Disk)
+        .filter(|event| event.at <= returned)
+        .collect();
+    let last = mine
+        .iter()
+        .rposition(|event| event.detail.starts_with(&freed))?;
+    let after: Vec<String> = mine[last + 1..].iter().map(ToString::to_string).collect();
+    (!after.is_empty())
+        .then(|| format!("the disk was touched after the folder was freed: {after:#?}"))
 }
 
 /// The simulated time of the wall-clock time `at`.
