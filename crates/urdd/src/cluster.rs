@@ -99,10 +99,11 @@ use crate::folder::FolderError;
 
 pub(crate) use commands::ClusterAdmin;
 pub use commands::{
-    Greeting, Member, hello, init, join, join_token, read_token_file, remove_node, show, status,
+    Greeting, Member, drain_node, hello, init, join, join_token, read_token_file, remove_node,
+    show, status,
 };
 pub use links::{RaftLinks, raft_roles};
-pub use node::{LOOK_EVERY, Node, RENEW_RETRY, never_sent};
+pub use node::{LOOK_EVERY, Node, RENEW_RETRY, Record, never_sent};
 pub use service::JOINS_PER_SECOND;
 
 /// The package `urd.cluster.v1`: the cluster's service and its messages, generated from
@@ -274,19 +275,28 @@ pub fn split_address(address: &str) -> Result<(String, u16), ClusterError> {
     Ok((host.to_owned(), port))
 }
 
-/// The router of the cluster's service `service` and of the metadata's `meta`, both behind
-/// the check of [`NotRevoked`].
+/// The router of the cluster's service `service`, of the metadata's `meta` and of the
+/// store's `store`, all behind the check of [`NotRevoked`].
 fn router<E: urd_env::Env>(
     service: service::Service<E>,
     meta: crate::meta::Service<E>,
+    store: crate::store::Service<E>,
     revocations: Revocations,
 ) -> axum::Router {
     let services = connectrpc::Chain(
-        pb::ClusterServer::new(service),
-        crate::meta::pb::MetaServer::new(meta),
+        connectrpc::Chain(
+            pb::ClusterServer::new(service),
+            crate::meta::pb::MetaServer::new(meta),
+        ),
+        crate::store::pb::StoreServer::new(store),
     );
-    let service =
-        connectrpc::ConnectRpcService::new(services).with_interceptor(NotRevoked::new(revocations));
+    // A store node's call carries an object whole, up to the largest a repository takes.
+    let limits = connectrpc::Limits::default()
+        .with_max_message_size(urd_rpc::MAX_MESSAGE_BYTES)
+        .with_max_request_body_size(urd_rpc::MAX_MESSAGE_BYTES);
+    let service = connectrpc::ConnectRpcService::new(services)
+        .with_limits(limits)
+        .with_interceptor(NotRevoked::new(revocations));
     axum::Router::new().fallback_service(service)
 }
 

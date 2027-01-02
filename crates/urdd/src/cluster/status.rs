@@ -48,6 +48,8 @@ pub(crate) async fn status<E: Env>(
             roles: names(member.info.roles),
             domain: member.domain.clone(),
             leaving: member.leaving,
+            capacity: member.capacity,
+            draining: member.draining,
             ..Default::default()
         })
         .collect();
@@ -78,6 +80,8 @@ pub(crate) async fn status<E: Env>(
         members,
         groups,
         held,
+        placement: map.placements.keys().next_back().copied().unwrap_or(0),
+        moving: map.placements.keys().rev().skip(1).rev().copied().collect(),
         ..Default::default()
     })
 }

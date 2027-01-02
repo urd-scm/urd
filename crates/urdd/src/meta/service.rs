@@ -43,9 +43,15 @@ impl<E: Env> Service<E> {
     }
 
     /// The replica of `group` this node runs, once its directory is open, for a caller
-    /// `peer` that may ask: a node of the cluster that serves or holds metadata.
+    /// `peer` that may ask: a node of the cluster that serves or holds metadata; or, for
+    /// the directory, which only reads serve, any node that keeps or derives from objects
+    /// too, as the store nodes read their map there.
     async fn replica(&self, peer: Option<&Peer>, group: u64) -> Result<RaftMeta<E>, ConnectError> {
-        allowed(peer)?;
+        if group == DIRECTORY {
+            reads_directory(peer)?;
+        } else {
+            allowed(peer)?;
+        }
         let node = self.directory.wait(OPENING_WAIT).await?;
         if group == DIRECTORY {
             return Ok(node.directory().clone());
@@ -65,6 +71,23 @@ fn allowed(peer: Option<&Peer>) -> Result<(), ConnectError> {
     } else {
         Err(ConnectError::permission_denied(
             "the metadata is served to the nodes with the role api or meta",
+        ))
+    }
+}
+
+/// Refuses a caller that is no node of the cluster with the role `api`, `meta`, `store` or
+/// `derive`: the readers of the directory.
+fn reads_directory(peer: Option<&Peer>) -> Result<(), ConnectError> {
+    let peer =
+        peer.ok_or_else(|| ConnectError::unauthenticated("the metadata is served on links"))?;
+    if [Role::Api, Role::Meta, Role::Store, Role::Derive]
+        .iter()
+        .any(|&role| peer.roles.contains(role))
+    {
+        Ok(())
+    } else {
+        Err(ConnectError::permission_denied(
+            "the directory is served to the nodes with the role api, meta, store or derive",
         ))
     }
 }
@@ -272,7 +295,14 @@ impl<E: Env> pb::Meta for Service<E> {
         let peer = ctx.extensions().get::<Peer>().cloned();
         let request = request.to_owned_message();
         async move {
-            allowed(peer.as_ref())?;
+            // The status of the directory alone is for its readers: a client learns there
+            // where the group's replicas are.
+            if request.groups.iter().all(|&group| group == DIRECTORY) && !request.groups.is_empty()
+            {
+                reads_directory(peer.as_ref())?;
+            } else {
+                allowed(peer.as_ref())?;
+            }
             let node = self.directory.wait(OPENING_WAIT).await?;
             Response::ok(pb::StatusResponse {
                 groups: statuses(&node, &request.groups),

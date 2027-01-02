@@ -257,6 +257,25 @@ impl<E: Env, A: RepoApi + 'static> pb::Admin for Service<E, A> {
         }
     }
 
+    fn drain_node(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, pb::DrainNodeRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::DrainNodeResponse>> + Send {
+        let request = request.to_owned_message();
+        async move {
+            let node: urd_ca::NodeId = request
+                .node
+                .parse()
+                .map_err(|error| ConnectError::invalid_argument(format!("the node: {error}")))?;
+            let placement = self.cluster.drain(node).await?;
+            Response::ok(pb::DrainNodeResponse {
+                placement,
+                ..Default::default()
+            })
+        }
+    }
+
     async fn cluster_status(
         &self,
         _: RequestContext,
@@ -595,6 +614,26 @@ impl AdminClient {
 }
 
 impl AdminClient {
+    /// Drains the store node `node` of the server's cluster: gives the epoch of the
+    /// placement it drains to.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError`] with the server's code: `failed_precondition` if it runs no replica of
+    /// the directory, `not_found` if the node is no member; or that of a failure of the
+    /// network.
+    pub async fn drain_node(&self, node: urd_ca::NodeId) -> Result<u64, AdminError> {
+        let answer = self
+            .client
+            .drain_node(pb::DrainNodeRequest {
+                node: node.to_string(),
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        Ok(answer.placement)
+    }
+
     /// The server's cluster: its members, and each group's leader, voters, learners and
     /// lags.
     ///

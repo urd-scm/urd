@@ -48,6 +48,14 @@ use crate::cluster::{self, ClusterError};
 use crate::meta::Directory;
 use crate::registry::Registry;
 
+/// Where a node stands, for the directory: its failure domain and, for a store node, its
+/// capacity.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Place {
+    pub(super) domain: String,
+    pub(super) capacity: u64,
+}
+
 /// How long a node waits before it tries its entry into the directory again.
 const ADMIT_RETRY: Duration = Duration::from_secs(1);
 
@@ -97,10 +105,10 @@ impl Stopping {
 pub(super) async fn opening<E: Env>(
     (env, at): (E, PathBuf),
     (node, cluster, announced): (u64, Option<Arc<cluster::Node<E>>>, Option<String>),
-    slot: Arc<Directory<E>>,
+    (slot, place): (Arc<Directory<E>>, Place),
     stopping: Arc<Stopping>,
 ) -> Option<MetaNode<E>> {
-    match open(env, at, node, cluster, announced).await {
+    match open(env, at, (node, place), cluster, announced).await {
         Ok(Some(meta)) => {
             slot.opened(meta.clone());
             Some(meta)
@@ -129,7 +137,7 @@ pub(super) async fn opening<E: Env>(
 pub(super) async fn open<E: Env>(
     env: E,
     at: PathBuf,
-    node: u64,
+    (node, place): (u64, Place),
     cluster: Option<Arc<cluster::Node<E>>>,
     announced: Option<String>,
 ) -> Result<Option<MetaNode<E>>, ServeError> {
@@ -152,7 +160,8 @@ pub(super) async fn open<E: Env>(
                 .to_owned(),
         ))
     })?;
-    let member = Member::new(NodeInfo::new(announced, roles), "");
+    let member = Member::new(NodeInfo::new(announced, roles), place.domain)
+        .with_capacity(place.capacity.max(1));
     let founders = if cluster.holds_authority() {
         BTreeMap::from([(node, member.clone())])
     } else {
@@ -211,11 +220,14 @@ async fn check<E: Env>(meta: &MetaNode<E>, node: u64, authority: bool) -> Result
 /// the node as one that left it.
 pub(super) async fn admit_forever<E: Env>(
     cluster: Arc<cluster::Node<E>>,
-    announced: String,
+    (announced, place): (String, Place),
     stopping: Arc<Stopping>,
 ) {
     loop {
-        match cluster.admit(&announced).await {
+        match cluster
+            .admit(&announced, &place.domain, place.capacity)
+            .await
+        {
             Ok(()) => {
                 tracing::info!(target: "urdd::cluster", "this node is in the directory of the cluster");
                 return;

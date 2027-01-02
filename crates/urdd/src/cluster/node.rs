@@ -29,6 +29,16 @@ use super::service::{Joining, Joins, Service, time_of};
 use super::{ClusterError, pb, split_address};
 use crate::folder;
 use crate::meta::Directory;
+use crate::store::{self, DirectoryMap};
+
+/// A change of the store a node records in the cluster's directory: see [`Node::record`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// This store node moved what it holds to the placement of this epoch.
+    Moved(u64),
+    /// A namespace of a repository (the repository, then the namespace) is in this state.
+    Space(Vec<u8>, urd_raft::SpaceState),
+}
 
 /// How long a node may take to finish the handshake of a connection to its cluster
 /// listener, a join's included.
@@ -113,6 +123,10 @@ pub struct Node<E: Env> {
     /// The nodes removed, with the serials of their certificates, as the directory lists
     /// them at this node's replica: refused beside the folder's list.
     from_directory: Mutex<BTreeMap<u64, BTreeSet<Vec<u8>>>>,
+    /// The map of the store nodes, as the directory last gave it to this node.
+    store_map: DirectoryMap,
+    /// This node's store service, once its store node is open.
+    store: Arc<store::Slot<E>>,
 }
 
 impl<E: Env> std::fmt::Debug for Node<E> {
@@ -183,6 +197,8 @@ impl<E: Env> Node<E> {
             directory: Arc::new(Directory::new()),
             on_disk: Mutex::new(on_disk),
             from_directory: Mutex::new(BTreeMap::new()),
+            store_map: DirectoryMap::new(),
+            store: Arc::new(store::Slot::default()),
         })
     }
 
@@ -191,6 +207,7 @@ impl<E: Env> Node<E> {
     /// open; the links it holds are closed. Called at each pass of the node's replica of
     /// the directory.
     pub fn follow_directory(&self, map: &ClusterMap) {
+        self.store_map.apply(map);
         {
             let mut known = lock(&self.from_directory);
             if *known == map.revoked {
@@ -225,6 +242,56 @@ impl<E: Env> Node<E> {
             self.revocations.replace(revoked);
         }
         len
+    }
+
+    /// The map of the store nodes, as the directory last gave it to this node.
+    pub fn store_map(&self) -> &DirectoryMap {
+        &self.store_map
+    }
+
+    /// Where this node's store service is, once its store node is open.
+    pub fn store(&self) -> &Arc<store::Slot<E>> {
+        &self.store
+    }
+
+    /// Records `change` in the cluster's directory, for this node: through its own replica
+    /// of the directory if it runs one, else through the authority's node.
+    ///
+    /// # Errors
+    ///
+    /// [`ClusterError::Directory`] if the directory could not be changed, or
+    /// [`ClusterError::Refused`] if the authority's node refused it, or could not be
+    /// reached.
+    pub async fn record(&self, change: Record) -> Result<(), ClusterError> {
+        use pb::__buffa::oneof::record_request::Change;
+        if let Some(directory) = self.directory.get() {
+            let made = match &change {
+                Record::Moved(epoch) => directory.moved(self.id().get(), *epoch).await,
+                Record::Space(space, state) => directory.space(space, *state).await,
+            };
+            return made.map_err(|error| ClusterError::Directory(error.to_string()));
+        }
+        let change = match change {
+            Record::Moved(epoch) => Change::Moved(epoch),
+            Record::Space(space, state) => pb::Space {
+                space,
+                state: match state {
+                    urd_raft::SpaceState::Live => pb::SpaceState::SPACE_STATE_LIVE,
+                    urd_raft::SpaceState::Trashed => pb::SpaceState::SPACE_STATE_TRASHED,
+                    urd_raft::SpaceState::Removed => pb::SpaceState::SPACE_STATE_REMOVED,
+                }
+                .into(),
+                ..Default::default()
+            }
+            .into(),
+        };
+        let request = pb::RecordRequest {
+            change: Some(change),
+            ..Default::default()
+        };
+        let client = self.client(&self.address, self.renews_with)?;
+        client.record(request).await?;
+        Ok(())
     }
 
     /// The number of this node.
@@ -325,7 +392,9 @@ impl<E: Env> Node<E> {
             .keep_alive_while_idle(true)
             .lazy_with_connector(connector, uri.clone())
             .shared(256);
-        let config = ClientConfig::new(uri).with_default_timeout(CALL_TIME);
+        let config = ClientConfig::new(uri)
+            .with_default_timeout(CALL_TIME)
+            .with_default_max_message_size(urd_rpc::MAX_MESSAGE_BYTES);
         Ok((connection, config))
     }
 
@@ -338,6 +407,7 @@ impl<E: Env> Node<E> {
                 node: Arc::clone(&self),
             },
             crate::meta::Service::new(Arc::clone(&self.directory)),
+            store::Service::new(Arc::clone(&self.store)),
             self.revocations.clone(),
         );
         let joining = match &self.authority {
@@ -625,7 +695,12 @@ impl<E: Env> Node<E> {
     /// refuses its certificate, or the directory remembers it; [`ClusterError::Link`] or
     /// [`ClusterError::Refused`] if the authority's node could not be reached, or did not
     /// answer: try again.
-    pub async fn admit(&self, address: &str) -> Result<(), ClusterError> {
+    pub async fn admit(
+        &self,
+        address: &str,
+        domain: &str,
+        capacity: u64,
+    ) -> Result<(), ClusterError> {
         let (host, port) = split_address(&self.address)?;
         // The authority's node refuses a removed node's certificate at the handshake, which
         // a call's failure would not tell apart from any other.
@@ -639,6 +714,8 @@ impl<E: Env> Node<E> {
         let client = self.client(&self.address, self.renews_with)?;
         let request = pb::AdmitRequest {
             address: address.to_owned(),
+            domain: domain.to_owned(),
+            capacity,
             ..Default::default()
         };
         match client.admit(request).await {

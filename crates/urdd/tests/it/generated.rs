@@ -1,5 +1,6 @@
 //! The generated code of the admin service, `src/generated/admin.rs`, of the cluster's,
-//! `src/generated/cluster.rs`, and of the metadata's, `src/generated/meta.rs`, is what their
+//! `src/generated/cluster.rs`, of the metadata's, `src/generated/meta.rs`, and of the
+//! store's, `src/generated/store.rs`, is what their
 //! definitions in `proto` give: it is generated again here, with a protobuf compiler written
 //! in Rust, and compared byte for byte, as `urd-proto` does for the repository's service.
 //!
@@ -29,6 +30,7 @@ const SERVICES: &[(&str, &str, &str)] = &[
         "cluster.rs",
     ),
     ("urd/meta/v1/meta.proto", "urd.meta.v1.rs", "meta.rs"),
+    ("urd/store/v1/store.proto", "urd.store.v1.rs", "store.rs"),
 ];
 
 /// Text with every line ending as `\n`: a checkout on Windows may end lines with `\r\n`.

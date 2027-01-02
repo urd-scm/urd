@@ -67,6 +67,9 @@ urd-local = { path = "../urd-local" }
 urd-meta.workspace = true
 # The directory of the cluster a server alone is: a cluster of one.
 urd-raft.workspace = true
+# The store nodes of a cluster: their engine, their service, and the objects of repositories
+# spread over them.
+urd-replica = { path = "../urd-replica" }
 # The names of the services, for the reads of objects that answer at once.
 urd-proto.workspace = true
 urd-rpc = { path = "../urd-rpc" }
@@ -101,6 +104,8 @@ urd-cli = { path = "../urd-cli" }
 urd-env = { workspace = true, features = ["sim"] }
 # The checker of linearizability, for the history of a cluster whose leader is killed.
 urd-raft = { workspace = true, features = ["sim"] }
+# The contract of the store, run against objects spread over store nodes on real links.
+urd-store = { workspace = true, features = ["contract"] }
 
 [lints]
 workspace = true

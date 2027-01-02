@@ -90,6 +90,82 @@ pub struct Config {
     pub trash: Trash,
     /// The cluster this node serves.
     pub cluster: Cluster,
+    /// Where the objects of repositories are kept, on a node of a cluster.
+    pub objects: Objects,
+}
+
+/// Where the objects of repositories are kept, on a node of a cluster (see
+/// [`crate::store`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Objects {
+    /// Whether a node with the role `api` keeps the objects and records of its repositories
+    /// on the cluster's store nodes, not in each repository's folder. No by default.
+    pub replicated: bool,
+    /// How much a store node holds, in any unit the same for every node: placement gives it
+    /// a share of the keys in proportion. 1 by default.
+    pub capacity: u64,
+    /// The node's failure domain: the nodes that may fail together, as the machines of a
+    /// rack. Copies of an object go to distinct ones while there are enough. None by
+    /// default: a domain of its own.
+    pub domain: String,
+    /// How often a store node runs a round of anti-entropy with each peer. Ten minutes by
+    /// default.
+    pub rounds_every: Duration,
+}
+
+impl Default for Objects {
+    fn default() -> Self {
+        Self {
+            replicated: false,
+            capacity: 1,
+            domain: String::new(),
+            rounds_every: Duration::from_mins(10),
+        }
+    }
+}
+
+impl Objects {
+    /// The table `objects` as TOML, with a comment for each key: see [`Config::to_toml`].
+    fn to_toml(&self) -> String {
+        format!(
+            "[objects]\n\
+             # On a node of a cluster with the role api: whether the objects and records of\n\
+             # repositories are kept on the cluster's store nodes, not in each repository's\n\
+             # folder.\n\
+             replicated = {replicated}\n\
+             # On a store node: how much it holds, in any unit the same for every node.\n\
+             capacity = {capacity}\n\
+             # The node's failure domain, as a rack: copies go to distinct ones. None: its own.\n\
+             domain = {domain}\n\
+             # On a store node: how often, in seconds, it compares what it holds with each peer.\n\
+             rounds_secs = {rounds}\n",
+            replicated = self.replicated,
+            capacity = self.capacity,
+            domain = quoted(&self.domain),
+            rounds = self.rounds_every.as_secs(),
+        )
+    }
+}
+
+/// The section `[objects]`, `table`.
+fn objects(table: &DeTable<'_>) -> Result<Objects, ConfigError> {
+    let mut objects = Objects::default();
+    for (name, value) in table {
+        let full = format!("objects.{}", name.get_ref());
+        match name.get_ref().as_ref() {
+            "replicated" => match value.get_ref() {
+                DeValue::Boolean(yes) => objects.replicated = *yes,
+                _ => return Err(bad(&full, "must be true or false")),
+            },
+            "capacity" => objects.capacity = positive(&full, value.get_ref())?,
+            "domain" => string(&full, value.get_ref())?.clone_into(&mut objects.domain),
+            "rounds_secs" => {
+                objects.rounds_every = Duration::from_secs(positive(&full, value.get_ref())?);
+            }
+            _ => return Err(bad(&full, "unknown key")),
+        }
+    }
+    Ok(objects)
 }
 
 /// The cluster: where this node serves it, and how long the certificates of its authority
@@ -322,6 +398,7 @@ impl Default for Config {
             bubbles: Bubbles::default(),
             trash: Trash::default(),
             cluster: Cluster::default(),
+            objects: Objects::default(),
         }
     }
 }
@@ -439,6 +516,7 @@ impl Config {
                 "bubbles" => config.bubbles = bubbles(table_of(name, value.get_ref())?)?,
                 "repos" => config.trash = trash(table_of(name, value.get_ref())?)?,
                 "cluster" => config.cluster = cluster(table_of(name, value.get_ref())?)?,
+                "objects" => config.objects = objects(table_of(name, value.get_ref())?)?,
                 _ => return Err(bad(name, "unknown key")),
             }
         }
@@ -530,7 +608,9 @@ impl Config {
              \n\
              {trash}\
              \n\
-             {cluster}",
+             {cluster}\
+             \n\
+             {objects}",
             listen = self.listen,
             admin = self.admin,
             connections = limits.connections,
@@ -555,6 +635,7 @@ impl Config {
             bubbles = self.bubbles.to_toml(),
             trash = self.trash.to_toml(),
             cluster = self.cluster.to_toml(),
+            objects = self.objects.to_toml(),
         )
     }
 }

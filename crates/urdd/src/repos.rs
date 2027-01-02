@@ -67,6 +67,7 @@ use crate::making::{self, MakeError, Making};
 use crate::names::RepoName;
 use crate::registry::{Entry, Record, Registry, RepoId};
 use crate::roster::Roster;
+use crate::store::ObjectsOn;
 use crate::tasks::Tasks;
 
 /// The engine over a repository's store, opening: what makes a repository of the server.
@@ -123,6 +124,8 @@ pub(crate) struct Repos<E: Env, A> {
     in_workspace: fn(&A, &WorkspaceName) -> A,
     /// The most stores of bubbles each repository keeps open.
     open_bubbles: usize,
+    /// Where each repository's objects are, if on the store nodes of the cluster.
+    objects_on: Option<ObjectsOn<E>>,
 }
 
 /// A repository held open.
@@ -198,7 +201,16 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             acting,
             in_workspace,
             open_bubbles: OPEN_BUBBLES,
+            objects_on: None,
         }
+    }
+
+    /// The same repositories, whose objects are on the store nodes of the cluster as
+    /// `objects_on` gives them for each.
+    #[must_use]
+    pub(crate) fn with_objects_on(mut self, objects_on: Option<ObjectsOn<E>>) -> Self {
+        self.objects_on = objects_on;
+        self
     }
 
     /// The same, each repository keeping at most `stores` stores of bubbles open (see
@@ -352,7 +364,11 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
                 "converted: its metadata is a group of one voter, this server"
             );
         }
-        let coalescer = Coalescer::new(name.as_str(), local);
+        let replicated = self
+            .objects_on
+            .as_ref()
+            .map(|on| on(entry.record.id.to_bytes()));
+        let coalescer = Coalescer::with_objects(name.as_str(), local, replicated);
         let (workspaces, tasks) = (WorkspaceFeed::new(), Arc::new(Tasks::new()));
         let opening = (self.engine)(
             self.env.clone(),

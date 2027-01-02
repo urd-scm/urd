@@ -272,6 +272,35 @@ pub async fn remove_node<E: Env>(
     }
 }
 
+/// Drains the store node `node` through the server that holds the data folder `dir`: gives
+/// the epoch of the placement it drains to.
+///
+/// # Errors
+///
+/// [`ClusterError::Command`] if no server holds the folder; [`ClusterError::Refused`] if
+/// the server refuses, as when it runs no replica of the directory.
+pub async fn drain_node<E: Env>(env: &E, dir: &Path, node: NodeId) -> Result<u64, ClusterError> {
+    match admin::server_or_lock(env, dir)
+        .await
+        .map_err(ClusterError::Command)?
+    {
+        Ok(client) => client
+            .drain_node(node)
+            .await
+            .map_err(|error| ClusterError::Refused {
+                code: error.code,
+                message: error.message,
+            }),
+        Err(lock) => {
+            drop(lock);
+            Err(ClusterError::Invalid(format!(
+                "no server holds {}: a node is drained through the server, once it serves",
+                dir.display()
+            )))
+        }
+    }
+}
+
 /// The cluster of the server that holds the data folder `dir`, as it shows it: its
 /// members, and each group's leader, voters, learners and lags.
 ///
@@ -384,6 +413,29 @@ impl<E: Env> ClusterAdmin<E> {
     }
 
     /// The cluster, as [`super::status`] tells it.
+    /// Drains the store node `node`: out of the placement, through the server's replica of
+    /// the directory. Gives the epoch of the placement it drains to.
+    pub(crate) async fn drain(&self, node: NodeId) -> Result<u64, connectrpc::ConnectError> {
+        use connectrpc::ConnectError;
+        let meta = self.directory.get().ok_or_else(|| {
+            ConnectError::failed_precondition("this server runs no replica of the directory")
+        })?;
+        let map = meta
+            .map()
+            .await
+            .map_err(|error| ConnectError::unavailable(error.to_string()))?;
+        if !map.members.contains_key(&node.get()) {
+            return Err(ConnectError::not_found(format!(
+                "the node {node} is no member"
+            )));
+        }
+        let map = meta
+            .drain(node.get())
+            .await
+            .map_err(|error| ConnectError::unavailable(error.to_string()))?;
+        Ok(map.placements.keys().next_back().copied().unwrap_or(0))
+    }
+
     pub(crate) async fn status(
         &self,
     ) -> Result<crate::pb::ClusterStatusResponse, connectrpc::ConnectError> {

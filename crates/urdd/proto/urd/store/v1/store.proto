@@ -1,0 +1,419 @@
+// The objects and records of repositories, as a store node keeps them for the other nodes
+// of a cluster: a node that serves repositories writes and reads through it, and store
+// nodes compare and copy what they hold with each other (anti-entropy).
+//
+// It is served on a node's cluster address (`cluster.listen`), on links alone: HTTP/2 over
+// TLS, each side presenting its node's certificate (see `urd.cluster.v1`), to nodes whose
+// certificate holds the role `api`, `derive` or `store`; others are refused with
+// `permission_denied`.
+//
+// A repository is its key: 16 bytes. An object is its id, 32 bytes, and travels in a frame,
+// as the node keeps it: the caller checks every frame it reads. A write is answered once it
+// is durable on the node's disk, never before. A node's number is 16 lowercase hexadecimal
+// digits. A refusal or a failure of a whole call is answered in the response's `failed`
+// field; a call that fails on its way (the node is not there, the link broke) fails with
+// the Connect error of the transport.
+
+syntax = "proto3";
+
+package urd.store.v1;
+
+// The objects and records of repositories, on one store node.
+service Store {
+  // Keeps objects in a namespace, each frame checked against its id first.
+  rpc Put(PutRequest) returns (PutResponse);
+  // The frames of objects, as the node keeps them.
+  rpc Get(GetRequest) returns (GetResponse);
+  // Whether the node holds objects.
+  rpc Has(HasRequest) returns (HasResponse);
+  // Sets records once, in order, provisional or committed.
+  rpc SetRecords(SetRecordsRequest) returns (SetRecordsResponse);
+  // The values of records, each with whether it is provisional.
+  rpc GetRecords(GetRecordsRequest) returns (GetRecordsResponse);
+  // A call about whole namespaces: regions and bubbles.
+  rpc Spaces(SpacesRequest) returns (SpacesResponse);
+  // How many hints the node holds for each owner.
+  rpc Hints(HintsRequest) returns (HintsResponse);
+  // The sets the node holds, each with the root of its digests for the caller: the first
+  // step of a round of anti-entropy.
+  rpc Sets(SetsRequest) returns (SetsResponse);
+  // The digests of the children of nodes of the tree of a set.
+  rpc Digest(DigestRequest) returns (DigestResponse);
+  // What the node holds in leaves of a set that the caller owns too.
+  rpc Ids(IdsRequest) returns (IdsResponse);
+  // Asks the node to take what it lacks of a set from another node.
+  rpc Pull(PullRequest) returns (PullResponse);
+  // What the node's anti-entropy did so far.
+  rpc Entropy(EntropyRequest) returns (EntropyResponse);
+  // Compares each digest the node keeps with one computed again.
+  rpc Audit(AuditRequest) returns (AuditResponse);
+}
+
+// A namespace of a repository: the public one (neither field), a region's (`region`), a
+// bubble's public part (`bubble`), or a region's inside a bubble (both).
+message Namespace {
+  // The bubble's id, 16 bytes.
+  optional bytes bubble = 1;
+  optional string region = 2;
+}
+
+// The kind of an error of a store.
+enum ErrorKind {
+  // The store failed: its disk, or its copy. The call may or may not have happened.
+  ERROR_KIND_FAILED = 0;
+  // An object's bytes hash to another id under its type: `id`, `actual`, `tag`.
+  ERROR_KIND_WRONG_ID = 1;
+  // An object is too long: `id`, `tag`, `len`.
+  ERROR_KIND_OBJECT_TOO_LONG = 2;
+  // A record key is empty or too long: `len`.
+  ERROR_KIND_INVALID_KEY = 3;
+  // A record value is too long: `key`, `len`.
+  ERROR_KIND_VALUE_TOO_LONG = 4;
+  // A record holds another value, committed: `key`, `existing`.
+  ERROR_KIND_RECORD_CONFLICT = 5;
+  // Too many keys: `len` of them, `max` at most.
+  ERROR_KIND_TOO_MANY_KEYS = 6;
+  // An object of a type that lives only in the public namespace, put in a region's:
+  // `id`, `tag`, `region`.
+  ERROR_KIND_NOT_IN_REGION = 7;
+  // A call in a region's namespace, to a store that keeps none: `region`.
+  ERROR_KIND_NO_REGIONS = 8;
+  // A call in a bubble's namespace, to a store that keeps none: `bubble`.
+  ERROR_KIND_NO_BUBBLES = 9;
+  // A call in the namespace of a bubble in the trash: `bubble`.
+  ERROR_KIND_IN_TRASH = 10;
+  // A restore of a bubble whose removal began: `bubble`.
+  ERROR_KIND_BEING_REMOVED = 11;
+  // A provisional write of a record that holds another value, provisional: `key`. Not a
+  // conflict: that value may be a write that failed.
+  ERROR_KIND_OTHER_PROVISIONAL = 12;
+}
+
+// An error of a store: a refusal, which every node would give, or a failure of this one.
+message Error {
+  ErrorKind kind = 1;
+  // For the eyes of people.
+  string message = 2;
+  bytes id = 3;
+  bytes actual = 4;
+  uint32 tag = 5;
+  uint64 len = 6;
+  uint64 max = 7;
+  bytes key = 8;
+  bytes existing = 9;
+  string region = 10;
+  bytes bubble = 11;
+}
+
+message PutRequest {
+  bytes repo = 1;
+  Namespace namespace = 2;
+  // Each a whole frame of one object.
+  repeated bytes frames = 3;
+  // The owner the node keeps them for, if it is not one of their owners: a hint.
+  optional string hint = 4;
+}
+
+// What a put did of one object: stored, or there already, once durable; or why not.
+message PutAnswer {
+  oneof answer {
+    bool stored = 1;
+    bool already_there = 2;
+    Error error = 3;
+  }
+}
+
+message PutResponse {
+  // For each frame, in order.
+  repeated PutAnswer answers = 1;
+  Error failed = 2;
+}
+
+message GetRequest {
+  bytes repo = 1;
+  Namespace namespace = 2;
+  repeated bytes ids = 3;
+}
+
+// The frame of one object: absent if the node holds none.
+message Frame {
+  oneof read {
+    bytes frame = 1;
+    bool absent = 2;
+    Error error = 3;
+  }
+}
+
+message GetResponse {
+  // For each id, in order.
+  repeated Frame frames = 1;
+  Error failed = 2;
+}
+
+message HasRequest {
+  bytes repo = 1;
+  Namespace namespace = 2;
+  repeated bytes ids = 3;
+}
+
+message HasResponse {
+  // For each id, in order.
+  repeated bool held = 1;
+  Error failed = 2;
+}
+
+// A record: its key and value.
+message Record {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+message SetRecordsRequest {
+  bytes repo = 1;
+  repeated Record records = 2;
+  // Whether they are set provisional: the first step of a write.
+  bool provisional = 3;
+}
+
+// What was done of a record.
+enum SetOnce {
+  // Stored.
+  SET_ONCE_STORED = 0;
+  // It held that value already.
+  SET_ONCE_SAME = 1;
+}
+
+message SetRecordsResponse {
+  // For each record, in order, once durable; unless `error`.
+  repeated SetOnce answers = 1;
+  // The first refusal or failure: the records before it may be set, those after are not.
+  Error error = 2;
+  Error failed = 3;
+}
+
+message GetRecordsRequest {
+  bytes repo = 1;
+  repeated bytes keys = 2;
+}
+
+// What the node holds of a record: nothing, or its value and whether it is provisional.
+message Held {
+  bool found = 1;
+  bytes value = 2;
+  bool provisional = 3;
+}
+
+message GetRecordsResponse {
+  // For each key, in order.
+  repeated Held records = 1;
+  Error failed = 2;
+}
+
+// What a call about whole namespaces does.
+enum Space {
+  // Drops a region's namespace, whole.
+  SPACE_DROP_REGION = 0;
+  // The regions that hold something.
+  SPACE_REGIONS_HELD = 1;
+  // Makes ready a bubble's store.
+  SPACE_MAKE_BUBBLE = 2;
+  // Opens bubbles' stores ahead.
+  SPACE_OPEN_BUBBLES = 3;
+  // Puts bubbles in the trash.
+  SPACE_DROP_BUBBLES = 4;
+  // Brings a bubble back from the trash.
+  SPACE_RESTORE_BUBBLE = 5;
+  // Removes bubbles in the trash for good.
+  SPACE_REMOVE_BUBBLES = 6;
+  // The bubbles in the trash.
+  SPACE_BUBBLES_IN_TRASH = 7;
+  // The bytes a bubble's objects take.
+  SPACE_BUBBLE_BYTES = 8;
+}
+
+message SpacesRequest {
+  bytes repo = 1;
+  Space space = 2;
+  // The region, for `SPACE_DROP_REGION`.
+  string region = 3;
+  // The bubbles, 16 bytes each: one for the calls about one bubble.
+  repeated bytes bubbles = 4;
+}
+
+message SpacesResponse {
+  // For `SPACE_REGIONS_HELD`.
+  repeated string regions = 1;
+  // For `SPACE_BUBBLES_IN_TRASH`.
+  repeated bytes bubbles = 2;
+  // For `SPACE_RESTORE_BUBBLE`: whether it came back.
+  bool restored = 3;
+  // For `SPACE_BUBBLE_BYTES`.
+  uint64 bytes = 4;
+  Error failed = 5;
+}
+
+message HintsRequest {}
+
+// The hints a node holds for one owner.
+message Hinted {
+  string owner = 1;
+  uint64 count = 2;
+}
+
+message HintsResponse {
+  // In the order of the owners' numbers.
+  repeated Hinted hints = 1;
+  Error failed = 2;
+}
+
+// What a set of a repository holds: objects of a namespace, or records.
+enum SetKind {
+  SET_KIND_OBJECTS = 0;
+  SET_KIND_RECORDS = 1;
+}
+
+// A set two nodes compare: the objects or the records of a namespace.
+message Set {
+  SetKind kind = 1;
+  Namespace namespace = 2;
+}
+
+message SetsRequest {
+  // The node that asks.
+  string peer = 1;
+  // The epoch of the map it computed its digests in.
+  uint64 epoch = 2;
+}
+
+// A set a node holds, with the root of its digests for the node that asked: its first 16
+// bytes.
+message SetRoot {
+  bytes repo = 1;
+  Set set = 2;
+  bytes root = 3;
+}
+
+message SetsResponse {
+  repeated SetRoot sets = 1;
+  Error failed = 2;
+}
+
+// A node of the tree of digests: its level (0 for the root) and its number at that level.
+message TreeNode {
+  uint32 level = 1;
+  uint32 index = 2;
+}
+
+message DigestRequest {
+  bytes repo = 1;
+  Set set = 2;
+  string peer = 3;
+  // None of them a leaf.
+  repeated TreeNode nodes = 4;
+}
+
+message DigestResponse {
+  // The digests of the children of each node, left to right, one node after the other:
+  // 16 bytes each.
+  repeated bytes digests = 1;
+  Error failed = 2;
+}
+
+message IdsRequest {
+  bytes repo = 1;
+  Set set = 2;
+  string peer = 3;
+  repeated uint32 leaves = 4;
+}
+
+// A record listed: its key and the hash of its value.
+message Listed {
+  bytes key = 1;
+  bytes hash = 2;
+}
+
+// What a node holds in one leaf: ids of objects, or records.
+message Leaf {
+  repeated bytes ids = 1;
+  repeated Listed records = 2;
+}
+
+message IdsResponse {
+  // For each leaf asked, in order.
+  repeated Leaf leaves = 1;
+  Error failed = 2;
+}
+
+message PullRequest {
+  bytes repo = 1;
+  Set set = 2;
+  // The node to take them from.
+  string from = 3;
+  // The objects to take, for a set of objects.
+  repeated bytes ids = 4;
+  // The records to take, each with the hash of the value, for a set of records.
+  repeated Listed records = 5;
+}
+
+// What a pull did.
+message Pulled {
+  uint64 kept = 1;
+  uint64 bytes = 2;
+  uint64 refused = 3;
+  uint64 missed = 4;
+  uint64 disagreements = 5;
+  uint64 exchanged = 6;
+  uint64 foreign = 7;
+}
+
+message PullResponse {
+  Pulled pulled = 1;
+  Error failed = 2;
+}
+
+message EntropyRequest {}
+
+// How long ago the last clean round with a peer ended.
+message SinceClean {
+  string peer = 1;
+  uint64 millis = 2;
+}
+
+// What a node's anti-entropy did since it started.
+message Metrics {
+  uint64 rounds = 1;
+  uint64 clean_rounds = 2;
+  uint64 failed_rounds = 3;
+  uint64 leaves_differing = 4;
+  uint64 objects_pulled = 5;
+  uint64 bytes_pulled = 6;
+  uint64 pulls_refused = 7;
+  uint64 pulls_foreign = 8;
+  uint64 store_refused = 9;
+  uint64 records_copied = 10;
+  uint64 record_disagreements = 11;
+  repeated string disagreements = 12;
+  uint64 damaged_found = 13;
+  uint64 damaged_healed = 14;
+  uint64 objects_scrubbed = 15;
+  uint64 scrub_passes = 16;
+  uint64 rebuilds = 17;
+  uint64 records_reread = 18;
+  uint64 exchanged = 19;
+  repeated SinceClean since_clean = 20;
+  uint64 tree_bytes = 21;
+  uint64 tree_leaves = 22;
+}
+
+message EntropyResponse {
+  Metrics metrics = 1;
+  Error failed = 2;
+}
+
+message AuditRequest {}
+
+message AuditResponse {
+  // Each digest that differs from one computed again, for the eyes of people.
+  repeated string differ = 1;
+  Error failed = 2;
+}

@@ -419,7 +419,11 @@ impl<E: Env> Server<E> {
                 in_workspace,
             )
             .with_open_bubbles(self.config.bubbles.open_stores)
-            .with_stop_time(self.config.limits.stop_time),
+            .with_stop_time(self.config.limits.stop_time)
+            .with_objects_on(crate::store::objects_on(
+                self.cluster.as_ref(),
+                &self.config,
+            )),
         );
         // The server's replica of its cluster's directory (see [`directory`]). It opens
         // while the server starts serving: the calls that read it wait for it, and its first
@@ -429,16 +433,24 @@ impl<E: Env> Server<E> {
         let announced = self.announced(cluster.as_ref());
         let stopping = Arc::new(directory::Stopping::default());
         let slot = Arc::clone(&self.directory);
+        let place = directory::Place {
+            domain: self.config.objects.domain.clone(),
+            capacity: self.config.objects.capacity,
+        };
         let opening = directory::opening(
             (self.env.clone(), self.dir.join(urd_ca::store::CLUSTER_DIR)),
             (self.node, self.cluster.clone(), announced.clone()),
-            slot,
+            (slot, place.clone()),
             Arc::clone(&stopping),
         );
         let admitting = match (&self.cluster, &announced) {
-            (Some(node), Some(at)) if !node.holds_authority() => Some(tokio::spawn(
-                directory::admit_forever(Arc::clone(node), at.clone(), Arc::clone(&stopping)),
-            )),
+            (Some(node), Some(at)) if !node.holds_authority() => {
+                Some(tokio::spawn(directory::admit_forever(
+                    Arc::clone(node),
+                    (at.clone(), place),
+                    Arc::clone(&stopping),
+                )))
+            }
             _ => None,
         };
         let stop = {
@@ -671,6 +683,9 @@ impl<E: Env> Server<E> {
             )),
         ];
         own.extend(self.serve_cluster(cluster, cluster_at.as_deref()));
+        let store = self.cluster.as_ref().map(|node| {
+            crate::store::StoreRun::start(self.env.clone(), &self.dir, node, &self.config)
+        });
         let mut connections = JoinSet::new();
         let mut accepting_repos = Accepting::new(limits.connections);
         tokio::pin!(stop);
@@ -704,6 +719,11 @@ impl<E: Env> Server<E> {
         accepting.store(false, Ordering::SeqCst);
         drop((listener, admin));
         self.stop(&repos, own, &mut connections, &serving).await;
+        // The store node closes once the repositories, which may keep their objects on it,
+        // are closed.
+        if let Some(store) = store {
+            store.stop().await;
+        }
         Ok(())
     }
 
