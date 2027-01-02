@@ -8,7 +8,11 @@
 //! Each stop must also end, and end with every repository closed: once the server's run
 //! returns, the repository opens at once, its lock free.
 //!
-//! `URDD_SEEDS` sets how many seeds the trial tries (by default [`DEFAULT_SEEDS`]).
+//! `URDD_SEEDS` sets how many seeds the trial tries (by default [`DEFAULT_SEEDS`]), and
+//! `URDD_SEED` runs one seed alone, with `replay`.
+//!
+//! A seed is a trial, event for event: the same seed twice gives the same trace and the
+//! same counts, so that a seed that fails can be run again.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,6 +23,7 @@
 
 use crate::common;
 
+use std::fmt::Write as _;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,7 +32,7 @@ use std::time::Duration;
 use common::{changeset, default_workspace, encoded};
 use urd_auth::{Op, Repos, Token};
 use urd_engine::{Error, MAX_ITEMS, RefName, RefRules, RepoApi};
-use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv};
+use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv, Trace};
 use urd_env::{Env, Net};
 use urd_local::{Local, Options as LocalOptions};
 use urd_rpc::RemoteClient;
@@ -60,7 +65,7 @@ fn data() -> PathBuf {
 }
 
 /// What the trial counts.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Stats {
     contents: usize,
     commits: usize,
@@ -128,9 +133,13 @@ fn every_write_acknowledged_before_a_stop_is_there_after_it() {
     let seeds = seeds();
     let mut total = Stats::default();
     for seed in 0..seeds {
-        let (violations, stats) = trial(seed);
+        let Trial {
+            violations,
+            stats,
+            trace,
+        } = trial(seed);
         assert!(violations.is_empty(), "seed {seed}: {violations:#?}");
-        eprintln!("seed {seed}: {stats:?}");
+        eprintln!("seed {seed}: {stats:?} {}", digest(&trace));
         assert!(
             stats.contents >= 1 && stats.commits >= 1 && stats.boots >= 2,
             "seed {seed}: the trial did nothing: {stats:?}"
@@ -155,8 +164,80 @@ fn every_write_acknowledged_before_a_stop_is_there_after_it() {
     );
 }
 
-/// Runs the trial of `seed`: its violations, and what it did.
-fn trial(seed: u64) -> (Vec<String>, Stats) {
+#[test]
+#[ignore = "runs alone the seed that URDD_SEED names"]
+fn replay() {
+    let seed = std::env::var("URDD_SEED")
+        .expect("URDD_SEED names the seed to run")
+        .parse()
+        .expect("URDD_SEED is a number");
+    let Trial {
+        violations,
+        stats,
+        trace,
+    } = trial(seed);
+    eprintln!("seed {seed}: {stats:?} {}", digest(&trace));
+    assert!(violations.is_empty(), "seed {seed}: {violations:#?}");
+}
+
+/// The seeds that [`the_same_seed_runs_the_same_trial_twice`] runs.
+const TWICE: [u64; 2] = [3, 45];
+
+#[test]
+fn the_same_seed_runs_the_same_trial_twice() {
+    for seed in TWICE {
+        let (first, second) = (trial(seed), trial(seed));
+        let (a, b) = (first.trace.to_bytes(), second.trace.to_bytes());
+        assert!(
+            a == b,
+            "seed {seed}: the traces part at event {:?}: {:?} / {:?}",
+            first.trace.first_difference(&second.trace),
+            first
+                .trace
+                .first_difference(&second.trace)
+                .and_then(|at| first.trace.events().get(at))
+                .map(ToString::to_string),
+            first
+                .trace
+                .first_difference(&second.trace)
+                .and_then(|at| second.trace.events().get(at))
+                .map(ToString::to_string),
+        );
+        assert_eq!(
+            format!("{:?} {:?}", first.stats, first.violations),
+            format!("{:?} {:?}", second.stats, second.violations),
+            "seed {seed}"
+        );
+        assert!(
+            first.stats.boots >= 2 && first.trace.len() > 1000,
+            "seed {seed}: the trial did little: {:?}, {} events",
+            first.stats,
+            first.trace.len()
+        );
+    }
+}
+
+/// What a trial found and did.
+struct Trial {
+    violations: Vec<String>,
+    stats: Stats,
+    /// Every event of its simulation.
+    trace: Trace,
+}
+
+/// The start of the digest of `trace`, in hexadecimal: runs of a seed are the same when
+/// theirs are, across processes too.
+fn digest(trace: &Trace) -> String {
+    trace.digest()[..8]
+        .iter()
+        .fold(String::new(), |mut digest, byte| {
+            let _ = write!(digest, "{byte:02x}");
+            digest
+        })
+}
+
+/// Runs the trial of `seed`: its violations, what it did, and its trace.
+fn trial(seed: u64) -> Trial {
     let mut sim = SimBuilder::new(seed)
         .duration(Duration::from_secs(600))
         .tick(Duration::from_millis(1))
@@ -191,7 +272,11 @@ fn trial(seed: u64) -> (Vec<String>, Stats) {
             .violations
             .push("the repository was never checked".to_owned());
     }
-    (std::mem::take(&mut record.violations), record.stats)
+    Trial {
+        violations: std::mem::take(&mut record.violations),
+        stats: record.stats,
+        trace: sim.trace(),
+    }
 }
 
 /// Stops the server, cuts its power, at moments of the seed, for [`TRIAL`].
