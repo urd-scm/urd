@@ -243,3 +243,31 @@ fn damage_segments<E: Env>(env: &E, n: u64, bytes: &[u8]) {
     }
     panic!("the object is in no segment of node {n}");
 }
+
+/// An object of a type this version does not know, as nodes of a newer version send it
+/// during a rolling upgrade: not damage. A read says what it is, and writes nothing back.
+#[test]
+fn a_frame_of_a_newer_type_is_not_damage() {
+    in_sim(16, |env| async move {
+        let cluster = Cluster::start(&env, 3, 3).await;
+        let store = cluster.store(Config::default());
+        let object = Object::numbered(16, 300);
+        store
+            .put(object.ty, object.id, object.bytes.clone())
+            .await
+            .unwrap();
+        settle().await;
+        let placed = Cluster::placed(&store, object.id);
+        for &owner in &placed.owners {
+            cluster.board.newer(owner, true);
+        }
+        let read = store.get(object.id).await;
+        let said = format!("{read:?}");
+        assert!(said.contains("does not know"), "{said}");
+        // Nothing was written back: each owner holds the copy it held.
+        for &owner in &placed.owners {
+            cluster.board.newer(owner, false);
+        }
+        assert_eq!(cluster.holders(Namespace::PUBLIC, object.id).await.len(), 3);
+    });
+}

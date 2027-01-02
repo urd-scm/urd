@@ -201,8 +201,9 @@ async fn has(transport: &BoardTransport, n: NodeId, ids: &[Hash]) -> Vec<bool> {
     held
 }
 
-/// Checks the records of every call tried, on every node: one value for each, the found
-/// ones a prefix of the call's, and each record of an acknowledged call on `W` nodes.
+/// Checks the records of every call tried, on every node: one value committed for each,
+/// the committed ones a prefix of the call's, and each record of an acknowledged call
+/// committed on `W` nodes. A value provisional is a write under way or one that failed.
 async fn records(world: &World, transport: &BoardTransport) {
     let batches = world.borrow().batches.clone();
     for (b, (records, acked)) in batches.iter().enumerate() {
@@ -216,9 +217,10 @@ async fn records(world: &World, transport: &BoardTransport) {
             let Ok(Response::Records(values)) = transport.call(n, request).await else {
                 panic!("node {n} did not answer a check");
             };
-            for (at, value) in values.into_iter().enumerate() {
-                match value {
-                    Some(value) if value == records[at].1 => holders[at] += 1,
+            for (at, held) in values.into_iter().enumerate() {
+                match held {
+                    Some(held) if held.provisional => {}
+                    Some(held) if held.value == records[at].1 => holders[at] += 1,
                     Some(_) => world
                         .borrow_mut()
                         .broke(format!("batch {b}: record {at} holds two values")),

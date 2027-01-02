@@ -251,12 +251,13 @@ impl Cluster {
         holders
     }
 
-    /// The nodes that hold the record `key`, asked directly, with its value.
+    /// The nodes that hold the record `key` committed, asked directly, with its value.
     pub(crate) async fn record_holders(&self, key: &[u8]) -> Vec<(NodeId, Vec<u8>)> {
         let mut holders = Vec::new();
         for store in &self.nodes {
-            if let Some(value) = store.records(&repo(), &[key.to_vec()]).await.unwrap()[0].clone() {
-                holders.push((store.id(), value));
+            let held = store.records(&repo(), &[key.to_vec()]).await.unwrap()[0].clone();
+            if let Some(held) = held.filter(|held| !held.provisional) {
+                holders.push((store.id(), held.value));
             }
         }
         holders

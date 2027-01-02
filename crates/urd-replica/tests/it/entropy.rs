@@ -26,7 +26,7 @@ async fn put(on: &StoreNode<SimEnv>, ns: &Namespace, objects: &[Object]) {
 
 /// Sets `records` on `on`, directly.
 async fn set(on: &StoreNode<SimEnv>, records: &[(Vec<u8>, Vec<u8>)]) {
-    on.set_records(&repo(), records.to_vec(), None)
+    on.set_records(&repo(), records.to_vec(), false)
         .await
         .unwrap();
 }
@@ -498,4 +498,53 @@ fn a_pull_kept_without_its_hash_checked_is_caught() {
     // The store hashes each object too, and refuses: the count says the pull did not.
     assert!(!held);
     assert!(metrics.store_refused > 0, "{metrics:?}");
+}
+
+/// Two nodes that hold 3,000 records and their trees; one more record set on one of them:
+/// what the next round of that node read again of its records, and what node 1 counted of
+/// a record holding two values over three rounds.
+#[test]
+fn a_record_set_rereads_its_leaf_alone_and_a_disagreement_counts_once() {
+    let (reread, disagreements) = in_sim(9, |env| async move {
+        let cluster = Cluster::start_in(&env, "/leaves", 2, 2, Some(entropy())).await;
+        let (one, two) = (cluster.node(node(1)), cluster.node(node(2)));
+        set(one, &records(0, 3_000)).await;
+        set(two, &records(0, 3_000)).await;
+        assert!(one.round(node(2)).await.unwrap().is_clean());
+        let before = one.entropy_metrics().unwrap().records_reread;
+        set(one, &records(3_000, 3_001)).await;
+        let round = one.round(node(2)).await.unwrap();
+        assert_eq!(round.pushed.kept, 1, "{round:?}");
+        let reread = one.entropy_metrics().unwrap().records_reread - before;
+        // Two values committed for one key, as no writer leaves them: planted.
+        let split = vec![(b"split".to_vec(), b"one".to_vec())];
+        set(one, &split).await;
+        set(two, &[(b"split".to_vec(), b"two".to_vec())]).await;
+        for _ in 0..3 {
+            let _ = one.round(node(2)).await.unwrap();
+        }
+        let disagreements = one.entropy_metrics().unwrap().record_disagreements;
+        (reread, disagreements)
+    });
+    assert!(reread <= 4, "a refresh read {reread} records again");
+    assert_eq!(disagreements, 1, "counted at each round");
+}
+
+/// A round that pulls objects of a type this version does not know, from a node of a
+/// newer version: counted apart, not refused as damage, and the round clean.
+#[test]
+fn objects_of_a_newer_type_are_not_damage_to_a_round() {
+    let (round, metrics) = in_sim(10, |env| async move {
+        let cluster = Cluster::start_in(&env, "/newer", 2, 2, Some(entropy())).await;
+        let ns = Namespace::PUBLIC.clone();
+        put(cluster.node(node(2)), &ns, &objects(0, 10, 200)).await;
+        cluster.board.newer(node(2), true);
+        let round = cluster.node(node(1)).round(node(2)).await.unwrap();
+        (round, cluster.node(node(1)).entropy_metrics().unwrap())
+    });
+    assert_eq!(round.pulled.refused, 0, "{round:?}");
+    assert_eq!(round.pulled.foreign, 10, "{round:?}");
+    assert!(round.is_clean(), "{round:?}");
+    assert_eq!(metrics.pulls_refused, 0, "{metrics:?}");
+    assert_eq!(metrics.damaged_found, 0, "{metrics:?}");
 }

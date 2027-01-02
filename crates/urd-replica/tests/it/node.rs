@@ -12,10 +12,11 @@ use crate::support::{Object, in_sim, node, repo};
 use urd_env::sim::{CrashMode, DiskFaults, SimBuilder};
 use urd_env::{Env, Fs};
 use urd_local::Options;
+use urd_meta::{MetaBackend as _, Txn, Write};
 use urd_replica::{
     BoardTransport, Request, Response, StoreNode, StoreService, Switchboard, Transport,
 };
-use urd_store::{Namespace, Put, SetOnce, StoreError};
+use urd_store::{Namespace, Put, StoreError};
 use urd_types::frame::{self, Codec, Frame};
 
 /// A frame of `object`, whole.
@@ -64,7 +65,7 @@ async fn write_until_cut(
         let request = Request::SetRecords {
             repo: repo(),
             records,
-            hint: None,
+            provisional: false,
         };
         if !matches!(
             caller.call(node(1), request).await,
@@ -105,7 +106,8 @@ async fn read_back(reader: BoardTransport, objects: Vec<Object>, done: Vec<usize
         panic!("no answer");
     };
     for (value, at) in values.iter().zip(&done) {
-        assert_eq!(value.as_deref(), Some(&[1][..]), "record {at}");
+        let value = value.as_ref().map(|held| held.value.as_slice());
+        assert_eq!(value, Some(&[1][..]), "record {at}");
     }
 }
 
@@ -227,7 +229,7 @@ fn a_repository_never_written_is_never_made() {
         let made = env.fs().read_dir(&PathBuf::from("/n/repos")).unwrap();
         assert_eq!(made.len(), 0);
         store
-            .set_records(&repo(), vec![(b"k".to_vec(), b"v".to_vec())], None)
+            .set_records(&repo(), vec![(b"k".to_vec(), b"v".to_vec())], false)
             .await
             .unwrap();
         assert_eq!(store.repositories().await.unwrap(), [repo()]);
@@ -250,15 +252,14 @@ fn hints_are_kept_until_their_owner_takes_what_they_name() {
             .put(&repo(), Namespace::PUBLIC, &frames, Some(node(2)))
             .await
             .unwrap();
-        let records = vec![
-            (b"a".to_vec(), b"1".to_vec()),
-            (b"b".to_vec(), b"2".to_vec()),
-        ];
-        let set = holder
-            .set_records(&repo(), records, Some(node(2)))
-            .await
-            .unwrap();
-        assert_eq!(set, [SetOnce::Stored, SetOnce::Stored]);
+        // A hint of a record, as an older version wrote them: records have none now.
+        let local = holder.repository(&repo(), false).await.unwrap().unwrap();
+        let mut old = b"hints/".to_vec();
+        old.extend_from_slice(&2u64.to_be_bytes());
+        old.push(b'r');
+        old.extend_from_slice(&[5; 32]);
+        let txn = Txn::new(Vec::new(), vec![Write::Put(old, b"a".to_vec())]);
+        local.meta().txn(txn).await.unwrap();
         assert_eq!(
             holder
                 .hints()
@@ -266,14 +267,18 @@ fn hints_are_kept_until_their_owner_takes_what_they_name() {
                 .unwrap()
                 .into_iter()
                 .collect::<Vec<_>>(),
-            [(node(2), 7)]
+            [(node(2), 6)]
         );
 
-        // The owner down: the hints stay.
+        // The owner down: the hints of objects stay; the one of a record goes.
         let transport = board.transport(node(1));
         let passed = holder.hand_off(&transport).await.unwrap();
-        assert_eq!((passed.handed, passed.kept), (0, 7), "{passed:?}");
-        assert_eq!(holder.hints().await.unwrap().values().sum::<u64>(), 7);
+        assert_eq!(
+            (passed.handed, passed.kept, passed.gone),
+            (0, 5, 1),
+            "{passed:?}"
+        );
+        assert_eq!(holder.hints().await.unwrap().values().sum::<u64>(), 5);
 
         // The owner up: it takes them, and the hints go.
         tokio::spawn(urd_replica::serve(
@@ -281,18 +286,13 @@ fn hints_are_kept_until_their_owner_takes_what_they_name() {
             StoreService::new(owner.clone()),
         ));
         let passed = holder.hand_off(&transport).await.unwrap();
-        assert_eq!((passed.handed, passed.kept), (7, 0), "{passed:?}");
+        assert_eq!((passed.handed, passed.kept), (5, 0), "{passed:?}");
         assert!(holder.hints().await.unwrap().is_empty());
         let ids: Vec<_> = objects.iter().map(|o| o.id).collect();
         assert_eq!(
             owner.has(&repo(), Namespace::PUBLIC, &ids).await.unwrap(),
             [true; 5]
         );
-        let values = owner
-            .records(&repo(), &[b"a".to_vec(), b"b".to_vec()])
-            .await
-            .unwrap();
-        assert_eq!(values, [Some(b"1".to_vec()), Some(b"2".to_vec())]);
         // The holder keeps its own copies.
         assert_eq!(
             holder.has(&repo(), Namespace::PUBLIC, &ids).await.unwrap(),

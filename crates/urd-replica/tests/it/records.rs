@@ -47,7 +47,7 @@ fn another_value_held_by_the_decider_is_a_conflict() {
         // Another value, set on the decider alone, as a writer that stopped left it.
         let planted = vec![(key.clone(), b"theirs".to_vec())];
         let on = cluster.node(owners[0]);
-        on.set_records(&repo(), planted, None).await.unwrap();
+        on.set_records(&repo(), planted, false).await.unwrap();
         let records = vec![
             (b"before".to_vec(), b"b".to_vec()),
             (key.clone(), b"mine".to_vec()),
@@ -121,12 +121,12 @@ fn two_values_for_one_record_fail_a_read_that_meets_both() {
         let two = vec![(key.clone(), b"two".to_vec())];
         cluster
             .node(owners[1])
-            .set_records(&repo(), one, None)
+            .set_records(&repo(), one, false)
             .await
             .unwrap();
         cluster
             .node(owners[2])
-            .set_records(&repo(), two, None)
+            .set_records(&repo(), two, false)
             .await
             .unwrap();
         let read = store.record(&key).await;
@@ -143,7 +143,7 @@ fn a_record_is_read_from_the_next_owner_when_the_first_lacks_it() {
         let placed = store.placement().place(&repo(), Key::Record(&key), 3, 2);
         let record = vec![(key.clone(), b"v".to_vec())];
         let last = cluster.node(placed.owners[2]);
-        last.set_records(&repo(), record, None).await.unwrap();
+        last.set_records(&repo(), record, false).await.unwrap();
         assert_eq!(store.record(&key).await.unwrap(), Some(b"v".to_vec()));
         assert_eq!(
             store
@@ -178,7 +178,7 @@ fn a_record_found_on_w_nodes_is_repaired_on_the_owner_that_lacked_it() {
             let record = vec![(key.clone(), b"v".to_vec())];
             cluster
                 .node(*owner)
-                .set_records(&repo(), record, None)
+                .set_records(&repo(), record, false)
                 .await
                 .unwrap();
         }
@@ -244,14 +244,21 @@ async fn in_order(
     Ok(())
 }
 
-/// Stops a writer of batch after batch at a later point each time: whether the records of
-/// each are durable in their order.
+/// Stops a writer of batch after batch at a later point each time, two of the five nodes
+/// slow, so that runs end at other times: whether the records of each are durable in
+/// their order.
 async fn stop_writers(cluster: &Cluster, store: &Replicated) -> Vec<Result<(), String>> {
+    cluster
+        .board
+        .slow(crate::support::node(1), Duration::from_micros(700));
+    cluster
+        .board
+        .slow(crate::support::node(2), Duration::from_micros(700));
     let placement = store.placement();
     let mut checks = Vec::new();
     for b in 0..40u32 {
         let records = batch(b);
-        let stop = Duration::from_micros(u64::from(b) * 150);
+        let stop = Duration::from_millis(u64::from(b) * 4);
         // The writer stops there: the calls it sent may still land.
         let _ = tokio::time::timeout(stop, store.set_records(records.clone())).await;
         settle().await;
@@ -289,5 +296,94 @@ fn runs_written_at_once_are_caught_out_of_order() {
         let store = cluster.store(Config::default()).with_bug(Bug::RunsAtOnce);
         let checks = stop_writers(&cluster, &store).await;
         assert!(checks.iter().any(Result::is_err), "the bug went unseen");
+    });
+}
+
+/// A transport that loses every write of records to the nodes of `lost`, as a writer that
+/// stops after its first write, or whose other writes never arrive.
+#[derive(Clone)]
+struct LosingSets {
+    inner: urd_replica::BoardTransport,
+    lost: Vec<NodeId>,
+}
+
+impl urd_replica::Transport for LosingSets {
+    async fn call(
+        &self,
+        node: NodeId,
+        request: urd_replica::Request,
+    ) -> Result<urd_replica::Response, urd_replica::Unreachable> {
+        if matches!(request, urd_replica::Request::SetRecords { .. }) && self.lost.contains(&node) {
+            return Err(urd_replica::Unreachable {
+                node,
+                why: "lost on its way".to_owned(),
+            });
+        }
+        self.inner.call(node, request).await
+    }
+}
+
+/// A value a failed write left on the decider alone, then another value acknowledged while
+/// the decider was down: whatever reads it from then on reads the value acknowledged, and
+/// rounds bring every owner to it, never to the other.
+#[test]
+fn a_value_a_failed_write_left_on_the_decider_never_wins_over_one_acknowledged() {
+    in_sim(39, |env| async move {
+        let cluster = Cluster::start_in(&env, "/gap", 3, 3, Some(crate::support::entropy())).await;
+        let store = cluster.store(Config::default());
+        // A key whose first owner, which a read asks first, is its decider.
+        let key = (0..1_000)
+            .map(|n| format!("collided {n}").into_bytes())
+            .find(|key| {
+                let owners = owners(&store.placement(), key);
+                owners[0] == *owners.iter().min().unwrap()
+            })
+            .unwrap();
+        let mut sorted = owners(&store.placement(), &key);
+        sorted.sort();
+        let (decider, others) = (sorted[0], sorted[1..].to_vec());
+        // A writer whose writes reach the decider alone: its call fails.
+        let losing = LosingSets {
+            inner: cluster.board.transport(crate::support::caller()),
+            lost: others.clone(),
+        };
+        let failing = urd_replica::ReplicatedObjects::new(
+            repo(),
+            losing,
+            cluster.map.clone(),
+            Config::default(),
+        );
+        let failed = failing.set_record(key.clone(), b"left".to_vec()).await;
+        assert!(failed.is_err(), "{failed:?}");
+        // The decider down, another writer sets another value: acknowledged.
+        cluster.down(decider);
+        let acked = store.set_record(key.clone(), b"acked".to_vec()).await;
+        assert_eq!(acked.unwrap(), SetOnce::Stored);
+        cluster.up(decider);
+        // A reader, which asks the decider first, reads the value acknowledged.
+        let read = store.record(&key).await;
+        assert_eq!(read.unwrap(), Some(b"acked".to_vec()));
+        // Rounds between every pair settle every owner on it.
+        for _ in 0..2 {
+            for one in &sorted {
+                for other in &sorted {
+                    if one != other {
+                        let _ = cluster.node(*one).round(*other).await;
+                    }
+                }
+            }
+        }
+        let holders = cluster.record_holders(&key).await;
+        assert_eq!(holders.len(), 3, "{holders:?}");
+        assert!(
+            holders.iter().all(|(_, value)| value == b"acked"),
+            "{holders:?}"
+        );
+        // A writer of the value left is refused.
+        let again = store.set_record(key.clone(), b"left".to_vec()).await;
+        assert!(
+            matches!(&again, Err(StoreError::RecordConflict { existing, .. }) if existing == b"acked"),
+            "{again:?}"
+        );
     });
 }
