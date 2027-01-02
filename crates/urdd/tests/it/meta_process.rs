@@ -473,8 +473,8 @@ fn the_leader_killed_under_conditional_writes_loses_nothing_acknowledged() {
         .count();
     let unknown = calls.iter().filter(|call| call.answered.is_none()).count();
     eprintln!(
-        "a new leader {elected:?} after the kill, writes resumed {resumed:?} after it; {} calls, \
-         {writes} writes committed, {unknown} unknown",
+        "after the kill, a new leader in {elected:?}, a write committed again in {resumed:?}; {} \
+         calls, {writes} writes committed, {unknown} unknown",
         calls.len()
     );
     assert_eq!(check::check(&calls), Verdict::Linearizable);
