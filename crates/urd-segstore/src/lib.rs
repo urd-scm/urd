@@ -1345,6 +1345,62 @@ impl<E: Env> SegStore<E> {
         Ok(held)
     }
 
+    /// The ids of the objects the store holds in a frame it reads, between `start` and
+    /// `end`, in their order: at most `limit` of them, with where to go on. For a reader
+    /// that walks what a store holds, by ranges of ids, as a comparison of two stores does.
+    ///
+    /// It takes the objects in memory and the store's trusted mark together, under one
+    /// lock, then reads the index's entries before that mark: an object that leaves memory
+    /// meanwhile does so with the mark moved past its entry, and is among those taken from
+    /// memory. So the listing holds every object the store held when it began, in that
+    /// range, and none it did not hold by its end. An entry the index marks foreign, and an
+    /// id held only in foreign frames, are left out: a get of them fails. So is an entry at
+    /// or past the mark, which a transaction of an earlier session may have left.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Poisoned`] or [`StoreError::Closed`] if the store stopped;
+    /// [`StoreError::Io`] if the index's store fails.
+    pub async fn ids(
+        &self,
+        start: std::ops::Bound<Hash>,
+        end: std::ops::Bound<Hash>,
+        limit: usize,
+    ) -> Result<Listed, StoreError> {
+        let limit = limit.max(1);
+        let (in_memory, trusted) = {
+            let state = self.shared.state();
+            if let Some(stopped) = state.stopped() {
+                return Err(stopped);
+            }
+            let ids: Vec<Hash> = state
+                .objects
+                .range((start, end))
+                .map(|(id, _)| *id)
+                .take(limit)
+                .collect();
+            (ids, state.trusted)
+        };
+        // Where each source stops short of the end of the range, if it does.
+        let memory_cut = (in_memory.len() == limit).then(|| in_memory[limit - 1]);
+        let (indexed, index_cut) = match &self.shared.index {
+            Some(index) if trusted != Mark::NONE => {
+                let page = index
+                    .entries(start, end, limit)
+                    .await
+                    .map_err(index_failed)?;
+                let cut = (page.len() == limit).then(|| page[limit - 1].0);
+                let trusted_ids = page
+                    .into_iter()
+                    .filter(|(_, found)| !found.foreign && found.at.before(trusted))
+                    .map(|(id, _)| id);
+                (trusted_ids.collect(), cut)
+            }
+            _ => (Vec::new(), None),
+        };
+        Ok(merged(in_memory, indexed, memory_cut, index_cut, limit))
+    }
+
     /// The size of the store. Reads memory only: the count of the objects the index holds
     /// below its mark, as its last transaction wrote it (or as the store found it when it
     /// opened), and the objects in memory. An object that the index holds and that was
@@ -1394,6 +1450,46 @@ impl<E: Env> SegStore<E> {
     }
 }
 
+/// What [`SegStore::ids`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listed {
+    /// The ids of the objects found, in their order.
+    pub ids: Vec<Hash>,
+    /// Where the listing stopped short of the end of its range, if it did: the ids after
+    /// this one are yet to list.
+    pub next: Option<Hash>,
+}
+
+/// The ids of `in_memory` and of `indexed`, each in order, as one list in order, each id
+/// once, cut where one of them stopped short of the end of the range (`memory_cut`,
+/// `index_cut`), and at `limit`.
+fn merged(
+    in_memory: Vec<Hash>,
+    indexed: Vec<Hash>,
+    memory_cut: Option<Hash>,
+    index_cut: Option<Hash>,
+    limit: usize,
+) -> Listed {
+    let cut = match (memory_cut, index_cut) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (one, other) => one.or(other),
+    };
+    let mut ids: Vec<Hash> = in_memory
+        .into_iter()
+        .chain(indexed)
+        .filter(|id| cut.is_none_or(|cut| *id <= cut))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let next = if ids.len() > limit {
+        ids.truncate(limit);
+        ids.last().copied()
+    } else {
+        cut
+    };
+    Listed { ids, next }
+}
+
 /// A put stores an object compressed only if that saves at least one byte in this many.
 const MIN_SAVING: usize = 8;
 
@@ -1404,6 +1500,9 @@ pub const CONTAINS_READ: usize = 1024;
 /// The largest object a put compresses on its caller's task: a larger one is compressed in
 /// the blocking pool, so that the caller's thread does not stop for long.
 const COMPRESSED_HERE: usize = 128 << 10;
+
+/// The most ids one call of [`SegStore::ids`] gives, for a caller that wants large pages.
+pub const IDS_PAGE: usize = 4096;
 
 /// The error of a read that the index's store failed: an error of the disk to the caller,
 /// as the store's own disk errors are, with the store's error as its cause.
