@@ -1,8 +1,10 @@
 //! Power cuts while two store nodes write and run rounds: after the restart, each digest
 //! a node keeps equals one computed again by a scan of what it holds, and the rounds bring
-//! both nodes to the union of what was answered.
+//! both nodes to the union of what was answered. Half-way to each cut the node closes its
+//! repository cleanly, as it does when stopped, so a cut can also meet digests that a
+//! clean close wrote and the opening after it marked as no longer whole.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
@@ -40,16 +42,21 @@ struct Answered {
     done: bool,
 }
 
-/// The software of store node `n`, at each boot, with the deliberate bug `bug`.
+/// The software of store node `n`, at each boot, with the deliberate bug `bug`; at its
+/// first boot it closes its repositories cleanly after `close_at`, if given.
 fn store(
     n: u64,
     board: &Switchboard,
     map: &FixedMap,
     bug: Option<Bug>,
+    close_at: Option<Duration>,
 ) -> impl Fn(SimEnv) -> Boot + 'static {
     let (board, map) = (board.clone(), map.clone());
+    let boots = Rc::new(Cell::new(0u32));
     move |env| {
         let (board, map) = (board.clone(), map.clone());
+        boots.set(boots.get() + 1);
+        let close_at = close_at.filter(|_| boots.get() == 1);
         Box::pin(async move {
             let root = PathBuf::from(format!("/n{n}"));
             let store = StoreNode::open(env, node(n), &root, Options::default())
@@ -64,6 +71,13 @@ fn store(
                 board.attach(node(n)),
                 StoreService::new(store.clone()),
             ));
+            if let Some(at) = close_at {
+                let closing = store.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(at).await;
+                    closing.close().await;
+                });
+            }
             store.run_entropy().await;
             Ok(())
         })
@@ -164,8 +178,9 @@ async fn check(
     }
 }
 
-/// Runs the two nodes and the writer, cuts the power of node 1 after `cut` of simulated
-/// time, restarts it, and checks once the writes are done: what broke.
+/// Runs the two nodes and the writer, closes node 1's repository cleanly half-way to `cut`,
+/// cuts its power after `cut` of simulated time, restarts it, and checks once the writes
+/// are done: what broke.
 fn cut_at(cut: Duration, mode: CrashMode, bug: Option<Bug>) -> Vec<String> {
     let seed = 60 + u64::try_from(cut.as_millis()).unwrap();
     let mut sim = SimBuilder::new(seed)
@@ -177,7 +192,8 @@ fn cut_at(cut: Duration, mode: CrashMode, bug: Option<Bug>) -> Vec<String> {
         .collect();
     let map = FixedMap::new(Map::new(1, members).unwrap());
     for n in [1, 2] {
-        sim.host(&format!("store-{n}"), store(n, &board, &map, bug))
+        let close_at = (n == 1).then_some(cut / 2);
+        sim.host(&format!("store-{n}"), store(n, &board, &map, bug, close_at))
             .unwrap();
     }
     let faults = DiskFaults {
