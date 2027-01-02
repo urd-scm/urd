@@ -234,6 +234,7 @@ impl<E: Env> pb::Meta for Service<E> {
                 replica,
                 range: convert::range_of(request.range.as_option()),
                 limit,
+                min: request.min_revision,
                 seen: None,
                 applied: None,
             };
@@ -409,6 +410,8 @@ struct Watch<E: Env> {
     replica: RaftMeta<E>,
     range: KeyRange,
     limit: usize,
+    /// The revision the replica must have applied before the first part.
+    min: u64,
     /// What the last part showed of the range; none before the first.
     seen: Option<BTreeMap<Key, Entry>>,
     /// The last entry the replica had applied at the last part.
@@ -430,9 +433,17 @@ impl<E: Env> Watch<E> {
         })
     }
 
-    /// The next part: at once the first time, else once the replica applied an entry that
-    /// changed the range.
+    /// The next part: the first once the replica applied the revision asked, else once the
+    /// replica applied an entry that changed the range.
     async fn next(&mut self) -> Result<pb::WatchResponse, ConnectError> {
+        if self.seen.is_none() && self.min > 0 {
+            // Revisions only grow: the scan below then reads at the revision asked or later.
+            let range = &self.range;
+            stale(&self.replica, self.min, || {
+                self.replica.scan_stale(range.clone(), 1)
+            })
+            .await?;
+        }
         loop {
             if self.seen.is_some() {
                 self.replica

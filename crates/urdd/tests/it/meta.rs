@@ -27,7 +27,7 @@ use proptest::test_runner::{Config as Cases, TestCaseError, TestRunner};
 use tokio::sync::oneshot;
 use urd_ca::Roles;
 use urd_env::{Env as _, Listener as _, Net as _, RealEnv};
-use urd_meta::{MemMeta, MetaBackend as _, Txn, Write};
+use urd_meta::{MemMeta, MetaBackend as _, Outcome, Txn, Write};
 use urd_raft::links::Reply;
 use urd_raft::{GroupId, Inbound, LinkError, Links, Member, MetaNode, NodeInfo, NodeOptions, Peer};
 use urdd::cluster::{self, Node, RaftLinks};
@@ -338,8 +338,11 @@ fn a_watch_gives_its_range_then_each_change_of_it() {
             )
         };
         remote.txn(put("w/a", "1")).await.unwrap();
-        remote.txn(put("x", "outside")).await.unwrap();
-        // On a follower: the replica it watches is its own.
+        let Outcome::Committed { revision } = remote.txn(put("x", "outside")).await.unwrap() else {
+            panic!("a put with no condition commits");
+        };
+        // On a follower: the replica it watches is its own, which may not have applied the
+        // puts yet, unless the watch asks for their revision.
         let status = status_at(&client, &seeds[0], group).await.unwrap();
         let on = servers
             .iter()
@@ -369,6 +372,7 @@ fn a_watch_gives_its_range_then_each_change_of_it() {
                 ..Default::default()
             })
             .into(),
+            min_revision: revision,
             ..Default::default()
         };
         let mut stream = pb::MetaClient::new(connection, config)

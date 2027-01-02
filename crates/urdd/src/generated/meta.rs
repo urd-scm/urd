@@ -4055,6 +4055,17 @@ pub struct WatchRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u32"
     )]
     pub limit: u32,
+    /// The revision the replica must have applied before the first part, as for a stale read:
+    /// a watch on a follower then shows at least the caller's last change. 0: at once.
+    ///
+    /// Field 4: `min_revision`
+    #[serde(
+        rename = "minRevision",
+        alias = "min_revision",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub min_revision: u64,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -4065,6 +4076,7 @@ impl ::core::fmt::Debug for WatchRequest {
             .field("group", &self.group)
             .field("range", &self.range)
             .field("limit", &self.limit)
+            .field("min_revision", &self.min_revision)
             .finish()
     }
 }
@@ -4109,6 +4121,9 @@ impl ::buffa::Message for WatchRequest {
         if self.limit != 0u32 {
             size += 1u64 + ::buffa::types::uint32_encoded_len(self.limit) as u64;
         }
+        if self.min_revision != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.min_revision) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -4132,6 +4147,9 @@ impl ::buffa::Message for WatchRequest {
         }
         if self.limit != 0u32 {
             ::buffa::types::put_uint32_field(3u32, self.limit, buf);
+        }
+        if self.min_revision != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.min_revision, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -4171,6 +4189,13 @@ impl ::buffa::Message for WatchRequest {
                 )?;
                 self.limit = ::buffa::types::decode_uint32(buf)?;
             }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.min_revision = ::buffa::types::decode_uint64(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -4182,6 +4207,7 @@ impl ::buffa::Message for WatchRequest {
         self.group = 0u64;
         self.range = ::buffa::MessageField::none();
         self.limit = 0u32;
+        self.min_revision = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -12345,6 +12371,11 @@ pub mod __buffa {
             ///
             /// Field 3: `limit`
             pub limit: u32,
+            /// The revision the replica must have applied before the first part, as for a stale read:
+            /// a watch on a follower then shows at least the caller's last change. 0: at once.
+            ///
+            /// Field 4: `min_revision`
+            pub min_revision: u64,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for WatchRequestView<'a> {
@@ -12422,6 +12453,13 @@ pub mod __buffa {
                         )?;
                         view.limit = ::buffa::types::decode_uint32(&mut cur)?;
                     }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.min_revision = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -12462,6 +12500,7 @@ pub mod __buffa {
                         None => ::buffa::MessageField::none(),
                     },
                     limit: self.limit,
+                    min_revision: self.min_revision,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -12490,6 +12529,12 @@ pub mod __buffa {
                 if self.limit != 0u32 {
                     size += 1u64 + ::buffa::types::uint32_encoded_len(self.limit) as u64;
                 }
+                if self.min_revision != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.min_revision)
+                                as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -12514,6 +12559,9 @@ pub mod __buffa {
                 }
                 if self.limit != 0u32 {
                     ::buffa::types::put_uint32_field(3u32, self.limit, buf);
+                }
+                if self.min_revision != 0u64 {
+                    ::buffa::types::put_uint64_field(4u32, self.min_revision, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -12553,6 +12601,13 @@ pub mod __buffa {
                         .serialize_entry(
                             "limit",
                             &::buffa::json_helpers::ProtoJson(&self.limit),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.min_revision) {
+                    __map
+                        .serialize_entry(
+                            "minRevision",
+                            &::buffa::json_helpers::ProtoJson(&self.min_revision),
                         )?;
                 }
                 __map.end()
@@ -12667,6 +12722,14 @@ pub mod __buffa {
             #[must_use]
             pub fn limit(&self) -> u32 {
                 self.0.reborrow().limit
+            }
+            /// The revision the replica must have applied before the first part, as for a stale read:
+            /// a watch on a follower then shows at least the caller's last change. 0: at once.
+            ///
+            /// Field 4: `min_revision`
+            #[must_use]
+            pub fn min_revision(&self) -> u64 {
+                self.0.reborrow().min_revision
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<WatchRequestView<'static>>>

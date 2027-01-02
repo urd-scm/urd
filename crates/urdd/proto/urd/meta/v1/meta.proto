@@ -221,6 +221,9 @@ message WatchRequest {
   // The most keys of the range the watch follows: a range past it ends the watch with
   // `resource_exhausted`. 0: 10,000.
   uint32 limit = 3;
+  // The revision the replica must have applied before the first part, as for a stale read:
+  // a watch on a follower then shows at least the caller's last change. 0: at once.
+  uint64 min_revision = 4;
 }
 
 // A change of a key: its new entry, or none if it was removed.
