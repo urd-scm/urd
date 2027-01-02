@@ -21,6 +21,11 @@
 //!   handed the store a frame it had not checked;
 //! - the same seed gives the same run: the same trace, and the same log of what the
 //!   writer and the reader saw.
+//!
+//! The map changes during the chaos: two store nodes join at once, so that both new
+//! owners of some keys held none of them, and on even seeds another node then drains. The nodes of the old maps move what they hold to the new owners, and the old
+//! maps are dropped once each did; all the while, every acknowledged object and record is
+//! found, and once the chaos ends each is on all the owners of the last map.
 
 mod check;
 mod nemesis;
@@ -31,12 +36,14 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use urd_env::sim::{CrashMode, EventKind, SimBuilder, SimEnv, SimRng};
 use urd_local::Options;
 use urd_replica::{
-    Bug, Config, Entropy, FixedMap, Map, Member, NodeId, StoreNode, StoreService, Switchboard,
+    BoardTransport, Bug, ClusterMap, Config, Entropy, Map, Member, NodeId, StoreNode, StoreService,
+    Switchboard,
 };
 
 use crate::support::Object;
@@ -56,6 +63,10 @@ const TICK: Duration = Duration::from_millis(50);
 const HANDOFF_EVERY: Duration = Duration::from_millis(300);
 /// How often a node runs a round with each peer.
 const ROUNDS_EVERY: Duration = Duration::from_secs(2);
+/// How often a node looks whether it has something to move.
+const MOVE_EVERY: Duration = Duration::from_millis(500);
+/// How long a node waits after the map changed before it moves: longer than a write.
+const MOVE_GRACE: Duration = Duration::from_secs(3);
 
 /// One run of the simulation.
 #[derive(Clone, Debug)]
@@ -72,6 +83,8 @@ pub(crate) struct Setup {
     pub(crate) crash_mode: CrashMode,
     /// Whether the store nodes run anti-entropy.
     pub(crate) entropy: bool,
+    /// Whether the map changes during the chaos.
+    pub(crate) change: bool,
 }
 
 impl Setup {
@@ -85,6 +98,7 @@ impl Setup {
             bug: None,
             node_bug: None,
             entropy: true,
+            change: true,
             crash_mode: if seed % 2 == 0 {
                 CrashMode::Prefix
             } else {
@@ -130,6 +144,10 @@ pub(crate) struct Shared {
     pub(crate) reads: SimRng,
     pub(crate) log: Vec<String>,
     pub(crate) violations: Vec<String>,
+    /// Every store node started, in the map or not.
+    pub(crate) nodes: Vec<NodeId>,
+    /// The last map each node moved what it holds to, as the directory would record it.
+    pub(crate) moved: BTreeMap<NodeId, u64>,
 }
 
 impl Shared {
@@ -151,12 +169,124 @@ pub(crate) fn node(n: u64) -> NodeId {
     NodeId::new(n).unwrap()
 }
 
-/// The map of the run: `nodes` store nodes, node `i` in domain `d{i % domains}`.
-fn map(setup: &Setup) -> FixedMap {
-    let members = (1..=setup.nodes)
-        .map(|n| Member::store(node(n), 100, format!("d{}", n % setup.domains)))
+/// The map of the run, which changes as a directory would change it: cheap to clone,
+/// clones share it.
+#[derive(Clone, Debug)]
+pub(crate) struct SimMap(Arc<Mutex<Arc<Map>>>);
+
+impl SimMap {
+    fn set(&self, map: Map) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(map);
+    }
+}
+
+impl ClusterMap for SimMap {
+    fn current(&self) -> Arc<Map> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// The store node `n` of a map of `setup`: in domain `d{n % domains}`.
+fn member(setup: &Setup, n: NodeId) -> Member {
+    Member::store(n, 100, format!("d{}", n.get() % setup.domains))
+}
+
+/// The map of the run: `nodes` store nodes.
+fn map(setup: &Setup) -> SimMap {
+    let members = (1..=setup.nodes).map(|n| member(setup, node(n))).collect();
+    SimMap(Arc::new(Mutex::new(Arc::new(
+        Map::new(1, members).unwrap(),
+    ))))
+}
+
+/// Changes the map: `joins` join it, `drains` leaves it, and the maps before are kept
+/// while their nodes move what they hold.
+fn change_map(world: &World, map: &SimMap, joins: &[NodeId], drains: Option<NodeId>) {
+    let now = map.current();
+    let setup = world.borrow().setup.clone();
+    let mut members: Vec<Member> = now
+        .stores()
+        .filter(|m| Some(m.node) != drains)
+        .cloned()
         .collect();
-    FixedMap::new(Map::new(1, members).unwrap())
+    members.extend(joins.iter().map(|&n| member(&setup, n)));
+    let mut before = now.before.clone();
+    before.push(Map {
+        before: Vec::new(),
+        ..(*now).clone()
+    });
+    let next = Map::new(now.epoch + 1, members)
+        .unwrap()
+        .with_before(before);
+    world.borrow_mut().log.push(format!(
+        "map {}: {joins:?} joins, {drains:?} drains",
+        next.epoch
+    ));
+    map.set(next);
+}
+
+/// Drops the maps before the last once every node of theirs moved to it, as the
+/// directory's leader does: whether none are left.
+fn retire(world: &World, map: &SimMap) -> bool {
+    let now = map.current();
+    if now.before.is_empty() {
+        return true;
+    }
+    let moved = world.borrow().moved.clone();
+    let all = now
+        .before
+        .iter()
+        .flat_map(Map::stores)
+        .all(|m| moved.get(&m.node).is_some_and(|&at| at >= now.epoch));
+    if all {
+        world
+            .borrow_mut()
+            .log
+            .push(format!("map {}: the maps before dropped", now.epoch));
+        map.set(Map {
+            before: Vec::new(),
+            ..(*now).clone()
+        });
+    }
+    all
+}
+
+/// Moves what `store` holds to the owners of each new map, once it waited
+/// [`MOVE_GRACE`] after the change, and records each move done, for as long as it runs.
+async fn mover(world: World, store: StoreNode<SimEnv>, map: SimMap, transport: BoardTransport) {
+    let id = store.id();
+    let mut seen: Option<(u64, tokio::time::Instant)> = None;
+    loop {
+        tokio::time::sleep(MOVE_EVERY).await;
+        let now = map.current();
+        if seen.is_none_or(|(epoch, _)| epoch != now.epoch) {
+            seen = Some((now.epoch, tokio::time::Instant::now()));
+        }
+        let was_in = now.before.iter().any(|m| m.stores().any(|s| s.node == id));
+        let done = world
+            .borrow()
+            .moved
+            .get(&id)
+            .is_some_and(|&at| at >= now.epoch);
+        let waited = seen.is_some_and(|(_, at)| at.elapsed() >= MOVE_GRACE);
+        if !was_in || done || !waited {
+            continue;
+        }
+        let moved = store
+            .move_to(&now, &transport, (3, Duration::from_secs(2)))
+            .await;
+        let mut shared = world.borrow_mut();
+        match moved {
+            Ok(moved) => {
+                shared.log.push(format!(
+                    "{id} moved to map {}: {} objects, {} records given",
+                    moved.epoch, moved.objects, moved.records
+                ));
+                shared.moved.insert(id, moved.epoch);
+            }
+            Err(error) => shared.log.push(format!("{id} move failed: {error}")),
+        }
+    }
 }
 
 /// How the writer, the reader and the checks use the store.
@@ -185,7 +315,7 @@ pub(crate) fn entropy() -> Entropy {
 fn store_software(
     world: World,
     board: Switchboard,
-    map: FixedMap,
+    map: SimMap,
     id: NodeId,
 ) -> impl Fn(SimEnv) -> StoreBoot {
     move |env| {
@@ -204,7 +334,7 @@ fn store_software(
                 }
             };
             let node = if rounds {
-                node.with_entropy(map, board.transport(id), entropy())
+                node.with_entropy(map.clone(), board.transport(id), entropy())
             } else {
                 node
             };
@@ -215,13 +345,43 @@ fn store_software(
             let line = board.attach(id);
             tokio::spawn(urd_replica::serve(line, StoreService::new(node.clone())));
             tokio::spawn(node.clone().run_entropy());
-            urd_replica::hand_off_every(node, board.transport(id), HANDOFF_EVERY).await;
+            // The mover shares the world with the simulation's one thread: beside the
+            // handoffs, on the host's own task.
+            let moves = mover(world, node.clone(), map, board.transport(id));
+            let handoffs = urd_replica::hand_off_every(node, board.transport(id), HANDOFF_EVERY);
+            tokio::join!(moves, handoffs);
             Ok(())
         })
     }
 }
 
 type StoreBoot = std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>>>>;
+
+/// Starts the store node `n` on a host of its own, on a disk that loses what it did not
+/// sync when its power is cut.
+fn start_node(
+    sim: &mut urd_env::sim::Sim<'_>,
+    world: &World,
+    board: &Switchboard,
+    map: &SimMap,
+    n: NodeId,
+) {
+    let setup = world.borrow().setup.clone();
+    world.borrow_mut().nodes.push(n);
+    world
+        .borrow_mut()
+        .roots
+        .entry(n)
+        .or_insert_with(|| PathBuf::from("/store"));
+    let name = host(n);
+    let software = store_software(world.clone(), board.clone(), map.clone(), n);
+    sim.host(&name, software).unwrap();
+    let faults = urd_env::sim::DiskFaults {
+        crash_mode: setup.crash_mode,
+        ..Default::default()
+    };
+    sim.set_disk_faults(&name, faults).unwrap();
+}
 
 /// Runs the simulation of `setup`.
 pub(crate) fn run(setup: &Setup) -> Outcome {
@@ -243,17 +403,12 @@ pub(crate) fn run(setup: &Setup) -> Outcome {
         reads: sim.rng("reads"),
         log: Vec::new(),
         violations: Vec::new(),
+        nodes: Vec::new(),
+        moved: BTreeMap::new(),
     }));
     let map = map(setup);
     for n in 1..=setup.nodes {
-        let name = host(node(n));
-        let software = store_software(world.clone(), board.clone(), map.clone(), node(n));
-        sim.host(&name, software).unwrap();
-        let faults = urd_env::sim::DiskFaults {
-            crash_mode: setup.crash_mode,
-            ..Default::default()
-        };
-        sim.set_disk_faults(&name, faults).unwrap();
+        start_node(&mut sim, &world, &board, &map, node(n));
     }
     sim.host(
         "writer",
@@ -266,7 +421,22 @@ pub(crate) fn run(setup: &Setup) -> Outcome {
     )
     .unwrap();
     let mut nemesis = nemesis::Nemesis::new(&sim, setup, board.clone());
-    nemesis.strike_for(&mut sim, CHAOS);
+    if setup.change {
+        let joining = [node(setup.nodes + 1), node(setup.nodes + 2)];
+        nemesis.strike_for(&mut sim, CHAOS / 3);
+        for n in joining {
+            start_node(&mut sim, &world, &board, &map, n);
+            nemesis.add_node();
+        }
+        change_map(&world, &map, &joining, None);
+        nemesis.strike_for(&mut sim, CHAOS / 3);
+        if setup.seed % 2 == 0 {
+            change_map(&world, &map, &[], Some(node(1)));
+        }
+        nemesis.strike_for(&mut sim, CHAOS / 3);
+    } else {
+        nemesis.strike_for(&mut sim, CHAOS);
+    }
     nemesis.heal(&mut sim);
     world.borrow_mut().stop_reading = true;
     check::after_chaos(&mut sim, &world, &board, &map);
@@ -308,17 +478,17 @@ fn summary(shared: &Shared, trace: &urd_env::sim::Trace) -> String {
     )
 }
 
-/// The seeds of a sweep: `URD_REPLICA_SEEDS` of them, or `default`.
-fn seeds(default: u64) -> u64 {
-    std::env::var("URD_REPLICA_SEEDS")
-        .ok()
-        .and_then(|count| count.parse().ok())
-        .unwrap_or(default)
+/// The seeds of a sweep: `URD_REPLICA_SEEDS` of them, or `default`, from
+/// `URD_REPLICA_FIRST_SEED`, or 1.
+fn seeds(default: u64) -> std::ops::Range<u64> {
+    let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse().ok());
+    let first = number("URD_REPLICA_FIRST_SEED").unwrap_or(1);
+    first..first + number("URD_REPLICA_SEEDS").unwrap_or(default)
 }
 
 /// Runs `setup` for each seed of a sweep, and fails on the first that breaks an invariant.
 fn sweep(nodes: u64, domains: u64) {
-    for seed in 1..=seeds(2) {
+    for seed in seeds(2) {
         let outcome = run(&Setup::new(seed, nodes, domains));
         eprintln!(
             "seed {seed} ({nodes} nodes, {domains} domains): {}",
@@ -415,6 +585,17 @@ fn a_read_of_unverified_bytes_is_caught() {
     let (seed, broke) = caught(Bug::Unverified, false);
     assert!(
         broke.iter().any(|v| v.contains("bytes")),
+        "seed {seed}: {broke:#?}"
+    );
+}
+
+#[test]
+fn a_read_that_forgets_the_old_owners_as_the_map_changes_is_caught() {
+    let (seed, broke) = caught(Bug::OldOwnersForgotten, false);
+    assert!(
+        broke
+            .iter()
+            .any(|v| v.contains("absent") || v.contains("read as")),
         "seed {seed}: {broke:#?}"
     );
 }

@@ -68,6 +68,11 @@ impl Nemesis {
         }
     }
 
+    /// Takes the node that joined as a target too.
+    pub(super) fn add_node(&mut self) {
+        self.nodes += 1;
+    }
+
     /// A node at random.
     fn any_node(&mut self) -> NodeId {
         node(1 + self.rng.below(self.nodes))

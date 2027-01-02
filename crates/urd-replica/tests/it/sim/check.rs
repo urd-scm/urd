@@ -13,13 +13,13 @@ use std::time::Duration;
 
 use urd_env::sim::{Sim, SimEnv};
 use urd_replica::{
-    BoardTransport, ClusterMap, Cut, FixedMap, Key, NodeId, Placement, ReplicatedObjects, Request,
-    Response, Switchboard, Transport,
+    BoardTransport, ClusterMap, Cut, Key, NodeId, Placement, ReplicatedObjects, Request, Response,
+    Switchboard, Transport,
 };
 use urd_store::{Namespace, ObjectBackend};
 use urd_types::Hash;
 
-use super::{CHECKER, World, config, host, node};
+use super::{CHECKER, SimMap, World, config, host, node, retire};
 use crate::support::repo;
 
 type Boot = Pin<Box<dyn Future<Output = std::io::Result<()>>>>;
@@ -33,7 +33,7 @@ const ROUNDS_WAIT: Duration = Duration::from_secs(10);
 
 /// Runs the checks: lets the writer finish, then the first checks in a client, then loses
 /// a node with its disk, and reads everything back.
-pub(super) fn after_chaos(sim: &mut Sim<'_>, world: &World, board: &Switchboard, map: &FixedMap) {
+pub(super) fn after_chaos(sim: &mut Sim<'_>, world: &World, board: &Switchboard, map: &SimMap) {
     let limit = sim.elapsed() + Duration::from_secs(600);
     while !world.borrow().writer_done && sim.elapsed() < limit {
         sim.run_for(Duration::from_millis(100)).unwrap();
@@ -44,11 +44,23 @@ pub(super) fn after_chaos(sim: &mut Sim<'_>, world: &World, board: &Switchboard,
             .broke("the writer did not finish once healed".to_owned());
         return;
     }
+    let limit = sim.elapsed() + Duration::from_secs(120);
+    while !retire(world, map) && sim.elapsed() < limit {
+        sim.run_for(Duration::from_millis(100)).unwrap();
+    }
+    if !map.current().before.is_empty() {
+        let moved = world.borrow().moved.clone();
+        world.borrow_mut().broke(format!(
+            "the nodes did not all move to map {} once healed: {moved:?}",
+            map.current().epoch
+        ));
+        return;
+    }
     sim.client("check", checks(world.clone(), board.clone(), map.clone()))
         .unwrap();
     sim.run().unwrap();
-    let nodes = world.borrow().setup.nodes;
-    let lost = node(1 + sim.rng("lost").below(nodes));
+    let nodes = world.borrow().nodes.clone();
+    let lost = nodes[sim.rng("lost").index(nodes.len())];
     world
         .borrow_mut()
         .log
@@ -85,7 +97,7 @@ pub(super) fn after_chaos(sim: &mut Sim<'_>, world: &World, board: &Switchboard,
 }
 
 /// The checks of a healed cluster.
-fn checks(world: World, board: Switchboard, map: FixedMap) -> impl FnOnce(SimEnv) -> Boot {
+fn checks(world: World, board: Switchboard, map: SimMap) -> impl FnOnce(SimEnv) -> Boot {
     move |_env| {
         Box::pin(async move {
             let transport = board.transport(node(CHECKER));
@@ -96,8 +108,8 @@ fn checks(world: World, board: Switchboard, map: FixedMap) -> impl FnOnce(SimEnv
                 on_all_owners(&world, &transport, &map, "once healed").await;
                 audit(&world, &transport).await;
             }
-            let nodes = world.borrow().setup.nodes;
-            for n in (1..=nodes).map(node) {
+            let nodes = world.borrow().nodes.clone();
+            for n in nodes {
                 board.cut(node(CHECKER), n, Cut::Refused);
                 let store = ReplicatedObjects::new(
                     repo(),
@@ -113,9 +125,9 @@ fn checks(world: World, board: Switchboard, map: FixedMap) -> impl FnOnce(SimEnv
     }
 }
 
-/// The nodes.
+/// The nodes, in the map or not.
 fn nodes(world: &World) -> Vec<NodeId> {
-    (1..=world.borrow().setup.nodes).map(node).collect()
+    world.borrow().nodes.clone()
 }
 
 /// Waits until no node holds a hint, for up to two minutes.
@@ -243,7 +255,7 @@ async fn records(world: &World, transport: &BoardTransport) {
 }
 
 /// Reads back every acknowledged object and record through `store`, as `when` says.
-async fn read_back(world: &World, store: &ReplicatedObjects<BoardTransport, FixedMap>, when: &str) {
+async fn read_back(world: &World, store: &ReplicatedObjects<BoardTransport, SimMap>, when: &str) {
     let acked = world.borrow().objects.clone();
     for write in &acked {
         let object = &write.object;
@@ -274,7 +286,7 @@ async fn read_back(world: &World, store: &ReplicatedObjects<BoardTransport, Fixe
 
 /// What of the acknowledged objects and records some owner lacks: for the eyes of people,
 /// the first few, and how many in all.
-async fn short(world: &World, transport: &BoardTransport, map: &FixedMap) -> Vec<String> {
+async fn short(world: &World, transport: &BoardTransport, map: &SimMap) -> Vec<String> {
     let placement = Placement::new(&map.current());
     let mut asks: BTreeMap<NodeId, Vec<Hash>> = BTreeMap::new();
     for write in &world.borrow().objects {
@@ -323,7 +335,7 @@ async fn short(world: &World, transport: &BoardTransport, map: &FixedMap) -> Vec
 
 /// Checks that rounds bring every acknowledged object and record to all its `R` owners,
 /// within [`ROUNDS_WAIT`], as `when` says.
-async fn on_all_owners(world: &World, transport: &BoardTransport, map: &FixedMap, when: &str) {
+async fn on_all_owners(world: &World, transport: &BoardTransport, map: &SimMap, when: &str) {
     let start = tokio::time::Instant::now();
     loop {
         let lacks = short(world, transport, map).await;
