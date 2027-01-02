@@ -21,7 +21,10 @@
 //! 2. **deletes the replica of each group removed** (its tombstone applied), and of each
 //!    group that no longer holds it once it is leaving;
 //! 3. **for each group it leads**, the directory included, makes one step of its
-//!    membership toward the directory's, and once there, reports it to the directory.
+//!    membership toward the directory's, and once there, reports it to the directory. It
+//!    reads the directory for this through its leader (a linearizable read), not from its
+//!    replica, which may lag: a leader whose target is stale would add back to its group a
+//!    node that left.
 //!
 //! # Membership changes
 //!
@@ -511,10 +514,31 @@ impl<E: Env> MetaNode<E> {
         }
         self.open_listed(&map).await?;
         self.delete_removed(&map).await?;
-        if directory.leading {
-            self.lead_directory(&map, &directory).await;
+        self.lead(&directory).await
+    }
+
+    /// The pass's last step: one step of the membership of each group this node leads,
+    /// the directory included, toward the directory as it is, read through its leader.
+    /// This node's replica may lag the directory, or have gone back after a power cut: a
+    /// target read from it could add back to a group a node that left, whose replica is
+    /// gone, or that the directory forgot since.
+    async fn lead(&self, directory: &GroupStatus) -> Result<(), MetaError> {
+        let leading: Vec<(GroupId, RaftMeta<E>)> = self
+            .groups()
+            .into_iter()
+            .filter(|(_, group)| {
+                let status = group.status();
+                status.leading && !status.stopped
+            })
+            .collect();
+        if !directory.leading && leading.is_empty() {
+            return Ok(());
         }
-        for (id, group) in self.groups() {
+        let map = self.fresh_map().await?;
+        if directory.leading {
+            self.lead_directory(&map, directory).await;
+        }
+        for (id, group) in leading {
             let status = group.status();
             if status.leading && !status.stopped {
                 self.lead_group(&map, id, &group, &status).await;
