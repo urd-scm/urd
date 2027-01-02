@@ -760,6 +760,19 @@ impl<E: Env> StoreNode<E> {
         dropped
     }
 
+    /// The namespaces of `repo` that are live on the node: none if it holds no store of
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the repository does not open, or its store fails.
+    pub async fn namespaces(&self, repo: &RepoKey) -> Result<Vec<Namespace>, StoreError> {
+        match self.repository(repo, false).await? {
+            Some(local) => local.namespaces().await,
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// The regions that hold something in `repo` on the node.
     ///
     /// # Errors

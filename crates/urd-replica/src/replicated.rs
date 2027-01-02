@@ -49,6 +49,16 @@
 //! copy, is written back to that owner on a task of its own (**read repair**); a damaged copy
 //! is replaced there, as the local store replaces a copy that fails its checks.
 //!
+//! # When the map changes
+//!
+//! A map may keep the maps before it whose keys are still moving
+//! ([`Map::before`](crate::Map::before)): as a
+//! node joins, drains or leaves, writes go to the owners of the new map at once, and the
+//! store nodes move what they hold to them ([`crate::moving`]). Until the old maps are
+//! dropped, a read asks a key's owners in the new map, then its owners in each old map,
+//! then the fallbacks; and it answers "absent" only if, in each map, fewer than `W` of the
+//! key's owners did not answer: a key acknowledged under any of them is found.
+//!
 //! # Records
 //!
 //! A record lives on the owners of its key, as an object does on those of its id, but on
@@ -117,6 +127,7 @@ use crate::RepoKey;
 use crate::latency::Latencies;
 use crate::map::{ClusterMap, NodeId};
 use crate::place::{Key, Placed, Placement};
+use crate::spaces::SpaceLog;
 use crate::transport::Transport;
 
 /// How a [`ReplicatedObjects`] writes and reads.
@@ -175,6 +186,8 @@ pub(crate) struct Inner<T: Transport, M: ClusterMap> {
     pub(crate) config: Config,
     placement: Mutex<Option<Arc<Placement>>>,
     pub(crate) latencies: Latencies,
+    /// Where the changes of namespaces are recorded first, on a cluster.
+    pub(crate) log: Option<SpaceLog>,
     #[cfg(feature = "bugs")]
     pub(crate) bug: Option<crate::Bug>,
 }
@@ -201,8 +214,29 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 config,
                 placement: Mutex::new(None),
                 latencies: Latencies::default(),
+                log: None,
                 #[cfg(feature = "bugs")]
                 bug: None,
+            }),
+        }
+    }
+
+    /// The same store, recording each change of a namespace in `log` before it sends it to
+    /// the store nodes (see [`crate::spaces`]).
+    #[must_use]
+    pub fn with_space_log(self, log: SpaceLog) -> Self {
+        let inner = &self.inner;
+        Self {
+            inner: Arc::new(Inner {
+                repo: inner.repo,
+                transport: inner.transport.clone(),
+                map: inner.map.clone(),
+                config: inner.config.clone(),
+                placement: Mutex::new(None),
+                latencies: Latencies::default(),
+                log: Some(log),
+                #[cfg(feature = "bugs")]
+                bug: inner.bug,
             }),
         }
     }
@@ -220,6 +254,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 config: inner.config.clone(),
                 placement: Mutex::new(None),
                 latencies: Latencies::default(),
+                log: inner.log.clone(),
                 bug: Some(bug),
             }),
         }
@@ -239,7 +274,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match &*cached {
-            Some(placement) if placement.epoch() == map.epoch => placement.clone(),
+            Some(placement) if placement.epochs() == map.epochs() => placement.clone(),
             _ => {
                 let placement = Arc::new(Placement::new(&map));
                 *cached = Some(placement.clone());
@@ -260,6 +295,35 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
     pub(crate) fn placed(&self, placement: &Placement, key: Key<'_>) -> Placed {
         let (replicas, _) = self.quorum(placement);
         placement.place(&self.inner.repo, key, replicas, self.inner.config.fallbacks)
+    }
+
+    /// The owners of `key` in the maps before `placement`'s whose keys are still moving,
+    /// that are not its owners now.
+    pub(crate) fn old_owners(&self, placement: &Placement, key: Key<'_>) -> Vec<NodeId> {
+        if placement.before().is_empty() || planted!(self.inner.bug, OldOwnersForgotten) {
+            return Vec::new();
+        }
+        placement.old_owners(&self.inner.repo, key, self.inner.config.replicas)
+    }
+
+    /// How many owners of `key` did not answer, among `silent`, in the first map before
+    /// `placement`'s where `W` or more of them did not: a key found nowhere may have been
+    /// acknowledged on them. `None` if there is none.
+    pub(crate) fn silent_before(
+        &self,
+        placement: &Placement,
+        key: Key<'_>,
+        silent: &[NodeId],
+    ) -> Option<usize> {
+        if placement.before().is_empty() || planted!(self.inner.bug, OldOwnersForgotten) {
+            return None;
+        }
+        let by_map = placement.owners_by_map(&self.inner.repo, key, self.inner.config.replicas);
+        by_map.iter().skip(1).find_map(|owners| {
+            let writes = self.inner.config.writes.clamp(1, owners.len().max(1));
+            let count = owners.iter().filter(|o| silent.contains(o)).count();
+            (count >= writes).then_some(count)
+        })
     }
 
     /// Fails if there is no store node.

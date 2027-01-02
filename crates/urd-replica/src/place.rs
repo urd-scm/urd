@@ -45,11 +45,14 @@ pub enum Key<'a> {
     Record(&'a [u8]),
 }
 
-/// Where the keys of one version of the map live.
+/// Where the keys of one version of the map live, and where they lived in the maps before
+/// it whose keys are still moving.
 #[derive(Clone, Debug)]
 pub struct Placement {
     epoch: u64,
     nodes: Vec<Candidate>,
+    /// The placements of the maps before, oldest first.
+    before: Vec<Self>,
 }
 
 /// A store node, as placement reads it.
@@ -99,12 +102,52 @@ impl Placement {
         Self {
             epoch: map.epoch,
             nodes,
+            before: map.before.iter().map(Self::new).collect(),
         }
     }
 
     /// The epoch of the map it places on.
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// The epochs of its map and of those before it: see [`Map::epochs`].
+    pub fn epochs(&self) -> Vec<u64> {
+        let mut epochs: Vec<u64> = self.before.iter().map(|p| p.epoch).collect();
+        epochs.push(self.epoch);
+        epochs
+    }
+
+    /// The placements of the maps before it whose keys are still moving, oldest first.
+    pub fn before(&self) -> &[Self] {
+        &self.before
+    }
+
+    /// The owners of `key` of `repo` in each map whose keys may be on them: this one's
+    /// first, then those before, newest first; `replicas` of them in each, or every store
+    /// node of a map with fewer.
+    pub fn owners_by_map(&self, repo: &RepoKey, key: Key<'_>, replicas: usize) -> Vec<Vec<NodeId>> {
+        std::iter::once(self)
+            .chain(self.before.iter().rev())
+            .map(|placement| {
+                let replicas = replicas.min(placement.len()).max(1);
+                placement.place(repo, key, replicas, 0).owners
+            })
+            .collect()
+    }
+
+    /// The owners of `key` of `repo` in the maps before this one that are not its owners
+    /// in this one, newest map first, each once.
+    pub fn old_owners(&self, repo: &RepoKey, key: Key<'_>, replicas: usize) -> Vec<NodeId> {
+        let mut by_map = self.owners_by_map(repo, key, replicas).into_iter();
+        let now = by_map.next().unwrap_or_default();
+        let mut old = Vec::new();
+        for node in by_map.flatten() {
+            if !now.contains(&node) && !old.contains(&node) {
+                old.push(node);
+            }
+        }
+        old
     }
 
     /// The store nodes, in the map's order.

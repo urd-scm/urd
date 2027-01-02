@@ -381,8 +381,10 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
     /// first that an owner holds committed with another value, at its index in `slice`,
     /// with the conflict to answer. Waits for the answers of `R − W + 1` owners, then
     /// [`grace`] for the others: every record acknowledged is committed on `W` owners, so at
-    /// least one of the owners that answered holds it. A value another holds provisional
-    /// is not a conflict: the writes meet it, and it may be a write that failed.
+    /// least one of the owners that answered holds it. While the keys of maps before are
+    /// still moving, it waits as much of their owners in each of those maps. A value
+    /// another holds provisional is not a conflict: the writes meet it, and it may be a
+    /// write that failed.
     ///
     /// [`grace`]: crate::Config::grace
     async fn held(
@@ -394,8 +396,14 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
         let needed = (run.owners.len() + 1).saturating_sub(writes).max(1);
         let keys: Vec<Vec<u8>> = slice.iter().map(|(key, _)| key.clone()).collect();
         let timeout = self.inner.config.timeout;
-        let mut calls: FuturesUnordered<_> = run
-            .owners
+        let before = self.owners_before(&keys);
+        let mut asked = run.owners.clone();
+        for node in before.iter().flatten() {
+            if !asked.contains(node) {
+                asked.push(*node);
+            }
+        }
+        let mut calls: FuturesUnordered<_> = asked
             .iter()
             .map(|&node| {
                 let request = Request::GetRecords {
@@ -407,6 +415,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             })
             .collect();
         let (mut answered, mut failures, mut first) = (0, Vec::new(), None);
+        let mut heard: Vec<NodeId> = Vec::new();
         let mut until = None;
         loop {
             let next = match until {
@@ -419,9 +428,13 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             let Some((node, answer)) = next else { break };
             match answer {
                 Ok(Ok(Response::Records(values))) if values.len() == slice.len() => {
-                    answered += 1;
+                    heard.push(node);
+                    answered = run.owners.iter().filter(|o| heard.contains(o)).count();
                     first = earliest(first, other_value(slice, &values));
-                    if answered == needed {
+                    if until.is_none()
+                        && answered >= needed
+                        && heard_before(&before, &heard, writes)
+                    {
                         until = Some(tokio::time::Instant::now() + self.inner.config.grace);
                     }
                 }
@@ -430,10 +443,10 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 Err(_) => failures.push(format!("{node}: no answer in time")),
             }
         }
-        if answered < needed {
+        if answered < needed || !heard_before(&before, &heard, writes) {
             return Err(StoreError::failed(format!(
                 "{answered} owners of the records answered, {needed} are needed to know no \
-                 other value is set ({})",
+                 other value is set, in each map whose keys are still moving ({})",
                 failures.join("; ")
             )));
         }
@@ -441,6 +454,27 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             let key = slice[at].0.clone();
             (at, StoreError::RecordConflict { key, existing })
         }))
+    }
+
+    /// The owners of the keys of `keys` in each map before the placement whose keys are
+    /// still moving, each set of owners once; none if there is no such map.
+    fn owners_before(&self, keys: &[Vec<u8>]) -> Vec<Vec<NodeId>> {
+        let placement = self.placement();
+        if placement.before().is_empty() || planted!(self.inner.bug, OldOwnersForgotten) {
+            return Vec::new();
+        }
+        let (repo, replicas) = (self.inner.repo, self.inner.config.replicas);
+        let sets: std::collections::BTreeSet<Vec<NodeId>> = keys
+            .iter()
+            .flat_map(|key| {
+                let by_map = placement.owners_by_map(&repo, Key::Record(key), replicas);
+                by_map.into_iter().skip(1).map(|mut owners| {
+                    owners.sort_unstable();
+                    owners
+                })
+            })
+            .collect();
+        sets.into_iter().collect()
     }
 
     /// The value of the record `key`.
@@ -474,12 +508,15 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             .map(|(at, p)| (at, p.owners[0]))
             .collect();
         self.ask_records(keys, &first, &mut seen).await;
-        let rest: Vec<(usize, NodeId)> = placed
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| seen[*at].value.is_none())
-            .flat_map(|(at, p)| p.owners[1..].iter().map(move |&node| (at, node)))
-            .collect();
+        let mut rest: Vec<(usize, NodeId)> = Vec::new();
+        for (at, p) in placed.iter().enumerate() {
+            if seen[at].value.is_some() {
+                continue;
+            }
+            rest.extend(p.owners[1..].iter().map(|&node| (at, node)));
+            let old = self.old_owners(&placement, Key::Record(&keys[at]));
+            rest.extend(old.into_iter().map(|node| (at, node)));
+        }
         self.ask_records(keys, &rest, &mut seen).await;
         let mut repairs: Repairs = BTreeMap::new();
         let mut values = Vec::with_capacity(keys.len());
@@ -508,11 +545,19 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                     }
                     values.push(Some(value));
                 }
-                None if seen.unanswered >= writes => {
+                None if seen.unanswered(&placed[at].owners) >= writes => {
                     return Err(StoreError::failed(format!(
                         "{} of the owners of a record did not answer",
-                        seen.unanswered
+                        seen.unanswered(&placed[at].owners)
                     )));
+                }
+                None if self
+                    .silent_before(&placement, Key::Record(&keys[at]), &seen.silent)
+                    .is_some() =>
+                {
+                    return Err(StoreError::failed(
+                        "too many owners of a record, in a map before, did not answer",
+                    ));
                 }
                 // Held provisional alone, or nowhere: never acknowledged.
                 None => values.push(None),
@@ -547,7 +592,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
         for (node, ats, answer) in futures_util::future::join_all(calls).await {
             let Some(found) = answer else {
                 for at in ats {
-                    seen[at].unanswered += 1;
+                    seen[at].silent.push(node);
                 }
                 continue;
             };
@@ -585,12 +630,18 @@ struct Seen {
     holders: usize,
     /// The nodes that lack it committed: that hold nothing, or a value provisional.
     lacking: Vec<NodeId>,
-    unanswered: usize,
+    /// The nodes that did not answer.
+    silent: Vec<NodeId>,
     /// Whether two nodes hold two values committed.
     disagree: bool,
 }
 
 impl Seen {
+    /// How many of `owners` did not answer.
+    fn unanswered(&self, owners: &[NodeId]) -> usize {
+        owners.iter().filter(|o| self.silent.contains(o)).count()
+    }
+
     /// Notes what `node` holds of the record.
     fn note(&mut self, node: NodeId, held: Option<Held>) {
         let Some(Held {
@@ -607,6 +658,16 @@ impl Seen {
         }
         self.holders += 1;
     }
+}
+
+/// Whether of each set of owners of `before`, `R − W + 1` answered (among `heard`): a
+/// record acknowledged under that map is committed on `W` of them.
+fn heard_before(before: &[Vec<NodeId>], heard: &[NodeId], writes: usize) -> bool {
+    before.iter().all(|owners| {
+        let writes = writes.clamp(1, owners.len().max(1));
+        let needed = (owners.len() + 1).saturating_sub(writes).max(1);
+        owners.iter().filter(|o| heard.contains(o)).count() >= needed
+    })
 }
 
 /// The first record of `slice` that `values`, a node's records of its keys, holds committed

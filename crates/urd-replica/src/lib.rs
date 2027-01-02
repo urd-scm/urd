@@ -62,6 +62,7 @@ mod hints;
 mod latency;
 pub mod map;
 pub mod message;
+pub mod moving;
 pub mod node;
 pub mod place;
 mod quorum;
@@ -73,7 +74,7 @@ mod round;
 mod scrub;
 pub mod service;
 mod sets;
-mod spaces;
+pub mod spaces;
 pub mod transport;
 mod write;
 
@@ -82,12 +83,14 @@ pub use held::{Held, OtherProvisional, other_provisional};
 pub use hints::{Handoff, hand_off_every};
 pub use map::{ClusterMap, FixedMap, Map, MapError, Member, NodeId, Role};
 pub use message::{Request, Response};
+pub use moving::Moved;
 pub use node::StoreNode;
 pub use place::{Key, Placed, Placement};
 pub use replicated::{Config, ReplicatedObjects, Written};
 pub use repo::{InvalidRepoKey, RepoKey};
 pub use scrub::Scrubbed;
 pub use service::StoreService;
+pub use spaces::{Space, SpaceLog, SpaceState};
 pub use transport::{BoardTransport, Cut, Line, Switchboard, Transport, Unreachable, serve};
 
 /// A deliberate bug, for the tests that check that the simulation and the crash trials catch
@@ -116,4 +119,7 @@ pub enum Bug {
     Resurrects,
     /// The scrubber counts a damaged copy, and leaves it served and in the digests.
     ScrubKeepsDamaged,
+    /// A read asks the owners of the map alone, never those of the maps before it whose
+    /// keys are still moving.
+    OldOwnersForgotten,
 }
