@@ -916,7 +916,14 @@ mod tests {
             map
         );
         let range = map_range();
-        for key in [&b"c/epoch"[..], b"c/m/1", b"g/1", b"r/id", b"x/1", b"c/next"] {
+        for key in [
+            &b"c/epoch"[..],
+            b"c/m/1",
+            b"g/1",
+            b"r/id",
+            b"x/1",
+            b"c/next",
+        ] {
             assert!(range.contains(key), "{key:?}");
         }
         for key in [&b"a/"[..], b"a/u/ada", b"a/n/\xff\xff"] {

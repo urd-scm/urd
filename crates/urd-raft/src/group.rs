@@ -601,6 +601,7 @@ async fn begin<E: Env>(
             if !raft.is_initialized().await.map_err(internal)? {
                 raft.initialize(members.clone()).await.map_err(internal)?;
             }
+            stand_if_alone(raft, node).await?;
             Ok(false)
         }
         Start::Join => Ok(false),
@@ -623,6 +624,7 @@ async fn elect<E: Env>(
             .await
             .map_err(internal)?;
     }
+    stand_if_alone(raft, node).await?;
     raft.wait(Some(READY_WAIT))
         .metrics(
             |metrics| metrics.state == ServerState::Leader && metrics.current_leader == Some(node),
@@ -634,6 +636,43 @@ async fn elect<E: Env>(
         .await
         .map(drop)
         .map_err(internal)
+}
+
+/// Has `node` stand for election at once if it is the group's one voter and does not lead:
+/// with no other voter to hear from, it waits for no election timeout, so that a group of
+/// one, a server alone's directory and repositories included, leads as soon as it opens
+/// again. An election changes nothing but the term, and is always safe to stand for.
+async fn stand_if_alone<E: Env>(
+    raft: &Raft<GroupTypes, StateMachine<E>>,
+    node: u64,
+) -> Result<(), MetaError> {
+    // The membership the log holds, once the consensus loaded it; if it takes longer
+    // than an election, the election timeout stands for it all the same.
+    let loaded = raft
+        .wait(Some(Duration::from_secs(1)))
+        .metrics(
+            |metrics| {
+                metrics
+                    .membership_config
+                    .membership()
+                    .voter_ids()
+                    .next()
+                    .is_some()
+            },
+            "the membership is loaded",
+        )
+        .await;
+    let Ok(metrics) = loaded else {
+        return Ok(());
+    };
+    let alone = {
+        let voters: Vec<u64> = metrics.membership_config.membership().voter_ids().collect();
+        voters == [node] && metrics.current_leader != Some(node)
+    };
+    if alone {
+        raft.trigger().elect(false).await.map_err(internal)?;
+    }
+    Ok(())
 }
 
 /// Gives `node`, the one voter of a group alone, the address and roles of `info` in the
