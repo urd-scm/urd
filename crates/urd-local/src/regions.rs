@@ -161,6 +161,17 @@ impl<E: Env> Regions<E> {
     ///
     /// [`set_aside`]: Self::set_aside
     pub(crate) async fn on_disk(&self) -> Result<Vec<RegionId>, StoreError> {
+        self.folders(true).await
+    }
+
+    /// The regions whose folders are in `regions/`, named by their ids, less those a drop
+    /// set aside: the regions whose namespaces are live, in the order of their ids.
+    pub(crate) async fn live(&self) -> Result<Vec<RegionId>, StoreError> {
+        self.folders(false).await
+    }
+
+    /// The regions of the folders of `regions/`, with those set aside if `aside` asks.
+    async fn folders(&self, aside: bool) -> Result<Vec<RegionId>, StoreError> {
         let (fs, at) = (self.env.fs().clone(), self.dir.join(REGIONS_DIR));
         let found = self
             .env
@@ -179,7 +190,11 @@ impl<E: Env> Regions<E> {
             let Some(name) = entry.name.to_str() else {
                 continue;
             };
-            let id = name.strip_prefix(ASIDE).unwrap_or(name);
+            let id = match name.strip_prefix(ASIDE) {
+                Some(_) if !aside => continue,
+                Some(id) => id,
+                None => name,
+            };
             if let Ok(region) = RegionId::new(id) {
                 held.insert(region);
             }

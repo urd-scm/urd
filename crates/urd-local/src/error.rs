@@ -259,3 +259,29 @@ impl Error for CallError {
         }
     }
 }
+
+impl CallError {
+    /// Whether it says that a copy of an object is damaged, as a read found it: a frame
+    /// that fails its checks, or whose tag is no type's. Not a failure of the disk, which
+    /// may pass.
+    pub fn is_damage(&self) -> bool {
+        match self {
+            Self::Objects(error) | Self::Region { error, .. } | Self::Bubble { error, .. } => {
+                matches!(error, urd_segstore::StoreError::Corrupt { .. })
+            }
+            Self::UnknownTag { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+/// Whether `error`, the failure of a read of an object of a [`Local`](crate::Local), says
+/// that its copy is damaged ([`CallError::is_damage`]).
+pub fn is_damage(error: &urd_store::StoreError) -> bool {
+    match error {
+        urd_store::StoreError::Failed(cause) => cause
+            .downcast_ref::<CallError>()
+            .is_some_and(CallError::is_damage),
+        _ => false,
+    }
+}

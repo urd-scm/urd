@@ -769,6 +769,40 @@ impl<E: Env> Bubbles<E> {
         Ok(())
     }
 
+    /// The namespaces of bubbles whose stores are on the disk, out of the trash: for each
+    /// folder of `bubbles/` named by a bubble's id, that the metadata store does not say is
+    /// in the trash, its public part if its store is there, and each region's namespace in
+    /// it. In their order.
+    pub(crate) async fn live(&self) -> Result<Vec<Namespace>, StoreError> {
+        let (fs, top) = (self.env.fs().clone(), self.dir.join(BUBBLES_DIR));
+        let found = self
+            .env
+            .blocking(move || live_folders(&fs, &top))
+            .await
+            .map_err(|error| {
+                let why = format!("the folder of the bubbles could not be read: {error}");
+                StoreError::failed(io::Error::new(error.kind(), why))
+            })?;
+        let bubbles: Vec<BubbleId> = found.keys().copied().collect();
+        let trash = self.marked(&bubbles).await?;
+        let mut live = Vec::new();
+        for (bubble, (public, regions)) in found {
+            if trash.contains_key(&bubble) {
+                continue;
+            }
+            if public {
+                live.push(Namespace::Bubble(bubble));
+            }
+            live.extend(
+                regions
+                    .into_iter()
+                    .map(|region| Namespace::BubbleRegion(bubble, region)),
+            );
+        }
+        live.sort();
+        Ok(live)
+    }
+
     /// The bubbles the metadata store says are in the trash, in the order of their ids.
     pub(crate) async fn trash(&self) -> Result<Vec<BubbleId>, StoreError> {
         let mut found = Vec::new();
@@ -1015,6 +1049,42 @@ fn size_of<F: Fs>(fs: &F, path: &Path) -> io::Result<u64> {
         bytes = bytes.saturating_add(size);
     }
     Ok(bytes)
+}
+
+/// The public part and the regions of each bubble whose folder is in `top`, the folder of
+/// the bubbles, as their stores' folders are there: an empty map if `top` is missing.
+fn live_folders<F: Fs>(
+    fs: &F,
+    top: &Path,
+) -> io::Result<BTreeMap<BubbleId, (bool, Vec<RegionId>)>> {
+    let entries = match fs.read_dir(top) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error),
+    };
+    let mut found = BTreeMap::new();
+    for entry in entries {
+        let bubble = entry
+            .name
+            .to_str()
+            .and_then(|name| name.parse::<BubbleId>().ok());
+        let (Some(bubble), EntryKind::Dir) = (bubble, entry.kind) else {
+            continue;
+        };
+        let folder = top.join(&entry.name);
+        let public = is_dir(fs, &folder.join(OBJECTS_IN_BUBBLE))?;
+        let regions = match fs.read_dir(&folder.join(REGIONS_IN_BUBBLE)) {
+            Ok(regions) => regions
+                .into_iter()
+                .filter(|entry| matches!(entry.kind, EntryKind::Dir))
+                .filter_map(|entry| RegionId::new(entry.name.to_str()?).ok())
+                .collect(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        found.insert(bubble, (public, regions));
+    }
+    Ok(found)
 }
 
 /// The failure of a store of `bubble`.

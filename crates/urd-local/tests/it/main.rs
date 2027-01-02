@@ -15,6 +15,7 @@ mod group;
 mod index;
 mod init;
 mod levels;
+mod listing;
 mod lock;
 mod reading;
 mod records;
