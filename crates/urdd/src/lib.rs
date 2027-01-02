@@ -65,6 +65,7 @@
 
 mod accounts;
 pub mod admin;
+mod calls;
 pub mod catalog;
 pub mod cluster;
 pub mod config;
@@ -88,6 +89,7 @@ pub mod roster;
 mod server;
 #[cfg(target_os = "linux")]
 pub mod syntax;
+mod tasks;
 mod tls;
 pub mod tokens;
 pub mod users;

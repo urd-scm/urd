@@ -19,6 +19,14 @@
 //! A repository may have work of its own to do in the background, as the copy of the
 //! history of a region's folder: it runs on a task of its own from the opening to the stop,
 //! which ends it before the repository closes. Cut there, the work goes on at the next
+//! opening. The other tasks that hold a repository, the lands of its refs and the moves of
+//! its workspaces told to its watches, run in its set of [`Tasks`]: its closing waits for
+//! them up to the stop's time limit, then cuts them, before its store closes.
+//!
+//! **Openings, closings and purges run on tasks of their own**, in the repositories' set of
+//! tasks, which the stop waits for whole: a call cut while its repository opens, or closes,
+//! leaves that to end. Cut half way, an opening would let go of a store open, whose lock
+//! frees only once the store closed, in the background: after the stop, or under the next
 //! opening.
 //!
 //! The repositories held are keyed by their ids: a call reaches the one the server found
@@ -44,6 +52,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use connectrpc::{ConnectError, Interceptor, RequestHead};
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 use urd_engine::{OpenError as EngineOpenError, RepoApi, WorkspaceName};
 use urd_env::{Env, Fs, LockKind, LockOf};
 use urd_local::{Local, OPEN_BUBBLES, OpenError as LocalOpenError, Options};
@@ -57,15 +67,17 @@ use crate::making::{self, MakeError, Making};
 use crate::names::RepoName;
 use crate::registry::{Entry, Record, Registry, RepoId};
 use crate::roster::Roster;
+use crate::tasks::Tasks;
 
 /// The engine over a repository's store, opening: what makes a repository of the server.
 pub(crate) type Opening<A> =
     Pin<Box<dyn Future<Output = Result<Opened<A>, EngineOpenError>> + Send>>;
 
 /// What opens the engine of a repository over the stores of its coalescer, telling the feed
-/// of its workspaces of each move of one.
+/// of its workspaces of each move of one, and spawning the tasks that hold the repository in
+/// its set, which its closing ends.
 pub(crate) type OpenEngine<E, A> =
-    Box<dyn Fn(E, Arc<Coalescer<E>>, WorkspaceFeed) -> Opening<A> + Send + Sync>;
+    Box<dyn Fn(E, Arc<Coalescer<E>>, WorkspaceFeed, Arc<Tasks>) -> Opening<A> + Send + Sync>;
 
 /// A repository opened: its engine, and the work it does in the background while it is
 /// held, if any.
@@ -90,11 +102,14 @@ pub(crate) struct Repos<E: Env, A> {
     open: Mutex<BTreeMap<RepoId, Arc<Held<E, A>>>>,
     /// How long a repository closed alone waits for its calls in flight: as a stop does.
     stop_time: Duration,
-    /// The purges that run in the background, which the stop waits for.
-    purges: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// Taken by each opening and the stop, one at a time.
+    /// The openings, the closings alone and the purges that run, each on a task of its own,
+    /// which the stop waits for.
+    tasks: Tasks,
+    /// Taken by each opening, each closing alone as it takes the repository out of the
+    /// table, and the stop, one at a time.
     one: tokio::sync::Mutex<()>,
-    /// Taken by each making, one at a time.
+    /// Taken by each making, change and beginning of a purge, one at a time, and by the
+    /// stop, before `one`.
     making: tokio::sync::Mutex<()>,
     /// Set at the stop: nothing opens after it.
     stopping: AtomicBool,
@@ -126,6 +141,8 @@ struct Held<E: Env, A> {
     workspaces: WorkspaceFeed,
     /// The task of its work in the background, if it has some: ended at the stop.
     background: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The other tasks that hold it: its lands, the moves of its workspaces told.
+    tasks: Arc<Tasks>,
     /// Held for reading by each call on it, from its opening to its end; for writing by its
     /// closing alone, which waits so for the calls in flight.
     calls: Arc<tokio::sync::RwLock<()>>,
@@ -172,7 +189,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             roster,
             open: Mutex::default(),
             stop_time: crate::config::Limits::default().stop_time,
-            purges: Mutex::default(),
+            tasks: Tasks::new(),
             one: tokio::sync::Mutex::new(()),
             making: tokio::sync::Mutex::new(()),
             stopping: AtomicBool::new(false),
@@ -278,11 +295,25 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             .contains_key(&id)
     }
 
-    /// Opens the repository `id`, if it is live, unless it is open.
-    pub(crate) async fn open(&self, id: RepoId) -> Result<(), OpenFailure> {
+    /// Opens the repository `id`, if it is live, unless it is open: on a task of its own,
+    /// which the stop waits for, so that a call cut meanwhile leaves the opening to end.
+    pub(crate) async fn open(self: &Arc<Self>, id: RepoId) -> Result<(), OpenFailure> {
         if self.is_open(id) {
             return Ok(());
         }
+        let (answer, answered) = oneshot::channel();
+        let repos = Arc::clone(self);
+        let opening = async move { drop(answer.send(repos.open_now(id).await)) };
+        if !self.tasks.spawn(opening) {
+            return Err(OpenFailure::Stopping);
+        }
+        answered
+            .await
+            .unwrap_or_else(|_| Err(OpenFailure::Failed("the opening stopped".to_owned())))
+    }
+
+    /// Opens the repository `id`, if it is live, unless it is open, or the stop began.
+    async fn open_now(&self, id: RepoId) -> Result<(), OpenFailure> {
         let _one = self.one.lock().await;
         if self.stopping.load(Ordering::SeqCst) {
             return Err(OpenFailure::Stopping);
@@ -322,17 +353,22 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             );
         }
         let coalescer = Coalescer::new(name.as_str(), local);
-        let workspaces = WorkspaceFeed::new();
-        let opened =
-            match (self.engine)(self.env.clone(), Arc::clone(&coalescer), workspaces.clone()).await
-            {
-                Ok(opened) => opened,
-                Err(error) => {
-                    // The failure to report is the first one.
-                    let _ = coalescer.close().await;
-                    return Err(OpenFailure::Failed(error.to_string()));
-                }
-            };
+        let (workspaces, tasks) = (WorkspaceFeed::new(), Arc::new(Tasks::new()));
+        let opening = (self.engine)(
+            self.env.clone(),
+            Arc::clone(&coalescer),
+            workspaces.clone(),
+            Arc::clone(&tasks),
+        );
+        let opened = match opening.await {
+            Ok(opened) => opened,
+            Err(error) => {
+                tasks.end(Some(Instant::now())).await;
+                // The failure to report is the first one.
+                let _ = coalescer.close().await;
+                return Err(OpenFailure::Failed(error.to_string()));
+            }
+        };
         tracing::info!(repo = name.as_str(), id = %entry.record.id, "opened");
         let background = opened.background.map(tokio::spawn);
         let feed = RefFeed::new();
@@ -351,6 +387,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
                 feed,
                 workspaces,
                 background: Mutex::new(background),
+                tasks,
                 coalescer,
                 _served: held,
             }),
@@ -411,25 +448,32 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     }
 
     /// Closes every repository, each with a last barrier, so that what it holds back is
-    /// durable and its locks are free; nothing opens after it. The purges under way end
-    /// first.
-    pub(crate) async fn close_all(&self) {
-        let purges =
-            std::mem::take(&mut *self.purges.lock().unwrap_or_else(PoisonError::into_inner));
-        for purge in purges {
-            let _ = purge.await;
+    /// durable and its locks are free once it returns; nothing opens, is made, changed or
+    /// purged after it begins. First the openings, closings alone and purges under way end,
+    /// whole; then each repository closes ([`Repos::shut`]), its tasks waited for until
+    /// `until`, the stop's time limit, and cut past it.
+    pub(crate) async fn close_all(&self, until: Instant) {
+        {
+            // With both held, no making, change or purge is half way past its look at
+            // `stopping`, and the purges begun are in the set of tasks.
+            let _making = self.making.lock().await;
+            let _one = self.one.lock().await;
+            self.stopping.store(true, Ordering::SeqCst);
         }
-        let _one = self.one.lock().await;
-        self.stopping.store(true, Ordering::SeqCst);
-        let held = std::mem::take(&mut *self.open.lock().unwrap_or_else(PoisonError::into_inner));
+        self.tasks.end(None).await;
+        let held = {
+            let _one = self.one.lock().await;
+            std::mem::take(&mut *self.open.lock().unwrap_or_else(PoisonError::into_inner))
+        };
         for (_, held) in held {
-            Self::shut(&held).await;
+            Self::shut(&held, until).await;
         }
     }
 
     /// Closes the repository `held`, out of the table of those open: its watches end, then
-    /// its work in the background, then its store, with a last barrier.
-    async fn shut(held: &Held<E, A>) {
+    /// its work in the background, then its other tasks, waited for until `until` and cut
+    /// past it, then its store, with a last barrier, which frees its locks.
+    async fn shut(held: &Held<E, A>, until: Instant) {
         held.feed.close();
         held.workspaces.close();
         // The work in the background ends before the store closes: what it did is kept,
@@ -443,6 +487,9 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             task.abort();
             let _ = task.await;
         }
+        // The lands under way get the time the stop has left: cut, a land's transaction
+        // committed or not, and a land sent again answers which.
+        held.tasks.end(Some(until)).await;
         let closed = held.coalescer.close().await;
         let counts = held.coalescer.counts();
         match closed {
@@ -458,11 +505,27 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         }
     }
 
+    /// Closes the repository `id` alone, as [`Repos::close_now`] does, on a task of its own
+    /// that the stop waits for, so that a call cut meanwhile leaves the closing to end; and
+    /// returns once it closed. Once the stop began, it leaves the repository to the stop,
+    /// which closes it.
+    async fn close(self: &Arc<Self>, id: RepoId) {
+        let (done, closed) = oneshot::channel();
+        let repos = Arc::clone(self);
+        let closing = async move {
+            repos.close_now(id).await;
+            let _ = done.send(());
+        };
+        if self.tasks.spawn(closing) {
+            let _ = closed.await;
+        }
+    }
+
     /// Closes the repository `id` alone, if it is open, once its calls in flight ended, up
     /// to the time a stop waits for them: no call reaches it meanwhile, as the table no
     /// longer says it is live. Its locks, and the files of its group, are free once it
-    /// returns.
-    async fn close(&self, id: RepoId) {
+    /// returns. On a task that nothing cuts: a task of the repositories' set.
+    async fn close_now(&self, id: RepoId) {
         let held = {
             let _one = self.one.lock().await;
             self.open
@@ -475,15 +538,15 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         };
         held.feed.close();
         held.workspaces.close();
-        let ended =
-            tokio::time::timeout(self.stop_time, Arc::clone(&held.calls).write_owned()).await;
+        let until = Instant::now() + self.stop_time;
+        let ended = tokio::time::timeout_at(until, Arc::clone(&held.calls).write_owned()).await;
         if ended.is_err() {
             tracing::warn!(
                 repo = held.name.as_str(),
                 "closing with calls in flight, past the time a stop waits for them"
             );
         }
-        Self::shut(&held).await;
+        Self::shut(&held, until).await;
     }
 
     /// Reads the users' files again, once a change of a repository moved names: the
@@ -500,7 +563,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     /// # Errors
     ///
     /// [`LifeError`].
-    pub(crate) async fn delete(&self, id: RepoId) -> Result<Record, LifeError> {
+    pub(crate) async fn delete(self: &Arc<Self>, id: RepoId) -> Result<Record, LifeError> {
         let _making = self.making.lock().await;
         let record = lifecycle::delete(&self.env, &self.dir, &self.registry, id).await?;
         self.close(id).await;
@@ -543,25 +606,36 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     ///
     /// [`LifeError`]: the purge did not begin.
     pub(crate) async fn purge(self: &Arc<Self>, id: RepoId) -> Result<Record, LifeError> {
-        let record = {
-            let _making = self.making.lock().await;
-            if self.stopping.load(Ordering::SeqCst) {
-                return Err(LifeError::Failed("the server is stopping".to_owned()));
-            }
-            lifecycle::begin_purge(&self.env, &self.dir, &self.registry, id).await?
-        };
+        self.begin_purge(id).await.map(|(record, _)| record)
+    }
+
+    /// Begins the purge of the repository `id`, and finishes it on a task of its own, which
+    /// the stop waits for: its record, and what tells once the purge ended.
+    async fn begin_purge(
+        self: &Arc<Self>,
+        id: RepoId,
+    ) -> Result<(Record, oneshot::Receiver<()>), LifeError> {
+        let _making = self.making.lock().await;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(LifeError::Failed("the server is stopping".to_owned()));
+        }
+        let record = lifecycle::begin_purge(&self.env, &self.dir, &self.registry, id).await?;
+        let (done, ended) = oneshot::channel();
         let repos = Arc::clone(self);
-        let task = tokio::spawn(async move { repos.finish_purge(id).await });
-        let mut purges = self.purges.lock().unwrap_or_else(PoisonError::into_inner);
-        purges.retain(|purge| !purge.is_finished());
-        purges.push(task);
-        Ok(record)
+        // Spawned with the makings held, which the stop takes before it waits for the set:
+        // so the set, still open, takes it, and the stop waits for it.
+        self.tasks.spawn(async move {
+            repos.finish_purge(id).await;
+            let _ = done.send(());
+        });
+        Ok((record, ended))
     }
 
     /// Closes the repository `id`, whose purge began, and finishes its purge
-    /// ([`lifecycle::finish_purge`]); a failure is left for the next start, logged.
+    /// ([`lifecycle::finish_purge`]); a failure is left for the next start, logged. On a
+    /// task of the repositories' set.
     async fn finish_purge(&self, id: RepoId) {
-        self.close(id).await;
+        self.close_now(id).await;
         if let Err(error) = lifecycle::finish_purge(&self.env, &self.dir, &self.registry, id).await
         {
             tracing::error!(
@@ -595,22 +669,14 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
                     days,
                     "purging: in the trash for the days the configuration keeps it"
                 );
-                match self.purge(id).await {
-                    Ok(_) => self.wait_purges().await,
+                match self.begin_purge(id).await {
+                    // Cut here at the stop, the purge goes on, and the stop waits for it.
+                    Ok((_, ended)) => drop(ended.await),
                     Err(error) => {
                         tracing::error!(target: "urdd::lifecycle", id = %id, %error, "can't purge");
                     }
                 }
             }
-        }
-    }
-
-    /// Waits for the purges under way to end.
-    async fn wait_purges(&self) {
-        let purges =
-            std::mem::take(&mut *self.purges.lock().unwrap_or_else(PoisonError::into_inner));
-        for purge in purges {
-            let _ = purge.await;
         }
     }
 }
