@@ -346,7 +346,7 @@ fn the_admin_service_needs_an_admin_token_for_every_repository() {
 }
 
 #[test]
-fn a_revoked_token_is_refused_once_the_list_is_read_again() {
+fn a_revoked_token_is_refused_from_the_next_call() {
     run(async {
         let env = RealEnv::new();
         let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
@@ -354,9 +354,10 @@ fn a_revoked_token_is_refused_once_the_list_is_read_again() {
         let early = tokens::mint(&env, &dir, "ada", &mono(), Op::Read, hour)
             .await
             .unwrap();
-        // Revoked before the start: refused from the first call.
-        let listed = format!("# ada's first token\n{}\n", early.ids().unwrap()[0]);
-        write_file(&dir.join(folder::REVOKED_FILE), listed.as_bytes());
+        // Revoked before the start, on the folder: refused from the first call.
+        let id = early.ids().unwrap()[0].clone();
+        let (revoked, _) = admin::revoke(&env, &dir, &[id], 0).await.unwrap();
+        assert_eq!(revoked, 1);
         let server = Running::start(&dir).await;
         let client = server.bare_client("mono").with_token(&early);
         assert_eq!(
@@ -369,28 +370,26 @@ fn a_revoked_token_is_refused_once_the_list_is_read_again() {
             .unwrap();
         let client = server.bare_client("mono").with_token(&token);
         client.has_contents(&[]).await.unwrap();
-        let both = format!("{listed}{}\n", token.ids().unwrap()[0]);
-        write_file(&dir.join(folder::REVOKED_FILE), both.as_bytes());
-        // Not until the list is read again.
-        client.has_contents(&[]).await.unwrap();
-        assert_eq!(server.revocations.reload().await.unwrap(), 2);
-        assert_eq!(
-            kind(client.has_contents(&[]).await),
-            TransportKind::Unauthenticated
-        );
-        // A list that does not read is refused, and the one before stays.
-        write_file(&dir.join(folder::REVOKED_FILE), b"not an id\n");
-        assert!(server.revocations.reload().await.is_err());
-        assert_eq!(
-            kind(client.has_contents(&[]).await),
-            TransportKind::Unauthenticated
-        );
-        // A list emptied gives the token back.
-        env.fs()
-            .remove_file(&dir.join(folder::REVOKED_FILE))
+        // Revoked through the server: refused at the next call, with no reload.
+        let id = token.ids().unwrap()[0].clone();
+        let (revoked, _) = admin::revoke(&env, &dir, std::slice::from_ref(&id), 0)
+            .await
             .unwrap();
-        assert_eq!(server.revocations.reload().await.unwrap(), 0);
-        client.has_contents(&[]).await.unwrap();
+        assert_eq!(revoked, 1);
+        assert_eq!(
+            kind(client.has_contents(&[]).await),
+            TransportKind::Unauthenticated
+        );
+        // Revoked again: nothing more.
+        let (revoked, _) = admin::revoke(&env, &dir, &[id], 0).await.unwrap();
+        assert_eq!(revoked, 0);
+        assert_eq!(server.revocations.reload().await.unwrap(), 2);
+        // A list written by hand is read no more.
+        write_file(&dir.join(folder::REVOKED_FILE), b"not an id\n");
+        assert_eq!(server.revocations.reload().await.unwrap(), 2);
+        // An id that is none is refused.
+        let error = admin::revoke(&env, &dir, &["not an id".to_owned()], 0).await;
+        assert!(error.is_err());
         server.stop().await;
     });
 }

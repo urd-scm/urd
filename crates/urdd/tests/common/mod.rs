@@ -163,7 +163,7 @@ pub struct Running {
     /// A token of every repository, that allows every call, for a day.
     pub token: Token,
     /// What reads the list of revoked tokens again.
-    pub revocations: Revocations<RealEnv>,
+    pub revocations: Revocations,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<Result<(), urdd::ServeError>>>,
 }

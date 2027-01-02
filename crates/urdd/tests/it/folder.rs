@@ -25,7 +25,7 @@ use urd_env::{Boot, DirEntry, Env, Fs, LockKind, Metadata, OpenOptions, RealEnv}
 use urd_local::FORMAT_FILE;
 use urdd::config::{self, ConfigError};
 use urdd::registry::{self, Registry};
-use urdd::{Config, FolderError, RepoName, admin, folder};
+use urdd::{Config, FolderError, RepoName, folder};
 
 /// What a failing operation says.
 const REFUSED: &str = "refused on purpose";
@@ -244,21 +244,21 @@ fn a_failure_of_the_disk_is_told_with_what_was_done_and_where() {
         let error = failure(folder::try_lock(&failing(Op::Metadata, &file), &dir).await);
         assert_disk(&error, "look at", &file);
 
-        // The start, where the repositories can't be listed.
+        // The import of a folder of an older version, where the repositories can't be
+        // listed.
         let repos = dir.join(folder::REPOS_DIR);
-        let error = failure(folder::prepare(&failing(Op::ReadDir, &repos), &dir).await);
+        let id = registry::RepoId::draw(&RealEnv::new()).unwrap();
+        let name = RepoName::new("mono").unwrap();
+        let made = registry::Record::first(id, name.clone(), false, "", 0);
+        urdd::older::repo(&RealEnv::new(), &dir, &made)
+            .await
+            .unwrap();
+        let error = failure(Registry::load(&failing(Op::ReadDir, &repos), &dir).await);
         assert_disk(&error, "list", &repos);
 
-        // A repository made where its directory can't be looked at, then whose record
-        // can't be read.
-        let name = RepoName::new("mono").unwrap();
-        admin::create(&RealEnv::new(), &dir, name.as_str())
-            .await
-            .unwrap();
-        let at = folder::find(&RealEnv::new(), &dir, &name)
-            .await
-            .unwrap()
-            .unwrap();
+        // A repository whose directory can't be looked at, then whose record can't be
+        // read.
+        let at = folder::repo_dir(&dir, id);
         let record = at.join(registry::RECORD_FILE);
         let error = failure(Registry::load(&failing(Op::Metadata, &record), &dir).await);
         assert_disk(&error, "look at", &record);
@@ -280,11 +280,11 @@ fn a_missing_file_or_directory_is_no_failure() {
             "{error:?}"
         );
         assert!(error.source().is_none());
-        // No directory of repositories: none.
-        let none = Registry::load(&env, &scratch.dir).await.unwrap();
+        // No repository made: none.
+        let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
+        let none = Registry::load(&env, &dir).await.unwrap();
         assert_eq!(none.list((None, 10), false, |_| true).0.len(), 0);
         // No repository there, nor below a file.
-        let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
         write_file(&dir.join(folder::REPOS_DIR).join("file"), b"");
         for name in ["mono", "file/below"] {
             let name = RepoName::new(name).unwrap();
@@ -303,17 +303,14 @@ fn a_file_is_written_whole_over_a_draft_left_behind_and_its_directory_synced() {
         // A making cut short left drafts longer than what is written now.
         RealFs.create_dir_all(&dir).unwrap();
         let long = vec![b'#'; 100 << 10];
-        for name in [config::FILE_NAME, folder::REVOKED_FILE] {
-            write_file(&dir.join(format!("{name}.new")), &long);
-        }
+        write_file(&dir.join(format!("{}.new", config::FILE_NAME)), &long);
         folder::init(&RealEnv::new(), &dir, &config).await.unwrap();
         assert_eq!(
             read_file(&dir.join(config::FILE_NAME)).unwrap(),
             config.to_toml().as_bytes()
         );
-        let revoked = read_file(&dir.join(folder::REVOKED_FILE)).unwrap();
-        assert!(revoked.starts_with(b"# Revoked tokens"));
-        assert!(revoked.ends_with(b"\n"));
+        // The revoked tokens are in the folder's directory: no file lists them.
+        assert!(read_file(&dir.join(folder::REVOKED_FILE)).is_err());
 
         // A file written is durable in its directory.
         let env = FaultyEnv::default();
@@ -391,7 +388,7 @@ fn the_repositories_are_listed_in_pages() {
         let all = ["a", &longest, "b", "c/d", "c/e"]
             .map(str::to_owned)
             .to_vec();
-        let registry = folder::prepare(&env, &dir).await.unwrap();
+        let registry = Registry::load(&env, &dir).await.unwrap();
         let list = |after: Option<&'static str>, limit| {
             let (page, more) = registry.list((after, limit), false, |_| true);
             let names: Vec<String> = page

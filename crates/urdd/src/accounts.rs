@@ -24,12 +24,14 @@
 //!   removes its own keys so too. A token narrowed to operations or to a repository reaches
 //!   none of this.
 //!
-//! Every change is logged: who, what, of which user.
+//! Every change is logged: who, what, of which user. Each call is answered from the copy
+//! of the registry read from the directory linearizably once it came (see
+//! [`crate::copies`]), so that a refusal never comes from a copy behind: these calls are
+//! few, and one that spends a proof can't be run again on a copy read afterwards.
 //!
 //! [`Rights::users`]: urd_auth::Rights::users
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
@@ -39,8 +41,8 @@ use urd_auth::{Call, Op, Refusal, Repos, Target, Verifier};
 use urd_env::Env;
 use urd_proto::users::v1 as pb;
 
+use crate::copies::Copies;
 use crate::login::{Login, Proven};
-use crate::roster::Roster;
 use crate::users::{self, Access, User, UserKey, UserName, UsersError};
 
 /// Who calls, as the token of the call says.
@@ -275,28 +277,24 @@ pub(crate) fn bearer(context: &RequestContext) -> Option<&str> {
 /// The service, over the users of a server.
 pub(crate) struct Service<E: Env> {
     env: E,
-    dir: PathBuf,
-    /// The users in memory, which each change of the service changes in the same step as
-    /// the file.
-    roster: Arc<Roster>,
+    /// The copies of the users, through which each change of the service is made.
+    copies: Arc<Copies>,
     verifier: Arc<Verifier>,
     login: Arc<Login<E>>,
 }
 
 impl<E: Env> Service<E> {
-    /// The service of the users of the data folder `dir`, kept in step with `roster`, whose
-    /// tokens `verifier` checks and whose proofs `login` checks.
+    /// The service of the users of `copies`, whose tokens `verifier` checks and whose
+    /// proofs `login` checks.
     pub(crate) fn new(
         env: E,
-        dir: &Path,
-        roster: Arc<Roster>,
+        copies: Arc<Copies>,
         verifier: Arc<Verifier>,
         login: Arc<Login<E>>,
     ) -> Self {
         Self {
             env,
-            dir: dir.to_path_buf(),
-            roster,
+            copies,
             verifier,
             login,
         }
@@ -322,7 +320,7 @@ impl<E: Env> Service<E> {
             return Ok(Caller::Admin(caller.user));
         }
         let (caller, scope) = self.verifier.users_of(token, now).map_err(refused)?;
-        let registry = self.roster.registry();
+        let registry = self.copies.registry();
         // A repository by its id, by its name now; one that is gone, left out.
         let scope: Vec<Repos> = scope
             .into_iter()
@@ -379,16 +377,13 @@ impl<E: Env> Service<E> {
             .await
     }
 
-    /// Changes the user `name` with `change`, under the lock of the users.
+    /// Changes the user `name` with `change`, in one transaction of the directory.
     async fn change<T, C>(&self, name: &UserName, change: C) -> Result<T, ConnectError>
     where
-        T: Send + 'static,
-        C: FnOnce(User) -> Result<(User, T), UsersError> + Send + 'static,
+        C: Fn(User) -> Result<(User, T), UsersError>,
     {
-        let missing = name.as_str().to_owned();
-        let (names, roster) = (self.roster.registry(), Some(Arc::clone(&self.roster)));
-        users::change_kept(&self.env, &self.dir, name, names, roster, move |user| {
-            change(user.ok_or(UsersError::NoUser(missing))?)
+        users::change_in(&self.copies, name, |user| {
+            change(user.ok_or_else(|| UsersError::NoUser(name.as_str().to_owned()))?)
         })
         .await
         .map_err(failed)
@@ -407,23 +402,28 @@ impl<E: Env> pb::Users for Service<E> {
     ) -> impl Future<Output = ServiceResult<pb::ShowResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let caller = self.caller(&context)?;
-            let name = Self::named(&caller, &request.name)?;
-            if matches!(caller, Caller::Own(_)) && name.as_str() != caller.user() {
-                return Err(ConnectError::permission_denied(
-                    "a user without the users right shows only its own user",
-                ));
-            }
-            let user = self
-                .roster
-                .fresh(&self.env, &self.dir, &name)
+            let (request, context) = (&request, &context);
+            self.copies
+                .synced(|| async move {
+                    let caller = self.caller(context)?;
+                    let name = Self::named(&caller, &request.name)?;
+                    if matches!(caller, Caller::Own(_)) && name.as_str() != caller.user() {
+                        return Err(ConnectError::permission_denied(
+                            "a user without the users right shows only its own user",
+                        ));
+                    }
+                    let user = self
+                        .copies
+                        .user(&name)
+                        .await
+                        .map_err(|error| failed(UsersError::Failed(error.to_string())))?
+                        .ok_or_else(|| failed(UsersError::NoUser(name.as_str().to_owned())))?;
+                    Response::ok(pb::ShowResponse {
+                        user: shown(&caller, &user).into(),
+                        ..Default::default()
+                    })
+                })
                 .await
-                .map_err(failed)?
-                .ok_or_else(|| failed(UsersError::NoUser(name.as_str().to_owned())))?;
-            Response::ok(pb::ShowResponse {
-                user: shown(&caller, &user).into(),
-                ..Default::default()
-            })
         }
     }
 
@@ -432,13 +432,10 @@ impl<E: Env> pb::Users for Service<E> {
         context: RequestContext,
         _: ServiceRequest<'_, pb::ListRequest>,
     ) -> ServiceResult<pb::ListResponse> {
-        let caller = self.caller(&context)?;
-        Self::manager(&caller)?;
-        let names = users::list(&self.env, &self.dir).await.map_err(failed)?;
-        Response::ok(pb::ListResponse {
-            names,
-            ..Default::default()
-        })
+        let context = &context;
+        self.copies
+            .refusing(|| async move { self.list_now(context).await })
+            .await
     }
 
     fn add(
@@ -448,23 +445,20 @@ impl<E: Env> pb::Users for Service<E> {
     ) -> impl Future<Output = ServiceResult<pb::AddResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let caller = self.caller(&context)?;
-            Self::manager(&caller)?;
-            let (names, roster) = (self.roster.registry(), Some(Arc::clone(&self.roster)));
-            let user = users::add_kept(
-                &self.env,
-                &self.dir,
-                &request.name,
-                caller.user(),
-                names,
-                roster,
-            )
-            .await
-            .map_err(failed)?;
-            Response::ok(pb::AddResponse {
-                user: shown(&caller, &user).into(),
-                ..Default::default()
-            })
+            let (request, context) = (&request, &context);
+            self.copies
+                .synced(|| async move {
+                    let caller = self.caller(context)?;
+                    Self::manager(&caller)?;
+                    let user = users::add_in(&self.copies, &request.name, caller.user())
+                        .await
+                        .map_err(failed)?;
+                    Response::ok(pb::AddResponse {
+                        user: shown(&caller, &user).into(),
+                        ..Default::default()
+                    })
+                })
+                .await
         }
     }
 
@@ -475,66 +469,71 @@ impl<E: Env> pb::Users for Service<E> {
     ) -> impl Future<Output = ServiceResult<pb::AddKeyResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let caller = self.caller(&context)?;
-            let name = Self::named(&caller, &request.name)?;
-            let line: KeyLine =
-                request
-                    .public_key
-                    .parse()
-                    .map_err(|error: urd_auth::ssh::SshError| {
-                        ConnectError::invalid_argument(format!("{}: {error}", error.code()))
-                    })?;
-            let (scope, max_op) = match &caller {
-                Caller::Own(user) => {
-                    if name.as_str() != user {
-                        return Err(ConnectError::permission_denied(
-                            "a user without the users right adds keys only to its own user",
-                        ));
-                    }
-                    let proof = request.proof.as_option().ok_or_else(|| {
+            let (request, context) = (&request, &context);
+            self.copies
+                .synced(|| async move {
+                    let caller = self.caller(context)?;
+                    let name = Self::named(&caller, &request.name)?;
+                    let line: KeyLine =
+                        request
+                            .public_key
+                            .parse()
+                            .map_err(|error: urd_auth::ssh::SshError| {
+                                ConnectError::invalid_argument(format!("{}: {error}", error.code()))
+                            })?;
+                    let (scope, max_op) = match &caller {
+                        Caller::Own(user) => {
+                            if name.as_str() != user {
+                                return Err(ConnectError::permission_denied(
+                                    "a user without the users right adds keys only to its own user",
+                                ));
+                            }
+                            let proof = request.proof.as_option().ok_or_else(|| {
                         ConnectError::permission_denied(
                             "adding a key to your own user needs the proof that you hold one \
                              of its keys",
                         )
                     })?;
-                    let proven = self.proven(&context, user, proof).await?;
-                    (proven.key.scope, proven.key.max_op)
-                }
-                Caller::Admin(_) | Caller::Users(..) => caller.reach(),
-            };
-            let key = UserKey {
-                line,
-                scope,
-                max_op,
-                added_by: caller.user().to_owned(),
-                added: users::seconds(&self.env),
-            };
-            let fingerprint = key.line.key.fingerprint();
-            let added = self
-                .change(&name, {
-                    let caller = caller.clone();
-                    move |mut user| {
-                        if !manages(&caller, &user) && !matches!(caller, Caller::Own(_)) {
-                            return Err(not_managed(&user));
+                            let proven = self.proven(context, user, proof).await?;
+                            (proven.key.scope, proven.key.max_op)
                         }
-                        user.add_key(key.clone())?;
-                        Ok((user, key))
-                    }
+                        Caller::Admin(_) | Caller::Users(..) => caller.reach(),
+                    };
+                    let key = UserKey {
+                        line,
+                        scope,
+                        max_op,
+                        added_by: caller.user().to_owned(),
+                        added: users::seconds(&self.env),
+                    };
+                    let fingerprint = key.line.key.fingerprint();
+                    let added = self
+                        .change(&name, {
+                            let caller = caller.clone();
+                            move |mut user| {
+                                if !manages(&caller, &user) && !matches!(caller, Caller::Own(_)) {
+                                    return Err(not_managed(&user));
+                                }
+                                user.add_key(key.clone())?;
+                                Ok((user, key.clone()))
+                            }
+                        })
+                        .await?;
+                    tracing::info!(
+                        target: "urdd::users",
+                        by = caller.user(),
+                        user = %name,
+                        key = %fingerprint,
+                        scope = ?added.scope,
+                        max_op = added.max_op.map(Op::as_str),
+                        "added a key"
+                    );
+                    Response::ok(pb::AddKeyResponse {
+                        key: key_message(&added).into(),
+                        ..Default::default()
+                    })
                 })
-                .await?;
-            tracing::info!(
-                target: "urdd::users",
-                by = caller.user(),
-                user = %name,
-                key = %fingerprint,
-                scope = ?added.scope,
-                max_op = added.max_op.map(Op::as_str),
-                "added a key"
-            );
-            Response::ok(pb::AddKeyResponse {
-                key: key_message(&added).into(),
-                ..Default::default()
-            })
+                .await
         }
     }
 
@@ -545,13 +544,15 @@ impl<E: Env> pb::Users for Service<E> {
     ) -> impl Future<Output = ServiceResult<pb::RemoveKeyResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let caller = self.caller(&context)?;
+            let (request, context) = (&request, &context);
+            self.copies.synced(|| async move {
+            let caller = self.caller(context)?;
             let name = Self::named(&caller, &request.name)?;
             let own = name.as_str() == caller.user();
             let proving = match (&caller, request.proof.as_option()) {
                 (Caller::Admin(_), _) => None,
                 (_, Some(proof)) if own => {
-                    Some(self.proven(&context, caller.user(), proof).await?.key)
+                    Some(self.proven(context, caller.user(), proof).await?.key)
                 }
                 (Caller::Own(_), _) if !own => {
                     return Err(ConnectError::permission_denied(
@@ -589,6 +590,7 @@ impl<E: Env> pb::Users for Service<E> {
                 "removed a key"
             );
             Response::ok(pb::RemoveKeyResponse::default())
+            }).await
         }
     }
 
@@ -599,47 +601,69 @@ impl<E: Env> pb::Users for Service<E> {
     ) -> impl Future<Output = ServiceResult<pb::GrantResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let caller = self.caller(&context)?;
-            Self::manager(&caller)?;
-            let name = UserName::new(&request.name).map_err(failed)?;
-            let access: Access = request.op.parse().map_err(failed)?;
-            if let Caller::Users(..) = caller {
-                if matches!(access, Access::Op(Op::Admin) | Access::Users) {
-                    return Err(ConnectError::permission_denied(
-                        "the users right grants read and write alone, and takes them away",
-                    ));
-                }
-                if !caller.reaches(&request.repo) {
-                    return Err(ConnectError::permission_denied(format!(
-                        "your users right does not reach {:?}",
-                        request.repo
-                    )));
-                }
-            }
-            let user = self
-                .change(&name, {
-                    let (caller, repo) = (caller.clone(), request.repo.clone());
-                    move |mut user| {
-                        if !manages(&caller, &user) {
-                            return Err(not_managed(&user));
+            let (request, context) = (&request, &context);
+            self.copies
+                .synced(|| async move {
+                    let caller = self.caller(context)?;
+                    Self::manager(&caller)?;
+                    let name = UserName::new(&request.name).map_err(failed)?;
+                    let access: Access = request.op.parse().map_err(failed)?;
+                    if let Caller::Users(..) = caller {
+                        if matches!(access, Access::Op(Op::Admin) | Access::Users) {
+                            return Err(ConnectError::permission_denied(
+                                "the users right grants read and write alone, and takes them away",
+                            ));
                         }
-                        user.set(&repo, access)?;
-                        Ok((user.clone(), user))
+                        if !caller.reaches(&request.repo) {
+                            return Err(ConnectError::permission_denied(format!(
+                                "your users right does not reach {:?}",
+                                request.repo
+                            )));
+                        }
                     }
+                    let user = self
+                        .change(&name, {
+                            let (caller, repo) = (caller.clone(), request.repo.clone());
+                            move |mut user| {
+                                if !manages(&caller, &user) {
+                                    return Err(not_managed(&user));
+                                }
+                                user.set(&repo, access)?;
+                                Ok((user.clone(), user))
+                            }
+                        })
+                        .await?;
+                    tracing::info!(
+                        target: "urdd::users",
+                        by = caller.user(),
+                        user = %name,
+                        repo = request.repo,
+                        grant = %access,
+                        "granted"
+                    );
+                    Response::ok(pb::GrantResponse {
+                        user: shown(&caller, &user).into(),
+                        ..Default::default()
+                    })
                 })
-                .await?;
-            tracing::info!(
-                target: "urdd::users",
-                by = caller.user(),
-                user = %name,
-                repo = request.repo,
-                grant = %access,
-                "granted"
-            );
-            Response::ok(pb::GrantResponse {
-                user: shown(&caller, &user).into(),
-                ..Default::default()
-            })
+                .await
         }
+    }
+}
+
+impl<E: Env> Service<E> {
+    /// The answer to a call of `list`, of `context`, from the copies.
+    async fn list_now(&self, context: &RequestContext) -> ServiceResult<pb::ListResponse> {
+        let caller = self.caller(context)?;
+        Self::manager(&caller)?;
+        self.copies
+            .sync()
+            .await
+            .map_err(|error| failed(UsersError::Failed(error.to_string())))?;
+        let names = self.copies.roster().names();
+        Response::ok(pb::ListResponse {
+            names,
+            ..Default::default()
+        })
     }
 }

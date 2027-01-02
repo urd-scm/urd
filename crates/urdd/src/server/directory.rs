@@ -20,11 +20,12 @@
 //! # The repositories a server holds
 //!
 //! Each repository a server holds, its metadata a group of one in its own folder, is
-//! written in the directory (`r/`, with the server's node and the repository's name): at
-//! each start, and within a second of its making, its renaming and its purge. The
-//! server's registry is what the directory follows: each pass writes what differs between
-//! the two, so that a crash between a change of the registry and its writing in the
-//! directory is mended at the next pass, or the next start.
+//! written in the directory's map (`r/`, with the server's node and the repository's
+//! name): at each start, and within a second of its making, its renaming and its purge,
+//! wherever they were made. The records of the registry, in the directory too, are what
+//! the map follows: each pass writes what differs between the records that name this node
+//! as their holder and the map, so that a crash between a change of a record and its
+//! writing in the map is mended at the next pass, or the next start.
 //!
 //! # Why a crash at any point is safe
 //!
@@ -80,6 +81,14 @@ impl Stopping {
     /// Waits until the server is stopped so.
     pub(super) async fn stopped(&self) {
         self.told.notified().await;
+    }
+
+    /// Whether the server is stopped so.
+    pub(super) fn is_stopped(&self) -> bool {
+        self.why
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     /// Why the server stopped so, if it did.
@@ -275,7 +284,7 @@ async fn register<E: Env>(registry: &Registry, meta: &MetaNode<E>) -> Result<(),
     let map = meta.map().await?;
     let me = meta.node();
     let held: BTreeMap<Vec<u8>, Vec<u8>> = registry
-        .held()
+        .held(me)
         .into_iter()
         .map(|(id, name)| (id.to_string().into_bytes(), name.into_bytes()))
         .collect();

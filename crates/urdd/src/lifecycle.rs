@@ -1,22 +1,26 @@
 //! The life of a repository after its making: renamed, deleted to the trash, restored,
-//! purged; and the sweep, which purges what stayed in the trash too long.
+//! made public or private, purged; and the sweep, which purges what stayed in the trash
+//! too long.
 //!
-//! Each change writes the repository's record whole (`folder::write_record`: a draft,
-//! synced, renamed over the record, its directory synced), then changes the table in memory
-//! the same way (`Registry::insert`): a call sees a change only once it is durable. One
-//! change runs at a time, a making included: in a server under its lock of makings, in a
-//! command under the folder's lock. The functions here act on the folder and the table
-//! alone; the server closes a repository it holds open around them (`crate::repos`).
+//! Each change is one transaction of the cluster's directory, made from the node's copy of
+//! the registry and conditional on what it read ([`crate::copies`]): the repository's
+//! record, and the names it takes or frees. A call sees a change once it is durable in the
+//! directory; a change that takes rights away (a delete, a purge, a repository made
+//! private) is answered once every node serving calls holds it, or can answer no call
+//! without it. Two changes of one repository through different nodes at once leave it as
+//! one after the other would: the second, made from a record the first changed, fails and
+//! is made again from the record as the first left it.
+//!
+//! The server that holds a repository's data closes it when it is deleted or its purge
+//! begins, wherever the change was made ([`crate::repos`]).
 //!
 //! # Delete, and restore
 //!
 //! A delete writes `deleted`, the time, in the record: the repository is in the trash. No
 //! call reaches it but its restoring and its purge, and to every other call it answers as a
 //! name the server does not hold, word for word. It keeps its name and its old names, which
-//! no other repository takes meanwhile; its grants stay in the users' files, so that a
+//! no other repository takes meanwhile; its grants stay in the users' entries, so that a
 //! restore gives back everything. A restore writes the record without `deleted`.
-//!
-//! Each is one durable write: a cut leaves the record before it, or after.
 //!
 //! # Purge
 //!
@@ -24,56 +28,36 @@
 //! durable before the next:
 //!
 //! 1. the record says `purging`: from then no call reaches the repository, and no user's
-//!    file may name it ([`Registry::name_of`]);
-//! 2. every user's file is written without its grants and the key scopes that name it
-//!    (`users::rewrite`): a file that names a repository the table does not name reads
-//!    without it;
-//! 3. its directory is removed, its record with it (`folder::discard`: moved to `tmp/`,
-//!    then removed);
-//! 4. the table forgets it: its name and its old names are free.
+//!    entry may name it ([`Registry::name_of`]); the call that purges is answered here;
+//! 2. the server that holds its data closes it, then writes every user's entry that names
+//!    it without its grants and the key scopes that name it, one transaction per user;
+//! 3. it removes its data (`folder::discard`: moved to `tmp/`, then removed);
+//! 4. one transaction deletes its record and its names: they are free.
 //!
-//! A cut before 1 ends leaves the repository as it was. A cut after leaves a record that
-//! says `purging`, or none: a start reads no repository of a record that says `purging`,
-//! writes the users' files by the ids of those it read, then removes the directory
-//! ([`folder::prepare`]), which is steps 2 to 4 again, each idempotent. So a purge that
-//! began always ends, and a repository is never gone while a user's file still names it:
-//! its grants go before its directory. A repository is purged only by a purge asked for,
-//! or by the sweep once it stayed in the trash for the configured time; a restore never
-//! races a purge, as one change runs at a time and a purge that began is no longer in the
-//! trash.
-//!
-//! The call that purges returns once step 1 is durable; the server does the rest in the
-//! background, having closed the repository if it held it open.
+//! A cut after 1 leaves a record that says `purging`, which the holder finds at its next
+//! start, or at once if it runs, and finishes: each step again, each idempotent. So a purge
+//! that began always ends, and a repository is never gone while a user's entry still names
+//! it: its grants go before its data and its record.
 //!
 //! # The sweep
 //!
-//! At its start and then every [`SWEEP_EVERY`], the server purges the repositories that
-//! have been in the trash for `repos.trash_days` days or more, by the time of its clock:
-//! one at a time, each logged, each as a purge asked for. A repository restored before
-//! then is kept whole.
+//! At its start and then every [`SWEEP_EVERY`], each server purges the repositories it
+//! holds that have been in the trash for `repos.trash_days` days or more, by the time of
+//! its clock: one at a time, each logged, each as a purge asked for. A repository restored
+//! before then is kept whole.
 //!
 //! # Rename
 //!
 //! A rename gives a live repository a new name. The name it had becomes its newest old
 //! name: a call that gives it still reaches the repository, and its answer says where it
 //! moved. A name is refused if it is a repository's name, in whatever state, the trash
-//! included. If it is another repository's old name, the rename takes it, in this order:
+//! included. If it is another repository's old name, the rename takes it, in the same
+//! transaction: that repository's record without it, and the name's key to this one. A
+//! record keeps [`MAX_OLD_NAMES`] old names: a rename past them drops the oldest, whose key
+//! goes. Renaming back to an old name of its own takes nothing from another: the name
+//! leaves the old names, and the name it had enters them.
 //!
-//! 1. the record of the other repository is written without that old name; the table
-//!    changes with it, and the name reaches nothing;
-//! 2. the record of this repository is written with the new name, its old name first of
-//!    its old names; the table changes with it.
-//!
-//! A cut between the two leaves the name held by neither: the other repository lost a way
-//! to be called, as the rename asked, and the rename did not happen. So an old name is
-//! never on two records. A making takes an old name in the same way, its step 1 before the
-//! repository moves into `repos/` ([`crate::making`]). A record keeps [`MAX_OLD_NAMES`]
-//! old names: a rename past them drops the oldest.
-//!
-//! Renaming back to an old name of its own takes nothing from another: the name leaves the
-//! old names, and the name it had enters them.
-//!
-//! The users' files name repositories by id, so a rename writes none of them; a token
+//! The users' entries name repositories by id, so a rename writes none of them; a token
 //! minted since repositories had ids names them by id too, and reaches the repository by
 //! any of its names, and never another that takes one of them ([`urd_auth::Repos::Id`]). A
 //! token that names a repository by its name reaches what that name reaches: the
@@ -81,15 +65,15 @@
 
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use urd_env::Env;
 
+use crate::copies::stored::{self, Named};
+use crate::copies::{ChangeError, Copies, Step, Tx, View};
 use crate::folder::{self, FolderError};
 use crate::names::RepoName;
-use crate::registry::{Entry, Holder, MAX_OLD_NAMES, Record, Registry, RepoId};
-use crate::users::{self, UsersError, seconds};
+use crate::registry::{MAX_OLD_NAMES, Record, Registry, RepoId};
 
 /// How often the server sweeps the trash.
 pub const SWEEP_EVERY: Duration = Duration::from_hours(1);
@@ -127,42 +111,85 @@ impl From<FolderError> for LifeError {
     }
 }
 
-/// Writes `record` over the record of its repository in the data folder `dir`, durably,
-/// then puts it in `registry`: the one step of every change here.
-async fn write<E: Env>(
-    env: &E,
-    dir: &Path,
-    registry: &Registry,
-    record: Record,
-) -> Result<Record, LifeError> {
-    folder::write_record(env, dir, &record).await?;
-    registry.insert(Entry {
-        record: record.clone(),
-        pending: false,
-    });
-    Ok(record)
+impl From<ChangeError<Self>> for LifeError {
+    fn from(error: ChangeError<Self>) -> Self {
+        match error {
+            ChangeError::Refused(refused) => refused,
+            ChangeError::Failed(why) => Self::Failed(why),
+        }
+    }
 }
 
-/// Deletes the repository `id`, live, to the trash: its record says when. Gives its record.
+/// The record of the repository `id` in `view`, if `state` keeps it.
+fn record_in(
+    view: &View<'_>,
+    id: RepoId,
+    state: impl Fn(&Record) -> bool,
+) -> Result<Record, LifeError> {
+    view.record(id)
+        .filter(|record| state(record))
+        .ok_or(LifeError::NotFound)
+}
+
+/// Whether `record` is live: neither in the trash nor being purged.
+fn live(record: &Record) -> bool {
+    record.deleted.is_none() && !record.purging
+}
+
+/// Whether `record` is in the trash, and its purge did not begin.
+fn trashed(record: &Record) -> bool {
+    record.deleted.is_some() && !record.purging
+}
+
+/// Writes `record` over the record of its repository in the directory of `copies`, if the
+/// repository `id` is as `state` keeps it, the record made by `change` from the one there;
+/// as a change that takes rights away if `removes`. Gives the record written, or the one
+/// there if `change` gives it back unchanged.
+async fn write(
+    copies: &Copies,
+    id: RepoId,
+    state: impl Fn(&Record) -> bool,
+    change: impl Fn(&Record) -> Record,
+    removes: bool,
+) -> Result<Record, LifeError> {
+    let written = copies
+        .change(|view| {
+            let record = match record_in(view, id, &state) {
+                Ok(record) => record,
+                Err(refused) => return Step::Refuse(refused),
+            };
+            let changed = change(&record);
+            if changed == record {
+                return Step::Done(record);
+            }
+            let mut tx = Tx::new();
+            tx.put(
+                view,
+                stored::record_key(id),
+                stored::encode_record(&changed),
+            );
+            if removes {
+                tx.removes();
+            }
+            Step::Write(tx, changed)
+        })
+        .await?;
+    Ok(written)
+}
+
+/// Deletes the repository `id`, live, to the trash, at `now`, in seconds since 1970: its
+/// record says when. Gives its record.
 ///
 /// # Errors
 ///
-/// [`LifeError::NotFound`] if it is not live; [`LifeError::Failed`] if the disk fails.
-pub(crate) async fn delete<E: Env>(
-    env: &E,
-    dir: &Path,
-    registry: &Registry,
-    id: RepoId,
-) -> Result<Record, LifeError> {
-    let entry = registry
-        .by_id(id)
-        .filter(|entry| entry.is_live())
-        .ok_or(LifeError::NotFound)?;
-    let record = Record {
-        deleted: Some(seconds(env)),
-        ..entry.record.clone()
+/// [`LifeError::NotFound`] if it is not live; [`LifeError::Failed`] if the directory
+/// fails.
+pub(crate) async fn delete(copies: &Copies, id: RepoId, now: u64) -> Result<Record, LifeError> {
+    let deleted = |record: &Record| Record {
+        deleted: Some(now),
+        ..record.clone()
     };
-    let record = write(env, dir, registry, record).await?;
+    let record = write(copies, id, live, deleted, true).await?;
     tracing::info!(target: "urdd::lifecycle", repo = record.name.as_str(), id = %id, "deleted: in the trash");
     Ok(record)
 }
@@ -173,115 +200,228 @@ pub(crate) async fn delete<E: Env>(
 /// # Errors
 ///
 /// [`LifeError::NotFound`] if it is neither in the trash nor live; [`LifeError::Failed`] if
-/// the disk fails.
-pub(crate) async fn restore<E: Env>(
-    env: &E,
-    dir: &Path,
-    registry: &Registry,
-    id: RepoId,
-) -> Result<Record, LifeError> {
-    let entry = registry
-        .by_id(id)
-        .filter(|entry| entry.is_trashed() || entry.is_live())
-        .ok_or(LifeError::NotFound)?;
-    if entry.is_live() {
-        return Ok(entry.record.clone());
-    }
-    let record = Record {
+/// the directory fails.
+pub(crate) async fn restore(copies: &Copies, id: RepoId) -> Result<Record, LifeError> {
+    let restored = |record: &Record| Record {
         deleted: None,
-        ..entry.record.clone()
+        ..record.clone()
     };
-    let record = write(env, dir, registry, record).await?;
+    let either = |record: &Record| live(record) || trashed(record);
+    let record = write(copies, id, either, restored, false).await?;
     tracing::info!(target: "urdd::lifecycle", repo = record.name.as_str(), id = %id, "restored from the trash");
     Ok(record)
 }
 
+/// Makes the repository `id`, live, public or private. Gives its record.
+///
+/// # Errors
+///
+/// [`LifeError::NotFound`] if it is not live; [`LifeError::Failed`] if the directory
+/// fails.
+pub(crate) async fn set_public(
+    copies: &Copies,
+    id: RepoId,
+    public: bool,
+) -> Result<Record, LifeError> {
+    let set = |record: &Record| Record {
+        public,
+        ..record.clone()
+    };
+    write(copies, id, live, set, !public).await
+}
+
 /// Begins the purge of the repository `id`, live or in the trash: step 1, its record says
-/// `purging`. Gives its record. The caller closes the repository if it holds it open, then
-/// finishes the purge ([`finish_purge`]).
+/// `purging`. Gives its record. The server that holds it finishes the purge
+/// ([`finish_purge`]).
 ///
 /// # Errors
 ///
 /// [`LifeError::NotFound`] if it is neither live nor in the trash; [`LifeError::Failed`] if
-/// the disk fails.
-pub(crate) async fn begin_purge<E: Env>(
-    env: &E,
-    dir: &Path,
-    registry: &Registry,
-    id: RepoId,
-) -> Result<Record, LifeError> {
-    let entry = registry
-        .by_id(id)
-        .filter(|entry| entry.is_live() || entry.is_trashed())
-        .ok_or(LifeError::NotFound)?;
-    let record = Record {
+/// the directory fails.
+pub(crate) async fn begin_purge(copies: &Copies, id: RepoId) -> Result<Record, LifeError> {
+    let purging = |record: &Record| Record {
         purging: true,
-        ..entry.record.clone()
+        ..record.clone()
     };
-    let record = write(env, dir, registry, record).await?;
+    let either = |record: &Record| live(record) || trashed(record);
+    let record = write(copies, id, either, purging, true).await?;
     tracing::info!(target: "urdd::lifecycle", repo = record.name.as_str(), id = %id, "purging");
     Ok(record)
 }
 
-/// Finishes the purge of the repository `id`, which [`begin_purge`] began and no one holds
-/// open: steps 2 to 4, the users' files written without it, its directory removed, the
-/// table without it.
+/// Finishes the purge of the repository `id`, which [`begin_purge`] began, held in the data
+/// folder `dir` and open to no call: steps 2 to 4, each user's entry written without it,
+/// its data removed, its record and names deleted.
 ///
 /// # Errors
 ///
-/// [`LifeError::Failed`] if the disk fails: the next start finishes the purge.
+/// [`LifeError::NotFound`] if its purge did not begin; [`LifeError::Failed`] if the disk
+/// or the directory fails: the next start finishes the purge.
 pub(crate) async fn finish_purge<E: Env>(
     env: &E,
     dir: &Path,
-    registry: &Arc<Registry>,
+    copies: &Copies,
     id: RepoId,
 ) -> Result<(), LifeError> {
-    let name = registry
-        .by_id(id)
-        .filter(|entry| entry.record.purging)
-        .map(|entry| entry.record.name.as_str().to_owned())
+    let name = copies
+        .view(|view| view.record(id))
+        .filter(|record| record.purging)
+        .map(|record| record.name.as_str().to_owned())
         .ok_or(LifeError::NotFound)?;
-    users::rewrite(env, dir, registry)
-        .await
-        .map_err(|error: UsersError| LifeError::Failed(error.to_string()))?;
+    let hex = id.to_string();
+    let named: Vec<String> = copies.view(|view| {
+        view.users()
+            .filter(|(_, entry)| contains(&entry.value, hex.as_bytes()))
+            .filter_map(|(key, _)| stored::user_of_key(key).ok())
+            .map(|name| name.as_str().to_owned())
+            .collect()
+    });
+    for user in named {
+        without(copies, &user, &hex).await?;
+    }
     folder::discard(env, dir, id).await?;
-    registry.remove(id);
+    copies
+        .change(|view| {
+            let Some(record) = view.record(id) else {
+                return Step::Done(());
+            };
+            let mut tx = Tx::new();
+            tx.delete(view, stored::record_key(id));
+            for (key, _) in stored::names_of(&record) {
+                let ours = view
+                    .entry(&key)
+                    .and_then(|entry| Named::decode(&entry.value).ok())
+                    .is_some_and(|named| named.id() == id);
+                if ours {
+                    tx.delete(view, key);
+                }
+            }
+            Step::<(), LifeError>::Write(tx, ())
+        })
+        .await?;
     tracing::info!(target: "urdd::lifecycle", repo = name, id = %id, "purged");
     Ok(())
 }
 
-/// Renames the repository `id`, live, `to`: see the [module documentation](self), which
-/// says the order of its writes. Gives its record.
+/// Writes the entry of the user `user` without the repository of the id `hex`, which is
+/// being purged: as the copy reads it, which leaves out a repository being purged.
+async fn without(copies: &Copies, user: &str, hex: &str) -> Result<(), LifeError> {
+    copies
+        .change(|view| {
+            let key = stored::user_key(user);
+            let Some(entry) = view.entry(&key) else {
+                return Step::Done(());
+            };
+            if !contains(&entry.value, hex.as_bytes()) {
+                return Step::Done(());
+            }
+            let rewritten = match view.user(user) {
+                Some(Ok(found)) => stored::encode_user(&found, view.registry()),
+                Some(Err(why)) => return Step::Refuse(LifeError::Failed(why)),
+                None => return Step::Done(()),
+            };
+            match rewritten {
+                Ok(value) => {
+                    let mut tx = Tx::new();
+                    tx.put(view, key, value);
+                    Step::Write(tx, ())
+                }
+                Err(error) => Step::Refuse(LifeError::Failed(error.to_string())),
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+/// Whether `haystack` holds `needle`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Renames the repository `id`, live, `to`: see the [module documentation](self). Gives
+/// its record.
 ///
 /// # Errors
 ///
 /// [`LifeError::NotFound`] if it is not live; [`LifeError::Taken`] if `to` is another
-/// repository's name; [`LifeError::Failed`] if the disk fails.
-pub(crate) async fn rename<E: Env>(
-    env: &E,
-    dir: &Path,
-    registry: &Registry,
+/// repository's name; [`LifeError::Failed`] if the directory fails.
+pub(crate) async fn rename(
+    copies: &Copies,
     id: RepoId,
     to: &RepoName,
 ) -> Result<Record, LifeError> {
-    let entry = registry
-        .by_id(id)
-        .filter(|entry| entry.is_live())
-        .ok_or(LifeError::NotFound)?;
-    if entry.record.name == *to {
-        return Ok(entry.record.clone());
+    let (record, from) = copies.change(|view| renaming(view, id, to)).await?;
+    if let Some(from) = from {
+        tracing::info!(
+            target: "urdd::lifecycle",
+            repo = record.name.as_str(),
+            from = from.as_str(),
+            id = %id,
+            "renamed"
+        );
     }
-    take(env, dir, registry, to, Some(id)).await?;
-    let record = renamed(&entry.record, to);
-    let record = write(env, dir, registry, record).await?;
-    tracing::info!(
-        target: "urdd::lifecycle",
-        repo = record.name.as_str(),
-        from = entry.record.name.as_str(),
-        id = %id,
-        "renamed"
-    );
     Ok(record)
+}
+
+/// The step of the rename of the repository `id` to `to`, from `view`: the record written,
+/// and the name it had.
+fn renaming(
+    view: &View<'_>,
+    id: RepoId,
+    to: &RepoName,
+) -> Step<(Record, Option<RepoName>), LifeError> {
+    let record = match record_in(view, id, live) {
+        Ok(record) => record,
+        Err(refused) => return Step::Refuse(refused),
+    };
+    if record.name == *to {
+        return Step::Done((record, None));
+    }
+    let mut tx = Tx::new();
+    match view.named(to.as_str()) {
+        None => {}
+        Some(Named::Name(other)) => return Step::Refuse(LifeError::Taken(other)),
+        Some(Named::Old(other)) if other == id => {}
+        Some(Named::Old(other)) => {
+            let Some(mut had) = view.record(other) else {
+                return Step::Refuse(LifeError::Failed("a name of no record".to_owned()));
+            };
+            had.old_names.retain(|old| old != to);
+            tx.put(view, stored::record_key(other), stored::encode_record(&had));
+            tracing::info!(
+                target: "urdd::lifecycle",
+                name = to.as_str(),
+                from = %other,
+                "an old name taken: it no longer reaches the repository that had it"
+            );
+        }
+    }
+    let renamed = renamed(&record, to);
+    tx.put(
+        view,
+        stored::name_key(to.as_str()),
+        Named::Name(id).encode(),
+    );
+    tx.put(
+        view,
+        stored::name_key(record.name.as_str()),
+        Named::Old(id).encode(),
+    );
+    for dropped in record
+        .old_names
+        .iter()
+        .filter(|old| *old != to && !renamed.old_names.contains(old))
+    {
+        tx.delete(view, stored::name_key(dropped.as_str()));
+    }
+    tx.put(
+        view,
+        stored::record_key(id),
+        stored::encode_record(&renamed),
+    );
+    Step::Write(tx, (renamed, Some(record.name)))
 }
 
 /// `record`, named `to`: the name it had first of its old names, `to` out of them, at most
@@ -297,56 +437,14 @@ fn renamed(record: &Record, to: &RepoName) -> Record {
     }
 }
 
-/// Readies the name `name` for the repository `taker`, or for one being made if `None`:
-/// refused if it is a repository's name; if it is the old name of another repository,
-/// that repository's record is written without it, durably, and the table changes with it.
-/// An old name of the taker's own is left: its rename drops it.
-///
-/// # Errors
-///
-/// [`LifeError::Taken`] if `name` is a repository's name; [`LifeError::Failed`] if the disk
-/// fails.
-pub(crate) async fn take<E: Env>(
-    env: &E,
-    dir: &Path,
-    registry: &Registry,
-    name: &RepoName,
-    taker: Option<RepoId>,
-) -> Result<(), LifeError> {
-    let holder = match registry.holder(name.as_str()) {
-        None => return Ok(()),
-        Some(Holder::Name(entry)) => return Err(LifeError::Taken(entry.record.id)),
-        Some(Holder::Old(holder)) if Some(holder) == taker => return Ok(()),
-        Some(Holder::Old(holder)) => holder,
-    };
-    let entry = registry.by_id(holder).ok_or(LifeError::NotFound)?;
-    let record = Record {
-        old_names: entry
-            .record
-            .old_names
-            .iter()
-            .filter(|old| *old != name)
-            .cloned()
-            .collect(),
-        ..entry.record.clone()
-    };
-    write(env, dir, registry, record).await?;
-    tracing::info!(
-        target: "urdd::lifecycle",
-        name = name.as_str(),
-        from = %holder,
-        "an old name taken: it no longer reaches the repository that had it"
-    );
-    Ok(())
-}
-
-/// The repositories of `registry` in the trash for `days` days or more at the time `now`,
-/// in seconds since 1970: those the sweep purges.
-pub(crate) fn expired(registry: &Registry, days: u32, now: u64) -> Vec<RepoId> {
+/// The repositories of `registry` held by the node `node` in the trash for `days` days or
+/// more at the time `now`, in seconds since 1970: those its sweep purges.
+pub(crate) fn expired(registry: &Registry, node: u64, days: u32, now: u64) -> Vec<RepoId> {
     let kept = u64::from(days).saturating_mul(DAY);
     registry
         .in_trash()
         .into_iter()
+        .filter(|entry| entry.record.holder == node)
         .filter(|entry| {
             entry
                 .record

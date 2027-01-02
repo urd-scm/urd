@@ -30,8 +30,10 @@
 //! urdd cluster status [--dir DIR]
 //! ```
 //!
-//! The commands of users change the folder's `users/` whether a server serves it or not:
-//! a server reads a user's file at each sign-in. A server takes sign-ins only at the
+//! The commands of users change the registry through the server that holds the folder,
+//! which every node serving calls reads from its next call; with none running, a server
+//! alone's on its folder, and a node of a cluster refuses them. A server takes sign-ins
+//! only at the
 //! addresses it knows as its own: `[login] addresses` in `urdd.toml`, or else the DNS names
 //! of its certificate of TLS. One that knows none, plain HTTP with no `[login] addresses`,
 //! takes no sign-in, and says so in its log at its start.
@@ -51,7 +53,14 @@
 //! its grants, live or in the trash, and asks for its name twice. `urdd repo rename` gives
 //! it a new name: the name it had still reaches it, until another repository takes it.
 //!
-//! `urdd serve` reads the folder's list of revoked tokens again on SIGHUP.
+//! `urdd token revoke <ID>` revokes a token by the id `urdd token mint` printed, and every
+//! token narrowed from it: through the server that holds the folder, which refuses it on
+//! every node once it answered; or on the folder of a server alone when none does.
+//!
+//! The repositories, the users and the revoked tokens are the registry, in the folder's
+//! directory, a cluster's for a node of one: the commands that change them go through the
+//! server that holds the folder; with none running, a server alone's are changed on its
+//! folder, and a node of a cluster refuses them.
 //!
 //! `urdd cluster` makes a cluster of data folders, each a node: `init` on the first, which
 //! holds the cluster's authority; `join-token` there, which prints a token that joins one
@@ -94,7 +103,7 @@ enum Command {
         admin: SocketAddr,
     },
     /// Serve every repository of a data folder, until SIGTERM or Ctrl-C. SIGHUP reads the
-    /// list of revoked tokens again.
+    /// revoked tokens again from the directory.
     Serve {
         /// The data folder.
         dir: PathBuf,
@@ -130,7 +139,7 @@ enum Command {
         #[command(subcommand)]
         command: KeyCommand,
     },
-    /// Make tokens, on the data folder, with no server.
+    /// Make tokens, on the data folder, with no server; revoke them.
     Token {
         #[command(subcommand)]
         command: TokenCommand,
@@ -345,6 +354,21 @@ enum TokenCommand {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
     },
+    /// Revoke tokens by their ids, as `urdd token mint` prints them, and every token
+    /// narrowed from them: through the server that holds the folder, once every node
+    /// refuses them; or on the folder of a server alone when none does.
+    Revoke {
+        /// The ids, in hexadecimal.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// How long until the tokens expire, such as 8h or 30d, after which the registry
+        /// forgets them; kept for ever if not given.
+        #[arg(long, value_parser = tokens::parse_ttl)]
+        expires_in: Option<std::time::Duration>,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -474,7 +498,7 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
                 let roles = roles.unwrap_or(urd_ca::Roles::NONE);
                 Box::pin(join_first(&env, &dir, &address, &cwd.join(file), roles)).await?;
             }
-            serve(&dir, insecure_plain).await
+            Box::pin(serve(&dir, insecure_plain)).await
         }
         Command::Cluster { command } => Box::pin(cluster(&env, command, cwd)).await,
         Command::Repo { command } => match command {
@@ -501,37 +525,61 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
             println!("{key}");
             Ok(())
         }
-        Command::Token {
-            command:
-                TokenCommand::Mint {
-                    user,
-                    repos,
-                    ops,
-                    ttl,
-                    dir,
-                },
+        Command::Token { command } => Box::pin(token(&env, command, cwd)).await,
+        Command::User { command } => user(&env, command, cwd).await,
+    }
+}
+
+/// Runs the command of tokens `command`, with relative paths from `cwd`: a minting or a
+/// revocation.
+async fn token(env: &RealEnv, command: TokenCommand, cwd: &Path) -> Result<(), String> {
+    match command {
+        TokenCommand::Mint {
+            user,
+            repos,
+            ops,
+            ttl,
+            dir,
         } => {
             let dir = cwd.join(dir);
-            let repos = Box::pin(tokens::by_id(&env, &dir, &repos))
+            let repos = Box::pin(tokens::by_id(env, &dir, &repos))
                 .await
                 .map_err(|error| error.to_string())?;
             let token = match (ops.as_slice(), repos.as_slice()) {
                 ([tokens::Allows::Op(op)], [repo]) if *repo != Repos::Created => {
-                    Box::pin(tokens::mint(&env, &dir, &user, repo, *op, ttl)).await
+                    Box::pin(tokens::mint(env, &dir, &user, repo, *op, ttl)).await
                 }
                 (ops, repos) => {
-                    Box::pin(tokens::mint_allowing(&env, &dir, &user, ops, repos, ttl)).await
+                    Box::pin(tokens::mint_allowing(env, &dir, &user, ops, repos, ttl)).await
                 }
             }
             .map_err(|error| error.to_string())?;
             let ids = token.ids().map_err(|error| error.to_string())?;
             println!("{}", token.as_str());
             if let Some(id) = ids.first() {
-                eprintln!("id {id}: write it in the folder's revoked file to revoke the token");
+                eprintln!("id {id}: `urdd token revoke {id}` revokes the token");
             }
             Ok(())
         }
-        Command::User { command } => user(&env, command, cwd).await,
+        TokenCommand::Revoke {
+            ids,
+            expires_in,
+            dir,
+        } => {
+            let expires =
+                expires_in.map_or(0, |ttl| users::seconds(env).saturating_add(ttl.as_secs()));
+            let (revoked, done) = Box::pin(admin::revoke(env, &cwd.join(dir), &ids, expires))
+                .await
+                .map_err(|error| error.to_string())?;
+            eprintln!(
+                "revoked {revoked} token(s) not revoked before{}",
+                match done {
+                    Done::ByServer => ", through the server: every node refuses them",
+                    Done::OnFolder => ", on the folder",
+                }
+            );
+            Ok(())
+        }
     }
 }
 
@@ -922,10 +970,10 @@ async fn serve(dir: &Path, insecure_plain: bool) -> Result<(), String> {
     outcome
 }
 
-/// Reads the list of revoked tokens again at each SIGHUP, as long as the server runs: the
-/// handler is set at once, the reading done on a task of its own.
+/// Reads the revoked tokens again from the directory at each SIGHUP, as long as the server
+/// runs: the handler is set at once, the reading done on a task of its own.
 #[cfg(unix)]
-fn reload_on_hangup(revocations: Revocations<RealEnv>) -> Option<tokio::task::JoinHandle<()>> {
+fn reload_on_hangup(revocations: Revocations) -> Option<tokio::task::JoinHandle<()>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hangup = match signal(SignalKind::hangup()) {
         Ok(hangup) => hangup,
@@ -937,9 +985,13 @@ fn reload_on_hangup(revocations: Revocations<RealEnv>) -> Option<tokio::task::Jo
     Some(tokio::spawn(async move {
         while hangup.recv().await.is_some() {
             match revocations.reload().await {
-                Ok(len) => tracing::info!(revoked = len, "read the revoked tokens again"),
+                Ok(len) => tracing::info!(
+                    revoked = len,
+                    "read the revoked tokens again from the directory: `urdd token revoke` \
+                     revokes one"
+                ),
                 Err(error) => tracing::warn!(
-                    "can't read the revoked tokens again, the list before stays: {error}"
+                    "can't read the revoked tokens again, those before stay: {error}"
                 ),
             }
         }
@@ -948,7 +1000,7 @@ fn reload_on_hangup(revocations: Revocations<RealEnv>) -> Option<tokio::task::Jo
 
 /// Without SIGHUP, revoked tokens are read at the start alone.
 #[cfg(not(unix))]
-fn reload_on_hangup(_: Revocations<RealEnv>) -> Option<tokio::task::JoinHandle<()>> {
+fn reload_on_hangup(_: Revocations) -> Option<tokio::task::JoinHandle<()>> {
     None
 }
 

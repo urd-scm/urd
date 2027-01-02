@@ -4,19 +4,21 @@
 //! |---|---|
 //! | `urdd.toml` | the configuration (see [`crate::config`]); a folder without it is none |
 //! | `root.key` | the server's private key, which signs its tokens: readable by its owner alone |
-//! | `revoked` | the ids of revoked tokens, one per line: read at the start, and again on SIGHUP |
+//! | `revoked` | the ids of revoked tokens, one per line, of a folder made by an older version: imported into the directory at the first start of this one, then read no more |
 //! | `node` | the server's node in the group of each of its repositories: a number not zero, in hexadecimal, drawn at random at the first start or making, never changed |
 //! | `lock` | the folder's lock: a server holds it alone for as long as it serves the folder, and a command that makes a repository without a server holds it while it does |
 //! | `serving` | the addresses of the server that holds the folder, for the commands that ask it to make or list repositories |
 //! | `tmp/` | repositories being made, moved into `repos/` once whole, and being removed |
-//! | `repos/` | the repositories: `repos/<id>/`, each with its record (see [`crate::registry`]) |
-//! | `cluster/` | the server's node of a cluster: its certificate and key, and the authority's (see [`urd_ca::store`]); and its replica of the cluster's directory, made at its first start, a cluster of one for a server alone (see [`urd_raft::cluster`]) |
-//! | `users/` | the users (see [`crate::users`]) |
+//! | `repos/` | the data of the repositories this server holds: `repos/<id>/` (see [`crate::registry`]) |
+//! | `cluster/` | the server's node of a cluster: its certificate and key, and the authority's (see [`urd_ca::store`]); and its replica of the cluster's directory, made at its first start, a cluster of one for a server alone (see [`urd_raft::cluster`]), which holds the registry: the records of the repositories, the users and the revoked tokens (see [`crate::copies`]) |
+//! | `users/` | the users of a folder made by an older version (see [`crate::users`]): imported into the directory at the first start of this one, then read no more |
+//! | `imported` | the mark of that import (see [`crate::copies::import`]) |
 //!
 //! **A repository** `repos/<id>/` is laid out as the `.urd` directory of a local
 //! repository, without a working copy: its stores in `store/`, the directory `urd-local`
-//! owns, with the engine's state in them; beside them, its record `repo.toml`, which names
-//! it. So a local command reaches it through a `.urd` that links to it, and the lock of
+//! owns, with the engine's state in them; its record, which names it, is in the directory
+//! (a folder of an older version has it as `repo.toml` beside the stores, imported and then
+//! read no more). So a local command reaches it through a `.urd` that links to it, and the lock of
 //! `store/` keeps a local command and a server from holding it at once. A server that
 //! holds it open also holds the lock of the empty file `served`, which a local command
 //! refused by the lock looks at to say why.
@@ -37,17 +39,17 @@
 //! A server keeps only its public half.
 //!
 //! **A repository is made whole, then moved into place**, then made. Its stores and the
-//! engine's state are made in `tmp/<id>/`, each step durable, with its record and the
-//! marker `pending`; then the directory is renamed into `repos/`, whose entry is made
-//! durable; then its first grants are written, and the marker removed (see
-//! [`crate::making`]). A crash leaves either nothing in `repos/`, or a repository being
-//! made, which the next start removes with its grants ([`prepare`]), or a whole one: never
-//! a half-made repository that a call reaches.
+//! engine's state are made in `tmp/<id>/`, each step durable, with the marker `pending`;
+//! then the directory is renamed into `repos/`, whose entry is made durable; then its
+//! record and first grants are written in the directory, in one transaction, and the
+//! marker removed (see [`crate::making`]). A crash leaves either nothing in `repos/`, or a
+//! repository being made, which the next start removes if the directory holds no record
+//! of it ([`crate::holding`]), or a whole one: never a half-made repository that a call
+//! reaches.
 
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use urd_auth::{Revoked, RootKey};
 use urd_engine::{Engine, OpenError as EngineOpenError};
@@ -56,8 +58,7 @@ use urd_local::{FORMAT_FILE, Local, Options};
 
 use crate::config::{self, Config, ConfigError};
 use crate::names::RepoName;
-use crate::registry::{PENDING_FILE, RECORD_FILE, Record, Registry, RepoId};
-use crate::users;
+use crate::registry::{PENDING_FILE, Registry, RepoId};
 
 /// The directory of the repositories.
 pub const REPOS_DIR: &str = "repos";
@@ -79,12 +80,6 @@ const MAX_NODE_LEN: u64 = 64;
 
 /// The most bytes read of the key's file, or of the list of revoked tokens.
 const MAX_LIST_LEN: u64 = 1 << 20;
-
-/// What a new list of revoked tokens holds: how to write it.
-const REVOKED_HEADER: &str = "# Revoked tokens: the id of a token per line, in hexadecimal, as `urdd token \
-                              mint` prints it.\n\
-                              # A server reads this file at its start, and again on SIGHUP. \
-                              The id of a token revokes every token narrowed from it.\n";
 
 /// The file of the server's node in the groups of its repositories.
 pub const NODE_FILE: &str = "node";
@@ -212,8 +207,8 @@ impl fmt::Display for CreateError {
 impl std::error::Error for CreateError {}
 
 /// Makes a data folder in `dir`, which is made if missing, with its parents: its
-/// configuration `config`, a new private key drawn from the randomness of `env`, an empty
-/// list of revoked tokens, and the directories of its repositories. Each step is durable
+/// configuration `config`, a new private key drawn from the randomness of `env`, and the
+/// directories of its repositories. Each step is durable
 /// before the next, the configuration last: a making cut short is made again, with another
 /// key, no token having been made with the first.
 ///
@@ -238,7 +233,6 @@ pub async fn init<E: Env>(env: &E, dir: &Path, config: &Config) -> Result<(), Fo
         let mut secret = key.to_text();
         secret.push('\n');
         write_whole(&fs, &dir.join(KEY_FILE), secret.as_bytes(), true)?;
-        write_file(&fs, &dir.join(REVOKED_FILE), REVOKED_HEADER.as_bytes())?;
         write_file(&fs, &file, text.as_bytes())
     })
     .await
@@ -268,7 +262,8 @@ pub async fn read_key<E: Env>(env: &E, dir: &Path) -> Result<RootKey, FolderErro
     })
 }
 
-/// The list of revoked tokens of the data folder `dir`: none if it has no list.
+/// The list of revoked tokens of the data folder `dir`, as an older version kept it, to
+/// import: none if it has no list.
 ///
 /// # Errors
 ///
@@ -631,7 +626,7 @@ pub fn repo_dir(dir: &Path, id: RepoId) -> PathBuf {
 }
 
 /// The directory of the repository `name` in the data folder `dir`, if it holds one, as
-/// the records say: for the commands and the tests that reach a repository's stores.
+/// the registry says: for the commands and the tests that reach a repository's stores.
 ///
 /// # Errors
 ///
@@ -647,89 +642,21 @@ pub async fn find<E: Env>(
         .map(|entry| repo_dir(dir, entry.record.id)))
 }
 
-/// Readies the data folder `dir` for a server, or for a command that holds its lock: the
-/// start. Converts the repositories by name to repositories by id, each moved whole to its
-/// directory once its record is written, so that a cut conversion is finished by the next
-/// start, and a converted folder converts nothing; reads the records; writes every user's
-/// file by ids, without the repositories being made and those being purged, whose grants
-/// and key scopes go so; then removes those repositories, and what `tmp/` holds. So a
-/// start finishes every purge a cut left ([`crate::lifecycle`]). Each step is idempotent:
-/// a start cut short is finished by the next.
-///
-/// # Errors
-///
-/// [`FolderError::Io`] if the disk fails; [`FolderError::Invalid`] for a record that does
-/// not read, or a name two records hold.
-pub async fn prepare<E: Env>(env: &E, dir: &Path) -> Result<Arc<Registry>, FolderError> {
-    let (converting, at) = (env.clone(), dir.to_path_buf());
-    let loaded = env
-        .blocking(move || {
-            crate::convert::convert(&converting, &at)?;
-            Registry::load_now(converting.fs(), &at)
-        })
-        .await?;
-    let (registry, pending, purging) = (loaded.registry, loaded.pending, loaded.purging);
-    let registry = Arc::new(registry);
-    users::rewrite(env, dir, &registry)
-        .await
-        .map_err(|error| match error {
-            users::UsersError::Folder(error) => error,
-            error => FolderError::Invalid {
-                file: users::users_dir(dir),
-                why: error.to_string(),
-            },
-        })?;
-    let (fs, at) = (env.fs().clone(), dir.to_path_buf());
-    env.blocking(move || {
-        for id in pending {
-            discard_now(&fs, &at, id)?;
-            tracing::warn!(id = %id, "removed a repository whose making was cut short");
-        }
-        for id in purging {
-            discard_now(&fs, &at, id)?;
-            tracing::warn!(target: "urdd::lifecycle", id = %id, "purged: a cut had left its purge unfinished");
-        }
-        clear_tmp(&fs, &at)
-    })
-    .await?;
-    Ok(registry)
-}
-
-/// The table of the repositories of the data folder `dir`, for a command: readied first
-/// ([`prepare`]) if no server holds the folder, read as it is if one does.
-///
-/// # Errors
-///
-/// As [`prepare`].
-pub async fn registry<E: Env>(env: &E, dir: &Path) -> Result<Arc<Registry>, FolderError> {
-    match try_lock(env, dir).await? {
-        Some(lock) => {
-            let ready = prepare(env, dir).await;
-            drop(lock);
-            ready
-        }
-        None => Ok(Arc::new(Registry::load(env, dir).await?)),
-    }
-}
-
-/// Makes the repository of `record` in the data folder `dir`, being made: its stores and
-/// the engine's state in `tmp/<id>/`, each step durable, with the marker `pending` and its
-/// record. Moving it to `repos/<id>/` ([`enter`]), then removing the marker ([`finish`]),
-/// makes it.
+/// Makes the repository `id` in the data folder `dir`, being made: its stores and the
+/// engine's state in `tmp/<id>/`, each step durable, with the marker `pending`. Moving it
+/// to `repos/<id>/` ([`enter`]), writing its record in the directory, then removing the
+/// marker ([`finish`]), makes it.
 ///
 /// A cut before the move leaves `tmp/<id>/`, which the next start clears; after it, a
-/// repository being made, which the next start removes ([`prepare`]).
+/// repository being made, which the next start removes unless the directory holds its
+/// record ([`crate::holding`]).
 ///
 /// # Errors
 ///
 /// [`CreateError::Failed`] if the disk or a store fails.
-pub(crate) async fn create<E: Env>(
-    env: &E,
-    dir: &Path,
-    record: &Record,
-) -> Result<(), CreateError> {
+pub(crate) async fn create<E: Env>(env: &E, dir: &Path, id: RepoId) -> Result<(), CreateError> {
     let failed = |why: String| CreateError::Failed { why };
-    let tmp = dir.join(TMP_DIR).join(record.id.to_string());
+    let tmp = dir.join(TMP_DIR).join(id.to_string());
     let (fs, at) = (env.fs().clone(), tmp.clone());
     env.blocking(move || make_dirs(&fs, &at))
         .await
@@ -746,13 +673,10 @@ pub(crate) async fn create<E: Env>(
     let closed = local.close().await;
     made.map_err(|error: EngineOpenError| failed(error.to_string()))?;
     closed.map_err(|error| failed(error.to_string()))?;
-    let (fs, text) = (env.fs().clone(), record.to_toml());
-    env.blocking(move || -> Result<(), FolderError> {
-        write_file(&fs, &tmp.join(PENDING_FILE), b"")?;
-        write_file(&fs, &tmp.join(RECORD_FILE), text.as_bytes())
-    })
-    .await
-    .map_err(|error| failed(error.to_string()))
+    let fs = env.fs().clone();
+    env.blocking(move || write_file(&fs, &tmp.join(PENDING_FILE), b""))
+        .await
+        .map_err(|error| failed(error.to_string()))
 }
 
 /// Moves the repository `id` being made from `tmp/<id>/` to `repos/<id>/` in the data
@@ -775,25 +699,6 @@ pub(crate) async fn enter<E: Env>(env: &E, dir: &Path, id: RepoId) -> Result<(),
         Ok(())
     })
     .await
-}
-
-/// Writes `record` over the record of its repository in the data folder `dir`, whole.
-///
-/// # Errors
-///
-/// [`FolderError::Io`] if the disk fails.
-pub(crate) async fn write_record<E: Env>(
-    env: &E,
-    dir: &Path,
-    record: &Record,
-) -> Result<(), FolderError> {
-    let (fs, file, text) = (
-        env.fs().clone(),
-        repo_dir(dir, record.id).join(RECORD_FILE),
-        record.to_toml(),
-    );
-    env.blocking(move || write_file(&fs, &file, text.as_bytes()))
-        .await
 }
 
 /// Makes the repository `id` of the data folder `dir`, being made: removes its marker
@@ -825,7 +730,7 @@ pub(crate) async fn discard<E: Env>(env: &E, dir: &Path, id: RepoId) -> Result<(
 }
 
 /// As [`discard`], on this thread.
-fn discard_now<F: Fs>(fs: &F, dir: &Path, id: RepoId) -> Result<(), FolderError> {
+pub(crate) fn discard_now<F: Fs>(fs: &F, dir: &Path, id: RepoId) -> Result<(), FolderError> {
     let (from, to) = (repo_dir(dir, id), dir.join(TMP_DIR).join(id.to_string()));
     remove_all(fs, &to)?;
     match fs.rename(&from, &to) {
@@ -841,7 +746,7 @@ fn discard_now<F: Fs>(fs: &F, dir: &Path, id: RepoId) -> Result<(), FolderError>
 
 /// Removes what `tmp/` of the data folder `dir` holds: repositories whose making or
 /// removal was cut short.
-fn clear_tmp<F: Fs>(fs: &F, dir: &Path) -> Result<(), FolderError> {
+pub(crate) fn clear_tmp<F: Fs>(fs: &F, dir: &Path) -> Result<(), FolderError> {
     let tmp = dir.join(TMP_DIR);
     let entries = match fs.read_dir(&tmp) {
         Ok(entries) => entries,

@@ -298,18 +298,24 @@ impl<E: Env, A: RepoApi + 'static> pb::Repos for Service<E, A> {
     ) -> impl Future<Output = ServiceResult<pb::CreateResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let token = Self::token(&context)?;
-            let (caller, admin) = self.maker(token)?;
-            let making = making(&request, &caller.user, admin)?;
-            let id = self
-                .repos
-                .create(&making)
+            let (request, context) = (&request, &context);
+            self.repos
+                .copies()
+                .refusing(|| async move {
+                    let token = Self::token(context)?;
+                    let (caller, admin) = self.maker(token)?;
+                    let making = making(request, &caller.user, admin)?;
+                    let id = self
+                        .repos
+                        .create(&making)
+                        .await
+                        .map_err(|error| refused(&request.name, &caller.user, error))?;
+                    Response::ok(pb::CreateResponse {
+                        id: id.to_string(),
+                        ..Default::default()
+                    })
+                })
                 .await
-                .map_err(|error| refused(&request.name, &caller.user, error))?;
-            Response::ok(pb::CreateResponse {
-                id: id.to_string(),
-                ..Default::default()
-            })
         }
     }
 
@@ -320,45 +326,52 @@ impl<E: Env, A: RepoApi + 'static> pb::Repos for Service<E, A> {
     ) -> impl Future<Output = ServiceResult<pb::ListResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let token = Self::token(&context)?;
-            let caller = self
-                .verifier
-                .caller(token, self.env.now())
-                .map_err(|refusal| ConnectError::unauthenticated(refusal.to_string()))?;
-            let limit = match request.limit {
-                0 => MAX_PAGE,
-                limit => limit.min(MAX_PAGE),
-            };
-            let made =
-                |entry: &Entry| !caller.user.is_empty() && entry.record.made_by == caller.user;
-            let now = self.env.now();
-            // The trash, to those who manage each repository of it; the live ones, to those
-            // who read them.
-            let keep = |entry: &Entry| {
-                let name = entry.record.name.as_str();
-                let kept = !request.made || made(entry);
-                kept && if request.trashed {
-                    let id = entry.record.id.to_string();
-                    let target = Target::Known { name, id: &id };
-                    self.verifier.check_manage(token, target, now).is_ok()
-                } else {
-                    self.reads(token, name, entry)
-                }
-            };
-            let (page, more) = self.repos.registry().list(
-                (request.after.as_deref(), limit as usize),
-                request.trashed,
-                keep,
-            );
-            let repositories = page
-                .iter()
-                .map(|entry| Self::listed(&entry.record, &caller.user))
-                .collect();
-            Response::ok(pb::ListResponse {
-                repositories,
-                more,
-                ..Default::default()
-            })
+            let (request, context) = (&request, &context);
+            self.repos
+                .copies()
+                .refusing(|| async move {
+                    let token = Self::token(context)?;
+                    let caller = self
+                        .verifier
+                        .caller(token, self.env.now())
+                        .map_err(|refusal| ConnectError::unauthenticated(refusal.to_string()))?;
+                    let limit = match request.limit {
+                        0 => MAX_PAGE,
+                        limit => limit.min(MAX_PAGE),
+                    };
+                    let made = |entry: &Entry| {
+                        !caller.user.is_empty() && entry.record.made_by == caller.user
+                    };
+                    let now = self.env.now();
+                    // The trash, to those who manage each repository of it; the live ones, to those
+                    // who read them.
+                    let keep = |entry: &Entry| {
+                        let name = entry.record.name.as_str();
+                        let kept = !request.made || made(entry);
+                        kept && if request.trashed {
+                            let id = entry.record.id.to_string();
+                            let target = Target::Known { name, id: &id };
+                            self.verifier.check_manage(token, target, now).is_ok()
+                        } else {
+                            self.reads(token, name, entry)
+                        }
+                    };
+                    let (page, more) = self.repos.registry().list(
+                        (request.after.as_deref(), limit as usize),
+                        request.trashed,
+                        keep,
+                    );
+                    let repositories = page
+                        .iter()
+                        .map(|entry| Self::listed(&entry.record, &caller.user))
+                        .collect();
+                    Response::ok(pb::ListResponse {
+                        repositories,
+                        more,
+                        ..Default::default()
+                    })
+                })
+                .await
         }
     }
 
@@ -369,43 +382,49 @@ impl<E: Env, A: RepoApi + 'static> pb::Repos for Service<E, A> {
     ) -> impl Future<Output = ServiceResult<pb::SetPublicResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let token = Self::token(&context)?;
-            let name = request.name.as_str();
-            let now = self.env.now();
-            let Some(entry) = self.repos.registry().resolve(name) else {
-                self.verifier
-                    .caller(token, now)
-                    .map_err(|refusal| ConnectError::unauthenticated(refusal.to_string()))?;
-                return Err(not_found(name));
-            };
-            let id = entry.record.id.to_string();
-            let allowed = self.check(token, name, &entry, Op::Admin).or_else(|_| {
-                let target = Target::Known { name, id: &id };
-                self.verifier.check_users(token, target, now)
-            });
-            let caller = match allowed {
-                Err(Refusal::Unauthenticated(why)) => {
-                    return Err(ConnectError::unauthenticated(why));
-                }
-                Ok(caller) => caller,
-                Err(Refusal::Denied(_)) if self.reads(token, name, &entry) => {
-                    return Err(ConnectError::permission_denied(format!(
-                        "the token neither administers {name:?} nor manages its users"
-                    )));
-                }
-                Err(Refusal::Denied(_)) => return Err(not_found(name)),
-            };
+            let (request, context) = (&request, &context);
             self.repos
-                .set_public(entry.record.id, request.public)
+                .copies()
+                .refusing(|| async move {
+                    let token = Self::token(context)?;
+                    let name = request.name.as_str();
+                    let now = self.env.now();
+                    let Some(entry) = self.repos.registry().resolve(name) else {
+                        self.verifier.caller(token, now).map_err(|refusal| {
+                            ConnectError::unauthenticated(refusal.to_string())
+                        })?;
+                        return Err(not_found(name));
+                    };
+                    let id = entry.record.id.to_string();
+                    let allowed = self.check(token, name, &entry, Op::Admin).or_else(|_| {
+                        let target = Target::Known { name, id: &id };
+                        self.verifier.check_users(token, target, now)
+                    });
+                    let caller = match allowed {
+                        Err(Refusal::Unauthenticated(why)) => {
+                            return Err(ConnectError::unauthenticated(why));
+                        }
+                        Ok(caller) => caller,
+                        Err(Refusal::Denied(_)) if self.reads(token, name, &entry) => {
+                            return Err(ConnectError::permission_denied(format!(
+                                "the token neither administers {name:?} nor manages its users"
+                            )));
+                        }
+                        Err(Refusal::Denied(_)) => return Err(not_found(name)),
+                    };
+                    self.repos
+                        .set_public(entry.record.id, request.public)
+                        .await
+                        .map_err(|error| ConnectError::unavailable(error.to_string()))?;
+                    tracing::info!(
+                        by = caller.user,
+                        repo = name,
+                        public = request.public,
+                        "set"
+                    );
+                    Response::ok(pb::SetPublicResponse::default())
+                })
                 .await
-                .map_err(|error| ConnectError::unavailable(error.to_string()))?;
-            tracing::info!(
-                by = caller.user,
-                repo = name,
-                public = request.public,
-                "set"
-            );
-            Response::ok(pb::SetPublicResponse::default())
         }
     }
 
@@ -416,30 +435,36 @@ impl<E: Env, A: RepoApi + 'static> pb::Repos for Service<E, A> {
     ) -> impl Future<Output = ServiceResult<pb::RenameResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let token = Self::token(&context)?;
-            let name = request.name.as_str();
-            let entry = self.repos.registry().resolve(name);
-            let caller = self.manager(token, name, entry.as_deref())?;
-            let to = RepoName::new(request.new_name.as_str())
-                .map_err(|why| ConnectError::invalid_argument(why.to_string()))?;
-            let id = entry
-                .map(|entry| entry.record.id)
-                .ok_or_else(|| not_found(name))?;
-            let record = self
-                .repos
-                .rename(id, &to)
+            let (request, context) = (&request, &context);
+            self.repos
+                .copies()
+                .refusing(|| async move {
+                    let token = Self::token(context)?;
+                    let name = request.name.as_str();
+                    let entry = self.repos.registry().resolve(name);
+                    let caller = self.manager(token, name, entry.as_deref())?;
+                    let to = RepoName::new(request.new_name.as_str())
+                        .map_err(|why| ConnectError::invalid_argument(why.to_string()))?;
+                    let id = entry
+                        .map(|entry| entry.record.id)
+                        .ok_or_else(|| not_found(name))?;
+                    let record = self
+                        .repos
+                        .rename(id, &to)
+                        .await
+                        .map_err(|error| match error {
+                            LifeError::Taken(_) => life_refused(to.as_str(), error),
+                            error => life_refused(name, error),
+                        })?;
+                    tracing::info!(
+                        by = caller.user,
+                        repo = record.name.as_str(),
+                        from = name,
+                        "renamed"
+                    );
+                    Response::ok(pb::RenameResponse::default())
+                })
                 .await
-                .map_err(|error| match error {
-                    LifeError::Taken(_) => life_refused(to.as_str(), error),
-                    error => life_refused(name, error),
-                })?;
-            tracing::info!(
-                by = caller.user,
-                repo = record.name.as_str(),
-                from = name,
-                "renamed"
-            );
-            Response::ok(pb::RenameResponse::default())
         }
     }
 
@@ -450,25 +475,31 @@ impl<E: Env, A: RepoApi + 'static> pb::Repos for Service<E, A> {
     ) -> impl Future<Output = ServiceResult<pb::DeleteResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let token = Self::token(&context)?;
-            let name = request.name.as_str();
-            let entry = self.repos.registry().resolve(name);
-            let caller = self.manager(token, name, entry.as_deref())?;
-            let id = entry
-                .map(|entry| entry.record.id)
-                .ok_or_else(|| not_found(name))?;
-            let record = self
-                .repos
-                .delete(id)
+            let (request, context) = (&request, &context);
+            self.repos
+                .copies()
+                .refusing(|| async move {
+                    let token = Self::token(context)?;
+                    let name = request.name.as_str();
+                    let entry = self.repos.registry().resolve(name);
+                    let caller = self.manager(token, name, entry.as_deref())?;
+                    let id = entry
+                        .map(|entry| entry.record.id)
+                        .ok_or_else(|| not_found(name))?;
+                    let record = self
+                        .repos
+                        .delete(id)
+                        .await
+                        .map_err(|error| life_refused(name, error))?;
+                    tracing::info!(by = caller.user, repo = record.name.as_str(), "deleted");
+                    let kept = u64::from(self.trash_days).saturating_mul(24 * 60 * 60);
+                    let purged = record.deleted.unwrap_or_default().saturating_add(kept);
+                    Response::ok(pb::DeleteResponse {
+                        purged: millis(purged),
+                        ..Default::default()
+                    })
+                })
                 .await
-                .map_err(|error| life_refused(name, error))?;
-            tracing::info!(by = caller.user, repo = record.name.as_str(), "deleted");
-            let kept = u64::from(self.trash_days).saturating_mul(24 * 60 * 60);
-            let purged = record.deleted.unwrap_or_default().saturating_add(kept);
-            Response::ok(pb::DeleteResponse {
-                purged: millis(purged),
-                ..Default::default()
-            })
         }
     }
 
@@ -479,20 +510,26 @@ impl<E: Env, A: RepoApi + 'static> pb::Repos for Service<E, A> {
     ) -> impl Future<Output = ServiceResult<pb::RestoreResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let token = Self::token(&context)?;
-            let name = request.name.as_str();
-            let entry = self.restorable(name);
-            let caller = self.manager(token, name, entry.as_deref())?;
-            let id = entry
-                .map(|entry| entry.record.id)
-                .ok_or_else(|| not_found(name))?;
-            let record = self
-                .repos
-                .restore(id)
+            let (request, context) = (&request, &context);
+            self.repos
+                .copies()
+                .refusing(|| async move {
+                    let token = Self::token(context)?;
+                    let name = request.name.as_str();
+                    let entry = self.restorable(name);
+                    let caller = self.manager(token, name, entry.as_deref())?;
+                    let id = entry
+                        .map(|entry| entry.record.id)
+                        .ok_or_else(|| not_found(name))?;
+                    let record = self
+                        .repos
+                        .restore(id)
+                        .await
+                        .map_err(|error| life_refused(name, error))?;
+                    tracing::info!(by = caller.user, repo = record.name.as_str(), "restored");
+                    Response::ok(pb::RestoreResponse::default())
+                })
                 .await
-                .map_err(|error| life_refused(name, error))?;
-            tracing::info!(by = caller.user, repo = record.name.as_str(), "restored");
-            Response::ok(pb::RestoreResponse::default())
         }
     }
 
@@ -503,7 +540,9 @@ impl<E: Env, A: RepoApi + 'static> pb::Repos for Service<E, A> {
     ) -> impl Future<Output = ServiceResult<pb::PurgeResponse>> + Send {
         let request = request.to_owned_message();
         async move {
-            let token = Self::token(&context)?;
+            let (request, context) = (&request, &context);
+            self.repos.copies().refusing(|| async move {
+            let token = Self::token(context)?;
             let name = request.name.as_str();
             let entry = self.restorable(name);
             let caller = self.manager(token, name, entry.as_deref())?;
@@ -521,6 +560,7 @@ impl<E: Env, A: RepoApi + 'static> pb::Repos for Service<E, A> {
                 .map_err(|error| life_refused(name, error))?;
             tracing::info!(by = caller.user, repo = record.name.as_str(), "purging");
             Response::ok(pb::PurgeResponse::default())
+            }).await
         }
     }
 }

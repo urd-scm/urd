@@ -37,7 +37,6 @@
 //! caller learns nothing of the users of the repositories it does not cover.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,10 +47,10 @@ use urd_proto::auth::v1 as pb;
 use urd_types::agent::{AgentId, AgentProgram, Model};
 
 use crate::accounts::bearer;
+use crate::copies::Copies;
 use crate::login::millis;
 use crate::names::RepoName;
 use crate::registry::Registry;
-use crate::roster::Roster;
 use crate::users::{User, UserName};
 
 /// The longest a minted token lasts, and how long it lasts unless asked for less.
@@ -255,27 +254,25 @@ fn shown(grants: &[(Repos, Op)]) -> String {
 /// The mints of a server.
 pub(crate) struct Minter<E: Env> {
     env: E,
-    dir: PathBuf,
-    /// The users, each read from its file at a mint for it.
-    roster: Arc<Roster>,
+    /// The copies of the users and of the repositories, read again from the directory
+    /// before a mint is refused.
+    copies: Arc<Copies>,
     key: Arc<RootKey>,
     verifier: Arc<Verifier>,
 }
 
 impl<E: Env> Minter<E> {
-    /// The mints of the data folder `dir`, for the users of `roster`, whose tokens `key`
-    /// signs and `verifier` checks.
+    /// The mints for the users of `copies`, whose tokens `key` signs and `verifier`
+    /// checks.
     pub(crate) fn new(
         env: E,
-        dir: &Path,
-        roster: Arc<Roster>,
+        copies: Arc<Copies>,
         key: Arc<RootKey>,
         verifier: Arc<Verifier>,
     ) -> Self {
         Self {
             env,
-            dir: dir.to_path_buf(),
-            roster,
+            copies,
             key,
             verifier,
         }
@@ -336,17 +333,25 @@ impl<E: Env> Minter<E> {
             .map_err(|refusal| ConnectError::unauthenticated(refusal.to_string()))?;
         let caller = by.insert(caller).clone();
         let asked = Asked::read(request)?;
-        let covered = self.covered(token, &asked.repos, now)?;
-        let user = self
-            .roster
-            .fresh(&self.env, &self.dir, &asked.user)
-            .await
-            .map_err(|error| {
+        // From the copies; a refusal only once they were read again from the directory.
+        let mut synced = false;
+        let (covered, grants) = loop {
+            let covered = self.covered(token, &asked.repos, now)?;
+            let user = self.copies.user(&asked.user).await.map_err(|error| {
                 tracing::error!(target: "urdd::mint", %error, "can't read the user");
                 ConnectError::unavailable("the server can't read its users")
             })?;
-        let grants = rights(user.as_ref(), &asked.repos, &covered, asked.op)
-            .map_err(|refused| denied(&refused, &asked))?;
+            match rights(user.as_ref(), &asked.repos, &covered, asked.op) {
+                Ok(grants) => break (covered, grants),
+                Err(refused) if synced => return Err(denied(&refused, &asked)),
+                Err(_) => {
+                    self.copies.sync().await.map_err(|error| {
+                        ConnectError::unavailable(format!("the server's registry: {error}"))
+                    })?;
+                    synced = true;
+                }
+            }
+        };
         // To the second, as the token holds it.
         let seconds = now
             .duration_since(UNIX_EPOCH)
@@ -358,7 +363,7 @@ impl<E: Env> Minter<E> {
         };
         let scope = asked.repos.intersection(&covered).cloned().collect();
         let mut person = minted(&asked.user, &scope, asked.op, maker, expires);
-        by_id(self.roster.registry(), &mut person);
+        by_id(self.copies.registry(), &mut person);
         let token = self.key.mint_person(&self.env, &person).map_err(|error| {
             tracing::error!(target: "urdd::mint", %error, "can't mint a token");
             ConnectError::unavailable(format!("can't mint a token: {error}"))
@@ -390,7 +395,7 @@ impl<E: Env> Minter<E> {
         let mut covered = BTreeSet::new();
         for repo in asked {
             let id = self
-                .roster
+                .copies
                 .registry()
                 .id_of(repo.as_str())
                 .map(|id| id.to_string());

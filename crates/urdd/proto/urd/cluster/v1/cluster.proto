@@ -42,6 +42,11 @@ service Cluster {
   // On a link, to a member of the directory. Fails with `failed_precondition` if the node
   // left the cluster once: it joins again only under a new number, with an empty folder.
   rpc Admit(AdmitRequest) returns (AdmitResponse);
+  // Whether the node's copy of the registry holds a revision of the directory: answered
+  // once it does, or once the time the caller gives passed, with the revision it holds.
+  // A change that takes rights away is answered once every node said so, or lost its
+  // lease.
+  rpc Copied(CopiedRequest) returns (CopiedResponse);
 }
 
 message JoinRequest {
@@ -114,3 +119,15 @@ message AdmitRequest {
 }
 
 message AdmitResponse {}
+
+message CopiedRequest {
+  // The revision of the directory.
+  uint64 revision = 1;
+  // How long the node may wait for it, in milliseconds.
+  uint64 within_ms = 2;
+}
+
+message CopiedResponse {
+  // The revision its copy holds.
+  uint64 revision = 1;
+}

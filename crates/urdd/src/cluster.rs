@@ -83,6 +83,7 @@
 //! authority's node alone: another node at that address is refused at the handshake.
 
 mod commands;
+mod copied;
 mod links;
 mod node;
 mod service;

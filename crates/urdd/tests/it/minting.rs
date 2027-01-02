@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::signin::{failure, mint as mint_with};
-use common::{Running, commit, encoded, folder_with, run, write_file};
+use common::{Running, commit, encoded, folder_with, run};
 use tokio::sync::oneshot;
 use urd_auth::{Op, Repos, Token};
 use urd_engine::{
@@ -31,7 +31,7 @@ use urd_env::{Boot, Env, Listener as _, Net as _, RealEnv};
 use urd_proto::auth::v1 as pa;
 use urd_rpc::RemoteClient;
 use urdd::users::{self, Access};
-use urdd::{Config, Options, Server, folder, tokens};
+use urdd::{Config, Options, Server, tokens};
 
 fn mono() -> Repos {
     Repos::One("mono".to_owned())
@@ -366,12 +366,11 @@ fn revoking_the_token_of_the_mint_right_revokes_what_it_had_minted() {
         let answer = mint(&forge, "bob", &["mono"], "write", 0).await.unwrap();
         let bob = running.bare_client("mono").with_token(&token_of(&answer));
         bob.refs(None, 10).await.unwrap();
-        let id = &forge_token.ids().unwrap()[0];
-        write_file(
-            &dir.join(folder::REVOKED_FILE),
-            format!("{id} # the forge\n").as_bytes(),
-        );
-        assert_eq!(running.revocations.reload().await.unwrap(), 1);
+        let id = forge_token.ids().unwrap()[0].clone();
+        let (revoked, _) = urdd::admin::revoke(&RealEnv::new(), &dir, &[id], 0)
+            .await
+            .unwrap();
+        assert_eq!(revoked, 1);
         let refused = bob.refs(None, 10).await;
         let (kind, why) = failure(refused);
         assert_eq!(kind, TransportKind::Unauthenticated);

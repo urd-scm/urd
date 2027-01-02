@@ -2,9 +2,10 @@
 //! until a stop.
 //!
 //! [`Server::open`] takes the data folder: its lock, its configuration, its certificate, its
-//! key, which checks every token and signs those of sign-ins, its list of revoked tokens,
-//! and its users, read into memory ([`roster`](crate::roster)), from which a person's token
-//! gets its rights at each call.
+//! key, which checks every token and signs those of sign-ins. Its registry — the records of
+//! the repositories, the users and the revoked tokens — is in its directory, copied in
+//! memory once the directory opened ([`copies`](crate::copies)), from which a person's
+//! token gets its rights at each call.
 //! [`Server::run`] serves the two listeners it is given, which come from the environment's
 //! network, so the same server runs on the real network and in the simulation. Each
 //! connection runs on a task of its own, its calls in parallel as the engine allows; one
@@ -23,9 +24,9 @@
 //! task that holds a repository, in this order:
 //!
 //! 1. **It stops accepting.** The listeners close, `GET /healthz` answers 503, the tasks of
-//!    the server's own (the look at the users, the sweep of the trash, the writing of the
-//!    repositories in the directory, the cluster's) are cut and waited for; a purge the
-//!    sweep began goes on, on a task of its own.
+//!    the server's own (the copies of the registry, the sweep of the trash, the writing of
+//!    the repositories in the directory's map, the cluster's) are cut and waited for; a
+//!    purge begun goes on, on a task of its own.
 //! 2. **The watches end**, as the feeds of every repository close.
 //! 3. **The calls drain, or are cut.** Each connection is asked to end once its calls are
 //!    answered, and the stop waits for the connections and for every call, counted wherever
@@ -50,12 +51,14 @@
 //! barriers take.
 
 mod directory;
+mod keeping;
 
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::routing::get;
@@ -79,6 +82,7 @@ use crate::calls::{Calls, Tracked};
 use crate::catalog;
 use crate::cluster;
 use crate::config::{Config, Land};
+use crate::copies::{Copies, import};
 use crate::durable::{Coalescer, Objects, Settle};
 use crate::folder::{self, FolderError};
 use crate::lander::Landers;
@@ -88,12 +92,12 @@ use crate::log::Logged;
 use crate::login::{self, Login};
 use crate::meta::Directory;
 use crate::minting::{self, Minter};
+use crate::registry::Registry;
 use crate::repos::{Opened, Opener, Opening, Repos, Resolver};
 use crate::roster::Roster;
 use crate::tasks::Tasks;
 use crate::tls;
 use crate::tokens::Revocations;
-use crate::users::{self, UsersError};
 
 /// How long a client may take to finish the handshake of TLS.
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -207,8 +211,13 @@ pub struct Server<E: Env> {
     syntax: Arc<Syntax>,
     /// What checks the token of each call.
     verifier: Arc<Verifier>,
-    /// The users, in memory: the rights of a person's token at each call.
-    roster: Arc<Roster>,
+    /// The copies of the registry: the rights of a person's token at each call.
+    copies: Arc<Copies>,
+    /// The folder's files of an older version, to import into the directory once it
+    /// opened; none once imported.
+    files: Option<import::Files>,
+    /// The tasks that keep the copies current, once started: cut at the stop.
+    keeping: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// The folder's key, which signs the tokens of sign-ins.
     key: Arc<RootKey>,
     /// The server's node in the group of each repository.
@@ -234,19 +243,17 @@ impl<E: Env> std::fmt::Debug for Server<E> {
 
 impl<E: Env> Server<E> {
     /// Takes the data folder `dir` to serve it: reads and checks its configuration, takes
-    /// its lock, readies it ([`folder::prepare`]: converts the repositories of before ids,
-    /// and removes those whose making was cut short), reads its node ([`folder::node`],
-    /// drawn and written at the first start), its key, which it keeps in
-    /// memory to sign the tokens of sign-ins, its list of revoked tokens, the records of its
-    /// repositories and every user's file, which it keeps in memory too and looks at again
-    /// every few seconds while it serves, the certificate and key of TLS if it names
-    /// them, and its node of the cluster if it serves one (`cluster.listen`).
+    /// its lock, reads its node ([`folder::node`], drawn and written at the first start),
+    /// its key, which it keeps in memory to sign the tokens of sign-ins, the certificate
+    /// and key of TLS if it names them, and its node of the cluster if it serves one
+    /// (`cluster.listen`). A folder of an older version has its records, its users' files
+    /// and its list of revoked tokens read too, to import into its directory once it
+    /// opened ([`crate::copies::import`]).
     ///
     /// # Errors
     ///
     /// [`ServeError::Folder`] if `dir` is no data folder, its configuration is not valid,
-    /// its key, its list of revoked tokens, a record or a user's file does not read, or
-    /// another holds its lock; [`ServeError::PlainNotLoopback`] if it would serve plain
+    /// its key does not read, a file to import does not read, or another holds its lock; [`ServeError::PlainNotLoopback`] if it would serve plain
     /// HTTP to the network unasked; [`ServeError::Tls`] if its certificate or key can't be
     /// used; [`ServeError::Cluster`] if it serves a cluster and its node of it does not
     /// read.
@@ -263,20 +270,14 @@ impl<E: Env> Server<E> {
                 lock: dir.join(folder::LOCK_FILE),
             })?;
         let key = Arc::new(folder::read_key(&env, dir).await?);
-        let registry = folder::prepare(&env, dir).await?;
         let node = folder::node(&env, dir).await?;
-        let roster = Roster::load_with(&env, dir, registry)
-            .await
-            .map_err(|error| match error {
-                UsersError::Folder(error) => error,
-                error => FolderError::Invalid {
-                    file: users::users_dir(dir),
-                    why: error.to_string(),
-                },
-            })?;
+        let files = import::read(&env, dir).await?;
+        let registry = Arc::new(Registry::default());
+        let roster = Roster::new(Arc::clone(&registry));
         let people: Arc<dyn urd_auth::People> = Arc::clone(&roster) as _;
         let verifier = Arc::new(Verifier::new(key.public()).with_people(people));
-        verifier.revoke(folder::read_revoked(&env, dir).await?);
+        let lease = config.cluster.copy_lease;
+        let copies = Copies::new(registry, roster, Some(Arc::clone(&verifier)), node, lease);
         let (tls, names) = match &config.tls {
             Some(files) => {
                 let (acceptor, names) = tls::acceptor(&env, dir, files)
@@ -308,7 +309,9 @@ impl<E: Env> Server<E> {
             options,
             syntax,
             verifier,
-            roster,
+            copies,
+            files,
+            keeping: Arc::default(),
             key,
             node,
             cluster,
@@ -341,9 +344,9 @@ impl<E: Env> Server<E> {
         self.syntax.off()
     }
 
-    /// What reads the data folder's list of revoked tokens again, while the server runs.
-    pub fn revocations(&self) -> Revocations<E> {
-        Revocations::new(self.env.clone(), &self.dir, Arc::clone(&self.verifier))
+    /// What reads the revoked tokens again from the directory, while the server runs.
+    pub fn revocations(&self) -> Revocations {
+        Revocations::new(Arc::clone(&self.copies), &self.dir)
     }
 
     /// The configuration of the data folder.
@@ -362,14 +365,18 @@ impl<E: Env> Server<E> {
     /// [`ServeError::Folder`] if the addresses can't be written in the data folder;
     /// [`ServeError::Directory`] if the server's replica of its cluster's directory can't be
     /// opened or closed: the server then stops once it opened.
-    pub async fn run<L, M, F>(self, listener: L, admin: M, stop: F) -> Result<(), ServeError>
+    pub fn run<L, M, F>(
+        self,
+        listener: L,
+        admin: M,
+        stop: F,
+    ) -> Pin<Box<impl Future<Output = Result<(), ServeError>>>>
     where
         L: Listener,
         M: Listener,
         F: Future<Output = ()> + Send,
     {
         self.run_with_cluster(listener, admin, None::<L>, stop)
-            .await
     }
 
     /// What the server's node of its cluster is, if it serves one.
@@ -384,8 +391,27 @@ impl<E: Env> Server<E> {
     /// # Errors
     ///
     /// As [`Server::run`].
-    pub async fn run_with_cluster<L, M, C, F>(
+    pub fn run_with_cluster<L, M, C, F>(
         self,
+        listener: L,
+        admin: M,
+        cluster: Option<C>,
+        stop: F,
+    ) -> Pin<Box<impl Future<Output = Result<(), ServeError>>>>
+    where
+        L: Listener,
+        M: Listener,
+        C: Listener,
+        F: Future<Output = ()> + Send,
+    {
+        // On the heap: the server's state is large, and the futures that await its run
+        // are kept small.
+        Box::pin(self.serving(listener, admin, cluster, stop))
+    }
+
+    /// Serves: see [`Server::run_with_cluster`].
+    async fn serving<L, M, C, F>(
+        mut self,
         listener: L,
         admin: M,
         cluster: Option<C>,
@@ -404,7 +430,7 @@ impl<E: Env> Server<E> {
         let repos = Arc::new(
             Repos::new(
                 (self.env.clone(), &self.dir, self.node),
-                (Arc::clone(self.roster.registry()), Arc::clone(&self.roster)),
+                Arc::clone(&self.copies),
                 Box::new(move |env, coalescer, workspaces, tasks| {
                     open_engine(
                         env,
@@ -435,6 +461,7 @@ impl<E: Env> Server<E> {
             slot,
             Arc::clone(&stopping),
         );
+        let opening = self.copying(opening, &repos, &stopping);
         let admitting = match (&self.cluster, &announced) {
             (Some(node), Some(at)) if !node.holds_authority() => Some(tokio::spawn(
                 directory::admit_forever(Arc::clone(node), at.clone(), Arc::clone(&stopping)),
@@ -460,6 +487,13 @@ impl<E: Env> Server<E> {
             admitting.abort();
             let _ = admitting.await;
         }
+        // A start of the copies that ended after the stop took their tasks.
+        let keeping = std::mem::take(&mut *lock(&self.keeping));
+        for task in keeping {
+            task.abort();
+            let _ = task.await;
+        }
+        self.copies.detach("the server stopped");
         directory.gone("the server stopped");
         let closed = match opened {
             Some(meta) => meta.close().await.map_err(ServeError::Directory),
@@ -470,6 +504,55 @@ impl<E: Env> Server<E> {
         match stopping.why() {
             Some(why) => Err(why),
             None => served.and(closed),
+        }
+    }
+
+    /// `opening`, the opening of the replica of the directory, then the start of the copies
+    /// of the registry over it ([`keeping`]): stops the server through `stopping` if they
+    /// fail to start. Gives the replica opened, to close at the stop.
+    fn copying<A, O>(
+        &mut self,
+        opening: O,
+        repos: &Arc<Repos<E, A>>,
+        stopping: &Arc<directory::Stopping>,
+    ) -> impl Future<Output = Option<urd_raft::MetaNode<E>>> + Send + use<E, A, O>
+    where
+        A: RepoApi + 'static,
+        O: Future<Output = Option<urd_raft::MetaNode<E>>> + Send,
+    {
+        let (env, dir) = (self.env.clone(), self.dir.clone());
+        let (copies, cluster, files) = (
+            Arc::clone(&self.copies),
+            self.cluster.clone(),
+            self.files.take(),
+        );
+        let (repos, stopping, keeping) = (
+            Arc::clone(repos),
+            Arc::clone(stopping),
+            Arc::clone(&self.keeping),
+        );
+        async move {
+            let meta = opening.await;
+            if stopping.is_stopped() {
+                return meta;
+            }
+            let started = keeping::start(
+                (&env, &dir),
+                &copies,
+                (meta.as_ref(), cluster.as_ref()),
+                files,
+                &repos,
+            )
+            .await;
+            match started {
+                Ok(tasks) => lock(&keeping).extend(tasks),
+                Err(error) => {
+                    tracing::error!(target: "urdd::copies", "can't copy the registry: {error}");
+                    copies.detach(error.to_string());
+                    stopping.stop(error);
+                }
+            }
+            meta
         }
     }
 
@@ -502,21 +585,26 @@ impl<E: Env> Server<E> {
         // call, the token of one that comes through is checked, and only then is its
         // repository opened. Innermost, every answer waits until what it could show is
         // durable.
-        let registry = Arc::clone(self.roster.registry());
+        let registry = Arc::clone(self.copies.registry());
         let public: urd_rpc::Public = Arc::new(move |name| registry.is_public(name));
+        let ready: Arc<dyn connectrpc::Interceptor> =
+            Arc::new(crate::found::Ready(Arc::clone(&self.copies)));
+        let guard =
+            Guard::repositories(self.env.clone(), Arc::clone(&self.verifier)).with_public(public);
         let options = ServiceOptions::default()
             .with_interceptor(Arc::clone(&admission))
-            .with_interceptor(Arc::new(
-                Guard::repositories(self.env.clone(), Arc::clone(&self.verifier))
-                    .with_public(public),
-            ))
+            .with_interceptor(Arc::clone(&ready))
+            .with_interceptor(Arc::new(crate::found::Synced::new(
+                guard,
+                Arc::clone(&self.copies),
+            )))
             .with_interceptor(Arc::new(Opener(Arc::clone(repos))))
             .with_interceptor(Arc::new(Settle::<E>::new()))
             .with_time_limit(limits.call_time);
         // Before every interceptor, the repository of each call found once, by its id.
-        let registry = Arc::clone(self.roster.registry());
+        let copies = Arc::clone(&self.copies);
         let finding = tower::layer::layer_fn(move |inner| {
-            crate::found::Finding::new(inner, Arc::clone(&registry))
+            crate::found::Finding::new(inner, Arc::clone(&copies))
         });
         let repos_router = Logged::new(Metered::new(
             self.signing(
@@ -542,10 +630,10 @@ impl<E: Env> Server<E> {
                 ),
                 &[
                     admission,
-                    Arc::new(Guard::server(
-                        self.env.clone(),
-                        Arc::clone(&self.verifier),
-                        Op::Admin,
+                    ready,
+                    Arc::new(crate::found::Synced::new(
+                        Guard::server(self.env.clone(), Arc::clone(&self.verifier), Op::Admin),
+                        Arc::clone(&self.copies),
                     )),
                 ],
                 (limits.call_time, self.config.trash.days),
@@ -578,8 +666,7 @@ impl<E: Env> Server<E> {
         }
         let login = Arc::new(Login::new(
             self.env.clone(),
-            &self.dir,
-            Arc::clone(&self.roster),
+            Arc::clone(&self.copies),
             Arc::clone(&self.key),
             self.config.login.clone(),
             addresses,
@@ -587,19 +674,21 @@ impl<E: Env> Server<E> {
         let auth = urd_proto::auth::v1::AuthServer::new(login::Service(Arc::clone(&login)));
         let people = urd_proto::users::v1::UsersServer::new(accounts::Service::new(
             self.env.clone(),
-            &self.dir,
-            Arc::clone(&self.roster),
+            Arc::clone(&self.copies),
             Arc::clone(&self.verifier),
             login,
         ));
         let mints =
             urd_proto::auth::v1::TokensServer::new(minting::Service(Arc::new(Minter::new(
                 self.env.clone(),
-                &self.dir,
-                Arc::clone(&self.roster),
+                Arc::clone(&self.copies),
                 Arc::clone(&self.key),
                 Arc::clone(&self.verifier),
             ))));
+        // Each call waits until the copy of the registry may answer it, as the
+        // repositories' calls do.
+        let ready: Arc<dyn connectrpc::Interceptor> =
+            Arc::new(crate::found::Ready(Arc::clone(&self.copies)));
         let catalog = urd_proto::repos::v1::ReposServer::new(
             catalog::Service::new(
                 self.env.clone(),
@@ -611,19 +700,19 @@ impl<E: Env> Server<E> {
         router
             .route_service(
                 &format!("/{}/{{*method}}", urd_proto::AUTH_SERVICE),
-                served(auth, admission, time_limit),
+                served(auth, (admission, &ready), time_limit),
             )
             .route_service(
                 &format!("/{}/{{*method}}", urd_proto::REPOS_SERVICE),
-                served(catalog, admission, time_limit),
+                served(catalog, (admission, &ready), time_limit),
             )
             .route_service(
                 &format!("/{}/{{*method}}", urd_proto::USERS_SERVICE),
-                served(people, admission, time_limit),
+                served(people, (admission, &ready), time_limit),
             )
             .route_service(
                 &format!("/{}/{{*method}}", urd_proto::TOKENS_SERVICE),
-                served(mints, admission, time_limit),
+                served(mints, (admission, &ready), time_limit),
             )
     }
 
@@ -659,14 +748,14 @@ impl<E: Env> Server<E> {
         self.announce(&listen, &admin_at, cluster_at.as_deref())
             .await?;
         let serving = Serving::new(self.env.clone(), limits.calls_per_connection);
-        // The server's own tasks, until the stop: the changes by hand to the users, seen
-        // within seconds; the sweep of the trash; the repositories, written in the
-        // directory as they change; the cluster, its renewals and its revoked certificates.
+        // The server's own tasks, until the stop: the sweep of the trash; the
+        // repositories, written in the directory's map as they change; the cluster, its
+        // renewals and its revoked certificates. The copies' own, once started, are cut
+        // first (see [`Server::copying`]).
         let mut own = vec![
-            tokio::spawn(Arc::clone(&self.roster).keep_looking(self.env.clone(), self.dir.clone())),
             tokio::spawn(Arc::clone(&repos).sweep(self.config.trash.days)),
             tokio::spawn(directory::register_forever(
-                Arc::clone(self.roster.registry()),
+                Arc::clone(self.copies.registry()),
                 Arc::clone(&self.directory),
             )),
         ];
@@ -719,7 +808,8 @@ impl<E: Env> Server<E> {
         serving: &Serving<E>,
     ) {
         let until = tokio::time::Instant::now() + self.config.limits.stop_time;
-        for task in own {
+        let keeping = std::mem::take(&mut *lock(&self.keeping));
+        for task in keeping.into_iter().chain(own) {
             task.abort();
             let _ = task.await;
         }
@@ -733,6 +823,11 @@ impl<E: Env> Server<E> {
         wind_down(connections, &serving.calls, &serving.winding, until).await;
         repos.close_all(until).await;
     }
+}
+
+/// The value of `mutex`, even if a holder panicked.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What the connections of a server share: their settings, the count of their calls, and
@@ -1242,11 +1337,15 @@ async fn connection<E: Env, S>(
 /// What puts in a request the authority its client named.
 type WithAuthority = fn(http::Request<axum::body::Body>) -> http::Request<axum::body::Body>;
 
-/// The service of `dispatcher`, each call through `admission` and cut at `time_limit`, its
-/// request carrying the authority its client named.
+/// The service of `dispatcher`, each call through `admission`, then `ready`, which holds
+/// it until the copy of the registry may answer it, and cut at `time_limit`, its request
+/// carrying the authority its client named.
 fn served<D: connectrpc::Dispatcher>(
     dispatcher: D,
-    admission: &Arc<dyn connectrpc::Interceptor>,
+    (admission, ready): (
+        &Arc<dyn connectrpc::Interceptor>,
+        &Arc<dyn connectrpc::Interceptor>,
+    ),
     time_limit: Duration,
 ) -> tower::util::MapRequest<connectrpc::ConnectRpcService<D>, WithAuthority> {
     let service = connectrpc::ConnectRpcService::new(dispatcher)
@@ -1255,7 +1354,8 @@ fn served<D: connectrpc::Dispatcher>(
                 .with_max(time_limit)
                 .with_default_timeout(time_limit),
         )
-        .with_interceptor_arc(Arc::clone(admission));
+        .with_interceptor_arc(Arc::clone(admission))
+        .with_interceptor_arc(Arc::clone(ready));
     let authority: WithAuthority = login::with_authority;
     tower::util::MapRequest::new(service, authority)
 }

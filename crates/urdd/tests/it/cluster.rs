@@ -774,6 +774,7 @@ fn the_configuration_of_the_cluster_is_read_whole_or_refused() {
         cluster: Cluster {
             listen: Some("10.0.0.5:7702".parse().unwrap()),
             cert_ttl: Duration::from_hours(36),
+            copy_lease: Duration::from_secs(5),
         },
         ..Config::default()
     };
@@ -783,9 +784,13 @@ fn the_configuration_of_the_cluster_is_read_whole_or_refused() {
         Cluster::default()
     );
     assert_eq!(Cluster::default().cert_ttl, urd_ca::NODE_LIFETIME);
+    assert_eq!(Cluster::default().copy_lease, Duration::from_secs(2));
     for text in [
         "[cluster]\ncert_ttl = \"59m\"",
         "[cluster]\ncert_ttl = \"31d\"",
+        "[cluster]\ncopy_lease = \"0s\"",
+        "[cluster]\ncopy_lease = \"61s\"",
+        "[cluster]\ncopy_lease = 2",
         "[cluster]\nlisten = \"node:7702\"",
         "[cluster]\nlisen = \"10.0.0.1:7702\"",
     ] {
