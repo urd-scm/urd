@@ -18,12 +18,12 @@
               and time what follows"
 )]
 
-use crate::cluster_process::{Said, cluster_address, made, node_of, serve, stopped, urdd};
+use crate::cluster_process::{Said, made, node_of, urdd};
 use crate::common::{self, Scratch};
 use crate::meta::{group_made, joined, runtime, status_at};
 
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -37,10 +37,62 @@ use urdd::meta::RemoteMeta;
 /// The longest time an election waits, in milliseconds: the default timers'.
 const ELECTION_MAX: u64 = 300;
 
+/// The program serving the folder `dir`, with `more` arguments, its log written to the file
+/// `log`: a pipe that no one reads while the server runs would fill, and hold the server
+/// at its next line of log.
+#[allow(
+    clippy::disallowed_types,
+    reason = "the log of a program this test runs, beside its data folder"
+)]
+fn serve_logged(dir: &Path, more: &[&str], log: &Path) -> Child {
+    let file = std::fs::File::create(log).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_urdd"))
+        .arg("serve")
+        .arg(dir)
+        .args(more)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(file))
+        .spawn()
+        .unwrap()
+}
+
+/// What the program wrote in the log `log`.
+fn log_of(log: &Path) -> String {
+    String::from_utf8_lossy(&common::read_file(log).unwrap_or_default()).into_owned()
+}
+
+/// The cluster address of the server of `dir`, once it says it serves; its log is `log`.
+fn address_of(dir: &Path, server: &mut Child, log: &Path) -> String {
+    for _ in 0..3000 {
+        if let Some(status) = server.try_wait().unwrap() {
+            panic!(
+                "the server ended before it served: {status}: {}",
+                log_of(log)
+            );
+        }
+        if let Ok(text) = common::read_file(&dir.join("serving")) {
+            let text = String::from_utf8(text).unwrap();
+            if let Some(at) = text
+                .lines()
+                .find_map(|line| line.strip_prefix("cluster = "))
+            {
+                return at.trim_matches('"').to_owned();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!(
+        "the server never said it served its cluster: {}",
+        log_of(log)
+    );
+}
+
 /// Three servers of a cluster, each with the role `meta`, on the loopback.
 pub(crate) struct Three {
     pub(crate) dirs: Vec<PathBuf>,
     servers: Vec<Option<Child>>,
+    logs: Vec<PathBuf>,
     pub(crate) addresses: Vec<String>,
     pub(crate) nodes: Vec<String>,
     said: Said,
@@ -54,11 +106,13 @@ impl Three {
         let a = made(scratch, "a");
         let init = said.urdd(&["cluster", "init", "--dir", a.to_str().unwrap()]);
         assert!(init.status.success(), "{init:?}");
-        let mut server = serve(&a, &[]);
-        let at_a = cluster_address(&a, &mut server);
+        let log = scratch.dir.join("a.log");
+        let mut server = serve_logged(&a, &[], &log);
+        let at_a = address_of(&a, &mut server, &log);
         let mut three = Self {
             dirs: vec![a.clone()],
             servers: vec![Some(server)],
+            logs: vec![log],
             addresses: vec![at_a.clone()],
             nodes: Vec::new(),
             said,
@@ -76,7 +130,8 @@ impl Three {
             let file = scratch.dir.join(format!("{name}.token"));
             common::write_file(&file, &minted.stdout);
             let dir = made(scratch, name);
-            let mut server = serve(
+            let log = scratch.dir.join(format!("{name}.log"));
+            let mut server = serve_logged(
                 &dir,
                 &[
                     "--join",
@@ -86,8 +141,10 @@ impl Three {
                     "--roles",
                     "meta",
                 ],
+                &log,
             );
-            three.addresses.push(cluster_address(&dir, &mut server));
+            three.addresses.push(address_of(&dir, &mut server, &log));
+            three.logs.push(log);
             three.dirs.push(dir);
             three.servers.push(Some(server));
         }
@@ -134,13 +191,20 @@ impl Three {
         child.wait().unwrap();
     }
 
-    /// Stops every server still running, and gives their logs.
+    /// Stops every server still running with SIGTERM, and gives their logs.
     pub(crate) fn stop(mut self) -> Vec<String> {
-        self.servers
-            .iter_mut()
-            .filter_map(Option::take)
-            .map(stopped)
-            .collect()
+        for child in self.servers.iter_mut().filter_map(Option::take) {
+            let pid = child.id().to_string();
+            assert!(
+                Command::new("kill")
+                    .args(["-TERM", &pid])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            child.wait_with_output().unwrap();
+        }
+        self.logs.iter().map(|log| log_of(log)).collect()
     }
 }
 
@@ -354,7 +418,7 @@ async fn final_reads(
 
 #[test]
 fn the_leader_killed_under_conditional_writes_loses_nothing_acknowledged() {
-    const WORKERS: u64 = 4;
+    const WORKERS: u64 = 8;
     const KEYS: u64 = 8;
     let scratch = Scratch::new();
     let mut three = Three::start(&scratch);
@@ -470,7 +534,8 @@ fn a_removed_node_is_refused_at_once_by_every_node_and_never_starts_again() {
     }
     // Stopped, it refuses to start again under its number.
     three.kill(2);
-    let mut again = serve(&c, &[]);
+    let log = scratch.dir.join("c-again.log");
+    let mut again = serve_logged(&c, &[], &log);
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = again.try_wait().unwrap() {
@@ -482,8 +547,7 @@ fn a_removed_node_is_refused_at_once_by_every_node_and_never_starts_again() {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let mut log = String::new();
-    std::io::Read::read_to_string(&mut again.stderr.take().unwrap(), &mut log).unwrap();
+    let log = log_of(&log);
     assert!(!status.success(), "{log}");
     assert!(log.contains("left the cluster"), "{log}");
     assert!(
