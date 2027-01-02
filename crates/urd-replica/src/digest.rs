@@ -305,27 +305,33 @@ impl Tree {
 
     /// Adds the term `term` to `leaf`: at once if `leaf` is the last leaf that holds
     /// something or past it, as when a set is read in the order of its ids; else by moving
-    /// the leaves after it.
+    /// the leaves after it. Only that leaf can come to zero, so only it is looked at: a
+    /// look at every leaf would make a build of a set of `n` ids cost `n` times the leaves.
     pub fn add(&mut self, leaf: u16, term: Sum) {
-        match self.leaves.last() {
-            Some(&last) if last == leaf => {
-                if let Some(sum) = self.sums.last_mut() {
-                    sum.add(term);
-                }
-            }
+        if term.is_zero() {
+            return;
+        }
+        let at = match self.leaves.last() {
+            Some(&last) if last == leaf => self.leaves.len() - 1,
             Some(&last) if last > leaf => match self.leaves.binary_search(&leaf) {
-                Ok(at) => self.sums[at].add(term),
+                Ok(at) => at,
                 Err(at) => {
                     self.leaves.insert(at, leaf);
-                    self.sums.insert(at, term);
+                    self.sums.insert(at, Sum::ZERO);
+                    at
                 }
             },
             _ => {
                 self.leaves.push(leaf);
-                self.sums.push(term);
+                self.sums.push(Sum::ZERO);
+                self.leaves.len() - 1
             }
+        };
+        self.sums[at].add(term);
+        if self.sums[at].is_zero() {
+            self.leaves.remove(at);
+            self.sums.remove(at);
         }
-        self.drop_zeros();
     }
 
     /// Replaces the digests of the leaves `stale`, in their order, by those of `fresh`, in
