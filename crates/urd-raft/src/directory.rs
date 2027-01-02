@@ -9,6 +9,8 @@
 //! c/epoch          the epoch (u64): each change of the directory raises it
 //! c/m/<id>         a member (id as 8 bytes, big-endian): node ‖ failure domain (bytes)
 //!                  ‖ joined (u64: the epoch it joined at) ‖ leaving (1)
+//! c/f/<id>         a member forgotten (kept for ever: a node that left never joins again
+//!                  under its id)
 //! c/next           the next group id (u64)
 //! g/<group>        a group: repository (bytes) ‖ first voters (u32 ‖ { id (u64) ‖ node })
 //!                  ‖ voters (u32 ‖ { id (u64) }) ‖ learners (u32 ‖ { id (u64) })
@@ -29,6 +31,13 @@
 //! nodes: the first node of each failure domain, by the order they joined in, then the
 //! second of each, and so on; the other active meta nodes are its learners. A group keeps
 //! its data on at most five voters, spread over as many failure domains as there are.
+//!
+//! A node that left, and that the directory then forgot, never joins again under its id:
+//! it deleted its replicas as it left, and one opened again would be empty, or hold only a
+//! part of the log again, while the logs of stale candidates (a node that was down, or cut
+//! off, all along) still count it as a voter. It would grant them the votes its old log
+//! refused, and one could win without entries that were committed. A machine that comes
+//! back joins under a new id, with an empty folder.
 //!
 //! # Why a crash at any point is safe
 //!
@@ -63,6 +72,7 @@ const NEXT: &[u8] = b"c/next";
 const GROUP: &[u8] = b"g/";
 const REPO: &[u8] = b"r/";
 const REMOVED: &[u8] = b"x/";
+const FORGOTTEN: &[u8] = b"c/f/";
 
 /// A member of a cluster.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +139,8 @@ pub struct ClusterMap {
     pub repos: BTreeMap<Vec<u8>, GroupId>,
     /// The groups removed.
     pub removed: BTreeSet<GroupId>,
+    /// The members forgotten: they never join again under their id.
+    pub forgotten: BTreeSet<u64>,
     /// The next group id.
     pub next_group: GroupId,
     /// The revision of the replica the map was read from.
@@ -145,6 +157,7 @@ impl Default for ClusterMap {
             groups: BTreeMap::new(),
             repos: BTreeMap::new(),
             removed: BTreeSet::new(),
+            forgotten: BTreeSet::new(),
             next_group: DIRECTORY + 1,
             revision: 0,
         }
@@ -183,6 +196,8 @@ impl ClusterMap {
             self.repos.insert(repo.to_vec(), u64_of(value)?);
         } else if let Some(id) = key.strip_prefix(REMOVED) {
             self.removed.insert(id_of(id)?);
+        } else if let Some(id) = key.strip_prefix(FORGOTTEN) {
+            self.forgotten.insert(id_of(id)?);
         } else {
             return Err(codec::corrupt("a key the directory does not write"));
         }
@@ -237,10 +252,11 @@ impl ClusterMap {
     }
 
     /// The change that adds `member` as `node`, joining at the next epoch: `None` if it is
-    /// a member already, with the same address and roles, or if the cluster has no member
-    /// yet (its founders come first).
+    /// a member already, with the same address and roles, if it was forgotten (a node that
+    /// left never joins again under its id), or if the cluster has no member yet (its
+    /// founders come first).
     pub fn join(&self, node: u64, member: &Member) -> Option<Txn> {
-        if self.members.is_empty() {
+        if self.members.is_empty() || self.forgotten.contains(&node) {
             return None;
         }
         if let Some(known) = self.members.get(&node)
@@ -275,14 +291,17 @@ impl ClusterMap {
         Some(Txn::new(vec![condition], vec![raise, put]))
     }
 
-    /// The change that forgets `node`, a member that left every group and the directory.
+    /// The change that forgets `node`, a member that left every group and the directory,
+    /// for ever.
     pub fn forget(&self, node: u64) -> Option<Txn> {
         self.members.get(&node).filter(|member| member.leaving)?;
         let (condition, raise) = self.step();
-        Some(Txn::new(
-            vec![condition],
-            vec![raise, Write::Delete(member_key(node))],
-        ))
+        let writes = vec![
+            raise,
+            Write::Delete(member_key(node)),
+            Write::Put(forgotten_key(node), vec![1]),
+        ];
+        Some(Txn::new(vec![condition], writes))
     }
 
     /// The group of `repo`, and the change that makes it if it has none, with the voters
@@ -386,6 +405,10 @@ fn repo_key(repo: &[u8]) -> Key {
 
 fn removed_key(group: GroupId) -> Key {
     [REMOVED, &group.to_be_bytes()].concat()
+}
+
+fn forgotten_key(node: u64) -> Key {
+    [FORGOTTEN, &node.to_be_bytes()].concat()
 }
 
 fn id_of(bytes: &[u8]) -> io::Result<u64> {

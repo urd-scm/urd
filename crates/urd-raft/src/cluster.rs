@@ -69,8 +69,9 @@
 //!   log would have refused, and the candidate could win without entries committed.
 //!   A crash before the mark leaves the replica whole, and the next pass marks it; a crash
 //!   after it, in the middle of the deletion, leaves a part, which the next pass deletes,
-//!   as it deletes what is left of every group marked. A node that left a group cannot
-//!   join it again with the same folder.
+//!   as it deletes what is left of every group marked. No group wants a replica of a node
+//!   marked again: a leaving node is never added to a group, and once forgotten it never
+//!   joins again under its id (see [`crate::directory`]).
 //! - A replica's folder, and each folder above it up to the node's, is made durable in its
 //!   parent before the replica opens: a power cut cannot take away a replica that voted,
 //!   which would come back empty and vote again in a term it voted in.
@@ -313,11 +314,17 @@ impl<E: Env> MetaNode<E> {
     ///
     /// # Errors
     ///
-    /// If the directory could not be changed in time, or the cluster has no member yet.
+    /// If the directory could not be changed in time, the cluster has no member yet, or
+    /// `node` left it: a node that left never joins again under its id.
     pub async fn join(&self, node: u64, member: Member) -> Result<(), MetaError> {
         let map = self.change(|map| map.join(node, &member)).await?;
         if map.members.contains_key(&node) {
             Ok(())
+        } else if map.forgotten.contains(&node) {
+            Err(internal(format!(
+                "node {node} left the cluster: it joins again only under a new id, with an \
+                 empty folder"
+            )))
         } else {
             Err(internal("the cluster has no member to join yet"))
         }
