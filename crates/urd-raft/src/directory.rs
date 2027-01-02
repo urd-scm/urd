@@ -8,12 +8,24 @@
 //! ```text
 //! c/epoch          the epoch (u64): each change of the directory raises it
 //! c/m/<id>         a member (id as 8 bytes, big-endian): node ‖ failure domain (bytes)
-//!                  ‖ joined (u64: the epoch it joined at) ‖ leaving (1)
+//!                  ‖ joined (u64: the epoch it joined at) ‖ leaving (1) ‖ capacity (u64)
+//!                  ‖ draining (1); a member written before the last two has a
+//!                  capacity of 1 and is not draining
 //! c/f/<id>         a member forgotten (kept for ever: a node that left never joins again
 //!                  under its id)
 //! c/r/<id>         a node removed: every certificate that names it is refused, and these
 //!                  serials with them (u32 ‖ { serial (bytes) }); kept for ever
 //! c/next           the next group id (u64)
+//! c/secret         the cluster's secret (32 random bytes), which keys the digests the
+//!                  store nodes compare: made once, by the directory's leader
+//! c/p/<epoch>      a placement of the store nodes (epoch as 8 bytes, big-endian: the
+//!                  directory's epoch it was written at): u32 ‖ { id (u64) ‖ capacity (u64)
+//!                  ‖ failure domain (bytes) }. The last is the placement; those before it
+//!                  are kept while their objects move
+//! c/pd/<id>        the last placement the store node moved its objects to (u64)
+//! n/<repository>   the state of a namespace of a repository (repository as 16 bytes,
+//!                  then the namespace as the store service names it): live (0), in the
+//!                  trash (1) or removed (2)
 //! g/<group>        a group: repository (bytes) ‖ first voters (u32 ‖ { id (u64) ‖ node })
 //!                  ‖ voters (u32 ‖ { id (u64) }) ‖ learners (u32 ‖ { id (u64) })
 //! r/<repository>   the group of a repository (u64); or, for a repository whose metadata
@@ -24,6 +36,15 @@
 //! ```
 //!
 //! where `node := address (bytes) ‖ roles (1)` as in the log.
+//!
+//! # The store nodes
+//!
+//! The members with the role `store`, neither leaving nor draining, and with a capacity,
+//! are the placement: the nodes that hold the objects and records of repositories. Each
+//! change that alters it writes the new placement (`c/p/`) in the same transaction, at the
+//! epoch it raises; the placements before it are kept, so that readers still find what
+//! was written under them, until every store node that was in them and is still active
+//! moved what it holds to the new owners (`c/pd/`): then the leader deletes them.
 //!
 //! # Nodes removed
 //!
@@ -129,6 +150,13 @@ const REPO: &[u8] = b"r/";
 const REMOVED: &[u8] = b"x/";
 const FORGOTTEN: &[u8] = b"c/f/";
 const REVOKED: &[u8] = b"c/r/";
+const SECRET: &[u8] = b"c/secret";
+const PLACEMENT: &[u8] = b"c/p/";
+const MOVED: &[u8] = b"c/pd/";
+const SPACE: &[u8] = b"n/";
+
+/// The length of a cluster's secret.
+pub const SECRET_LEN: usize = 32;
 
 /// A member of a cluster.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +174,12 @@ pub struct Member {
     /// a member not read from a directory. A leaving member is not written again until it
     /// is forgotten: in one, it is the change that marked it leaving.
     pub written: u64,
+    /// How much it holds, for a store node, in any unit the same for every node: placement
+    /// gives it a share of the keys in proportion. 1 unless set.
+    pub capacity: u64,
+    /// Whether it is draining: out of the placement, its objects moved to their new
+    /// owners, before it is removed.
+    pub draining: bool,
 }
 
 impl Member {
@@ -157,11 +191,34 @@ impl Member {
             joined: 0,
             leaving: false,
             written: 0,
+            capacity: 1,
+            draining: false,
         }
+    }
+
+    /// The same member, of capacity `capacity`.
+    #[must_use]
+    pub fn with_capacity(self, capacity: u64) -> Self {
+        Self { capacity, ..self }
     }
 
     fn is_active_meta(&self) -> bool {
         !self.leaving && self.info.roles.contains(Roles::META)
+    }
+
+    /// Whether placement puts objects on it: a store node, neither leaving nor draining,
+    /// with a capacity.
+    pub fn places(&self) -> bool {
+        !self.leaving
+            && !self.draining
+            && self.capacity > 0
+            && self.info.roles.contains(Roles::STORE)
+    }
+
+    /// Whether it says the same of itself as `other`: address, roles, failure domain and
+    /// capacity.
+    fn same_as(&self, other: &Self) -> bool {
+        self.info == other.info && self.domain == other.domain && self.capacity == other.capacity
     }
 }
 
@@ -199,6 +256,47 @@ pub struct HeldRepo {
     pub name: Vec<u8>,
 }
 
+/// A store node in a placement: its id, capacity and failure domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    /// Its node.
+    pub node: u64,
+    /// Its capacity.
+    pub capacity: u64,
+    /// Its failure domain.
+    pub domain: String,
+}
+
+/// The state of a namespace of a repository, as the directory records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SpaceState {
+    /// It takes objects.
+    Live,
+    /// In the trash: it may come back.
+    Trashed,
+    /// Removed, for good.
+    Removed,
+}
+
+impl SpaceState {
+    fn byte(self) -> u8 {
+        match self {
+            Self::Live => 0,
+            Self::Trashed => 1,
+            Self::Removed => 2,
+        }
+    }
+
+    fn of(byte: u8) -> io::Result<Self> {
+        match byte {
+            0 => Ok(Self::Live),
+            1 => Ok(Self::Trashed),
+            2 => Ok(Self::Removed),
+            _ => Err(codec::corrupt("the state of a namespace")),
+        }
+    }
+}
+
 /// The directory's state, as read from a replica.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClusterMap {
@@ -223,6 +321,16 @@ pub struct ClusterMap {
     pub held: BTreeMap<Vec<u8>, HeldRepo>,
     /// The next group id.
     pub next_group: GroupId,
+    /// The cluster's secret, once made.
+    pub secret: Option<[u8; SECRET_LEN]>,
+    /// The placements of the store nodes, by the epoch each was written at: the last is
+    /// the placement, those before it are kept while their objects move.
+    pub placements: BTreeMap<u64, Vec<Placed>>,
+    /// The last placement each store node moved its objects to.
+    pub moved: BTreeMap<u64, u64>,
+    /// The state of each namespace of a repository that was made, trashed or removed: by
+    /// the rest of its key after `n/` (the repository, then the namespace).
+    pub spaces: BTreeMap<Vec<u8>, SpaceState>,
     /// The revision of the replica the map was read from.
     pub revision: u64,
 }
@@ -241,6 +349,10 @@ impl Default for ClusterMap {
             revoked: BTreeMap::new(),
             held: BTreeMap::new(),
             next_group: DIRECTORY + 1,
+            secret: None,
+            placements: BTreeMap::new(),
+            moved: BTreeMap::new(),
+            spaces: BTreeMap::new(),
             revision: 0,
         }
     }
@@ -291,6 +403,22 @@ impl ClusterMap {
             self.forgotten.insert(id_of(id)?);
         } else if let Some(id) = key.strip_prefix(REVOKED) {
             self.revoked.insert(id_of(id)?, decode_serials(value)?);
+        } else if key == SECRET {
+            let secret = value
+                .as_slice()
+                .try_into()
+                .map_err(|_| codec::corrupt("a secret that is not 32 bytes"))?;
+            self.secret = Some(secret);
+        } else if let Some(epoch) = key.strip_prefix(PLACEMENT) {
+            self.placements
+                .insert(id_of(epoch)?, decode_placement(value)?);
+        } else if let Some(id) = key.strip_prefix(MOVED) {
+            self.moved.insert(id_of(id)?, u64_of(value)?);
+        } else if let Some(space) = key.strip_prefix(SPACE) {
+            let [state] = value.as_slice() else {
+                return Err(codec::corrupt("the state of a namespace"));
+            };
+            self.spaces.insert(space.to_vec(), SpaceState::of(*state)?);
         } else {
             return Err(codec::corrupt("a key the directory does not write"));
         }
@@ -353,22 +481,22 @@ impl ClusterMap {
             return None;
         }
         if let Some(known) = self.members.get(&node)
-            && (known.info == member.info || known.leaving)
+            && (known.same_as(member) || known.leaving)
         {
             return None;
         }
-        let joined = self
-            .members
-            .get(&node)
-            .map_or(self.epoch + 1, |known| known.joined);
+        let known = self.members.get(&node);
         let member = Member {
-            joined,
+            joined: known.map_or(self.epoch + 1, |known| known.joined),
             leaving: false,
+            draining: known.is_some_and(|known| known.draining),
             ..member.clone()
         };
         let (condition, raise) = self.step();
-        let put = Write::Put(member_key(node), encode_member(&member));
-        Some(Txn::new(vec![condition], vec![raise, put]))
+        let mut writes = vec![raise];
+        writes.extend(self.placed(node, Some(&member)));
+        writes.push(Write::Put(member_key(node), encode_member(&member)));
+        Some(Txn::new(vec![condition], writes))
     }
 
     /// The change that marks `node` as leaving: `None` if it is not a member, or leaving
@@ -380,7 +508,138 @@ impl ClusterMap {
             ..member.clone()
         };
         let (condition, raise) = self.step();
-        let put = Write::Put(member_key(node), encode_member(&leaving));
+        let mut writes = vec![raise];
+        writes.extend(self.placed(node, Some(&leaving)));
+        writes.push(Write::Put(member_key(node), encode_member(&leaving)));
+        Some(Txn::new(vec![condition], writes))
+    }
+
+    /// The change that marks the store node `node` draining: out of the placement, so that
+    /// what it holds moves to the new owners. `None` if it is not a member, or is leaving
+    /// or draining already.
+    pub fn drain(&self, node: u64) -> Option<Txn> {
+        let member = self
+            .members
+            .get(&node)
+            .filter(|member| !member.leaving && !member.draining)?;
+        let draining = Member {
+            draining: true,
+            ..member.clone()
+        };
+        let (condition, raise) = self.step();
+        let mut writes = vec![raise];
+        writes.extend(self.placed(node, Some(&draining)));
+        writes.push(Write::Put(member_key(node), encode_member(&draining)));
+        Some(Txn::new(vec![condition], writes))
+    }
+
+    /// The placement: the last one written, by its epoch.
+    pub fn placement(&self) -> Option<(u64, &[Placed])> {
+        self.placements
+            .last_key_value()
+            .map(|(&epoch, placed)| (epoch, placed.as_slice()))
+    }
+
+    /// The write of the new placement, if `node` becoming `member` changes it: at the
+    /// epoch the change raises to.
+    fn placed(&self, node: u64, member: Option<&Member>) -> Option<Write> {
+        let mut members: BTreeMap<u64, &Member> = self
+            .members
+            .iter()
+            .map(|(&id, member)| (id, member))
+            .collect();
+        match member {
+            Some(member) => members.insert(node, member),
+            None => members.remove(&node),
+        };
+        let placing = placing(members);
+        let now = self.placement().map_or(&[][..], |(_, placed)| placed);
+        if placing == now {
+            return None;
+        }
+        let key = [PLACEMENT, &(self.epoch + 1).to_be_bytes()].concat();
+        Some(Write::Put(key, encode_placement(&placing)))
+    }
+
+    /// The change that writes the placement of the members as they are, if the last one
+    /// written differs: for a directory made before placements, and as a repair.
+    pub fn place(&self) -> Option<Txn> {
+        let placing = placing(
+            self.members
+                .iter()
+                .map(|(&id, member)| (id, member))
+                .collect(),
+        );
+        let now = self.placement().map_or(&[][..], |(_, placed)| placed);
+        if placing == now {
+            return None;
+        }
+        let (condition, raise) = self.step();
+        let key = [PLACEMENT, &(self.epoch + 1).to_be_bytes()].concat();
+        let put = Write::Put(key, encode_placement(&placing));
+        Some(Txn::new(vec![condition], vec![raise, put]))
+    }
+
+    /// The change that records that the store node `node` moved what it holds to the
+    /// placement of `epoch`: `None` if it recorded as much already.
+    pub fn moved(&self, node: u64, epoch: u64) -> Option<Txn> {
+        if self.moved.get(&node).is_some_and(|&at| at >= epoch) {
+            return None;
+        }
+        let (condition, raise) = self.step();
+        let put = Write::Put(
+            [MOVED, &node.to_be_bytes()].concat(),
+            epoch.to_le_bytes().to_vec(),
+        );
+        Some(Txn::new(vec![condition], vec![raise, put]))
+    }
+
+    /// The change that deletes the placements before the last, once every store node in
+    /// them that is still an active member moved what it holds to the last: `None` if
+    /// there are none, or a node has not moved yet.
+    pub fn retire(&self) -> Option<Txn> {
+        let (&last, _) = self.placements.last_key_value()?;
+        let older: Vec<u64> = self.placements.range(..last).map(|(&e, _)| e).collect();
+        if older.is_empty() {
+            return None;
+        }
+        let active = |node: &u64| self.members.get(node).is_some_and(|m| !m.leaving);
+        let waiting = older
+            .iter()
+            .flat_map(|epoch| &self.placements[epoch])
+            .map(|placed| placed.node)
+            .filter(active)
+            .any(|node| self.moved.get(&node).is_none_or(|&at| at < last));
+        if waiting {
+            return None;
+        }
+        let (condition, raise) = self.step();
+        let mut writes = vec![raise];
+        for epoch in older {
+            writes.push(Write::Delete([PLACEMENT, &epoch.to_be_bytes()].concat()));
+        }
+        Some(Txn::new(vec![condition], writes))
+    }
+
+    /// The change that writes the cluster's secret `secret`: `None` if it has one.
+    pub fn make_secret(&self, secret: [u8; SECRET_LEN]) -> Option<Txn> {
+        if self.secret.is_some() {
+            return None;
+        }
+        let (condition, raise) = self.step();
+        let put = Write::Put(SECRET.to_vec(), secret.to_vec());
+        Some(Txn::new(vec![condition], vec![raise, put]))
+    }
+
+    /// The change that records the namespace `space` (the repository, then the namespace)
+    /// as `state`: `None` if it is so already, or removed (for good).
+    pub fn space(&self, space: &[u8], state: SpaceState) -> Option<Txn> {
+        let now = self.spaces.get(space).copied();
+        if now == Some(state) || now == Some(SpaceState::Removed) {
+            return None;
+        }
+        let (condition, raise) = self.step();
+        let put = Write::Put([SPACE, space].concat(), vec![state.byte()]);
         Some(Txn::new(vec![condition], vec![raise, put]))
     }
 
@@ -510,6 +769,7 @@ impl ClusterMap {
                 leaving: true,
                 ..member.clone()
             };
+            writes.extend(self.placed(node, Some(&leaving)));
             writes.push(Write::Put(member_key(node), encode_member(&leaving)));
         }
         Some(Txn::new(vec![condition], writes))
@@ -550,16 +810,37 @@ impl ClusterMap {
         }
         let (condition, raise) = self.step();
         let mut writes = vec![raise];
+        let mut founded = BTreeMap::new();
         for (joined, (&id, member)) in (1..).zip(founders) {
             let member = Member {
                 joined,
                 leaving: false,
+                draining: false,
                 ..member.clone()
             };
             writes.push(Write::Put(member_key(id), encode_member(&member)));
+            founded.insert(id, member);
+        }
+        let placing = placing(founded.iter().map(|(&id, member)| (id, member)).collect());
+        if !placing.is_empty() {
+            let key = [PLACEMENT, &(self.epoch + 1).to_be_bytes()].concat();
+            writes.push(Write::Put(key, encode_placement(&placing)));
         }
         Some(Txn::new(vec![condition], writes))
     }
+}
+
+/// The store nodes that placement puts objects on, among `members`: by id.
+fn placing(members: BTreeMap<u64, &Member>) -> Vec<Placed> {
+    members
+        .into_iter()
+        .filter(|(_, member)| member.places())
+        .map(|(node, member)| Placed {
+            node,
+            capacity: member.capacity,
+            domain: member.domain.clone(),
+        })
+        .collect()
 }
 
 fn member_key(node: u64) -> Key {
@@ -648,7 +929,47 @@ fn encode_member(member: &Member) -> Vec<u8> {
     codec::put_bytes(&mut out, member.domain.as_bytes());
     out.extend_from_slice(&member.joined.to_le_bytes());
     out.push(u8::from(member.leaving));
+    out.extend_from_slice(&member.capacity.to_le_bytes());
+    out.push(u8::from(member.draining));
     out
+}
+
+fn flag(byte: u8, what: &str) -> io::Result<bool> {
+    match byte {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(codec::corrupt(what)),
+    }
+}
+
+fn encode_placement(placed: &[Placed]) -> Vec<u8> {
+    let mut out = Vec::new();
+    codec::put_count(&mut out, placed.len());
+    for node in placed {
+        out.extend_from_slice(&node.node.to_le_bytes());
+        out.extend_from_slice(&node.capacity.to_le_bytes());
+        codec::put_bytes(&mut out, node.domain.as_bytes());
+    }
+    out
+}
+
+fn decode_placement(bytes: &[u8]) -> io::Result<Vec<Placed>> {
+    let mut reader = Reader::new(bytes);
+    let count = reader.u32()?;
+    let mut placed = Vec::new();
+    for _ in 0..count {
+        let node = reader.u64()?;
+        let capacity = reader.u64()?;
+        let domain = String::from_utf8(reader.bytes()?)
+            .map_err(|_| codec::corrupt("a failure domain that is not UTF-8"))?;
+        placed.push(Placed {
+            node,
+            capacity,
+            domain,
+        });
+    }
+    reader.end()?;
+    Ok(placed)
 }
 
 fn decode_member(bytes: &[u8]) -> io::Result<Member> {
@@ -657,10 +978,12 @@ fn decode_member(bytes: &[u8]) -> io::Result<Member> {
     let domain = String::from_utf8(reader.bytes()?)
         .map_err(|_| codec::corrupt("a failure domain that is not UTF-8"))?;
     let joined = reader.u64()?;
-    let leaving = match reader.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(codec::corrupt("a member's state")),
+    let leaving = flag(reader.u8()?, "a member's state")?;
+    // A member written before capacities and drains.
+    let (capacity, draining) = if reader.remaining() == 0 {
+        (1, false)
+    } else {
+        (reader.u64()?, flag(reader.u8()?, "a member's drain")?)
     };
     reader.end()?;
     Ok(Member {
@@ -669,6 +992,8 @@ fn decode_member(bytes: &[u8]) -> io::Result<Member> {
         joined,
         leaving,
         written: 0,
+        capacity,
+        draining,
     })
 }
 
@@ -792,6 +1117,128 @@ mod tests {
             written: 0,
         };
         assert_eq!(decode_group(&encode_group(&record)).unwrap(), record);
+    }
+
+    #[test]
+    fn a_member_written_before_capacities_reads_with_a_capacity_of_one() {
+        let member = Member::new(NodeInfo::new("10.0.0.1:7700", Roles::STORE), "rack 2");
+        let mut old = Vec::new();
+        codec::put_node(&mut old, &member.info);
+        codec::put_bytes(&mut old, member.domain.as_bytes());
+        old.extend_from_slice(&3_u64.to_le_bytes());
+        old.push(0);
+        let read = decode_member(&old).unwrap();
+        assert_eq!((read.capacity, read.draining, read.joined), (1, false, 3));
+        let drained = Member {
+            draining: true,
+            ..member.with_capacity(40)
+        };
+        assert_eq!(decode_member(&encode_member(&drained)).unwrap(), drained);
+    }
+
+    fn store(domain: &str, capacity: u64) -> Member {
+        Member::new(NodeInfo::new("s", Roles::STORE), domain).with_capacity(capacity)
+    }
+
+    fn nodes(placed: &[Placed]) -> Vec<u64> {
+        placed.iter().map(|placed| placed.node).collect()
+    }
+
+    #[test]
+    fn the_placement_follows_the_store_nodes_and_old_ones_stay_until_every_node_moved() {
+        let mut entries = BTreeMap::new();
+        let founders = BTreeMap::from([(1, member("a")), (2, store("a", 1)), (3, store("b", 2))]);
+        let map = applied(
+            &mut entries,
+            &ClusterMap::default().found(&founders).unwrap(),
+        );
+        let (first, placed) = map.placement().unwrap();
+        assert_eq!(nodes(placed), vec![2, 3]);
+        assert_eq!(placed[1].capacity, 2);
+        // A meta node joins: the placement stays.
+        let map = applied(&mut entries, &map.join(4, &member("c")).unwrap());
+        assert_eq!(map.placement().unwrap().0, first);
+        // A store node joins, another drains: two placements more, the first ones kept.
+        let map = applied(&mut entries, &map.join(5, &store("c", 1)).unwrap());
+        let map = applied(&mut entries, &map.drain(2).unwrap());
+        let (last, placed) = map.placement().unwrap();
+        assert_eq!(nodes(placed), vec![3, 5]);
+        assert_eq!(map.placements.len(), 3);
+        assert!(map.place().is_none(), "the placement is the members'");
+        // Nodes 2, 3 and 5 were in the old ones, 5 in the one its join made: each must
+        // move first, the drained one too.
+        assert!(map.retire().is_none());
+        let map = applied(&mut entries, &map.moved(3, last).unwrap());
+        assert!(map.retire().is_none());
+        assert!(map.moved(3, last).is_none(), "recorded once");
+        let map = applied(&mut entries, &map.moved(5, last).unwrap());
+        assert!(
+            map.retire().is_none(),
+            "the drained node holds what it held"
+        );
+        let map = applied(&mut entries, &map.moved(2, last).unwrap());
+        let map = applied(&mut entries, &map.retire().unwrap());
+        assert_eq!(
+            map.placements.keys().copied().collect::<Vec<_>>(),
+            vec![last]
+        );
+        // A node that leaves no longer holds the old placements back.
+        let map = applied(&mut entries, &map.join(6, &store("a", 1)).unwrap());
+        let map = applied(&mut entries, &map.leave(5).unwrap());
+        assert_eq!(nodes(map.placement().unwrap().1), vec![3, 6]);
+        let now = map.placement().unwrap().0;
+        let map = applied(&mut entries, &map.moved(3, now).unwrap());
+        assert!(map.retire().is_none(), "node 6 was in an old placement");
+        let map = applied(&mut entries, &map.moved(6, now).unwrap());
+        let map = applied(&mut entries, &map.retire().unwrap());
+        assert_eq!(map.placements.len(), 1);
+        assert!(map.drain(2).is_none(), "drained already");
+    }
+
+    #[test]
+    fn a_directory_without_placement_or_secret_gets_them_once() {
+        let mut entries = BTreeMap::new();
+        let founders = BTreeMap::from([(1, member("a"))]);
+        let map = applied(
+            &mut entries,
+            &ClusterMap::default().found(&founders).unwrap(),
+        );
+        assert!(map.placement().is_none() && map.place().is_none());
+        // A store member written as an older version wrote it: no placement with it.
+        let value = encode_member(&store("b", 1));
+        entries.insert(member_key(2), Entry { value, version: 2 });
+        let map = applied(&mut entries, &Txn::new(Vec::new(), Vec::new()));
+        assert!(map.placement().is_none());
+        let map = applied(&mut entries, &map.place().unwrap());
+        assert_eq!(nodes(map.placement().unwrap().1), vec![2]);
+        assert!(map.secret.is_none());
+        let map = applied(&mut entries, &map.make_secret([7; SECRET_LEN]).unwrap());
+        assert_eq!(map.secret, Some([7; SECRET_LEN]));
+        assert!(map.make_secret([8; SECRET_LEN]).is_none());
+    }
+
+    #[test]
+    fn a_namespace_goes_to_the_trash_and_back_and_once_removed_stays_removed() {
+        let mut entries = BTreeMap::new();
+        let founders = BTreeMap::from([(1, member("a"))]);
+        let map = applied(
+            &mut entries,
+            &ClusterMap::default().found(&founders).unwrap(),
+        );
+        let space = b"repository-keyXXb-bubble".as_slice();
+        let map = applied(&mut entries, &map.space(space, SpaceState::Live).unwrap());
+        assert!(map.space(space, SpaceState::Live).is_none());
+        let map = applied(
+            &mut entries,
+            &map.space(space, SpaceState::Trashed).unwrap(),
+        );
+        let map = applied(&mut entries, &map.space(space, SpaceState::Live).unwrap());
+        let map = applied(
+            &mut entries,
+            &map.space(space, SpaceState::Removed).unwrap(),
+        );
+        assert_eq!(map.spaces.get(space), Some(&SpaceState::Removed));
+        assert!(map.space(space, SpaceState::Live).is_none());
     }
 
     /// Applies `txn`'s puts and deletes to `entries`, as a store would, at the revision

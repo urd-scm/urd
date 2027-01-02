@@ -146,7 +146,7 @@ mod wire;
 pub use bug::Bug;
 pub use clock::{Instant, Skew};
 pub use cluster::{MetaNode, NodeOptions, OnMap};
-pub use directory::{ClusterMap, GroupRecord, HeldRepo, Member};
+pub use directory::{ClusterMap, GroupRecord, HeldRepo, Member, Placed, SpaceState};
 pub use group::{
     ClusterLinks, GROUP_DIR, GroupOptions, GroupStatus, LEASE_MARGIN, RaftMeta, Start, Timing,
 };
