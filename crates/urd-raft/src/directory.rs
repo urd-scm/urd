@@ -21,9 +21,15 @@
 //!                  node (u64) ‖ the repository's name (bytes)
 //! x/<group>        a group removed (kept for ever, so that a replica is deleted only
 //!                  once the directory says so)
+//! a/...            the registry of the servers: their repositories, users and revoked
+//!                  tokens, which the servers write and read; no part of the map
 //! ```
 //!
 //! where `node := address (bytes) ‖ roles (1)` as in the log.
+//!
+//! The registry's keys sort before every key of the map, which is read from `c/` on
+//! ([`map_range`]): the map's reads, made at each pass of every node, never read the
+//! registry, however large it grows, and a change of the registry raises no epoch.
 //!
 //! # Nodes removed
 //!
@@ -108,8 +114,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::ops::Bound;
 
-use urd_meta::{Cond, Entry, Key, Txn, Write};
+use urd_meta::{Cond, Entry, Key, KeyRange, Txn, Write};
 
 use crate::codec::{self, Reader};
 use crate::links::GroupId;
@@ -129,6 +136,16 @@ const REPO: &[u8] = b"r/";
 const REMOVED: &[u8] = b"x/";
 const FORGOTTEN: &[u8] = b"c/f/";
 const REVOKED: &[u8] = b"c/r/";
+
+/// The prefix of the registry's keys: those the servers write for their repositories,
+/// users and revoked tokens, no part of the map.
+pub const REGISTRY: &[u8] = b"a/";
+
+/// The keys the map is read from: every key of the directory from `c/` on, which leaves
+/// out the registry's ([`REGISTRY`]), sorted before them.
+pub fn map_range() -> KeyRange {
+    KeyRange::new(Bound::Included(b"c/".to_vec()), Bound::Unbounded)
+}
 
 /// A member of a cluster.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,6 +308,8 @@ impl ClusterMap {
             self.forgotten.insert(id_of(id)?);
         } else if let Some(id) = key.strip_prefix(REVOKED) {
             self.revoked.insert(id_of(id)?, decode_serials(value)?);
+        } else if key.starts_with(REGISTRY) {
+            // The servers' registry: read by them, not by the map.
         } else {
             return Err(codec::corrupt("a key the directory does not write"));
         }
@@ -873,6 +892,37 @@ mod tests {
         let map = applied(&mut entries, &map.remove_node(9, &more).unwrap());
         assert!(map.join(9, &member("c")).is_none());
         assert!(!map.members.contains_key(&9));
+    }
+
+    #[test]
+    fn the_entries_of_the_registry_are_no_part_of_the_map() {
+        let mut entries = BTreeMap::new();
+        let founders = BTreeMap::from([(1, member("a"))]);
+        let map = applied(
+            &mut entries,
+            &ClusterMap::default().found(&founders).unwrap(),
+        );
+        let put = |key: &[u8]| Write::Put(key.to_vec(), b"whatever the servers write".to_vec());
+        let registry = Txn::new(
+            Vec::new(),
+            vec![put(b"a/u/ada"), put(b"a/n/web"), put(b"a/")],
+        );
+        let read = applied(&mut entries, &registry);
+        assert_eq!(
+            ClusterMap {
+                revision: map.revision,
+                ..read
+            },
+            map
+        );
+        let range = map_range();
+        for key in [&b"c/epoch"[..], b"c/m/1", b"g/1", b"r/id", b"x/1", b"c/next"] {
+            assert!(range.contains(key), "{key:?}");
+        }
+        for key in [&b"a/"[..], b"a/u/ada", b"a/n/\xff\xff"] {
+            assert!(!range.contains(key), "{key:?}");
+            assert!(KeyRange::prefix(REGISTRY).contains(key), "{key:?}");
+        }
     }
 
     #[test]
