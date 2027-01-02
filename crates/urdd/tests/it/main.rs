@@ -53,4 +53,5 @@ mod stop_frees;
 mod sync_speed;
 mod syntax;
 mod tls;
+mod upgrade;
 mod users;
