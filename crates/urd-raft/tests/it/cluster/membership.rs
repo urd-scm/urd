@@ -119,15 +119,46 @@ fn a_node_replaced_keeps_its_vote_until_its_replacement_catches_up() {
     }
 }
 
-/// A leaving node deletes its replica of a group that no longer holds it; its replica of
-/// the directory then lists it in the group again, as it was before: it must not open a
+/// A leaving node deletes its replica of a group it is out of, and its power is cut at
+/// once: its replica of the directory comes back without the last entries it applied (a
+/// replica's store commits what it applies without a sync), from before the report that
+/// took the node out of the group, and lists it in the group again. It must not open a
 /// replica of it anew, empty, whose vote a candidate with the group's old membership would
-/// count. Seed 1801 of the sweep comes to that; should a change of the simulation take it
-/// elsewhere, the assertion says so, and a seed whose sweep line says `relisted` should
-/// take its place.
+/// count.
 #[test]
 fn a_node_never_opens_again_a_group_whose_replica_it_deleted() {
-    let run = run_and_check(&super::sweep::setup(1801));
+    let setup = Setup {
+        spares: 1,
+        domains: vec!["a", "b", "c", "d"],
+        clients: 0,
+        ..quiet(7)
+    };
+    let mut world = World::start(&setup);
+    join(&mut world, &setup, 4);
+    run_until(&mut world, "group 1 recorded with node 4", |shared| {
+        let map = shared
+            .reports
+            .get(&1)
+            .and_then(|report| report.map.as_ref());
+        map.is_some_and(|map| map.groups.get(&1).is_some_and(|record| record.holds(4)))
+    });
+    leave(&world, 4);
+    // Once its log is gone: the group is marked left, durably, before.
+    let log = Path::new("/data/groups/0000000000000001/raft/log.redb");
+    let deadline = world.sim.elapsed() + Duration::from_secs(60);
+    while world.sim.read_file(&super::host(4), log).unwrap().is_some() {
+        assert!(world.sim.elapsed() < deadline, "node 4 kept its replica");
+        world.sim.step().unwrap();
+    }
+    world.shared.borrow_mut().reports.remove(&4);
+    world.sim.crash(&super::host(4)).unwrap();
+    world.settle(Duration::from_millis(150));
+    world.sim.restart(&super::host(4)).unwrap();
+    world.drain_admin();
+    world.settle(Duration::from_secs(10));
+    let run = world.finish();
+    let problems = checks::problems(&setup, &run);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
     assert!(
         run.relisted > 0,
         "the directory never listed the group again"
@@ -197,18 +228,11 @@ fn a_node_marked_leaving_before_its_promotion_is_reported_keeps_its_replica() {
         ..quiet(6)
     };
     let mut world = World::start(&setup);
-    let domain = super::member(&setup, 4).domain;
-    world.shared.borrow_mut().started.insert(4);
-    let join = Ask::Join { node: 4, domain };
-    world.shared.borrow_mut().admin.push_back(join);
-    world.sim.restart(&super::host(4)).unwrap();
+    join(&mut world, &setup, 4);
     run_until(&mut world, "node 4 promoted in group 1", |shared| {
         committed_voters(shared, 1).contains(&4)
     });
-    let mut borrowed = world.shared.borrow_mut();
-    borrowed.leaving.insert(4);
-    borrowed.admin.push_back(Ask::Leave(4));
-    drop(borrowed);
+    leave(&world, 4);
     run_until(&mut world, "node 4 sees itself leaving", |shared| {
         let map = shared
             .reports
@@ -251,6 +275,23 @@ fn committed_voters(shared: &Shared, group: u64) -> BTreeSet<u64> {
     status.map_or_else(BTreeSet::new, |status| {
         status.committed_membership.voter_ids().collect()
     })
+}
+
+/// Starts the node `node` and asks the admin to add it.
+fn join(world: &mut World, setup: &Setup, node: u64) {
+    let domain = super::member(setup, node).domain;
+    let mut borrowed = world.shared.borrow_mut();
+    borrowed.started.insert(node);
+    borrowed.admin.push_back(Ask::Join { node, domain });
+    drop(borrowed);
+    world.sim.restart(&super::host(node)).unwrap();
+}
+
+/// Asks the admin to mark the node `node` as leaving.
+fn leave(world: &World, node: u64) {
+    let mut borrowed = world.shared.borrow_mut();
+    borrowed.leaving.insert(node);
+    borrowed.admin.push_back(Ask::Leave(node));
 }
 
 /// Runs `world` until `done` holds, for at most a minute.
