@@ -45,7 +45,21 @@
 //! - never iterates a hash map or set seeded by the system where the order shows. clippy
 //!   forbids std's `HashMap`, `HashSet` and `RandomState`, but it does not see the maps of
 //!   other crates, nor one that a dependency hands back;
-//! - never reads `tokio::time::Instant` values as absolute times, only differences.
+//! - never reads `tokio::time::Instant` values as absolute times, only differences;
+//! - as a server of hyper, dates each answer from [`Env::now`]: hyper writes the `date` of
+//!   the system's clock in each answer that has none, in bytes whose length changes with
+//!   the time;
+//! - gives hyper's HTTP/2 tokio's timer (`hyper_util::rt::TokioTimer`): without one, hyper
+//!   times by the system's clock the pings that size a connection's windows, which
+//!   connectrpc's servers do by default, and a server of connectrpc installs one only
+//!   with an interval of keepalive.
+//!
+//! Two uses of the system's clock are left in the network's stack, which a run rarely
+//! reaches: connectrpc counts the time limits of calls by it, so a limit that could end a
+//! call within a run makes the run depend on the real time it took (keep the limits of calls
+//! longer than any call of a run); and h2 forgets a stream it reset one real second later,
+//! after which a frame of that stream is refused rather than dropped, so a run that stalls a
+//! whole real second there may differ.
 //!
 //! # What the simulation does not model
 //!
