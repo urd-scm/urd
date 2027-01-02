@@ -9,13 +9,16 @@
 //! authority's node mints one, which joins one node, with some or all of its roles, within
 //! its time, one hour by default and at most 7 days. `urdd cluster join ADDRESS
 //! --token-file FILE` on the new node, or `urdd serve --join ADDRESS --token-file FILE`,
-//! makes the node's key where it runs, and sends the token and the public key to the
-//! authority's node, only once that node proved it holds the authority the token names;
-//! it gets a certificate back, which it checks in full. See [`urd_ca::join`] for the
+//! on a data folder with no repository, draws the node a new number, makes its key where
+//! it runs, and sends the token and the public key to the authority's node, only once that
+//! node proved it holds the authority the token names; it gets a certificate back, which
+//! it checks in full. A server with repositories is the first node of its own cluster, and
+//! never joins another; and a node that left a cluster never joins again under its number. See [`urd_ca::join`] for the
 //! connection, and [below](#a-join-on-the-authoritys-node) for the checks of the
 //! authority's node.
 //!
-//! **Served** on `cluster.listen` by `urdd serve`: links between nodes, TLS 1.3 both ways,
+//! **Served** on `cluster.listen` by `urdd serve`, whose address is the node's in the
+//! cluster's directory: links between nodes, TLS 1.3 both ways,
 //! each side presenting its node's certificate and checking the other's against the
 //! authority at every handshake, revoked serials included; and, on the authority's node,
 //! joins. A service on a link learns who calls, its node and its roles, from the
@@ -30,13 +33,15 @@
 //!
 //! **Removed** with `urdd cluster remove-node NODE` on the authority's node: the node is
 //! added to `cluster/revoked`, refused whatever certificate it shows, with every
-//! certificate its authority made for it. A server that holds the folder takes the
+//! certificate its authority made for it, and written in the cluster's directory, whose
+//! every replica then refuses it, whatever list its own folder holds. A server that holds the folder takes the
 //! removal through its admin listener, at once: its handshakes refuse the node, its links
 //! with the node are closed, and no call on a link is served to it. Without a server, the
 //! command writes the list on the folder, which a server reads again every few seconds,
 //! closing the links of the certificates refused since. In either case a renewal is
 //! checked against the list as it is on disk at the call, so a node removed renews nothing,
-//! whatever link it still holds. A new join of the node takes a new token, and is logged.
+//! whatever link it still holds. The node is removed for ever: its folder joins again
+//! only emptied, as a new node, with a new token.
 //!
 //! A server reads its node at its start: after `urdd cluster init` or `urdd cluster join`
 //! on a folder a server holds, the server is started again to serve the cluster.
@@ -57,18 +62,16 @@
 //! 4. one join, renewal or removal at a time from here: the token is checked
 //!    ([`urd_ca::tokens::TokenStore::check`]: its secret in constant time, its expiry, its
 //!    roles); then the node must hold no certificate that is still valid and not revoked;
-//!    then, if the node was removed, it is taken back: out of the list of revoked
-//!    certificates, with every certificate made for it before revoked; then the token is
-//!    used ([`urd_ca::tokens::TokenStore::consume`]), durably; only then is the
+//!    then it must never have left the cluster: neither removed, in the list of revoked
+//!    certificates, nor forgotten by the directory; then the token is used ([`urd_ca::tokens::TokenStore::consume`]), durably; only then is the
 //!    certificate made, recorded, and given, with the number of the authority's node, which
 //!    the node's renewals must reach. A refused join leaves the token unused. A crash after
 //!    the use and before the answer loses the token: a new one is minted, and the node
 //!    joins again.
 //!
 //! No refusal says more than why: never the token, and the same words for a token never
-//! made as for one whose secret is wrong. The log says who joined, or joined again after
-//! its removal, with which roles and which certificate, and the id of the token, which is
-//! not secret.
+//! made as for one whose secret is wrong. The log says who joined, with which roles and
+//! which certificate, and the id of the token, which is not secret.
 //!
 //! # A renewal, on the authority's node
 //!
@@ -80,11 +83,12 @@
 //! authority's node alone: another node at that address is refused at the handshake.
 
 mod commands;
+mod links;
 mod node;
 mod service;
+mod status;
 
 use std::fmt;
-use std::io;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -93,11 +97,12 @@ use urd_ca::{AuthorityError, LinkError, Revocations, StoreError};
 
 use crate::folder::FolderError;
 
-pub(crate) use commands::Removals;
+pub(crate) use commands::ClusterAdmin;
 pub use commands::{
-    Greeting, Member, hello, init, join, join_token, read_token_file, remove_node, show,
+    Greeting, Member, hello, init, join, join_token, read_token_file, remove_node, show, status,
 };
-pub use node::{LOOK_EVERY, Node, RENEW_RETRY};
+pub use links::{RaftLinks, raft_roles};
+pub use node::{LOOK_EVERY, Node, RENEW_RETRY, never_sent};
 pub use service::JOINS_PER_SECOND;
 
 /// The package `urd.cluster.v1`: the cluster's service and its messages, generated from
@@ -167,6 +172,14 @@ pub enum ClusterError {
         /// Its last second.
         not_after: SystemTime,
     },
+    /// This node left the cluster once: it joins again only under a new number, with an
+    /// empty data folder.
+    Left {
+        /// The node.
+        node: urd_ca::NodeId,
+    },
+    /// The cluster's directory could not be read or changed.
+    Directory(String),
 }
 
 impl fmt::Display for ClusterError {
@@ -197,6 +210,8 @@ impl fmt::Display for ClusterError {
                  with a new token",
                 shown(*not_after)
             ),
+            Self::Left { node } => f.write_str(&service::left(*node)),
+            Self::Directory(why) => write!(f, "the directory of the cluster: {why}"),
         }
     }
 }
@@ -259,10 +274,19 @@ pub fn split_address(address: &str) -> Result<(String, u16), ClusterError> {
     Ok((host.to_owned(), port))
 }
 
-/// The router of the cluster's service `service`.
-fn router<E: urd_env::Env>(service: service::Service<E>, revocations: Revocations) -> axum::Router {
-    let service = connectrpc::ConnectRpcService::new(pb::ClusterServer::new(service))
-        .with_interceptor(NotRevoked::new(revocations));
+/// The router of the cluster's service `service` and of the metadata's `meta`, both behind
+/// the check of [`NotRevoked`].
+fn router<E: urd_env::Env>(
+    service: service::Service<E>,
+    meta: crate::meta::Service<E>,
+    revocations: Revocations,
+) -> axum::Router {
+    let services = connectrpc::Chain(
+        pb::ClusterServer::new(service),
+        crate::meta::pb::MetaServer::new(meta),
+    );
+    let service =
+        connectrpc::ConnectRpcService::new(services).with_interceptor(NotRevoked::new(revocations));
     axum::Router::new().fallback_service(service)
 }
 
@@ -296,14 +320,6 @@ impl connectrpc::Interceptor for NotRevoked {
             )),
             _ => Ok(()),
         }
-    }
-}
-
-/// `error` as the failure of a connection.
-fn io_error(error: LinkError) -> io::Error {
-    match error {
-        LinkError::Io(error) => error,
-        error => io::Error::other(error.to_string()),
     }
 }
 

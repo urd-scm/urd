@@ -1,0 +1,289 @@
+// The metadata of a cluster's groups, as its meta nodes serve it to the other nodes of the
+// cluster: a group's transactions, its reads at the consistency each asks, the changes of a
+// range of keys as the group applies them, the group of a repository, and what each group
+// is now.
+//
+// It is served on a node's cluster address (`cluster.listen`), on links alone: HTTP/2 over
+// TLS, each side presenting its node's certificate (see `urd.cluster.v1`).
+//
+// Keys and values are bytes, as the store's. A group's revision is its store's: each
+// transaction that writes raises it by one, and every replica that applied the same
+// entries has the same. A key's version is the revision of the transaction that last
+// wrote it. A group is a number: 0 is the cluster's directory, which only reads and
+// `Status` serve. A node's number is 16 lowercase hexadecimal digits.
+//
+// A call made before the node's directory is open waits for it, within the call's time.
+
+syntax = "proto3";
+
+package urd.meta.v1;
+
+// The metadata of the groups.
+service Meta {
+  // Applies a transaction to a group, through its leader: the node that takes the call
+  // hands it to its replica, which forwards it once to the leader if it does not lead. A
+  // transaction that breaks a rule of the store is answered as such, applied in nothing.
+  // Fails with `aborted` if no leader took it (nothing is applied: try again, at the
+  // leader the error's message names if any); `unknown` if a leader took it and its
+  // answer was lost (it may be applied, once); `not_found` if this node runs no replica
+  // of the group; `permission_denied` for the directory.
+  rpc Txn(TxnRequest) returns (TxnResponse);
+  // Reads keys of a group, at the consistency asked, all from one revision.
+  rpc Get(GetRequest) returns (GetResponse);
+  // Reads the first keys of a range of a group, at the consistency asked, all from one
+  // revision.
+  rpc Scan(ScanRequest) returns (ScanResponse);
+  // The changes of a range of a group as this node's replica applies them: first every
+  // entry of the range, then each revision that changed it, with the keys it changed.
+  // Lasts until the caller goes away, the server stops or the replica closes.
+  rpc Watch(WatchRequest) returns (stream WatchResponse);
+  // The group of a repository, made in the directory first if asked and it has none.
+  rpc Group(GroupRequest) returns (GroupResponse);
+  // What each group this node runs is now, as its replica sees it.
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+// How fresh a read must be.
+enum Consistency {
+  // Sees every transaction answered before the read was asked: on the leader under its
+  // lease, or on a follower once it applied the leader's read index.
+  CONSISTENCY_LINEARIZABLE = 0;
+  // What the replica that takes the call applied, once it applied at least the revision
+  // `min_revision`: it may miss transactions answered elsewhere.
+  CONSISTENCY_STALE = 1;
+}
+
+// A condition of a transaction.
+message Condition {
+  bytes key = 1;
+  // The version the key must have; none: the key must have no value.
+  optional uint64 version = 2;
+}
+
+// Sets a key's value.
+message Put {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+// Removes a key.
+message Delete {
+  bytes key = 1;
+}
+
+// Puts a value at the key `prefix` followed by the transaction's revision, as 8 bytes
+// big-endian.
+message Append {
+  bytes prefix = 1;
+  bytes value = 2;
+}
+
+// A write of a transaction.
+message Write {
+  oneof write {
+    Put put = 1;
+    Delete delete = 2;
+    Append append = 3;
+  }
+}
+
+message TxnRequest {
+  uint64 group = 1;
+  repeated Condition conditions = 2;
+  repeated Write writes = 3;
+}
+
+// The conditions that failed, by their place in the request, in order.
+message Conflict {
+  repeated uint32 failed = 1;
+}
+
+// A node of a group, as its leader or a member of its membership.
+message Leader {
+  string node = 1;
+  // Its cluster address, `host:port`.
+  string address = 2;
+}
+
+// A rule of the store a transaction breaks.
+enum Rule {
+  RULE_UNSPECIFIED = 0;
+  // More conditions and writes than the store allows: `len` of them, `max` at most.
+  RULE_TOO_MANY_OPS = 1;
+  // The key of the condition or write `at` is empty or too long: `len` bytes, `max` at
+  // most.
+  RULE_KEY_LENGTH = 2;
+  // The value of the write `at` is too long: `len` bytes, `max` at most.
+  RULE_VALUE_TOO_LONG = 3;
+  // The prefix of the append `at` leaves no room for the revision: `len` bytes, `max` at
+  // most.
+  RULE_PREFIX_TOO_LONG = 4;
+  // The transaction carries too many bytes: `len`, `max` at most.
+  RULE_TOO_LARGE = 5;
+  // The writes `at` and `second` write the same key.
+  RULE_KEY_WRITTEN_TWICE = 6;
+}
+
+// Why a transaction breaks a rule of the store.
+message Invalid {
+  Rule rule = 1;
+  // Whether `at` is a condition's place, not a write's: for `RULE_KEY_LENGTH`.
+  bool condition = 2;
+  uint64 at = 3;
+  uint64 len = 4;
+  uint64 max = 5;
+  uint64 second = 6;
+}
+
+message TxnResponse {
+  oneof outcome {
+    // Every condition held: the revision after the transaction.
+    uint64 committed = 1;
+    // A condition failed, and nothing changed.
+    Conflict conflict = 2;
+    // The transaction breaks a rule of the store, and nothing changed.
+    Invalid invalid = 4;
+  }
+  // The group's leader, if the node knows it.
+  Leader leader = 3;
+}
+
+// A key's value and version.
+message Entry {
+  bytes value = 1;
+  uint64 version = 2;
+}
+
+// What a read found at a key: nothing if it has no value.
+message Found {
+  Entry entry = 1;
+}
+
+message GetRequest {
+  uint64 group = 1;
+  repeated bytes keys = 2;
+  Consistency consistency = 3;
+  // For a stale read: the revision the replica must have applied first, such as that of
+  // the caller's last write.
+  uint64 min_revision = 4;
+}
+
+message GetResponse {
+  // The revision every key was read at.
+  uint64 revision = 1;
+  // What each key holds, in the order of the request.
+  repeated Found found = 2;
+  // The group's leader, if the node knows it.
+  Leader leader = 3;
+}
+
+// A bound of a range of keys.
+message Bound {
+  bytes key = 1;
+  // Whether the key itself is in the range.
+  bool inclusive = 2;
+}
+
+// The keys between two bounds; a bound not given leaves that side open.
+message Range {
+  Bound start = 1;
+  Bound end = 2;
+}
+
+message ScanRequest {
+  uint64 group = 1;
+  Range range = 2;
+  // The most entries to give; 0: every one.
+  uint32 limit = 3;
+  Consistency consistency = 4;
+  // For a stale read: the revision the replica must have applied first.
+  uint64 min_revision = 5;
+}
+
+// A key and its entry.
+message KeyEntry {
+  bytes key = 1;
+  Entry entry = 2;
+}
+
+message ScanResponse {
+  // The revision the range was read at.
+  uint64 revision = 1;
+  // The first entries of the range, in key order.
+  repeated KeyEntry entries = 2;
+  // The group's leader, if the node knows it.
+  Leader leader = 3;
+}
+
+message WatchRequest {
+  uint64 group = 1;
+  Range range = 2;
+  // The most keys of the range the watch follows: a range past it ends the watch with
+  // `resource_exhausted`. 0: 10,000.
+  uint32 limit = 3;
+}
+
+// A change of a key: its new entry, or none if it was removed.
+message Change {
+  bytes key = 1;
+  Entry entry = 2;
+}
+
+message WatchResponse {
+  // The revision the range is at, from this part on.
+  uint64 revision = 1;
+  // The first part: every entry of the range; each later part: the keys changed since the
+  // part before.
+  repeated Change changes = 2;
+}
+
+message GroupRequest {
+  // The repository.
+  bytes repository = 1;
+  // Whether to make its group if it has none.
+  bool make = 2;
+}
+
+message GroupResponse {
+  // The group; 0 if the repository has none.
+  uint64 group = 1;
+}
+
+message StatusRequest {
+  // The groups to tell of; none: every group this node runs, the directory first.
+  repeated uint64 groups = 1;
+}
+
+// How far a node of a group is, as its leader knows it.
+message Match {
+  string node = 1;
+  // Whether the leader knows the last entry the node holds.
+  bool known = 2;
+  // That entry's index.
+  uint64 index = 3;
+}
+
+// A group, as the node that answers sees it.
+message GroupStatus {
+  uint64 group = 1;
+  // The node that answers.
+  string node = 2;
+  // The leader it knows; empty if none.
+  string leader = 3;
+  repeated string voters = 4;
+  repeated string learners = 5;
+  // The index of the last entry of its log.
+  uint64 last_index = 6;
+  // The index of the last entry it applied.
+  uint64 applied = 7;
+  // On the leader: how far each other node is.
+  repeated Match matched = 8;
+  // The term it is in.
+  uint64 term = 9;
+  // Every node of the group's membership, with its cluster address.
+  repeated Leader nodes = 10;
+}
+
+message StatusResponse {
+  repeated GroupStatus groups = 1;
+}

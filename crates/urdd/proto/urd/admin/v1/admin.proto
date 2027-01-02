@@ -1,5 +1,6 @@
 // The administration of a server: the repositories it serves, made, listed, renamed,
-// deleted to the trash, restored and purged; and the nodes of its cluster, removed.
+// deleted to the trash, restored and purged; and the nodes of its cluster, removed and
+// shown.
 //
 // It is served on a loopback address of its own, apart from the repositories, so that only
 // the server's own machine reaches it: `POST http://127.0.0.1:<port>/urd.admin.v1.Admin/<Method>`.
@@ -38,7 +39,14 @@ service Admin {
   // certificate it shows, at once: its links are closed and serve no call. Fails with
   // `failed_precondition` if the folder holds no authority, and `invalid_argument` if the
   // node is the server's own, or one the authority made no certificate for.
+  //
+  // The node then leaves the cluster's directory and every group, the directory last, and
+  // is forgotten: it never joins again under its number.
   rpc RemoveNode(RemoveNodeRequest) returns (RemoveNodeResponse);
+  // The server's cluster: its members, and each group's leader, voters, learners, and how
+  // far behind its leader each node is: a server alone, a cluster of one. Fails with
+  // `unavailable` before its directory is open.
+  rpc ClusterStatus(ClusterStatusRequest) returns (ClusterStatusResponse);
 }
 
 message CreateRepositoryRequest {
@@ -120,4 +128,63 @@ message RemoveNodeRequest {
 message RemoveNodeResponse {
   // How many certificates were revoked that were not before.
   uint32 revoked = 1;
+}
+
+message ClusterStatusRequest {}
+
+// A member of the cluster, as its directory records it.
+message ClusterMember {
+  // Its number, 16 hexadecimal digits.
+  string node = 1;
+  // Its cluster address, `host:port`.
+  string address = 2;
+  // Its roles, separated by commas.
+  string roles = 3;
+  // Its failure domain.
+  string domain = 4;
+  // Whether it is leaving: removed group by group, then forgotten.
+  bool leaving = 5;
+}
+
+// How far a node of a group is behind the group's leader.
+message ClusterLag {
+  string node = 1;
+  // Whether the leader knows it.
+  bool known = 2;
+  // The entries of the leader's log the node does not hold yet.
+  uint64 entries = 3;
+}
+
+// A group of the cluster.
+message ClusterGroup {
+  // Its number: 0 for the directory.
+  uint64 group = 1;
+  // The repository whose metadata it holds; empty for the directory.
+  bytes repository = 2;
+  // Its leader, as its leader or the server knows it; empty if none.
+  string leader = 3;
+  repeated string voters = 4;
+  repeated string learners = 5;
+  // Each other node of the group, as the leader sees it; none if no leader answered.
+  repeated ClusterLag lags = 6;
+}
+
+message ClusterStatusResponse {
+  // The directory's epoch: each change of it raises it.
+  uint64 epoch = 1;
+  repeated ClusterMember members = 2;
+  // The directory first, then each group by number.
+  repeated ClusterGroup groups = 3;
+  // The repositories a server holds alone, by id.
+  repeated ClusterHeld held = 4;
+}
+
+// A repository a server holds alone, its metadata in its own folder.
+message ClusterHeld {
+  // The repository's id, in hexadecimal.
+  string repository = 1;
+  // Its name.
+  string name = 2;
+  // The node of the server, in hexadecimal.
+  string node = 3;
 }

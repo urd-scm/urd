@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! urdd init <DIR> [--listen ADDR] [--admin ADDR]
-//! urdd serve <DIR> [--insecure-plain] [--join ADDRESS --token-file FILE]
+//! urdd serve <DIR> [--insecure-plain] [--join ADDRESS --token-file FILE [--roles ROLES]]
 //! urdd repo create <NAME> [--dir DIR]
 //! urdd repo list [--trashed] [--dir DIR]
 //! urdd repo rename <NAME> <NEW_NAME> [--dir DIR]
@@ -27,6 +27,7 @@
 //! urdd cluster remove-node <NODE> [--dir DIR]
 //! urdd cluster hello <ADDRESS> [--dir DIR]
 //! urdd cluster show [--dir DIR]
+//! urdd cluster status [--dir DIR]
 //! ```
 //!
 //! The commands of users change the folder's `users/` whether a server serves it or not:
@@ -108,6 +109,10 @@ enum Command {
         /// The file of the join token, for --join.
         #[arg(long, requires = "join", value_name = "FILE")]
         token_file: Option<PathBuf>,
+        /// The roles to take, for --join, separated by commas: `api`, `store`, `meta`,
+        /// `cache`, `derive`; all those of the token by default.
+        #[arg(long, requires = "join", value_parser = roles)]
+        roles: Option<urd_ca::Roles>,
     },
     /// The cluster of data folders this one is a node of: made, joined, its nodes removed.
     Cluster {
@@ -190,6 +195,13 @@ enum ClusterCommand {
     RemoveNode {
         /// The node's number, in hexadecimal.
         node: urd_ca::NodeId,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Show the cluster, through the server that holds the folder: its members, and each
+    /// group's leader, voters, learners, and how far behind its leader each node is.
+    Status {
         /// The data folder.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
@@ -455,10 +467,12 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
             insecure_plain,
             join,
             token_file,
+            roles,
         } => {
             let dir = cwd.join(dir);
             if let (Some(address), Some(file)) = (join, token_file) {
-                Box::pin(join_first(&env, &dir, &address, &cwd.join(file))).await?;
+                let roles = roles.unwrap_or(urd_ca::Roles::NONE);
+                Box::pin(join_first(&env, &dir, &address, &cwd.join(file), roles)).await?;
             }
             serve(&dir, insecure_plain).await
         }
@@ -667,9 +681,16 @@ async fn user(env: &RealEnv, command: UserCommand, cwd: &Path) -> Result<(), Str
     Ok(())
 }
 
-/// Joins the data folder `dir` to the cluster at `address` with the token of `file`, unless
-/// it is in a cluster already, as a restart with the same arguments finds it.
-async fn join_first(env: &RealEnv, dir: &Path, address: &str, file: &Path) -> Result<(), String> {
+/// Joins the data folder `dir` to the cluster at `address` with the token of `file`, with
+/// `roles`, or all those of the token if none, unless it is in a cluster already, as a
+/// restart with the same arguments finds it.
+async fn join_first(
+    env: &RealEnv,
+    dir: &Path,
+    address: &str,
+    file: &Path,
+    roles: urd_ca::Roles,
+) -> Result<(), String> {
     let said = |error: urdd::cluster::ClusterError| error.to_string();
     match urdd::cluster::show(env, dir).await {
         Ok(member) => {
@@ -682,7 +703,7 @@ async fn join_first(env: &RealEnv, dir: &Path, address: &str, file: &Path) -> Re
     let token = urdd::cluster::read_token_file(env, file)
         .await
         .map_err(said)?;
-    let member = urdd::cluster::join(env, dir, address, &token, urd_ca::Roles::NONE)
+    let member = urdd::cluster::join(env, dir, address, &token, roles)
         .await
         .map_err(said)?;
     tracing::info!(
@@ -768,8 +789,70 @@ async fn cluster(env: &RealEnv, command: ClusterCommand, cwd: &Path) -> Result<(
             let member = cluster::show(env, &cwd.join(dir)).await.map_err(said)?;
             print!("{}", shown_member(&member));
         }
+        ClusterCommand::Status { dir } => {
+            let status = cluster::status(env, &cwd.join(dir)).await.map_err(said)?;
+            print!("{}", shown_status(&status));
+        }
     }
     Ok(())
+}
+
+/// The cluster `status` shows, one member or group per line.
+fn shown_status(status: &urdd::pb::ClusterStatusResponse) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("epoch {}\n", status.epoch);
+    for member in &status.members {
+        let leaving = if member.leaving { " leaving" } else { "" };
+        let address = if member.address.is_empty() {
+            "-"
+        } else {
+            member.address.as_str()
+        };
+        let _ = writeln!(
+            out,
+            "member {} {address} {}{leaving}",
+            member.node, member.roles
+        );
+    }
+    for group in &status.groups {
+        let name = if group.group == 0 {
+            "directory".to_owned()
+        } else {
+            String::from_utf8_lossy(&group.repository).into_owned()
+        };
+        let leader = if group.leader.is_empty() {
+            "none"
+        } else {
+            group.leader.as_str()
+        };
+        let lags: Vec<String> = group
+            .lags
+            .iter()
+            .map(|lag| {
+                if lag.known {
+                    format!("{}:{}", lag.node, lag.entries)
+                } else {
+                    format!("{}:?", lag.node)
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "group {} {name} leader {leader} voters [{}] learners [{}] lag [{}]",
+            group.group,
+            group.voters.join(" "),
+            group.learners.join(" "),
+            lags.join(" ")
+        );
+    }
+    for held in &status.held {
+        let _ = writeln!(
+            out,
+            "held {} {} by {}",
+            held.repository, held.name, held.node
+        );
+    }
+    out
 }
 
 /// What `member` is, one thing per line.

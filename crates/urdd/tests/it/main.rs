@@ -4,6 +4,10 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+// The generators, the comparison of answers and the runs of the store's own tests: the
+// metadata a cluster serves must agree with the store in memory as a plain store does.
+#[path = "../../../urd-meta/tests/it/support/mod.rs"]
+mod support;
 
 mod accounts;
 mod amend_speed;
@@ -33,6 +37,9 @@ mod live_rights_speed;
 mod login;
 mod login_speed;
 mod making_speed;
+mod meta;
+mod meta_process;
+mod meta_speed;
 mod mint_speed;
 mod minting;
 mod process;

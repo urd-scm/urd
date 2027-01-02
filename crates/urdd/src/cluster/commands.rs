@@ -18,6 +18,7 @@ use super::node::validity_of;
 use super::{ClusterError, Node, pb, split_address};
 use crate::admin::{self, Done};
 use crate::folder;
+use crate::meta::Directory;
 
 /// How long a join may take, its handshake included.
 const JOIN_TIME: Duration = Duration::from_secs(30);
@@ -115,11 +116,17 @@ pub async fn join_token<E: Env>(
 /// whose fingerprint it carries. The certificate given is checked in full, then written
 /// with the key and the authority's certificate.
 ///
+/// The folder must hold no repository: a server with repositories is the first node of its
+/// own cluster, and never joins another. It joins under a new node, drawn here: a node that
+/// left a cluster never joins again under its number (see [`folder::ready_to_join`]). No
+/// server may hold the folder meanwhile.
+///
 /// # Errors
 ///
-/// [`ClusterError::Folder`] if `dir` is no data folder; [`ClusterError::InCluster`] if it is
-/// in one already; [`ClusterError::Link`] if the authority's node can't be reached, is not
-/// the token's, or gives a certificate that is refused; [`ClusterError::Refused`] if it
+/// [`ClusterError::Folder`] if `dir` is no data folder, or a server holds it;
+/// [`ClusterError::InCluster`] if it is in one already; [`ClusterError::Invalid`] if it
+/// holds a repository; [`ClusterError::Link`] if the authority's node can't be reached, is
+/// not the token's, or gives a certificate that is refused; [`ClusterError::Refused`] if it
 /// refuses the join; [`ClusterError::Store`] if the disk fails.
 pub async fn join<E: Env>(
     env: &E,
@@ -135,7 +142,22 @@ pub async fn join<E: Env>(
             dir: dir.to_path_buf(),
         });
     }
-    let node = node_of(env, dir).await?;
+    let _lock = folder::try_lock(env, dir)
+        .await?
+        .ok_or_else(|| folder::FolderError::Busy {
+            lock: dir.join(folder::LOCK_FILE),
+        })?;
+    let node = folder::ready_to_join(env, dir)
+        .await?
+        .and_then(NodeId::new)
+        .ok_or_else(|| {
+            ClusterError::Invalid(format!(
+                "{} holds repositories: a server with repositories is the first node of its own \
+                 cluster (`urdd cluster init`), and joins no other; join with an empty data \
+                 folder",
+                dir.display()
+            ))
+        })?;
     let (host, port) = split_address(address)?;
     let key = made_key(env)?;
     let (tls, authority_cert) = join::connect(env, &host, port, token.fingerprint())
@@ -250,6 +272,38 @@ pub async fn remove_node<E: Env>(
     }
 }
 
+/// The cluster of the server that holds the data folder `dir`, as it shows it: its
+/// members, and each group's leader, voters, learners and lags.
+///
+/// # Errors
+///
+/// [`ClusterError::Command`] if no server holds the folder; [`ClusterError::Refused`] if
+/// the server can't tell, as before its directory is open.
+pub async fn status<E: Env>(
+    env: &E,
+    dir: &Path,
+) -> Result<crate::pb::ClusterStatusResponse, ClusterError> {
+    match admin::server_or_lock(env, dir)
+        .await
+        .map_err(ClusterError::Command)?
+    {
+        Ok(client) => client
+            .cluster_status()
+            .await
+            .map_err(|error| ClusterError::Refused {
+                code: error.code,
+                message: error.message,
+            }),
+        Err(lock) => {
+            drop(lock);
+            Err(ClusterError::Invalid(format!(
+                "no server holds {}: the cluster is shown by the server, once it serves",
+                dir.display()
+            )))
+        }
+    }
+}
+
 /// Removes the node `node` from the cluster whose authority the data folder `dir` holds,
 /// in its files: the node is added to the list of revoked certificates, refused whatever
 /// certificate it shows, with every certificate its authority made for it. A server reads
@@ -294,22 +348,30 @@ pub(crate) async fn remove_on_folder<E: Env>(
     Ok(revoked)
 }
 
-/// Who removes a node in a server: its node of the cluster, which takes the removal at
-/// once, or the data folder's files if it serves no cluster.
-pub(crate) struct Removals<E: Env> {
+/// What the admin service of a server does with its cluster: removes a node, through its
+/// node of the cluster, which takes the removal at once, or on the data folder's files if
+/// it serves no cluster; and shows the cluster, from its replica of the directory.
+pub(crate) struct ClusterAdmin<E: Env> {
     env: E,
     dir: std::path::PathBuf,
     node: Option<Arc<Node<E>>>,
+    directory: Arc<Directory<E>>,
 }
 
-impl<E: Env> Removals<E> {
-    /// The removals of the server of the data folder `dir`, whose node of the cluster is
-    /// `node` if it serves one.
-    pub(crate) fn new(env: E, dir: &Path, node: Option<Arc<Node<E>>>) -> Self {
+impl<E: Env> ClusterAdmin<E> {
+    /// The cluster of the server of the data folder `dir`, whose node of the cluster is
+    /// `node` if it serves one, and whose replica of the directory is `directory`.
+    pub(crate) fn new(
+        env: E,
+        dir: &Path,
+        node: Option<Arc<Node<E>>>,
+        directory: Arc<Directory<E>>,
+    ) -> Self {
         Self {
             env,
             dir: dir.to_path_buf(),
             node,
+            directory,
         }
     }
 
@@ -319,6 +381,13 @@ impl<E: Env> Removals<E> {
             Some(serving) => serving.remove(node).await,
             None => remove_on_folder(&self.env, &self.dir, node).await,
         }
+    }
+
+    /// The cluster, as [`super::status`] tells it.
+    pub(crate) async fn status(
+        &self,
+    ) -> Result<crate::pb::ClusterStatusResponse, connectrpc::ConnectError> {
+        super::status::status(self.node.as_ref(), &self.directory).await
     }
 }
 

@@ -23,8 +23,9 @@
 //! task that holds a repository, in this order:
 //!
 //! 1. **It stops accepting.** The listeners close, `GET /healthz` answers 503, the tasks of
-//!    the server's own (the look at the users, the sweep of the trash, the cluster's) are
-//!    cut and waited for; a purge the sweep began goes on, on a task of its own.
+//!    the server's own (the look at the users, the sweep of the trash, the writing of the
+//!    repositories in the directory, the cluster's) are cut and waited for; a purge the
+//!    sweep began goes on, on a task of its own.
 //! 2. **The watches end**, as the feeds of every repository close.
 //! 3. **The calls drain, or are cut.** Each connection is asked to end once its calls are
 //!    answered, and the stop waits for the connections and for every call, counted wherever
@@ -48,6 +49,8 @@
 //! So a stop ends within its time limit, plus the time the openings under way and the last
 //! barriers take.
 
+mod directory;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -66,7 +69,6 @@ use urd_auth::{Op, RootKey, Verifier};
 use urd_engine::{Engine, LandLimits, LandMerger, RepoApi, WorkspaceName};
 use urd_env::{Env, Listener, LockOf};
 use urd_meta::MetaBackend;
-use urd_raft::{MetaNode, NodeInfo, Roles};
 use urd_rpc::{Guard, ServiceOptions, WorkspaceFeed};
 use urd_store::ObjectBackend;
 use urd_types::changeset::Person;
@@ -84,6 +86,7 @@ use crate::limits::{Admission, ConnectionSlots, Metered};
 use crate::linger;
 use crate::log::Logged;
 use crate::login::{self, Login};
+use crate::meta::Directory;
 use crate::minting::{self, Minter};
 use crate::repos::{Opened, Opener, Opening, Repos, Resolver};
 use crate::roster::Roster;
@@ -212,6 +215,8 @@ pub struct Server<E: Env> {
     node: u64,
     /// The server's node of its cluster, if it serves one.
     cluster: Option<Arc<cluster::Node<E>>>,
+    /// The server's replica of its cluster's directory, once open.
+    directory: Arc<Directory<E>>,
     /// The data folder's lock, held until the server is dropped.
     _lock: LockOf<E>,
 }
@@ -290,6 +295,10 @@ impl<E: Env> Server<E> {
             None => None,
         };
         let syntax = Arc::new(Syntax::without(NO_WORKERS));
+        let directory = cluster.as_ref().map_or_else(
+            || Arc::new(Directory::new()),
+            |node| Arc::clone(node.directory()),
+        );
         Ok(Self {
             env,
             dir: dir.to_path_buf(),
@@ -303,6 +312,7 @@ impl<E: Env> Server<E> {
             key,
             node,
             cluster,
+            directory,
             _lock: lock,
         })
     }
@@ -411,40 +421,68 @@ impl<E: Env> Server<E> {
             .with_open_bubbles(self.config.bubbles.open_stores)
             .with_stop_time(self.config.limits.stop_time),
         );
-        // The server's replica of its cluster's directory, in `cluster/` beside the
-        // cluster's certificates: made at the first start, a cluster of one that names the
-        // server as its one member, at the address it listens on. It opens while the server
-        // starts serving: nothing served reads it, and its first opening syncs the disk
-        // some thirty times, which would hold back the address the commands wait for. If it
-        // fails to open, the server stops as at `stop`, and says why.
-        let info = NodeInfo::new(self.config.listen.to_string(), Roles::ALL);
-        let directory_at = self.dir.join(urd_ca::store::CLUSTER_DIR);
-        let failed = Notify::new();
-        let (env, node) = (self.env.clone(), self.node);
-        let opening = async {
-            let opened = MetaNode::alone(env, &directory_at, node, info).await;
-            if opened.is_err() {
-                failed.notify_one();
-            }
-            opened
+        // The server's replica of its cluster's directory (see [`directory`]). It opens
+        // while the server starts serving: the calls that read it wait for it, and its first
+        // opening syncs the disk some thirty times, which would hold back the address the
+        // commands wait for. If it fails to open, or the cluster refuses the node, the
+        // server stops as at `stop`, and says why.
+        let announced = self.announced(cluster.as_ref());
+        let stopping = Arc::new(directory::Stopping::default());
+        let slot = Arc::clone(&self.directory);
+        let opening = directory::opening(
+            (self.env.clone(), self.dir.join(urd_ca::store::CLUSTER_DIR)),
+            (self.node, self.cluster.clone(), announced.clone()),
+            slot,
+            Arc::clone(&stopping),
+        );
+        let admitting = match (&self.cluster, &announced) {
+            (Some(node), Some(at)) if !node.holds_authority() => Some(tokio::spawn(
+                directory::admit_forever(Arc::clone(node), at.clone(), Arc::clone(&stopping)),
+            )),
+            _ => None,
         };
-        let stop = async {
-            tokio::select! {
-                () = stop => {}
-                () = failed.notified() => {}
+        let stop = {
+            let stopping = Arc::clone(&stopping);
+            async move {
+                tokio::select! {
+                    () = stop => {}
+                    () = stopping.stopped() => {}
+                }
             }
         };
+        let directory = Arc::clone(&self.directory);
         let (opened, served) =
             tokio::join!(opening, self.serve(repos, (listener, admin, cluster), stop));
-        // The stop's last steps, once the repositories closed: the directory closes, then
-        // the folder is freed, its lock as `self` is dropped.
+        // The stop's last steps, once the repositories closed: the entry into the directory
+        // is cut, the directory closes, then the folder is freed, its lock as `self` is
+        // dropped.
+        if let Some(admitting) = admitting {
+            admitting.abort();
+            let _ = admitting.await;
+        }
+        directory.gone("the server stopped");
         let closed = match opened {
-            Ok(directory) => directory.close().await,
-            Err(error) => Err(error),
+            Some(meta) => meta.close().await.map_err(ServeError::Directory),
+            None => Ok(()),
         };
         folder::remove_serving(&self.env, &self.dir).await;
         tracing::info!("stopped");
-        served.and(closed.map_err(ServeError::Directory))
+        match stopping.why() {
+            Some(why) => Err(why),
+            None => served.and(closed),
+        }
+    }
+
+    /// The address the other nodes of the cluster dial this node at: its cluster's
+    /// listener's, at the port `cluster` has, unless it names no one machine.
+    fn announced<C: Listener>(&self, cluster: Option<&C>) -> Option<String> {
+        let (Some(at), Some(listener)) = (self.config.cluster.listen, cluster) else {
+            return None;
+        };
+        if at.ip().is_unspecified() {
+            return None;
+        }
+        Some(address(at, listener.local_port().ok()))
     }
 
     /// The services of the repositories and of the admin, each with its limits and its
@@ -495,7 +533,12 @@ impl<E: Env> Server<E> {
             admin::router(
                 (
                     Arc::clone(repos),
-                    cluster::Removals::new(self.env.clone(), &self.dir, self.cluster.clone()),
+                    cluster::ClusterAdmin::new(
+                        self.env.clone(),
+                        &self.dir,
+                        self.cluster.clone(),
+                        Arc::clone(&self.directory),
+                    ),
                 ),
                 &[
                     admission,
@@ -617,11 +660,15 @@ impl<E: Env> Server<E> {
             .await?;
         let serving = Serving::new(self.env.clone(), limits.calls_per_connection);
         // The server's own tasks, until the stop: the changes by hand to the users, seen
-        // within seconds; the sweep of the trash; the cluster, its renewals and its revoked
-        // certificates.
+        // within seconds; the sweep of the trash; the repositories, written in the
+        // directory as they change; the cluster, its renewals and its revoked certificates.
         let mut own = vec![
             tokio::spawn(Arc::clone(&self.roster).keep_looking(self.env.clone(), self.dir.clone())),
             tokio::spawn(Arc::clone(&repos).sweep(self.config.trash.days)),
+            tokio::spawn(directory::register_forever(
+                Arc::clone(self.roster.registry()),
+                Arc::clone(&self.directory),
+            )),
         ];
         own.extend(self.serve_cluster(cluster, cluster_at.as_deref()));
         let mut connections = JoinSet::new();

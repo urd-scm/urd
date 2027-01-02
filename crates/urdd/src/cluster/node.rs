@@ -1,13 +1,15 @@
 //! A node of the cluster, as a server runs it: its links, its listener, its renewals, and
 //! its list of revoked certificates read again.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::server::{ConnectionConfig, ConnectionInfo, serve_connection};
+use connectrpc::{ConnectError, ErrorCode};
 use http::Uri;
 use hyper_util::rt::TokioIo;
 use rustls::ServerConfig;
@@ -17,14 +19,16 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_rustls::{LazyConfigAcceptor, TlsStream};
 use urd_ca::{
-    Authority, Files, Identity, LinkError, Links, NodeFile, NodeId, Revocations, SecretKey,
-    Validity, join,
+    Authority, Files, Identity, LinkError, Links, NodeFile, NodeId, Revocations, Revoked,
+    SecretKey, Serial, Validity, join,
 };
 use urd_env::{Env, Listener};
+use urd_raft::{ClusterMap, Inbound};
 
 use super::service::{Joining, Joins, Service, time_of};
 use super::{ClusterError, pb, split_address};
 use crate::folder;
+use crate::meta::Directory;
 
 /// How long a node may take to finish the handshake of a connection to its cluster
 /// listener, a join's included.
@@ -50,6 +54,36 @@ pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// How long a call of the cluster may take.
 const CALL_TIME: Duration = Duration::from_secs(30);
 
+/// How long a removal waits for the node's directory to open.
+const DIRECTORY_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a link may take to open, its handshake included, before a call that needs it
+/// fails as never sent.
+const LINK_TIME: Duration = urd_ca::link::HANDSHAKE;
+
+/// How often a connection over a link that carries no call is checked alive, and how long
+/// its answer may take: a node gone without a word is found within twice this.
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+
+/// The start of the message of a call that failed because no link could be opened.
+const NOT_SENT: &str = "no link to the node: ";
+
+/// The failure of a call for which no link could be opened, for `error`: see
+/// [`never_sent`].
+pub(super) fn not_sent(error: &LinkError) -> ConnectError {
+    ConnectError::unavailable(format!("{NOT_SENT}{error}"))
+}
+
+/// Whether the call that failed with `error` never left this node: no link to the node
+/// called could be opened for it. The node called saw nothing of it.
+pub fn never_sent(error: &ConnectError) -> bool {
+    error.code == ErrorCode::Unavailable
+        && error
+            .message
+            .as_deref()
+            .is_some_and(|message| message.starts_with(NOT_SENT))
+}
+
 /// A node of the cluster: the identity a data folder holds, and what it serves.
 pub struct Node<E: Env> {
     pub(super) env: E,
@@ -69,6 +103,16 @@ pub struct Node<E: Env> {
     pub(super) joins: Joins,
     /// Taken by a renewal, so that two never cross.
     renewing: tokio::sync::Mutex<()>,
+    /// What serves the messages of the groups that reach this node: its meta node, once
+    /// open.
+    inbound: RwLock<Option<Arc<dyn Inbound>>>,
+    /// This node's replica of the cluster's directory, which the metadata's calls wait for.
+    directory: Arc<Directory<E>>,
+    /// The list of revoked certificates as the folder held it when last read.
+    on_disk: Mutex<Revoked>,
+    /// The nodes removed, with the serials of their certificates, as the directory lists
+    /// them at this node's replica: refused beside the folder's list.
+    from_directory: Mutex<BTreeMap<u64, BTreeSet<Vec<u8>>>>,
 }
 
 impl<E: Env> std::fmt::Debug for Node<E> {
@@ -117,7 +161,8 @@ impl<E: Env> Node<E> {
                 identity.peer().node
             )));
         }
-        let revocations = Revocations::new(files.revoked().await?);
+        let on_disk = files.revoked().await?;
+        let revocations = Revocations::new(on_disk.clone());
         let held = files.authority().await?.map(Arc::new);
         let links = Links::new(env.clone(), &authority_cert, identity, revocations.clone())
             .map_err(ClusterError::Link)?;
@@ -134,7 +179,82 @@ impl<E: Env> Node<E> {
             cert_ttl,
             joins: Joins::new(),
             renewing: tokio::sync::Mutex::new(()),
+            inbound: RwLock::new(None),
+            directory: Arc::new(Directory::new()),
+            on_disk: Mutex::new(on_disk),
+            from_directory: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Takes the directory's list of nodes removed, as `map` holds it at this node's
+    /// replica: each is refused from the next handshake on, and at the next call of a link
+    /// open; the links it holds are closed. Called at each pass of the node's replica of
+    /// the directory.
+    pub fn follow_directory(&self, map: &ClusterMap) {
+        {
+            let mut known = lock(&self.from_directory);
+            if *known == map.revoked {
+                return;
+            }
+            known.clone_from(&map.revoked);
+        }
+        let on_disk = lock(&self.on_disk).clone();
+        self.take_revoked(on_disk);
+    }
+
+    /// Refuses the certificates of `on_disk`, the folder's list, and of the directory's:
+    /// gives how many serials they hold.
+    fn take_revoked(&self, on_disk: Revoked) -> usize {
+        let mut revoked = on_disk;
+        for (&node, serials) in lock(&self.from_directory).iter() {
+            if let Some(node) = NodeId::new(node) {
+                revoked.insert_node(node);
+            }
+            for serial in serials {
+                revoked.insert(Serial::new(serial));
+            }
+        }
+        let len = revoked.len();
+        if revoked != self.revocations.get() {
+            tracing::info!(
+                target: "urdd::cluster",
+                revoked = len,
+                removed = revoked.nodes().count(),
+                "the revoked certificates of the cluster changed"
+            );
+            self.revocations.replace(revoked);
+        }
+        len
+    }
+
+    /// The number of this node.
+    pub fn id(&self) -> NodeId {
+        self.links.node()
+    }
+
+    /// This node's replica of the cluster's directory, as the calls that need it wait for
+    /// it.
+    pub fn directory(&self) -> &Arc<Directory<E>> {
+        &self.directory
+    }
+
+    /// Serves the messages of the groups that reach this node with `inbound`, from now on.
+    pub fn serve_groups(&self, inbound: Arc<dyn Inbound>) {
+        *self.inbound.write().unwrap_or_else(PoisonError::into_inner) = Some(inbound);
+    }
+
+    /// What serves the messages of the groups that reach this node, if anything does yet.
+    pub(super) fn inbound(&self) -> Option<Arc<dyn Inbound>> {
+        self.inbound
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Where the node of the cluster's authority is, to renew and to join the directory:
+    /// empty on that node.
+    pub fn authority_address(&self) -> &str {
+        &self.address
     }
 
     /// The node's links: what opens one to another node, and learns who it is.
@@ -164,6 +284,23 @@ impl<E: Env> Node<E> {
         address: &str,
         expect: Option<NodeId>,
     ) -> Result<pb::ClusterClient<SharedHttp2Connection>, ClusterError> {
+        let (connection, config) = self.connection(address, expect)?;
+        Ok(pb::ClusterClient::new(connection, config))
+    }
+
+    /// A connection of HTTP/2 to the node at `address`, as `host:port`, over links this
+    /// node opens, and the configuration of its clients: as [`Node::client`] says, for the
+    /// client of any service served on links. A call that fails because no link could be
+    /// opened, so that it never left this node, fails so that [`never_sent`] says it.
+    ///
+    /// # Errors
+    ///
+    /// [`ClusterError::Invalid`] if `address` is not a host and a port.
+    pub fn connection(
+        &self,
+        address: &str,
+        expect: Option<NodeId>,
+    ) -> Result<(SharedHttp2Connection, ClientConfig), ClusterError> {
         let (host, port) = split_address(address)?;
         let uri: Uri = format!("http://{}", super::LINK_AUTHORITY)
             .parse()
@@ -172,19 +309,24 @@ impl<E: Env> Node<E> {
         let connector = tower::service_fn(move |_: Uri| {
             let (links, host) = (links.clone(), host.clone());
             async move {
-                let link = links
-                    .connect(&host, port, expect)
+                // Within its own time, shorter than the establishment's, so that a link
+                // that never opens says it never sent anything.
+                let opened = tokio::time::timeout(LINK_TIME, links.connect(&host, port, expect))
                     .await
-                    .map_err(super::io_error)?;
-                Ok::<_, std::io::Error>(TokioIo::new(link))
+                    .unwrap_or(Err(LinkError::TimedOut));
+                let link = opened.map_err(|error| not_sent(&error))?;
+                Ok::<_, ConnectError>(TokioIo::new(link))
             }
         });
         let connection = Http2Connection::builder()
-            .establishment_timeout(HANDSHAKE)
+            .establishment_timeout(HANDSHAKE + LINK_TIME)
+            .keep_alive_interval(KEEP_ALIVE)
+            .keep_alive_timeout(KEEP_ALIVE)
+            .keep_alive_while_idle(true)
             .lazy_with_connector(connector, uri.clone())
-            .shared(64);
+            .shared(256);
         let config = ClientConfig::new(uri).with_default_timeout(CALL_TIME);
-        Ok(pb::ClusterClient::new(connection, config))
+        Ok((connection, config))
     }
 
     /// Serves the cluster on `listener`, until the task that runs it is dropped, which
@@ -195,6 +337,7 @@ impl<E: Env> Node<E> {
             Service {
                 node: Arc::clone(&self),
             },
+            crate::meta::Service::new(Arc::clone(&self.directory)),
             self.revocations.clone(),
         );
         let joining = match &self.authority {
@@ -366,42 +509,58 @@ impl<E: Env> Node<E> {
     }
 
     /// Reads the list of revoked certificates again: refused from the next handshake on,
-    /// and at the next call of a link open; the links whose certificate it refuses now are
-    /// closed. Gives how many serials it holds.
+    /// and at the next call of a link open, with those of the directory; the links whose
+    /// certificate it refuses now are closed. Gives how many serials they hold.
     ///
     /// # Errors
     ///
     /// [`ClusterError::Store`] if the list does not read: the list before stays.
     pub async fn look_at_revoked(&self) -> Result<usize, ClusterError> {
-        let revoked = self.files.revoked().await?;
-        let len = revoked.len();
-        if revoked != self.revocations.get() {
-            tracing::info!(
-                target: "urdd::cluster",
-                revoked = len,
-                removed = revoked.nodes().count(),
-                "read the revoked certificates of the cluster again"
-            );
-            self.revocations.replace(revoked);
-        }
-        Ok(len)
+        let on_disk = self.files.revoked().await?;
+        lock(&self.on_disk).clone_from(&on_disk);
+        Ok(self.take_revoked(on_disk))
     }
 
     /// Removes the node `node` from the cluster, on the authority's node, at once: written
     /// in the list of revoked certificates as [`super::remove_node`] does on a folder that
-    /// no server holds, then the list read again, so that the node's handshakes, its calls on the links it
-    /// holds, and its renewals are refused from now on, and those links closed. No join or
-    /// renewal is answered meanwhile. Gives how many certificates it revoked.
+    /// no server holds, then the list read again, so that the node's handshakes, its calls
+    /// on the links it holds, and its renewals are refused from now on, and those links
+    /// closed; then written in the directory's list of nodes removed, with the serials of
+    /// its certificates, so that every node refuses it as its replica applies the change,
+    /// and marked leaving, so that the groups remove it and the directory then forgets it.
+    /// No join or renewal is answered meanwhile. Gives how many certificates it revoked.
+    ///
+    /// A crash between the two lists leaves the node refused here, not yet everywhere: the
+    /// removal made again writes the directory's, as writing either list twice changes
+    /// nothing.
     ///
     /// # Errors
     ///
     /// [`ClusterError::NotAuthority`] if the folder holds no authority;
     /// [`ClusterError::Invalid`] if `node` is this node, or the authority made it no
-    /// certificate; [`ClusterError::Store`] if the disk fails.
+    /// certificate; [`ClusterError::Store`] if the disk fails; [`ClusterError::Directory`]
+    /// if the directory could not be changed: the removal made again finishes it.
     pub async fn remove(&self, node: NodeId) -> Result<usize, ClusterError> {
         let _one = self.joins.one.lock().await;
         let revoked = super::commands::remove_on_folder(&self.env, &self.dir, node).await?;
         self.look_at_revoked().await?;
+        let serials: BTreeSet<Vec<u8>> = self
+            .files
+            .issued()
+            .await?
+            .into_iter()
+            .filter(|record| record.node == node)
+            .map(|record| record.serial.as_bytes().to_vec())
+            .collect();
+        match self.directory.wait(DIRECTORY_WAIT).await {
+            Ok(directory) => directory
+                .remove_node(node.get(), serials)
+                .await
+                .map_err(|error| ClusterError::Directory(error.to_string()))?,
+            Err(error) => {
+                tracing::warn!(target: "urdd::cluster", node = %node, "the directory was not told of the removal: {}", error.message.as_deref().unwrap_or_default());
+            }
+        }
         Ok(revoked)
     }
 
@@ -416,10 +575,102 @@ impl<E: Env> Node<E> {
         }
     }
 
+    /// Writes in the directory of `meta` each node that the folder's list of revoked
+    /// certificates removed and the directory does not list as removed: a removal made on
+    /// the folder while no server held it, or whose writing in the directory a crash cut
+    /// short. On the authority's node, at its start.
+    ///
+    /// # Errors
+    ///
+    /// [`ClusterError::Store`] if the folder's files do not read;
+    /// [`ClusterError::Directory`] if the directory could not be read or changed.
+    pub async fn removals_to_directory(
+        &self,
+        meta: &urd_raft::MetaNode<E>,
+    ) -> Result<(), ClusterError> {
+        let revoked = self.files.revoked().await?;
+        let map = meta
+            .map()
+            .await
+            .map_err(|error| ClusterError::Directory(error.to_string()))?;
+        let missing: Vec<NodeId> = revoked
+            .nodes()
+            .copied()
+            .filter(|node| !map.revoked.contains_key(&node.get()))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let issued = self.files.issued().await?;
+        for node in missing {
+            let serials: BTreeSet<Vec<u8>> = issued
+                .iter()
+                .filter(|record| record.node == node)
+                .map(|record| record.serial.as_bytes().to_vec())
+                .collect();
+            meta.remove_node(node.get(), serials)
+                .await
+                .map_err(|error| ClusterError::Directory(error.to_string()))?;
+            tracing::info!(target: "urdd::cluster", node = %node, "wrote a removal of the folder in the directory");
+        }
+        Ok(())
+    }
+
+    /// Enters this node in the cluster's directory, at `address`, through the node of the
+    /// authority, once: a node in it already is left as it is, or given its new address.
+    ///
+    /// # Errors
+    ///
+    /// [`ClusterError::Left`] if this node left the cluster once: the authority's node
+    /// refuses its certificate, or the directory remembers it; [`ClusterError::Link`] or
+    /// [`ClusterError::Refused`] if the authority's node could not be reached, or did not
+    /// answer: try again.
+    pub async fn admit(&self, address: &str) -> Result<(), ClusterError> {
+        let (host, port) = split_address(&self.address)?;
+        // The authority's node refuses a removed node's certificate at the handshake, which
+        // a call's failure would not tell apart from any other.
+        match self.links.connect(&host, port, self.renews_with).await {
+            Ok(link) => drop(link),
+            Err(error) if refused_as_revoked(&error) => {
+                return Err(ClusterError::Left { node: self.id() });
+            }
+            Err(error) => return Err(ClusterError::Link(error)),
+        }
+        let client = self.client(&self.address, self.renews_with)?;
+        let request = pb::AdmitRequest {
+            address: address.to_owned(),
+            ..Default::default()
+        };
+        match client.admit(request).await {
+            Ok(_) => Ok(()),
+            Err(error) if error.code == ErrorCode::FailedPrecondition => {
+                Err(ClusterError::Left { node: self.id() })
+            }
+            Err(error) => Err(ClusterError::from(error)),
+        }
+    }
+
     /// When this node's certificate ends.
     pub fn not_after(&self) -> SystemTime {
         self.links.identity().validity().not_after
     }
+}
+
+/// Whether the node at the other end of a link refused this node's certificate as revoked.
+fn refused_as_revoked(error: &LinkError) -> bool {
+    let LinkError::Io(error) = error else {
+        return false;
+    };
+    let alert = rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRevoked);
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|inner| *inner == alert)
+        || error.to_string().contains("CertificateRevoked")
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The validity of the seconds `not_before` and `not_after`.

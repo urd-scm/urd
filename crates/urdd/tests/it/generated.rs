@@ -1,7 +1,7 @@
-//! The generated code of the admin service, `src/generated/admin.rs`, and of the cluster's,
-//! `src/generated/cluster.rs`, is what their definitions in `proto` give: it is generated
-//! again here, with a protobuf compiler written in Rust, and compared byte for byte, as
-//! `urd-proto` does for the repository's service.
+//! The generated code of the admin service, `src/generated/admin.rs`, of the cluster's,
+//! `src/generated/cluster.rs`, and of the metadata's, `src/generated/meta.rs`, is what their
+//! definitions in `proto` give: it is generated again here, with a protobuf compiler written
+//! in Rust, and compared byte for byte, as `urd-proto` does for the repository's service.
 //!
 //! After a change to the definition, run this test with `URD_PROTO_WRITE=1` to write the new
 //! generated code, then read the difference.
@@ -28,6 +28,7 @@ const SERVICES: &[(&str, &str, &str)] = &[
         "urd.cluster.v1.rs",
         "cluster.rs",
     ),
+    ("urd/meta/v1/meta.proto", "urd.meta.v1.rs", "meta.rs"),
 ];
 
 /// Text with every line ending as `\n`: a checkout on Windows may end lines with `\r\n`.

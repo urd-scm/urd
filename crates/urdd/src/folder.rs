@@ -429,6 +429,45 @@ pub async fn node<E: Env>(env: &E, dir: &Path) -> Result<u64, FolderError> {
     .await
 }
 
+/// Readies the data folder `dir`, with no repository, to join a cluster: removes the
+/// directory of its own that a server alone made there, and draws the folder a new node,
+/// written over its file `node`, durably, whole. A node that left a cluster never joins
+/// again under its number: a join is always under a new one. Gives the new node; `None` if
+/// the folder holds a repository, made or being made, or in the trash: a server with
+/// repositories is the first node of its own cluster, and never joins another. The caller
+/// holds the folder's lock.
+///
+/// A crash at any point leaves a folder with no repository, which a join readies again.
+///
+/// # Errors
+///
+/// [`FolderError::Io`] if the disk fails.
+pub async fn ready_to_join<E: Env>(env: &E, dir: &Path) -> Result<Option<u64>, FolderError> {
+    let fs = env.fs().clone();
+    let (dir, drawn) = (
+        dir.to_path_buf(),
+        draw_node(env).map_err(io_at("draw the node of", dir))?,
+    );
+    env.blocking(move || {
+        let repos = dir.join(REPOS_DIR);
+        let held = match fs.read_dir(&repos) {
+            Ok(entries) => !entries.is_empty(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(io_at("list", &repos)(error)),
+        };
+        if held {
+            return Ok(None);
+        }
+        let cluster = dir.join(urd_ca::store::CLUSTER_DIR);
+        for made in ["directory", "groups", "left"] {
+            remove_all(&fs, &cluster.join(made))?;
+        }
+        write_file(&fs, &dir.join(NODE_FILE), format!("{drawn:x}\n").as_bytes())?;
+        Ok(Some(drawn))
+    })
+    .await
+}
+
 /// A number not zero drawn at random, for a node.
 fn draw_node<E: Env>(env: &E) -> io::Result<u64> {
     loop {
