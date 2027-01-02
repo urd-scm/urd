@@ -28,10 +28,10 @@
 //! | Write | Durable once | Why nothing acknowledged is lost |
 //! |---|---|---|
 //! | an object, on a node ([`StoreNode::put`]) | its segment is synced | the node answers after the sync |
-//! | records, on a node ([`StoreNode::set_records`]) | their transactions are committed durably | in order, each after the one before |
-//! | a hint, on a node | the object or records, then the hint, durable | the hint is written after what it names |
+//! | records, on a node ([`StoreNode::set_records`]) | their transactions are committed durably | in order, each after the one before; provisional or committed ([`held`]) |
+//! | a hint, on a node | the objects, then the hint, durable | the hint is written after what it names |
 //! | an object, through [`ReplicatedObjects`] | `W` nodes answered it durable | each copy survives any crash; `W − 1` nodes may be lost |
-//! | records, through [`ReplicatedObjects`] | each run durable on `W` owners, in order | a run starts once the one before is durable; a later writer reads `R − W + 1` owners first |
+//! | records, through [`ReplicatedObjects`] | each run provisional on `W` owners, then committed on `W`, in order | a run is committed once the one before is; a later writer reads `R − W + 1` owners first |
 //! | a handoff ([`StoreNode::hand_off`]) | the owner answered it durable, then the hint is deleted | a crash between leaves the hint, handed again |
 //!
 //! The module documentation of [`node`] and [`replicated`] gives each step and each crash
@@ -57,6 +57,7 @@ macro_rules! planted {
 mod bucket;
 pub mod digest;
 pub mod entropy;
+pub mod held;
 mod hints;
 mod latency;
 pub mod map;
@@ -77,6 +78,7 @@ pub mod transport;
 mod write;
 
 pub use entropy::{Entropy, Metrics, Round};
+pub use held::{Held, OtherProvisional, other_provisional};
 pub use hints::{Handoff, hand_off_every};
 pub use map::{ClusterMap, FixedMap, Map, MapError, Member, NodeId, Role};
 pub use message::{Request, Response};
@@ -103,8 +105,8 @@ pub enum Bug {
     HintDroppedEarly,
     /// A read answers a copy without hashing it.
     Unverified,
-    /// The runs of a call of `set_records` are written all at once, not each once the one
-    /// before is durable.
+    /// Each run of a call of `set_records` is committed as soon as it is provisional on `W`
+    /// owners, not once the run before it is committed.
     RunsAtOnce,
     /// A write that stores an object, or sets a record, leaves the digests as they were.
     DigestNotUpdated,

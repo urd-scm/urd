@@ -20,7 +20,7 @@ use urd_types::Hash;
 
 use crate::map::{ClusterMap, NodeId};
 use crate::message::{Request, Response};
-use crate::node::unframe;
+use crate::node::{foreign, unframe};
 use crate::place::Key;
 use crate::replicated::ReplicatedObjects;
 use crate::transport::Transport;
@@ -39,6 +39,9 @@ enum Answer {
     Absent,
     /// A copy that fails its checks.
     Damaged,
+    /// A whole frame of the object, of a type this version does not know (its tag): an
+    /// object of a newer version. Not damage: it can't be checked here, only there.
+    Foreign(u8),
     /// No answer: the node failed, or is out of reach.
     Unanswered,
     /// A refusal, which every node would give: a bubble in the trash.
@@ -56,6 +59,8 @@ struct Reading {
     /// The owners that answered without a good copy: to repair.
     lacking: Vec<NodeId>,
     unanswered: usize,
+    /// The tag of a copy of a type this version does not know, if a node sent one.
+    foreign: Option<u8>,
 }
 
 impl Reading {
@@ -85,6 +90,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             calls: FuturesUnordered::new(),
             lacking: Vec::new(),
             unanswered: 0,
+            foreign: None,
         };
         let request = Request::Get {
             repo: self.inner.repo,
@@ -113,10 +119,16 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                         reading.lacking.push(node);
                     }
                 }
+                Answer::Foreign(tag) => reading.foreign = Some(tag),
                 Answer::Unanswered => reading.unanswered += 1,
                 Answer::Refused(error) => return Err(error),
             }
             self.ask(&mut reading, &request, id);
+        }
+        if let Some(tag) = reading.foreign {
+            return Err(StoreError::failed(format!(
+                "{id} is an object of a type this version does not know (tag {tag:#04x})"
+            )));
         }
         if reading.unanswered < writes {
             Ok(None)
@@ -143,9 +155,12 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             let copy = match tokio::time::timeout(timeout, call).await {
                 Ok(Ok(Response::Frames(frames))) if frames.len() == 1 => {
                     match frames.into_iter().next() {
-                        Some(Ok(Some(frame))) => match verify(frame, id, unverified) {
-                            Some(found) => Answer::Good(found),
-                            None => Answer::Damaged,
+                        Some(Ok(Some(frame))) => match foreign(&frame, id) {
+                            Some(tag) => Answer::Foreign(tag),
+                            None => match verify(frame, id, unverified) {
+                                Some(found) => Answer::Good(found),
+                                None => Answer::Damaged,
+                            },
                         },
                         Some(Ok(None)) => Answer::Absent,
                         Some(Err(error)) if error.is_refusal() => Answer::Refused(error),

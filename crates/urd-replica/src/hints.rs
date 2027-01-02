@@ -22,7 +22,6 @@ pub const HINT_PREFIX: &[u8] = b"hints/";
 /// The most hints one scan reads, and one handoff gives back at once to an owner.
 pub(crate) const HINT_SCAN: usize = 1024;
 
-/// What a hint names: an object of a namespace, or a record.
 /// How long a handoff waits for the owner's answer to one call.
 pub(crate) const HANDOFF_WAIT: Duration = Duration::from_secs(10);
 
@@ -52,7 +51,8 @@ fn object_key(absent: NodeId, ns: &Namespace, id: Hash) -> Vec<u8> {
     key
 }
 
-/// The key of the hint for `absent` of the record `record`.
+/// The key of the hint for `absent` of the record `record`, as an older version wrote it.
+#[cfg(test)]
 fn record_key(absent: NodeId, record: &[u8]) -> Vec<u8> {
     let mut key = owner_prefix(absent);
     key.push(RECORD);
@@ -116,7 +116,7 @@ pub(crate) fn decode_namespace(bytes: &[u8]) -> Option<(Namespace, &[u8])> {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Named {
     Object(Namespace, Hash),
-    /// A record: its key is the hint's value.
+    /// A record, as an older version hinted them: nothing to give back.
     Record,
 }
 
@@ -157,19 +157,6 @@ pub(crate) async fn hint_objects<E: Env>(
     write_hints(local, writes).await
 }
 
-/// Writes, durably, the hints for `owner` of the records `keys`.
-pub(crate) async fn hint_records<E: Env>(
-    local: &Local<E>,
-    owner: NodeId,
-    keys: &[Vec<u8>],
-) -> Result<(), StoreError> {
-    let writes = keys
-        .iter()
-        .map(|key| Write::Put(record_key(owner, key), key.clone()))
-        .collect();
-    write_hints(local, writes).await
-}
-
 /// The most hints one transaction writes: each a write, and a transaction holds 1,024.
 const HINTS_AT_ONCE: usize = 512;
 
@@ -193,7 +180,7 @@ async fn write_hints<E: Env>(local: &Local<E>, mut writes: Vec<Write>) -> Result
 pub struct Handoff {
     /// The hints given back, and deleted.
     pub handed: u64,
-    /// The hints whose object or record the node no longer holds, deleted.
+    /// The hints whose object the node no longer holds, or of records, deleted.
     pub gone: u64,
     /// The hints kept: their owner did not answer, or not durably.
     pub kept: u64,
@@ -212,8 +199,8 @@ impl std::ops::AddAssign for Handoff {
 struct ForOwner {
     /// The hints of objects of each namespace: their keys and ids.
     objects: BTreeMap<Namespace, Vec<(Vec<u8>, Hash)>>,
-    /// The hints of records: their keys and the records' keys.
-    records: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The keys of the hints of records an older version wrote: deleted.
+    records: Vec<Vec<u8>>,
 }
 
 impl<E: Env> StoreNode<E> {
@@ -239,15 +226,14 @@ impl<E: Env> StoreNode<E> {
                 };
                 range = KeyRange::new(std::ops::Bound::Excluded(last.clone()), range.end);
                 let mut owners: BTreeMap<NodeId, ForOwner> = BTreeMap::new();
-                for (key, entry) in found {
+                for (key, _) in found {
                     match decode(&key) {
                         Some((absent, Named::Object(ns, id))) => {
                             let of = owners.entry(absent).or_default();
                             of.objects.entry(ns).or_default().push((key, id));
                         }
                         Some((absent, Named::Record)) => {
-                            let of = owners.entry(absent).or_default();
-                            of.records.push((key, entry.value));
+                            owners.entry(absent).or_default().records.push(key);
                         }
                         None => {}
                     }
@@ -277,11 +263,8 @@ impl<E: Env> StoreNode<E> {
                 .give_objects(transport, repo, local, owner, &ns, objects)
                 .await?;
         }
-        if !hints.records.is_empty() {
-            done += self
-                .give_records(transport, repo, local, owner, hints.records)
-                .await?;
-        }
+        done.gone += hints.records.len() as u64;
+        self.delete_keys(local, hints.records).await?;
         Ok(done)
     }
 
@@ -373,59 +356,6 @@ impl<E: Env> StoreNode<E> {
         done.kept += kept.len() as u64;
         let handed = handed.into_iter().map(|(_, key)| key).collect();
         self.delete_keys(local, handed).await?;
-        Ok(done)
-    }
-
-    /// Gives back the records of `records`, their hints' keys with the records' keys.
-    async fn give_records<T: Transport>(
-        &self,
-        transport: &T,
-        repo: &RepoKey,
-        local: &Local<E>,
-        owner: NodeId,
-        records: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<Handoff, StoreError> {
-        let mut done = Handoff::default();
-        let keys: Vec<Vec<u8>> = records.iter().map(|(_, key)| key.clone()).collect();
-        let values = self.records(repo, &keys).await?;
-        let (mut sent, mut gone, mut held) = (Vec::new(), Vec::new(), Vec::new());
-        for ((hint, key), value) in records.into_iter().zip(values) {
-            match value {
-                Some(value) => {
-                    held.push((key, value));
-                    sent.push(hint);
-                }
-                None => gone.push(hint),
-            }
-        }
-        done.gone += gone.len() as u64;
-        self.delete_keys(local, gone).await?;
-        if sent.is_empty() {
-            return Ok(done);
-        }
-        if self.drops_hints_early() {
-            done.handed += sent.len() as u64;
-            self.delete_keys(local, sent).await?;
-            let request = Request::SetRecords {
-                repo: *repo,
-                records: held,
-                hint: None,
-            };
-            let _ = call_within(transport, owner, request).await;
-            return Ok(done);
-        }
-        let request = Request::SetRecords {
-            repo: *repo,
-            records: held,
-            hint: None,
-        };
-        match call_within(transport, owner, request).await {
-            Some(Response::Set(Ok(_))) => {
-                done.handed += sent.len() as u64;
-                self.delete_keys(local, sent).await?;
-            }
-            _ => done.kept += sent.len() as u64,
-        }
         Ok(done)
     }
 }

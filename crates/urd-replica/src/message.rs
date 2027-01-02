@@ -14,6 +14,7 @@ use urd_types::Hash;
 use crate::RepoKey;
 use crate::digest::{Node, Short};
 use crate::entropy::Metrics;
+use crate::held::Held;
 use crate::map::NodeId;
 
 /// A set two store nodes compare in a round of anti-entropy (see [`crate::entropy`]): the
@@ -77,6 +78,9 @@ pub struct Pulled {
     pub bytes: u64,
     /// Those the other node sent damaged, or not as asked: not kept.
     pub refused: u64,
+    /// Objects of a type this version does not know, whole and named by their ids, as a
+    /// node of a newer version sends them: not damage, and not kept.
+    pub foreign: u64,
     /// Those it did not get: the other node lacked them, did not answer, or the namespace
     /// is not live on either side.
     pub missed: u64,
@@ -91,6 +95,7 @@ impl std::ops::AddAssign for Pulled {
         self.kept += other.kept;
         self.bytes += other.bytes;
         self.refused += other.refused;
+        self.foreign += other.foreign;
         self.missed += other.missed;
         self.disagreements += other.disagreements;
         self.exchanged += other.exchanged;
@@ -137,22 +142,21 @@ pub enum Request {
         /// The ids of the objects.
         ids: Vec<Hash>,
     },
-    /// Sets each record once, in the order given, as
-    /// [`set_records`](urd_store::ObjectBackend::set_records) does: many in each transaction,
-    /// each transaction committed durably after the one before, so that a record is durable
-    /// only with every record before it. With `hint`, for that node, as [`Request::Put`]
-    /// says; [`ReplicatedObjects`](crate::ReplicatedObjects) sends records to their owners
-    /// alone, with no hint (see [Records](crate::replicated#records)). Answered with
-    /// [`Response::Set`], once durable.
+    /// Sets each record once, in the order given, provisional or committed (see
+    /// [`crate::held`]): many in each transaction, each transaction committed durably after
+    /// the one before, so that a record is durable only with every record before it.
+    /// Records go to their owners alone, never with a hint (see
+    /// [Records](crate::replicated#records)). Answered with [`Response::Set`], once durable.
     SetRecords {
         /// The repository.
         repo: RepoKey,
         /// The records, `(key, value)`.
         records: Vec<(Vec<u8>, Vec<u8>)>,
-        /// The owner the node keeps them for, if it is not one.
-        hint: Option<NodeId>,
+        /// Whether they are set provisional: the first step of a write.
+        provisional: bool,
     },
-    /// The value of each record `keys`. Answered with [`Response::Records`].
+    /// The value of each record `keys`, with whether it is provisional. Answered with
+    /// [`Response::Records`].
     GetRecords {
         /// The repository.
         repo: RepoKey,
@@ -363,8 +367,9 @@ pub enum Response {
     /// durable, or the first refusal or failure, as
     /// [`set_records`](urd_store::ObjectBackend::set_records) says.
     Set(Result<Vec<SetOnce>, StoreError>),
-    /// For each key of a [`Request::GetRecords`], in order: its value, or `None`.
-    Records(Vec<Option<Vec<u8>>>),
+    /// For each key of a [`Request::GetRecords`], in order: its value and whether it is
+    /// provisional, or `None`.
+    Records(Vec<Option<Held>>),
     /// The request was done, durably if it writes.
     Done,
     /// The regions a [`Request::RegionsHeld`] asked for.
@@ -408,7 +413,7 @@ impl Response {
             Self::Held(held) => held.len() + FIELD,
             Self::Records(values) => values
                 .iter()
-                .map(|v| FIELD + v.as_ref().map_or(1, Vec::len))
+                .map(|v| FIELD + v.as_ref().map_or(1, |held| held.value.len() + FIELD + 1))
                 .sum(),
             Self::Sets(sets) => sets
                 .iter()

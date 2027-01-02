@@ -21,11 +21,12 @@ use urd_types::Hash;
 use crate::RepoKey;
 use crate::digest::{self, FANOUT, Node, Short, Sum};
 use crate::entropy::{Keeper, Round};
+use crate::held::{self, Held};
 use crate::map::NodeId;
 use crate::message::{Listing, Pulled, Request, Response, Set, SetRoot, Wanted};
 use crate::node::{Kept, StoreNode};
 use crate::place::Key;
-use crate::sets::{Owning, PAGE, id_bounds, ranges, record_namespace, scan_records, sets_of};
+use crate::sets::{Owning, PAGE, id_bounds, ranges, record_namespace, sets_of};
 
 /// The most nodes of the tree whose children one [`Request::Digest`] asks for.
 const PARENTS_AT_ONCE: usize = 1024;
@@ -233,10 +234,10 @@ impl<E: Env> StoreNode<E> {
     ) -> Result<Vec<SetRoot>, StoreError> {
         let mut roots = Vec::new();
         for repo in self.repositories().await? {
-            let Some(local) = self.repository(&repo, false).await? else {
+            let Some((local, held)) = self.opened(&repo, false).await? else {
                 continue;
             };
-            self.refresh(keeper, &repo, &local).await?;
+            self.refresh(keeper, &repo, (&local, &held)).await?;
             let spaces = local.namespaces().await?;
             for set in sets_of(&spaces) {
                 let root = keeper
@@ -288,12 +289,14 @@ impl<E: Env> StoreNode<E> {
                 )));
             };
             for key in &found.two_values {
-                keeper.disagreement(format!(
+                let what = format!(
                     "repository {repo}: the record {} holds other values on {} and {peer}",
                     String::from_utf8_lossy(key),
                     self.id()
-                ));
-                round.pulled.disagreements += 1;
+                );
+                if keeper.disagreement(repo, key, what) {
+                    round.pulled.disagreements += 1;
+                }
             }
             let (here, there) = match set {
                 Set::Objects(_) => (Wanted::Objects(found.here), Wanted::Objects(found.there)),
@@ -401,10 +404,10 @@ impl<E: Env> StoreNode<E> {
         if nodes.iter().any(|node| !node.is_valid() || node.is_leaf()) {
             return Err(StoreError::failed("the digests of the children of a leaf"));
         }
-        if let Some(local) = self.repository(repo, false).await?
+        if let Some((local, held)) = self.opened(repo, false).await?
             && keeper.sets.with_built(repo, |_| ()).is_none()
         {
-            self.refresh(keeper, repo, &local).await?;
+            self.refresh(keeper, repo, (&local, &held)).await?;
         }
         Ok(child_digests(keeper, repo, set, peer, nodes))
     }
@@ -424,12 +427,12 @@ impl<E: Env> StoreNode<E> {
             .enumerate()
             .map(|(i, leaf)| (*leaf, i))
             .collect();
-        let local = self.repository(repo, false).await?;
+        let opened = self.opened(repo, false).await?;
         let (own, _) = Owning::new(keeper, repo, self.id());
         match set {
             Set::Objects(ns) => {
                 let mut out = vec![Vec::new(); leaves.len()];
-                if let Some(local) = local {
+                if let Some((local, _)) = opened {
                     self.load_damaged(keeper, repo, &local).await?;
                     let damaged = keeper.sets.damaged_in(repo, ns);
                     let shared =
@@ -451,16 +454,19 @@ impl<E: Env> StoreNode<E> {
             }
             Set::Records(ns) => {
                 let mut out = vec![Vec::new(); leaves.len()];
-                if let Some(local) = local {
-                    scan_records(&local, ns, false, |key, value| {
-                        let Some(&leaf) = at.get(&digest::record_leaf(key)) else {
-                            return;
+                if let Some((local, held)) = opened {
+                    let ranges = ranges(at.keys().copied());
+                    for (leaf, records) in held::in_leaves(&local, &held, &ranges).await? {
+                        let Some(&place) = at.get(&leaf) else {
+                            continue;
                         };
-                        if record_namespace(key) == *ns && own.shares(Key::Record(key), peer) {
-                            out[leaf].push((key.to_vec(), digest::value_hash(value)));
+                        for (key, value) in records {
+                            if record_namespace(&key) == *ns && own.shares(Key::Record(&key), peer)
+                            {
+                                out[place].push((key, digest::value_hash(&value)));
+                            }
                         }
-                    })
-                    .await?;
+                    }
                 }
                 Ok(Listing::Records(out))
             }
@@ -531,6 +537,7 @@ impl<E: Env> StoreNode<E> {
                 Set::Records(_) => m.records_copied += pulled.kept,
             }
             m.pulls_refused += pulled.refused;
+            m.pulls_foreign += pulled.foreign;
         });
         Ok(pulled)
     }
@@ -569,6 +576,11 @@ impl<E: Env> StoreNode<E> {
                 keeper.pulls.spend(bytes.len() as u64);
                 if planted!(self.bug(), PullUnverified) {
                     good.push(bytes.into());
+                    continue;
+                }
+                if crate::node::foreign(&bytes, *id).is_some() {
+                    // Of a newer version: not damage, and not for this one to keep.
+                    pulled.foreign += 1;
                     continue;
                 }
                 match crate::read::verify(bytes, *id, false) {
@@ -650,16 +662,21 @@ impl<E: Env> StoreNode<E> {
                 }
             };
             let mut good = Vec::new();
-            for ((key, hash), value) in chunk.iter().zip(values) {
-                match value {
-                    Some(value)
-                        if digest::value_hash(&value) == *hash && record_namespace(key) == *ns =>
-                    {
+            for ((key, hash), held) in chunk.iter().zip(values) {
+                match held {
+                    // Committed values alone are copied: a provisional one may be a write
+                    // that failed (see `crate::held`).
+                    Some(Held {
+                        value,
+                        provisional: false,
+                    }) if digest::value_hash(&value) == *hash && record_namespace(key) == *ns => {
                         pulled.exchanged += (key.len() + value.len() + 6) as u64;
                         good.push((key.clone(), value));
                     }
-                    Some(_) => pulled.refused += 1,
-                    None => pulled.missed += 1,
+                    Some(Held {
+                        provisional: false, ..
+                    }) => pulled.refused += 1,
+                    Some(_) | None => pulled.missed += 1,
                 }
             }
             pulled += self.keep_records(keeper, repo, ns, good).await?;
@@ -682,8 +699,8 @@ impl<E: Env> StoreNode<E> {
         }
         let gate = keeper.gate(repo);
         let _shared = gate.read().await;
-        let local = self
-            .repository(repo, true)
+        let (local, held) = self
+            .opened(repo, true)
             .await?
             .ok_or_else(|| StoreError::failed("the repository was not made"))?;
         if !self.resurrects() && !is_live(&local, ns).await? {
@@ -691,19 +708,23 @@ impl<E: Env> StoreNode<E> {
             return Ok(pulled);
         }
         while !records.is_empty() {
-            let set = self.store_records(&local, repo, records.clone()).await;
+            let set = self
+                .store_records(&local, &held, repo, records.clone(), false)
+                .await;
             match set {
                 Ok(answers) => {
                     pulled.kept += answers.len() as u64;
                     break;
                 }
                 Err(StoreError::RecordConflict { key, .. }) => {
-                    keeper.disagreement(format!(
+                    let what = format!(
                         "repository {repo}: the record {} holds another value on {}",
                         String::from_utf8_lossy(&key),
                         self.id()
-                    ));
-                    pulled.disagreements += 1;
+                    );
+                    if keeper.disagreement(repo, &key, what) {
+                        pulled.disagreements += 1;
+                    }
                     // The records before it are set; those after it are not.
                     let at = records
                         .iter()

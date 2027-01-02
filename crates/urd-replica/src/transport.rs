@@ -3,7 +3,7 @@
 //!
 //! The real transport, over the cluster's links of mutual TLS, implements the same trait.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -93,6 +93,9 @@ struct Board {
     delays: BTreeMap<NodeId, Duration>,
     /// For each node, how many of its next answers with frames carry damaged ones.
     damage: BTreeMap<NodeId, u64>,
+    /// The nodes whose answers carry frames of a tag no type has: as a node of a newer
+    /// version would send objects of a type this one does not know.
+    newer: BTreeSet<NodeId>,
 }
 
 impl Switchboard {
@@ -162,6 +165,18 @@ impl Switchboard {
         self.board().damage.insert(node, answers);
     }
 
+    /// Makes the answers of `node` that carry frames carry them with a tag no type has,
+    /// whole and named by their ids, as a node of a newer version sends objects of a type
+    /// this one does not know; or no longer, if `newer` is false.
+    pub fn newer(&self, node: NodeId, newer: bool) {
+        let mut board = self.board();
+        if newer {
+            board.newer.insert(node);
+        } else {
+            board.newer.remove(&node);
+        }
+    }
+
     /// The delay of `node`'s answers.
     fn delay(&self, node: NodeId) -> Duration {
         self.board().delays.get(&node).copied().unwrap_or_default()
@@ -213,6 +228,9 @@ impl Transport for BoardTransport {
         if self.board.damages(node) {
             return Ok(damaged(response));
         }
+        if self.board.board().newer.contains(&node) {
+            return Ok(newer(response));
+        }
         Ok(response)
     }
 }
@@ -226,6 +244,35 @@ fn damaged(response: Response) -> Response {
     let frames = frames
         .into_iter()
         .map(|read| read.map(|frame| frame.map(|bytes| damage_frame(&bytes))))
+        .collect();
+    Response::Frames(frames)
+}
+
+/// The tag [`Switchboard::newer`] gives frames: no type's.
+pub const NEWER_TAG: u8 = 0xEE;
+
+/// `response`, each frame it carries with the tag [`NEWER_TAG`], whole.
+fn newer(response: Response) -> Response {
+    let Response::Frames(frames) = response else {
+        return response;
+    };
+    let retag = |bytes: Vec<u8>| {
+        let Ok((frame, _)) = frame::decode(&bytes) else {
+            return bytes;
+        };
+        let mut out = Vec::new();
+        let frame = Frame {
+            tag: NEWER_TAG,
+            ..frame
+        };
+        match frame::encode(&frame, &mut out) {
+            Ok(()) => out,
+            Err(_) => bytes,
+        }
+    };
+    let frames = frames
+        .into_iter()
+        .map(|read| read.map(|frame| frame.map(retag)))
         .collect();
     Response::Frames(frames)
 }
