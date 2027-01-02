@@ -45,6 +45,7 @@ mod minting;
 mod process;
 mod public;
 mod regions;
+mod registry_speed;
 mod serve;
 mod shared_registry;
 mod speed;
