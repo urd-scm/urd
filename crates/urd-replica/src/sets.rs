@@ -4,15 +4,16 @@
 //!
 //! The listing of a store is the one truth; the trees are a cache of it:
 //!
-//! - a write that stores an object marks its leaf stale, and one that sets a record marks
-//!   the repository's records stale. Marks are taken whether or not the trees were built:
-//!   a build or a refresh takes the marks first, then lists, so a write whose mark comes
-//!   after it was taken is listed again next time;
+//! - a write that stores an object marks its leaf stale, and one that commits a record
+//!   marks its leaf in its namespace's records. Marks are taken whether or not the trees
+//!   were built: a build or a refresh takes the marks first, then lists, so a write whose
+//!   mark comes after it was taken is listed again next time;
 //! - a refresh computes each stale leaf again from the listing of its range of ids, less
-//!   the damaged copies, and the records all again from a scan of them, then puts them in
-//!   place. One refresh runs at a time on a node. One that fails forgets the trees, so that
-//!   the next builds them whole;
-//! - a build computes every leaf of every live set from a scan of the stores.
+//!   the damaged copies, or from the index of committed records ([`crate::held`]), then
+//!   puts them in place. One refresh runs at a time on a node. One that fails forgets the
+//!   trees, so that the next builds them whole;
+//! - a build computes every leaf of every live set from a scan of the stores. Provisional
+//!   records are never counted: rounds copy committed records alone.
 //!
 //! A clean close writes the trees, then the mark that they are whole ([`CLEAN_KEY`]), in
 //! that order: transactions each durable before the next. Opening the repository reads
@@ -35,6 +36,7 @@ use urd_types::Hash;
 use crate::RepoKey;
 use crate::digest::{self, Sum, Tree};
 use crate::entropy::{CLEAN_KEY, DAMAGED_PREFIX, Keeper, TREE_PREFIX};
+use crate::held::{self, RepoRecords};
 use crate::hints::{decode_namespace, encode_namespace};
 use crate::map::NodeId;
 use crate::message::Set;
@@ -68,8 +70,8 @@ struct RepoSets {
     built: Option<Built>,
     /// The leaves of objects written since the marks were last taken, by namespace.
     stale: BTreeMap<Namespace, BTreeSet<u16>>,
-    /// Whether records were set since.
-    records_stale: bool,
+    /// The leaves of records committed since, by namespace.
+    records_stale: BTreeMap<Namespace, BTreeSet<u16>>,
     /// The damaged copies, once read from the metadata store.
     damaged: Option<BTreeSet<(Namespace, Hash)>>,
 }
@@ -101,7 +103,7 @@ impl Built {
 /// What a refresh takes to do.
 struct Work {
     stale: BTreeMap<Namespace, BTreeSet<u16>>,
-    records: bool,
+    records: BTreeMap<Namespace, BTreeSet<u16>>,
     build: bool,
 }
 
@@ -132,9 +134,17 @@ impl Sets {
             .extend(ids.iter().map(digest::object_leaf));
     }
 
-    /// Marks stale the records of `repo`.
-    pub(crate) fn mark_records(&self, repo: &RepoKey) {
-        self.repos().entry(*repo).or_default().records_stale = true;
+    /// Marks stale the leaves of the records `keys` of `repo`, in their namespaces.
+    pub(crate) fn mark_records(&self, repo: &RepoKey, keys: &[Vec<u8>]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut repos = self.repos();
+        let stale = &mut repos.entry(*repo).or_default().records_stale;
+        for key in keys {
+            let leaves = stale.entry(record_namespace(key)).or_default();
+            leaves.insert(digest::record_leaf(key));
+        }
     }
 
     /// Forgets all of `repo`: its trees, its marks and its damaged copies, as when it
@@ -321,10 +331,10 @@ impl<E: Env> StoreNode<E> {
         &self,
         keeper: &Keeper,
         repo: &RepoKey,
-        local: &Local<E>,
+        (local, held): (&Local<E>, &RepoRecords),
     ) -> Result<(), StoreError> {
         let _one = keeper.sets.refreshing.lock().await;
-        let refreshed = self.refresh_now(keeper, repo, local).await;
+        let refreshed = self.refresh_now(keeper, repo, local, held).await;
         if refreshed.is_err() {
             keeper.sets.unbuild(repo);
         }
@@ -336,6 +346,7 @@ impl<E: Env> StoreNode<E> {
         keeper: &Keeper,
         repo: &RepoKey,
         local: &Local<E>,
+        held: &RepoRecords,
     ) -> Result<(), StoreError> {
         self.load_damaged(keeper, repo, local).await?;
         let (own, epoch) = Owning::new(keeper, repo, self.id());
@@ -343,7 +354,7 @@ impl<E: Env> StoreNode<E> {
         let spaces = local.namespaces().await?;
         if work.build {
             let built = self
-                .build(keeper, &own, epoch, repo, local, &spaces)
+                .build(keeper, &own, epoch, repo, (local, held), &spaces)
                 .await?;
             keeper.count(|m| m.rebuilds += 1);
             keeper.sets.repos().entry(*repo).or_default().built = Some(built);
@@ -368,11 +379,27 @@ impl<E: Env> StoreNode<E> {
                 .await?;
             fresh.push((Set::Objects(ns), leaves, trees));
         }
-        let records = if work.records {
-            Some(self.record_trees(keeper, &own, local, &spaces).await?)
-        } else {
-            None
-        };
+        let leaves: BTreeSet<u16> = work
+            .records
+            .iter()
+            .filter(|(ns, _)| spaces.contains(ns))
+            .flat_map(|(_, leaves)| leaves.iter().copied())
+            .collect();
+        if !leaves.is_empty() {
+            let ranges = ranges(leaves.iter().copied());
+            let (mut trees, read) = self
+                .record_trees(keeper, &own, (local, held), &spaces, &ranges)
+                .await?;
+            keeper.count(|m| m.records_reread += read);
+            for (ns, leaves) in work.records {
+                if spaces.contains(&ns) {
+                    let leaves: Vec<u16> = leaves.into_iter().collect();
+                    let set = Set::Records(ns);
+                    let trees = trees.remove(&set).unwrap_or_default();
+                    fresh.push((set, leaves, trees));
+                }
+            }
+        }
         let mut repos = keeper.sets.repos();
         let Some(built) = repos.get_mut(repo).and_then(|sets| sets.built.as_mut()) else {
             return Ok(());
@@ -389,10 +416,6 @@ impl<E: Env> StoreNode<E> {
             }
             peers.retain(|_, tree| !tree.is_empty());
         }
-        if let Some(records) = records {
-            built.sets.retain(|set, _| !matches!(set, Set::Records(_)));
-            built.sets.extend(records);
-        }
         built.sets.retain(|_, peers| !peers.is_empty());
         Ok(())
     }
@@ -404,7 +427,7 @@ impl<E: Env> StoreNode<E> {
         own: &Owning,
         epoch: u64,
         repo: &RepoKey,
-        local: &Local<E>,
+        (local, held): (&Local<E>, &RepoRecords),
         spaces: &[Namespace],
     ) -> Result<Built, StoreError> {
         let mut built = Built {
@@ -421,9 +444,14 @@ impl<E: Env> StoreNode<E> {
                 built.sets.insert(Set::Objects(ns.clone()), trees);
             }
         }
-        built
-            .sets
-            .extend(self.record_trees(keeper, own, local, spaces).await?);
+        let (mut records, _) = self
+            .record_trees(keeper, own, (local, held), spaces, &[(0, u16::MAX)])
+            .await?;
+        records
+            .values_mut()
+            .flat_map(BTreeMap::values_mut)
+            .for_each(Tree::shrink);
+        built.sets.extend(records);
         Ok(built)
     }
 
@@ -466,47 +494,36 @@ impl<E: Env> StoreNode<E> {
     }
 
     /// The trees, for each set of records of a namespace of `spaces` and each peer, of the
-    /// records of `local`.
+    /// committed records of `local` in the leaves of `ranges`; and how many records it read.
     async fn record_trees(
         &self,
         keeper: &Keeper,
         own: &Owning,
-        local: &Local<E>,
+        (local, held): (&Local<E>, &RepoRecords),
         spaces: &[Namespace],
-    ) -> Result<BTreeMap<Set, BTreeMap<NodeId, Tree>>, StoreError> {
-        let mut sums: BTreeMap<(Namespace, NodeId), BTreeMap<u16, Sum>> = BTreeMap::new();
-        scan_records(local, &Namespace::Public, true, |key, value| {
-            let ns = record_namespace(key);
-            if !spaces.contains(&ns) {
-                return;
-            }
-            let peers = own.peers(Key::Record(key));
-            if peers.is_empty() {
-                return;
-            }
-            let term = digest::record_term(&keeper.config.secret, key, value);
-            let leaf = digest::record_leaf(key);
-            for peer in peers {
-                let sum = sums.entry((ns.clone(), peer)).or_default();
-                sum.entry(leaf).or_default().add(term);
-            }
-        })
-        .await?;
+        ranges: &[(u16, u16)],
+    ) -> Result<(BTreeMap<Set, BTreeMap<NodeId, Tree>>, u64), StoreError> {
         let mut trees: BTreeMap<Set, BTreeMap<NodeId, Tree>> = BTreeMap::new();
-        for ((ns, peer), leaves) in sums {
-            let mut tree = Tree::new();
-            for (leaf, sum) in leaves {
-                tree.add(leaf, sum);
+        let mut read = 0;
+        for (leaf, records) in held::in_leaves(local, held, ranges).await? {
+            let mut sums: BTreeMap<(Namespace, NodeId), Sum> = BTreeMap::new();
+            read += records.len() as u64;
+            for (key, value) in records {
+                let ns = record_namespace(&key);
+                if !spaces.contains(&ns) {
+                    continue;
+                }
+                let term = digest::record_term(&keeper.config.secret, &key, &value);
+                for peer in own.peers(Key::Record(&key)) {
+                    sums.entry((ns.clone(), peer)).or_default().add(term);
+                }
             }
-            tree.shrink();
-            if !tree.is_empty() {
-                trees
-                    .entry(Set::Records(ns))
-                    .or_default()
-                    .insert(peer, tree);
+            for ((ns, peer), sum) in sums {
+                let peers = trees.entry(Set::Records(ns)).or_default();
+                peers.entry(peer).or_default().add(leaf, sum);
             }
         }
-        Ok(trees)
+        Ok((trees, read))
     }
 
     /// Reads the damaged copies of `repo` from its metadata store, if not read yet.
@@ -594,15 +611,15 @@ impl<E: Env> StoreNode<E> {
         for repo in self.repositories().await? {
             let gate = keeper.gate(&repo);
             let _alone = gate.write().await;
-            let Some(local) = self.repository(&repo, false).await? else {
+            let Some((local, held)) = self.opened(&repo, false).await? else {
                 continue;
             };
-            self.refresh(keeper, &repo, &local).await?;
+            self.refresh(keeper, &repo, (&local, &held)).await?;
             let kept = keeper.sets.built(&repo).unwrap_or_default();
             let (own, epoch) = Owning::new(keeper, &repo, self.id());
             let spaces = local.namespaces().await?;
             let scanned = self
-                .build(keeper, &own, epoch, &repo, &local, &spaces)
+                .build(keeper, &own, epoch, &repo, (&local, &held), &spaces)
                 .await?;
             let sets: BTreeSet<&Set> = kept.sets.keys().chain(scanned.sets.keys()).collect();
             for set in sets {
@@ -632,34 +649,6 @@ fn damaged_key(ns: &Namespace, id: Hash) -> Vec<u8> {
     encode_namespace(ns, &mut key);
     key.extend_from_slice(id.as_bytes());
     key
-}
-
-/// Calls `each` on every record of `local` whose key starts with the prefix of the records
-/// of `ns`, in the order of their keys: every record if `all`.
-pub(crate) async fn scan_records<E: Env>(
-    local: &Local<E>,
-    ns: &Namespace,
-    all: bool,
-    mut each: impl FnMut(&[u8], &[u8]),
-) -> Result<(), StoreError> {
-    let prefix = match (all, ns) {
-        (false, Namespace::Region(region)) => urd_store::region_records_prefix(region),
-        (false, Namespace::Bubble(bubble)) => urd_store::bubble_records_prefix(bubble),
-        _ => Vec::new(),
-    };
-    let full = [urd_local::RECORD_PREFIX, &prefix].concat();
-    let mut range = KeyRange::prefix(&full);
-    loop {
-        let found = local.meta().scan(range.clone(), RECORDS_PAGE).await;
-        let found = found.map_err(StoreError::failed)?.value;
-        let Some((last, _)) = found.last() else {
-            return Ok(());
-        };
-        for (key, entry) in &found {
-            each(&key[urd_local::RECORD_PREFIX.len()..], &entry.value);
-        }
-        range = KeyRange::new(Bound::Excluded(last.clone()), range.end);
-    }
 }
 
 impl<E: Env> StoreNode<E> {
@@ -694,9 +683,9 @@ impl<E: Env> StoreNode<E> {
         &self,
         keeper: &Keeper,
         repo: &RepoKey,
-        local: &Local<E>,
+        (local, held): (&Local<E>, &RepoRecords),
     ) -> Result<(), StoreError> {
-        self.refresh(keeper, repo, local).await?;
+        self.refresh(keeper, repo, (local, held)).await?;
         let Some(built) = keeper.sets.built(repo) else {
             return Ok(());
         };

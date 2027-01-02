@@ -391,6 +391,38 @@ impl<E: Env> MetaNode<E> {
         self.change(|map| map.drop_repo(repo)).await.map(drop)
     }
 
+    /// Marks the store node `node` draining: out of the placement, so that what it holds
+    /// moves to the new owners before it is removed.
+    ///
+    /// # Errors
+    ///
+    /// If the directory could not be changed in time.
+    pub async fn drain(&self, node: u64) -> Result<ClusterMap, MetaError> {
+        self.change(|map| map.drain(node)).await
+    }
+
+    /// Records that the store node `node` moved what it holds to the placement of `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// If the directory could not be changed in time.
+    pub async fn moved(&self, node: u64, epoch: u64) -> Result<(), MetaError> {
+        self.change(|map| map.moved(node, epoch)).await.map(drop)
+    }
+
+    /// Records the namespace `space` (the repository, then the namespace) as `state`.
+    ///
+    /// # Errors
+    ///
+    /// If the directory could not be changed in time.
+    pub async fn space(
+        &self,
+        space: &[u8],
+        state: crate::directory::SpaceState,
+    ) -> Result<(), MetaError> {
+        self.change(|map| map.space(space, state)).await.map(drop)
+    }
+
     /// Marks `node` as leaving: the leaders of the groups remove it, the directory's last,
     /// and the directory then forgets it.
     ///
@@ -504,12 +536,18 @@ impl<E: Env> MetaNode<E> {
             let _ = self.inner.directory.write(txn).await;
             return Ok(());
         }
-        // A member whose address or roles changed since it joined: the directory learns
-        // them, and the leaders of the groups then write them in their memberships.
+        if directory.leading
+            && let Some(txn) = self.leader_step(&map)
+        {
+            let _ = self.inner.directory.write(txn).await;
+            return Ok(());
+        }
+        // A member whose address, roles, failure domain or capacity changed since it
+        // joined: the directory learns them, and the leaders of the groups then write them
+        // in their memberships.
         let me = &self.inner.options.member;
         if let Some(known) = map.members.get(&self.node())
             && !known.leaving
-            && known.info != me.info
             && let Some(txn) = map.join(self.node(), me)
         {
             let _ = self.inner.directory.write(txn).await;
@@ -517,6 +555,21 @@ impl<E: Env> MetaNode<E> {
         self.open_listed(&map).await?;
         self.delete_removed(&map).await?;
         self.lead(&directory).await
+    }
+
+    /// What the directory's leader writes of the store nodes, one change at a pass: the
+    /// cluster's secret if it has none (a directory made before it), the placement if the
+    /// members changed it and it was not written with them (likewise), and the deletion of
+    /// the placements every store node moved away from.
+    fn leader_step(&self, map: &ClusterMap) -> Option<Txn> {
+        if map.secret.is_none() {
+            let mut secret = [0; crate::directory::SECRET_LEN];
+            // No secret without randomness: the next pass tries again.
+            if self.inner.env.fill_random(&mut secret).is_ok() {
+                return map.make_secret(secret);
+            }
+        }
+        map.place().or_else(|| map.retire())
     }
 
     /// The pass's last step: one step of the membership of each group this node leads,

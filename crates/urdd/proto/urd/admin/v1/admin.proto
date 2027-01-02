@@ -43,6 +43,11 @@ service Admin {
   // The node then leaves the cluster's directory and every group, the directory last, and
   // is forgotten: it never joins again under its number.
   rpc RemoveNode(RemoveNodeRequest) returns (RemoveNodeResponse);
+  // Drains a store node of the server's cluster: out of the placement, so that the store
+  // nodes move what it holds to the new owners, after which it may be removed. Fails with
+  // `failed_precondition` if the server runs no replica of the cluster's directory, and
+  // `not_found` if the node is no member.
+  rpc DrainNode(DrainNodeRequest) returns (DrainNodeResponse);
   // The server's cluster: its members, and each group's leader, voters, learners, and how
   // far behind its leader each node is: a server alone, a cluster of one. Fails with
   // `unavailable` before its directory is open.
@@ -130,6 +135,16 @@ message RemoveNodeResponse {
   uint32 revoked = 1;
 }
 
+message DrainNodeRequest {
+  // The node, as 1 to 16 hexadecimal digits.
+  string node = 1;
+}
+
+message DrainNodeResponse {
+  // The placement it drains to, by its epoch.
+  uint64 placement = 1;
+}
+
 message ClusterStatusRequest {}
 
 // A member of the cluster, as its directory records it.
@@ -144,6 +159,10 @@ message ClusterMember {
   string domain = 4;
   // Whether it is leaving: removed group by group, then forgotten.
   bool leaving = 5;
+  // What it holds, for a store node, in the unit of the cluster.
+  uint64 capacity = 6;
+  // Whether it is draining: out of the placement, what it holds moved to the new owners.
+  bool draining = 7;
 }
 
 // How far a node of a group is behind the group's leader.
@@ -177,6 +196,10 @@ message ClusterStatusResponse {
   repeated ClusterGroup groups = 3;
   // The repositories a server holds alone, by id.
   repeated ClusterHeld held = 4;
+  // The placement of the store nodes, by its epoch: 0 if there is none.
+  uint64 placement = 5;
+  // The placements before it kept while their objects move, by their epochs.
+  repeated uint64 moving = 6;
 }
 
 // A repository a server holds alone, its metadata in its own folder.

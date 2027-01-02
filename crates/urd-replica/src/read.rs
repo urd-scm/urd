@@ -2,10 +2,14 @@
 //! object](crate::replicated#reading-an-object).
 //!
 //! A read of one object asks the nodes of its id one after the other, in their order: the
-//! owners, then the fallbacks. It asks the next when the last one asked answered without a
-//! copy that checks, or did not answer within its hedge delay. A read of many objects, or
-//! of whether they are there, asks each node once for all the ids it is first for, then
-//! every other node of the ids not settled yet at once.
+//! owners, then its owners in the maps before whose keys are still moving, then the
+//! fallbacks. It asks the next when the last one asked answered without a copy that
+//! checks, or did not answer within its hedge delay. A read of many objects, or of whether
+//! they are there, asks each node once for all the ids it is first for, then every other
+//! node of the ids not settled yet at once.
+//!
+//! An object found nowhere is absent only if, in every map, fewer than `W` of its owners
+//! did not answer: it was acknowledged on `W` owners of the map it was written under.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -20,7 +24,7 @@ use urd_types::Hash;
 
 use crate::map::{ClusterMap, NodeId};
 use crate::message::{Request, Response};
-use crate::node::unframe;
+use crate::node::{foreign, unframe};
 use crate::place::Key;
 use crate::replicated::ReplicatedObjects;
 use crate::transport::Transport;
@@ -39,6 +43,9 @@ enum Answer {
     Absent,
     /// A copy that fails its checks.
     Damaged,
+    /// A whole frame of the object, of a type this version does not know (its tag): an
+    /// object of a newer version. Not damage: it can't be checked here, only there.
+    Foreign(u8),
     /// No answer: the node failed, or is out of reach.
     Unanswered,
     /// A refusal, which every node would give: a bubble in the trash.
@@ -56,6 +63,10 @@ struct Reading {
     /// The owners that answered without a good copy: to repair.
     lacking: Vec<NodeId>,
     unanswered: usize,
+    /// The nodes that did not answer, or gave a damaged copy.
+    silent: Vec<NodeId>,
+    /// The tag of a copy of a type this version does not know, if a node sent one.
+    foreign: Option<u8>,
 }
 
 impl Reading {
@@ -78,14 +89,22 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
         let (_, writes) = self.quorum(&placement);
         let placed = self.placed(&placement, Key::Object(id));
         let owners = placed.owners.len();
+        let old = self.old_owners(&placement, Key::Object(id));
         let mut reading = Reading {
-            candidates: placed.owners.into_iter().chain(placed.fallbacks).collect(),
+            candidates: placed.owners.into_iter().chain(old).collect(),
             owners,
             next: 0,
             calls: FuturesUnordered::new(),
             lacking: Vec::new(),
             unanswered: 0,
+            silent: Vec::new(),
+            foreign: None,
         };
+        let fallbacks = placed.fallbacks.into_iter();
+        let fallbacks: Vec<NodeId> = fallbacks
+            .filter(|n| !reading.candidates.contains(n))
+            .collect();
+        reading.candidates.extend(fallbacks);
         let request = Request::Get {
             repo: self.inner.repo,
             ns: ns.clone(),
@@ -109,21 +128,32 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 // A damaged copy is no answer; the owner that holds it is repaired.
                 Answer::Damaged => {
                     reading.unanswered += 1;
+                    reading.silent.push(node);
                     if owner {
                         reading.lacking.push(node);
                     }
                 }
-                Answer::Unanswered => reading.unanswered += 1,
+                Answer::Foreign(tag) => reading.foreign = Some(tag),
+                Answer::Unanswered => {
+                    reading.unanswered += 1;
+                    reading.silent.push(node);
+                }
                 Answer::Refused(error) => return Err(error),
             }
             self.ask(&mut reading, &request, id);
         }
-        if reading.unanswered < writes {
+        if let Some(tag) = reading.foreign {
+            return Err(StoreError::failed(format!(
+                "{id} is an object of a type this version does not know (tag {tag:#04x})"
+            )));
+        }
+        let before = self.silent_before(&placement, Key::Object(id), &reading.silent);
+        if reading.unanswered < writes && before.is_none() {
             Ok(None)
         } else {
             Err(StoreError::failed(format!(
                 "{} of the nodes of {id} did not answer, or gave a damaged copy",
-                reading.unanswered
+                before.unwrap_or(reading.unanswered)
             )))
         }
     }
@@ -143,9 +173,12 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             let copy = match tokio::time::timeout(timeout, call).await {
                 Ok(Ok(Response::Frames(frames))) if frames.len() == 1 => {
                     match frames.into_iter().next() {
-                        Some(Ok(Some(frame))) => match verify(frame, id, unverified) {
-                            Some(found) => Answer::Good(found),
-                            None => Answer::Damaged,
+                        Some(Ok(Some(frame))) => match foreign(&frame, id) {
+                            Some(tag) => Answer::Foreign(tag),
+                            None => match verify(frame, id, unverified) {
+                                Some(found) => Answer::Good(found),
+                                None => Answer::Damaged,
+                            },
                         },
                         Some(Ok(None)) => Answer::Absent,
                         Some(Err(error)) if error.is_refusal() => Answer::Refused(error),
@@ -256,12 +289,22 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             .iter()
             .map(|id| {
                 let placed = self.placed(&placement, Key::Object(*id));
-                placed.owners.into_iter().chain(placed.fallbacks).collect()
+                let mut nodes = placed.owners;
+                for node in self.old_owners(&placement, Key::Object(*id)) {
+                    nodes.push(node);
+                }
+                for node in placed.fallbacks {
+                    if !nodes.contains(&node) {
+                        nodes.push(node);
+                    }
+                }
+                nodes
             })
             .collect();
         let mut tally = Tally {
             held: vec![false; ids.len()],
             unanswered: vec![0; ids.len()],
+            silent: vec![Vec::new(); ids.len()],
             refused: None,
         };
         // First each id's first node; then, for the ids not found, every other node at once.
@@ -281,12 +324,15 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
         if let Some(refused) = tally.refused {
             return Err(refused);
         }
-        let held = &tally.held;
-        if let Some(at) = (0..ids.len()).find(|&at| !held[at] && tally.unanswered[at] >= writes) {
-            return Err(StoreError::failed(format!(
-                "{} of the nodes of {} did not answer",
-                tally.unanswered[at], ids[at]
-            )));
+        for at in (0..ids.len()).filter(|&at| !tally.held[at]) {
+            let before = self.silent_before(&placement, Key::Object(ids[at]), &tally.silent[at]);
+            if tally.unanswered[at] >= writes || before.is_some() {
+                return Err(StoreError::failed(format!(
+                    "{} of the nodes of {} did not answer",
+                    before.unwrap_or(tally.unanswered[at]),
+                    ids[at]
+                )));
+            }
         }
         Ok(tally.held)
     }
@@ -319,10 +365,10 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                         Ok(Ok(Response::Failed(error))) if error.is_refusal() => Err(Some(error)),
                         _ => Err(None),
                     };
-                (ats, answer)
+                (node, ats, answer)
             }
         });
-        for (ats, answer) in futures_util::future::join_all(calls).await {
+        for (node, ats, answer) in futures_util::future::join_all(calls).await {
             match answer {
                 Ok(found) => {
                     for (at, yes) in ats.into_iter().zip(found) {
@@ -333,6 +379,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 Err(None) => {
                     for at in ats {
                         tally.unanswered[at] += 1;
+                        tally.silent[at].push(node);
                     }
                 }
             }
@@ -345,6 +392,8 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
 struct Tally {
     held: Vec<bool>,
     unanswered: Vec<usize>,
+    /// For each id, the nodes that did not answer.
+    silent: Vec<Vec<NodeId>>,
     refused: Option<StoreError>,
 }
 

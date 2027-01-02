@@ -198,6 +198,21 @@ impl<E: Env> pb::Cluster for Service<E> {
         }
     }
 
+    fn record(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::RecordRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::RecordResponse>> + Send {
+        let peer = ctx.extensions().get::<Peer>().cloned();
+        let request = request.to_owned_message();
+        async move {
+            let peer =
+                peer.ok_or_else(|| ConnectError::unauthenticated("a record comes on a link"))?;
+            record(&self.node, &peer, request).await?;
+            Response::ok(pb::RecordResponse::default())
+        }
+    }
+
     fn hello(
         &self,
         ctx: RequestContext,
@@ -243,7 +258,8 @@ async fn admit<E: Env>(
         return Err(ConnectError::failed_precondition(left(peer.node)));
     }
     let info = urd_raft::NodeInfo::new(request.address.clone(), super::raft_roles(peer.roles));
-    let member = urd_raft::Member::new(info, request.domain.clone());
+    let member =
+        urd_raft::Member::new(info, request.domain.clone()).with_capacity(request.capacity.max(1));
     directory
         .join(id, member)
         .await
@@ -256,6 +272,57 @@ async fn admit<E: Env>(
         "a node entered the directory of the cluster"
     );
     Ok(())
+}
+
+/// Records the change of `request` in the directory of `node`, for the caller `peer`: a
+/// store node's move, or the state of a namespace from a node that serves repositories.
+async fn record<E: Env>(
+    node: &Node<E>,
+    peer: &Peer,
+    request: pb::RecordRequest,
+) -> Result<(), ConnectError> {
+    use pb::__buffa::oneof::record_request::Change;
+    let Some(directory) = node.directory().get() else {
+        return Err(ConnectError::failed_precondition(
+            "this node runs no replica of the directory",
+        ));
+    };
+    let unavailable = |error: urd_meta::MetaError| ConnectError::unavailable(error.to_string());
+    match request.change {
+        Some(Change::Moved(epoch)) => {
+            if !peer.roles.contains(Role::Store) {
+                return Err(ConnectError::permission_denied(
+                    "a move is recorded by a store node",
+                ));
+            }
+            directory
+                .moved(peer.node.get(), epoch)
+                .await
+                .map_err(unavailable)
+        }
+        Some(Change::Space(space)) => {
+            if !peer.roles.contains(Role::Api) {
+                return Err(ConnectError::permission_denied(
+                    "a namespace is recorded by a node that serves repositories",
+                ));
+            }
+            let state = match space.state.as_known() {
+                Some(pb::SpaceState::SPACE_STATE_LIVE) => urd_raft::SpaceState::Live,
+                Some(pb::SpaceState::SPACE_STATE_TRASHED) => urd_raft::SpaceState::Trashed,
+                Some(pb::SpaceState::SPACE_STATE_REMOVED) => urd_raft::SpaceState::Removed,
+                None => {
+                    return Err(ConnectError::invalid_argument(
+                        "a state this version does not know",
+                    ));
+                }
+            };
+            directory
+                .space(&space.space, state)
+                .await
+                .map_err(unavailable)
+        }
+        None => Err(ConnectError::invalid_argument("a record of nothing")),
+    }
 }
 
 /// Why the node `node`, which left the cluster once, is refused.

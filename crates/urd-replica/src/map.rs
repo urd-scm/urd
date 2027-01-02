@@ -136,7 +136,8 @@ impl Member {
     }
 }
 
-/// The map at one moment: its epoch and its members.
+/// The map at one moment: its epoch and its members, and the maps before it whose keys
+/// are still moving to their new owners.
 ///
 /// The epoch grows with each change of the members, so that two readers can tell which of
 /// their maps is newer.
@@ -146,6 +147,10 @@ pub struct Map {
     pub epoch: u64,
     /// Its nodes, each once.
     pub members: Vec<Member>,
+    /// The maps before it, oldest first, whose keys may still be on their owners alone:
+    /// readers ask those owners too, until every store node moved what it holds to the
+    /// owners of this map. Their own `before` is empty.
+    pub before: Vec<Self>,
 }
 
 impl Map {
@@ -159,7 +164,31 @@ impl Map {
         if let Some(twice) = members.iter().find(|member| !seen.insert(member.node)) {
             return Err(MapError::TwiceNamed(twice.node));
         }
-        Ok(Self { epoch, members })
+        Ok(Self {
+            epoch,
+            members,
+            before: Vec::new(),
+        })
+    }
+
+    /// The same map, with the maps `before` it whose keys are still moving, oldest first.
+    #[must_use]
+    pub fn with_before(self, before: Vec<Self>) -> Self {
+        let before = before
+            .into_iter()
+            .map(|map| Self {
+                before: Vec::new(),
+                ..map
+            })
+            .collect();
+        Self { before, ..self }
+    }
+
+    /// The epochs of the map and of those before it, which tell two versions apart.
+    pub fn epochs(&self) -> Vec<u64> {
+        let mut epochs: Vec<u64> = self.before.iter().map(|map| map.epoch).collect();
+        epochs.push(self.epoch);
+        epochs
     }
 
     /// The map a file holds, in TOML:

@@ -1,6 +1,7 @@
 // The service the nodes of a cluster speak to each other: the join of a new node, the
 // renewal of a node's certificate, a greeting, the messages of the groups' consensus
-// between meta nodes, and the entry of a node into the cluster's directory.
+// between meta nodes, the entry of a node into the cluster's directory, and what the store
+// nodes and the nodes that serve repositories record there.
 //
 // It is served on a node's cluster address (`cluster.listen`), over TLS 1.3 alone:
 //
@@ -42,6 +43,11 @@ service Cluster {
   // On a link, to a member of the directory. Fails with `failed_precondition` if the node
   // left the cluster once: it joins again only under a new number, with an empty folder.
   rpc Admit(AdmitRequest) returns (AdmitResponse);
+  // Records a change of the store in the cluster's directory, for the calling node: on a
+  // link, to a node that runs a replica of the directory. Fails with `permission_denied`
+  // if the caller has not the role the change asks, and `failed_precondition` if this node
+  // runs no replica of the directory.
+  rpc Record(RecordRequest) returns (RecordResponse);
 }
 
 message JoinRequest {
@@ -111,6 +117,35 @@ message AdmitRequest {
   string address = 1;
   // Its failure domain: nodes that may fail together, as the machines of a rack.
   string domain = 2;
+  // What it holds, for a store node, in any unit the same for every node: 1 if none.
+  uint64 capacity = 3;
 }
 
 message AdmitResponse {}
+
+// The state of a namespace of a repository, as the directory records it.
+enum SpaceState {
+  SPACE_STATE_LIVE = 0;
+  SPACE_STATE_TRASHED = 1;
+  SPACE_STATE_REMOVED = 2;
+}
+
+// A namespace of a repository made, put in the trash, brought back or removed.
+message Space {
+  // The repository (16 bytes), then the namespace: `b` and a bubble's 16 bytes, or `r` and
+  // a region's name.
+  bytes space = 1;
+  SpaceState state = 2;
+}
+
+message RecordRequest {
+  oneof change {
+    // The placement, by its epoch, the calling store node moved what it holds to: from a
+    // node with the role `store`.
+    uint64 moved = 1;
+    // The state of a namespace: from a node with the role `api`.
+    Space space = 2;
+  }
+}
+
+message RecordResponse {}

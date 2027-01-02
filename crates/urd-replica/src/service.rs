@@ -53,8 +53,10 @@ impl<E: Env> StoreService<E> {
             Request::SetRecords {
                 repo,
                 records,
-                hint,
-            } => Ok(Response::Set(node.set_records(&repo, records, hint).await)),
+                provisional,
+            } => Ok(Response::Set(
+                node.set_records(&repo, records, provisional).await,
+            )),
             Request::GetRecords { repo, keys } => {
                 node.records(&repo, &keys).await.map(Response::Records)
             }

@@ -3960,6 +3960,7 @@ dependencies = [
  "urd-meta",
  "urd-proto",
  "urd-raft",
+ "urd-replica",
  "urd-rpc",
  "urd-store",
  "urd-syntax",

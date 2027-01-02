@@ -1,0 +1,74 @@
+name: Replica
+
+# The simulation of the store nodes under every fault, on demand: a sweep of seeds in release
+# builds, split across runners. Each seed runs three store nodes in two failure domains,
+# then five in three, a writer and a reader through the replicated store, crashes with the
+# power cut, partitions, slow and full disks, damaged frames, and changes of the map (two
+# nodes join, and on even seeds another drains); then the checks (nothing acknowledged
+# lost, the hints drained, every key on all its owners, digests that equal a scan). A
+# failing seed says which it is.
+on:
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seeds of the sweep, split across the shards
+        type: number
+        default: 2000
+      first_seed:
+        description: The first seed
+        type: number
+        default: 1
+  # The gate runs it too, with its own count of seeds.
+  workflow_call:
+    inputs:
+      seeds:
+        description: Seeds of the sweep, split across the shards
+        type: number
+        default: 2000
+      first_seed:
+        description: The first seed
+        type: number
+        default: 1
+  pull_request:
+    paths:
+      - .github/workflows/replica.yml
+      - crates/urd-replica/tests/it/sim/**
+
+permissions:
+  contents: read
+
+# Not named after the workflow: called by the gate, it would share the gate's group.
+concurrency:
+  group: replica-sweep-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sweep:
+    name: sweep (shard ${{ matrix.shard }} of 10)
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: replica-sweep
+      - name: Sweep
+        env:
+          SEEDS: ${{ inputs.seeds || (github.event_name == 'pull_request' && 20) || 2000 }}
+          FIRST: ${{ inputs.first_seed || 1 }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          per_shard=$(( (SEEDS + 9) / 10 ))
+          export URD_REPLICA_SEEDS=$per_shard
+          export URD_REPLICA_FIRST_SEED=$(( FIRST + SHARD * per_shard ))
+          echo "seeds $URD_REPLICA_FIRST_SEED to $(( URD_REPLICA_FIRST_SEED + per_shard - 1 ))"
+          cargo test --release -p urd-replica --test it -- --nocapture --test-threads=2 \
+            sim::three_nodes sim::five_nodes

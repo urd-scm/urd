@@ -5,14 +5,14 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use urd_env::sim::SimEnv;
-use urd_replica::{BoardTransport, FixedMap, ReplicatedObjects, Switchboard};
+use urd_replica::{BoardTransport, ReplicatedObjects, Switchboard};
 use urd_store::{Namespace, ObjectBackend, StoreError};
 
-use super::{Acked, READER, WRITER, World, config, node};
+use super::{Acked, READER, SimMap, WRITER, World, config, node};
 use crate::support::{Object, repo};
 
 type Boot = Pin<Box<dyn Future<Output = std::io::Result<()>>>>;
-type Store = ReplicatedObjects<BoardTransport, FixedMap>;
+type Store = ReplicatedObjects<BoardTransport, SimMap>;
 
 /// What the writer does next.
 enum Write {
@@ -25,7 +25,7 @@ enum Write {
 }
 
 /// The store of a host that calls from `from`, with the run's deliberate bug.
-fn store(world: &World, board: &Switchboard, map: &FixedMap, from: u64) -> Store {
+fn store(world: &World, board: &Switchboard, map: &SimMap, from: u64) -> Store {
     let store = ReplicatedObjects::new(repo(), board.transport(node(from)), map.clone(), config());
     match world.borrow().setup.bug {
         Some(bug) => store.with_bug(bug),
@@ -35,7 +35,7 @@ fn store(world: &World, board: &Switchboard, map: &FixedMap, from: u64) -> Store
 
 /// The writer's software, at each boot: the writes left, one after the other. A crash
 /// loses the write under way, and the writer goes on with the next when it is back.
-pub(super) fn writer(world: World, board: Switchboard, map: FixedMap) -> impl Fn(SimEnv) -> Boot {
+pub(super) fn writer(world: World, board: Switchboard, map: SimMap) -> impl Fn(SimEnv) -> Boot {
     move |_env| {
         let (world, board, map) = (world.clone(), board.clone(), map.clone());
         Box::pin(async move {
@@ -176,11 +176,7 @@ async fn conflict(world: &World, store: &Store, n: usize) {
 
 /// The reader's software: reads acknowledged objects and records until the chaos ends,
 /// and checks each answer.
-pub(super) fn reader(
-    world: World,
-    board: Switchboard,
-    map: FixedMap,
-) -> impl FnOnce(SimEnv) -> Boot {
+pub(super) fn reader(world: World, board: Switchboard, map: SimMap) -> impl FnOnce(SimEnv) -> Boot {
     move |_env| {
         Box::pin(async move {
             let store = store(&world, &board, &map, READER);

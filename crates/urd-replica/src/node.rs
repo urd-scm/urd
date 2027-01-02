@@ -15,12 +15,11 @@
 //!   object hashes to its id) and stored with [`ObjectBackend::put_frame_in`], which answers
 //!   once its segment is synced. The frames of one request are stored at once, so that the
 //!   segment store's group commit makes them durable with one sync;
-//! - **records** ([`StoreNode::set_records`]): one call of
-//!   [`ObjectBackend::set_records`], which sets them in order, many in each transaction,
-//!   each transaction committed durably after the one before: after a crash, a record set
-//!   has every record before it set;
-//! - **hints**: a write for another node (see [Hints](#hints)) is answered once both the
-//!   objects or records and their hints are durable, the hints written after: a hint never
+//! - **records** ([`StoreNode::set_records`]): set in order, provisional or committed (see
+//!   [`crate::held`]), many in each transaction, each transaction committed durably after
+//!   the one before: after a crash, a record set has every record before it set;
+//! - **hints**: a write of objects for another node (see [Hints](#hints)) is answered once
+//!   both the objects and their hints are durable, the hints written after: a hint never
 //!   names what the node lacks;
 //! - the drops and removals of namespaces are those of [`Local`], each durable before its
 //!   answer.
@@ -31,15 +30,13 @@
 //!
 //! # Hints
 //!
-//! A writer whose write an owner of a key could not take writes it to another node, with a
-//! hint that names the owner (see [`crate::replicated`]). The node keeps the object in the
-//! same namespace, or the record, as its own, and the hint in the repository's metadata
-//! store, under [`HINT_PREFIX`]:
-//!
-//! - an object: `hints/`, the owner's number (8 bytes, big-endian), `o`, the namespace
-//!   (below), the object's id (32 bytes); an empty value;
-//! - a record: `hints/`, the owner's number, `r`, the BLAKE3 hash of the record's key (32
-//!   bytes); the key as value.
+//! A writer whose write of objects an owner could not take writes it to another node, with
+//! a hint that names the owner (see [`crate::replicated`]). The node keeps the object in
+//! the same namespace as its own, and the hint in the repository's metadata store, under
+//! [`HINT_PREFIX`]: `hints/`, the owner's number (8 bytes, big-endian), `o`, the namespace
+//! (below), the object's id (32 bytes); an empty value. Records never go to a node that
+//! does not own them, so they have no hints; a hint of a record an older version wrote
+//! (`r` in place of `o`) is deleted by the next handoff.
 //!
 //! A namespace is one byte, `0` for the public one, `1` for a region's, `2` for a bubble's
 //! public part, `3` for a region's inside a bubble; then the bubble's id (16 bytes) if any,
@@ -47,9 +44,7 @@
 //!
 //! [`hand_off`](StoreNode::hand_off) gives the hints back: for each owner that answers, it
 //! writes to it what the hints name, read from the node's own stores, and deletes the hints
-//! once the owner answered them durable. The records of one pass go to their owner in one
-//! request, in the order of their hints, not the order they were set in: each is durable on
-//! `W` nodes already (the node's copy among them), so the owner may take them in any order. A crash between leaves the hints, and the next
+//! once the owner answered them durable. A crash between leaves the hints, and the next
 //! handoff writes again what the owner may hold already: writes are idempotent. What a
 //! hint names that the node no longer holds (a region dropped, a bubble removed) has nothing
 //! to give back, and its hint is deleted. The node keeps its own copies: nothing is ever
@@ -80,11 +75,15 @@ use urd_types::object::ObjectType;
 
 use crate::RepoKey;
 use crate::entropy::{Entropy, Keeper};
+use crate::held::{self, Held, RepoRecords};
 use crate::hints::{self, HINT_SCAN};
 use crate::map::{ClusterMap, NodeId};
 use crate::transport::Transport;
 
 pub use crate::hints::HINT_PREFIX;
+
+/// A repository open, with its provisional records.
+type Opened<E> = (Local<E>, Arc<RepoRecords>);
 
 /// The name of the folder of the repositories in a store node's root.
 pub const REPOS_DIR: &str = "repos";
@@ -109,8 +108,9 @@ struct NodeInner<E: Env> {
     id: NodeId,
     root: PathBuf,
     options: Options,
-    /// The repositories open, by key. Opened under the lock, one at a time.
-    repos: Mutex<BTreeMap<RepoKey, Local<E>>>,
+    /// The repositories open, by key, each with its provisional records. Opened under the
+    /// lock, one at a time.
+    repos: Mutex<BTreeMap<RepoKey, Opened<E>>>,
     /// The node's anti-entropy, if it runs one.
     entropy: Option<Arc<Keeper>>,
     /// The deliberate bug, if any.
@@ -251,9 +251,20 @@ impl<E: Env> StoreNode<E> {
         repo: &RepoKey,
         make: bool,
     ) -> Result<Option<Local<E>>, StoreError> {
+        let opened = self.opened(repo, make).await?;
+        Ok(opened.map(|(local, _)| local))
+    }
+
+    /// The repository `repo` with its provisional records, as
+    /// [`repository`](Self::repository) opens it.
+    pub(crate) async fn opened(
+        &self,
+        repo: &RepoKey,
+        make: bool,
+    ) -> Result<Option<Opened<E>>, StoreError> {
         let mut repos = self.inner.repos.lock().await;
-        if let Some(local) = repos.get(repo) {
-            return Ok(Some(local.clone()));
+        if let Some((local, held)) = repos.get(repo) {
+            return Ok(Some((local.clone(), held.clone())));
         }
         let (env, dir, options) = (&self.inner.env, self.dir(repo), &self.inner.options);
         let opened = match Local::open(env.clone(), &dir, options.clone()).await {
@@ -264,6 +275,14 @@ impl<E: Env> StoreNode<E> {
             opened => opened,
         };
         let local = opened.map_err(StoreError::failed)?;
+        let held = match held::open(&local).await {
+            Ok(held) => Arc::new(held),
+            Err(error) => {
+                // The failure to report is the opening's.
+                let _ = local.close().await;
+                return Err(error);
+            }
+        };
         if let Some(keeper) = self.keeper()
             && let Err(error) = self.load_trees(keeper, repo, &local).await
         {
@@ -271,8 +290,8 @@ impl<E: Env> StoreNode<E> {
             let _ = local.close().await;
             return Err(error);
         }
-        repos.insert(*repo, local.clone());
-        Ok(Some(local))
+        repos.insert(*repo, (local.clone(), held.clone()));
+        Ok(Some((local, held)))
     }
 
     /// Closes the repository `repo` if a call met a failure of its disk: its stores stop
@@ -285,7 +304,7 @@ impl<E: Env> StoreNode<E> {
             keeper.sets.forget(repo);
         }
         let local = self.inner.repos.lock().await.remove(repo);
-        if let Some(local) = local {
+        if let Some((local, _)) = local {
             // The failure to report is the call's.
             let _ = local.close().await;
         }
@@ -295,12 +314,12 @@ impl<E: Env> StoreNode<E> {
     /// gate, once its digests are written (see [`crate::entropy`]).
     pub async fn close(&self) {
         let repos = std::mem::take(&mut *self.inner.repos.lock().await);
-        for (repo, local) in repos {
+        for (repo, (local, held)) in repos {
             if let Some(keeper) = self.keeper() {
                 let gate = keeper.gate(&repo);
                 let _alone = gate.write().await;
                 // Digests not written are built again at the next opening.
-                let _ = self.save_trees(keeper, &repo, &local).await;
+                let _ = self.save_trees(keeper, &repo, (&local, &held)).await;
                 keeper.sets.forget(&repo);
                 let _ = local.close().await;
                 continue;
@@ -357,7 +376,7 @@ fn make_root<F: Fs>(fs: &F, root: &Path) -> std::io::Result<()> {
 
 /// Whether `result` failed as a store fails, not as a refusal.
 fn failed<T>(result: &Result<T, StoreError>) -> bool {
-    matches!(result, Err(error) if !error.is_refusal())
+    matches!(result, Err(error) if !error.is_refusal() && held::other_provisional(error).is_none())
 }
 
 impl<E: Env> StoreNode<E> {
@@ -444,37 +463,32 @@ impl<E: Env> StoreNode<E> {
         held
     }
 
-    /// Sets `records` in `repo`, in order, for `hint` if given: what
-    /// [`ObjectBackend::set_records`] answers, once durable, with the hints after.
+    /// Sets `records` in `repo`, in order, provisional if `provisional` asks, else
+    /// committed, as [`crate::held`] says: what was done of each, once durable, or the
+    /// first refusal.
     ///
     /// # Errors
     ///
-    /// Those of [`ObjectBackend::set_records`].
+    /// Those of [`ObjectBackend::set_records`], and [`held::OtherProvisional`] for a
+    /// provisional record that holds another value, provisional.
     pub async fn set_records(
         &self,
         repo: &RepoKey,
         records: Vec<(Vec<u8>, Vec<u8>)>,
-        hint: Option<NodeId>,
+        provisional: bool,
     ) -> Result<Vec<SetOnce>, StoreError> {
         let _shared = self.shared(repo).await;
-        let Some(local) = self.repository(repo, true).await? else {
+        let Some((local, held)) = self.opened(repo, true).await? else {
             return Err(StoreError::failed("the repository was not made"));
         };
-        let keys: Vec<Vec<u8>> = match hint {
-            Some(_) => records.iter().map(|(key, _)| key.clone()).collect(),
-            None => Vec::new(),
-        };
-        let mut set = self.store_records(&local, repo, records).await;
-        if let (Some(absent), Ok(_)) = (hint, &set)
-            && let Err(error) = hints::hint_records(&local, absent, &keys).await
-        {
-            set = Err(error);
-        }
+        let set = self
+            .store_records(&local, &held, repo, records, provisional)
+            .await;
         self.after(repo, failed(&set)).await;
         set
     }
 
-    /// The values of `keys` in `repo`.
+    /// The records of `keys` in `repo`, each with whether it is provisional.
     ///
     /// # Errors
     ///
@@ -483,18 +497,14 @@ impl<E: Env> StoreNode<E> {
         &self,
         repo: &RepoKey,
         keys: &[Vec<u8>],
-    ) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+    ) -> Result<Vec<Option<Held>>, StoreError> {
         urd_store::check_keys(&keys[..keys.len().min(MAX_RECORDS_READ)])?;
-        let Some(local) = self.repository(repo, false).await? else {
+        let Some((local, held)) = self.opened(repo, false).await? else {
             return Ok(vec![None; keys.len()]);
         };
-        let mut values = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(MAX_RECORDS_READ) {
-            let read = local.records(chunk).await;
-            self.after(repo, failed(&read)).await;
-            values.extend(read?);
-        }
-        Ok(values)
+        let read = held::read(&local, &held, keys).await;
+        self.after(repo, failed(&read)).await;
+        read
     }
 
     /// How many hints the node holds for each owner, in every repository on its disk.
@@ -653,22 +663,28 @@ impl<E: Env> StoreNode<E> {
         }
     }
 
-    /// Sets `records` in `local`, in order: on a node that runs anti-entropy, a record set
-    /// marks the records of `repo` stale, once durable.
+    /// Sets `records` in `local`, whose provisional records `held` knows, in order,
+    /// provisional if `provisional` asks: on a node that runs anti-entropy, each record
+    /// committed marks its leaf stale, once durable.
     pub(crate) async fn store_records(
         &self,
         local: &Local<E>,
+        held: &RepoRecords,
         repo: &RepoKey,
         records: Vec<(Vec<u8>, Vec<u8>)>,
+        provisional: bool,
     ) -> Result<Vec<SetOnce>, StoreError> {
-        let set = local.set_records(records).await;
+        let wrote = held::write(local, held, records, provisional).await;
         if let Some(keeper) = self.keeper()
             && !planted!(self.inner.bug, DigestNotUpdated)
         {
-            // A failed call may have set its first records: marked too.
-            keeper.sets.mark_records(repo);
+            // A failed call may have committed its first records: marked too.
+            keeper.sets.mark_records(repo, &wrote.committed);
         }
-        set
+        match wrote.error {
+            Some(error) => Err(error),
+            None => Ok(wrote.answers),
+        }
     }
 
     /// Answers "absent" for the copies of `ids` found damaged, and marks damaged those a
@@ -720,6 +736,14 @@ pub(crate) fn unframe(bytes: &[u8]) -> Result<(ObjectType, Hash, Vec<u8>), Store
     Ok((ty, frame.id, object.into_owned()))
 }
 
+/// The tag of `bytes` if it is one whole frame of the object `id` of a type this version
+/// does not know: an object of a newer version, which only a node of that version checks.
+pub(crate) fn foreign(bytes: &[u8], id: Hash) -> Option<u8> {
+    let (frame, len) = frame::decode(bytes).ok()?;
+    let foreign = len == bytes.len() && frame.id == id && frame.object_type().is_none();
+    foreign.then_some(frame.tag)
+}
+
 impl<E: Env> StoreNode<E> {
     /// Drops the namespace of `region` in `repo`, whole.
     ///
@@ -734,6 +758,19 @@ impl<E: Env> StoreNode<E> {
         let dropped = local.drop_region(region).await;
         self.after(repo, failed(&dropped)).await;
         dropped
+    }
+
+    /// The namespaces of `repo` that are live on the node: none if it holds no store of
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the repository does not open, or its store fails.
+    pub async fn namespaces(&self, repo: &RepoKey) -> Result<Vec<Namespace>, StoreError> {
+        match self.repository(repo, false).await? {
+            Some(local) => local.namespaces().await,
+            None => Ok(Vec::new()),
+        }
     }
 
     /// The regions that hold something in `repo` on the node.

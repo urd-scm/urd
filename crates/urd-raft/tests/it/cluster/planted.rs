@@ -34,28 +34,26 @@ fn a_follower_that_reads_its_own_state_is_caught_by_the_checker() {
 }
 
 /// A node whose record of what it applied ignores membership changes goes back, once
-/// restarted, to a membership that still counts the voter removed since.
+/// restarted, to a membership that still counts the voter removed since. Whether it does
+/// depends on what the restarted node finds in its log, so a few seeds are tried.
 #[test]
 fn a_node_that_counts_a_removed_voter_is_caught() {
-    let run = run(&Setup {
-        founders: 4,
-        domains: vec!["a", "b", "c", "d"],
-        bug: Bug::CountsRemovedVoter,
-        faults: Faults::none(),
-        clients: 2,
-        calls: 40,
-        script: vec![(100, Scripted::Leave(4)), (3_000, Scripted::Restart(2))],
-        ..Setup::new(4)
-    });
-    let counted = run
-        .violations
-        .iter()
-        .any(|why| why.contains("counts node 4 as a voter"));
-    assert!(
-        counted,
-        "the removed voter was not caught: {:?}",
+    let caught = (0..16).find(|&seed| {
+        let run = run(&Setup {
+            founders: 4,
+            domains: vec!["a", "b", "c", "d"],
+            bug: Bug::CountsRemovedVoter,
+            faults: Faults::none(),
+            clients: 2,
+            calls: 40,
+            script: vec![(100, Scripted::Leave(4)), (3_000, Scripted::Restart(2))],
+            ..Setup::new(seed)
+        });
         run.violations
-    );
+            .iter()
+            .any(|why| why.contains("counts node 4 as a voter"))
+    });
+    assert!(caught.is_some(), "no seed caught the removed voter");
 }
 
 /// A node that trusts all a power cut left of a snapshot it was receiving, and installs it

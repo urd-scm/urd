@@ -94,6 +94,8 @@ pub(crate) struct Coalescer<E: Env> {
     state: Mutex<State>,
     /// Told each time a barrier ends, fails, or the close ends.
     changed: Notify,
+    /// The repository's objects on the store nodes of its cluster, if they are kept there.
+    replicated: Option<Replicated<E>>,
 }
 
 /// The generations, and what a barrier needs to know to start.
@@ -128,13 +130,25 @@ pub(crate) struct Counts {
 
 impl<E: Env> Coalescer<E> {
     /// The coalescer of the repository `name`, opened as `local`, deferring durability.
+    #[cfg(test)]
     pub(crate) fn new(name: &str, local: Local<E>) -> Arc<Self> {
+        Self::with_objects(name, local, None)
+    }
+
+    /// The coalescer of the repository `name`, opened as `local`, whose objects are on the
+    /// store nodes as `replicated` if given.
+    pub(crate) fn with_objects(
+        name: &str,
+        local: Local<E>,
+        replicated: Option<Replicated<E>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name: Arc::from(name),
             local,
             writes: RwLock::new(()),
             state: Mutex::default(),
             changed: Notify::new(),
+            replicated,
         })
     }
 
@@ -143,6 +157,7 @@ impl<E: Env> Coalescer<E> {
         Objects {
             local: self.local.clone(),
             coalescer: Arc::clone(self),
+            replicated: self.replicated.clone(),
         }
     }
 
@@ -427,16 +442,24 @@ impl Failed {
 /// The store of objects of a repository, through its coalescer: each write counted before
 /// it applies, each read as the store reads. Every method of [`ObjectBackend`] is handed
 /// to the store's own, so that none falls back to the trait's default over the others.
+///
+/// On a node of a cluster with `[objects] replicated = true`, the objects and records are
+/// on the store nodes instead ([`crate::store`]): each write is durable on them when it is
+/// answered, so none is counted, and the repository's folder holds its metadata alone.
 pub(crate) struct Objects<E: Env> {
     local: Local<E>,
     coalescer: Arc<Coalescer<E>>,
+    replicated: Option<Replicated<E>>,
 }
+
+use crate::store::Replicated;
 
 impl<E: Env> Clone for Objects<E> {
     fn clone(&self) -> Self {
         Self {
             local: self.local.clone(),
             coalescer: Arc::clone(&self.coalescer),
+            replicated: self.replicated.clone(),
         }
     }
 }
@@ -453,176 +476,144 @@ impl<E: Env> Objects<E> {
     }
 }
 
+/// Hands a read to the store the objects are on.
+macro_rules! read {
+    ($self:ident, $method:ident ( $($arg:expr),* )) => {
+        match &$self.replicated {
+            Some(replicated) => replicated.$method($($arg),*).await,
+            None => $self.local.$method($($arg),*).await,
+        }
+    };
+}
+
+/// Hands a write to the store the objects are on: counted, if it is the repository's own.
+macro_rules! write {
+    ($self:ident, $method:ident ( $($arg:expr),* )) => {
+        match &$self.replicated {
+            Some(replicated) => replicated.$method($($arg),*).await,
+            None => $self.write($self.local.$method($($arg),*)).await,
+        }
+    };
+}
+
 impl<E: Env> ObjectBackend for Objects<E> {
-    fn put(
-        &self,
-        ty: ObjectType,
-        id: Hash,
-        bytes: Vec<u8>,
-    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
-        self.write(async move { self.local.put(ty, id, bytes).await })
+    async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
+        write!(self, put(ty, id, bytes))
     }
 
-    fn put_frame(
+    async fn put_frame(
         &self,
         ty: ObjectType,
         id: Hash,
         bytes: Vec<u8>,
         frame: Vec<u8>,
-    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
-        self.write(async move { self.local.put_frame(ty, id, bytes, frame).await })
+    ) -> Result<Put, StoreError> {
+        write!(self, put_frame(ty, id, bytes, frame))
     }
 
-    fn get(&self, id: Hash) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
-        self.local.get(id)
+    async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        read!(self, get(id))
     }
 
-    fn frame(&self, id: Hash) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
-        self.local.frame(id)
+    async fn frame(&self, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        read!(self, frame(id))
     }
 
-    fn has(&self, id: Hash) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        self.local.has(id)
+    async fn has(&self, id: Hash) -> Result<bool, StoreError> {
+        read!(self, has(id))
     }
 
-    fn set_record(
-        &self,
-        key: Vec<u8>,
-        value: Vec<u8>,
-    ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send {
-        self.write(async move { self.local.set_record(key, value).await })
+    async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
+        write!(self, set_record(key, value))
     }
 
-    fn set_records(
+    async fn set_records(
         &self,
         records: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> impl Future<Output = Result<Vec<SetOnce>, StoreError>> + Send {
-        self.write(async move { self.local.set_records(records).await })
+    ) -> Result<Vec<SetOnce>, StoreError> {
+        write!(self, set_records(records))
     }
 
-    fn record(
-        &self,
-        key: &[u8],
-    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
-        self.local.record(key)
+    async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        read!(self, record(key))
     }
 
-    fn records(
-        &self,
-        keys: &[Vec<u8>],
-    ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, StoreError>> + Send {
-        self.local.records(keys)
+    async fn records(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        read!(self, records(keys))
     }
 
-    fn put_in(
+    async fn put_in(
         &self,
         ns: &Namespace,
         ty: ObjectType,
         id: Hash,
         bytes: Vec<u8>,
-    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
-        self.write(async move { self.local.put_in(ns, ty, id, bytes).await })
+    ) -> Result<Put, StoreError> {
+        write!(self, put_in(ns, ty, id, bytes))
     }
 
-    fn put_frame_in(
+    async fn put_frame_in(
         &self,
         ns: &Namespace,
         ty: ObjectType,
         id: Hash,
         bytes: Vec<u8>,
         frame: Vec<u8>,
-    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
-        self.write(async move { self.local.put_frame_in(ns, ty, id, bytes, frame).await })
+    ) -> Result<Put, StoreError> {
+        write!(self, put_frame_in(ns, ty, id, bytes, frame))
     }
 
-    fn get_in(
-        &self,
-        ns: &Namespace,
-        id: Hash,
-    ) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
-        self.local.get_in(ns, id)
+    async fn get_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Stored>, StoreError> {
+        read!(self, get_in(ns, id))
     }
 
-    fn frame_in(
-        &self,
-        ns: &Namespace,
-        id: Hash,
-    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
-        self.local.frame_in(ns, id)
+    async fn frame_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        read!(self, frame_in(ns, id))
     }
 
-    fn has_in(
-        &self,
-        ns: &Namespace,
-        id: Hash,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        self.local.has_in(ns, id)
+    async fn has_in(&self, ns: &Namespace, id: Hash) -> Result<bool, StoreError> {
+        read!(self, has_in(ns, id))
     }
 
-    fn has_many_in(
-        &self,
-        ns: &Namespace,
-        ids: &[Hash],
-    ) -> impl Future<Output = Result<Vec<bool>, StoreError>> + Send {
-        self.local.has_many_in(ns, ids)
+    async fn has_many_in(&self, ns: &Namespace, ids: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        read!(self, has_many_in(ns, ids))
     }
 
-    fn regions_held(&self) -> impl Future<Output = Result<Vec<RegionId>, StoreError>> + Send {
-        self.local.regions_held()
+    async fn regions_held(&self) -> Result<Vec<RegionId>, StoreError> {
+        read!(self, regions_held())
     }
 
-    fn drop_region(
-        &self,
-        region: &RegionId,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        self.write(async move { self.local.drop_region(region).await })
+    async fn drop_region(&self, region: &RegionId) -> Result<(), StoreError> {
+        write!(self, drop_region(region))
     }
 
-    fn make_bubble(
-        &self,
-        bubble: &BubbleId,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        self.write(async move { self.local.make_bubble(bubble).await })
+    async fn make_bubble(&self, bubble: &BubbleId) -> Result<(), StoreError> {
+        write!(self, make_bubble(bubble))
     }
 
     /// A read: it writes nothing.
-    fn open_bubbles(
-        &self,
-        bubbles: &[BubbleId],
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        self.local.open_bubbles(bubbles)
+    async fn open_bubbles(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
+        read!(self, open_bubbles(bubbles))
     }
 
-    fn drop_bubbles(
-        &self,
-        bubbles: &[BubbleId],
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        self.write(async move { self.local.drop_bubbles(bubbles).await })
+    async fn drop_bubbles(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
+        write!(self, drop_bubbles(bubbles))
     }
 
-    fn restore_bubble(
-        &self,
-        bubble: &BubbleId,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        self.write(async move { self.local.restore_bubble(bubble).await })
+    async fn restore_bubble(&self, bubble: &BubbleId) -> Result<bool, StoreError> {
+        write!(self, restore_bubble(bubble))
     }
 
-    fn remove_bubbles(
-        &self,
-        bubbles: &[BubbleId],
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        self.write(async move { self.local.remove_bubbles(bubbles).await })
+    async fn remove_bubbles(&self, bubbles: &[BubbleId]) -> Result<(), StoreError> {
+        write!(self, remove_bubbles(bubbles))
     }
 
-    fn bubbles_in_trash(&self) -> impl Future<Output = Result<Vec<BubbleId>, StoreError>> + Send {
-        self.local.bubbles_in_trash()
+    async fn bubbles_in_trash(&self) -> Result<Vec<BubbleId>, StoreError> {
+        read!(self, bubbles_in_trash())
     }
 
-    fn bubble_bytes(
-        &self,
-        bubble: &BubbleId,
-    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
-        self.local.bubble_bytes(bubble)
+    async fn bubble_bytes(&self, bubble: &BubbleId) -> Result<u64, StoreError> {
+        read!(self, bubble_bytes(bubble))
     }
 }
 

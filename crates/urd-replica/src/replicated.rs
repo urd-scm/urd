@@ -49,56 +49,64 @@
 //! copy, is written back to that owner on a task of its own (**read repair**); a damaged copy
 //! is replaced there, as the local store replaces a copy that fails its checks.
 //!
+//! # When the map changes
+//!
+//! A map may keep the maps before it whose keys are still moving
+//! ([`Map::before`](crate::Map::before)): as a
+//! node joins, drains or leaves, writes go to the owners of the new map at once, and the
+//! store nodes move what they hold to them ([`crate::moving`]). Until the old maps are
+//! dropped, a read asks a key's owners in the new map, then its owners in each old map,
+//! then the fallbacks; and it answers "absent" only if, in each map, fewer than `W` of the
+//! key's owners did not answer: a key acknowledged under any of them is found.
+//!
 //! # Records
 //!
 //! A record lives on the owners of its key, as an object does on those of its id, but on
-//! them alone: never on a fallback. A call of [`set_records`](ObjectBackend::set_records)
-//! cuts its records into **runs**: the longest stretches of records, in their order, whose
-//! keys have the same owners. Each run is written in three steps:
+//! them alone: never on a fallback. A node holds each record **provisional** or
+//! **committed** ([`crate::held`]): a committed value is never replaced, a provisional one
+//! gives way to a committed one, and a node takes a provisional value only while it holds
+//! no other. A call of [`set_records`](ObjectBackend::set_records) cuts its records into
+//! **runs**: the longest stretches of records, in their order, whose keys have the same
+//! owners. Then:
 //!
-//! 1. its keys are read from its owners, all at once, until `R − W + 1` of them answered
-//!    (and [`Config::grace`] more for the others). A record acknowledged is durable on `W`
-//!    owners, so at least one of any `R − W + 1` owners holds it: if one holds a key with
-//!    another value, the run stops before that record, which answers
-//!    [`StoreError::RecordConflict`]. Fewer answers, and the call fails: no value could be
-//!    known to be absent;
-//! 2. the records before that are written to the run's **decider**, the owner with the
-//!    lowest number (or, if it fails, the next): one request, which stores each record in
-//!    order or finds it set, and stops at the first that holds another value;
-//! 3. then to the other owners at once, with the records the decider set, until `W`
-//!    copies, the decider's among them, are durable. An owner that fails is left out, with
-//!    no fallback and no hint: a record on a fallback could be missed by the first step's
-//!    reads. So a record is acknowledged only with `W` owners up; it reaches an owner that
-//!    lacked it when a read finds it on `W` others (below).
+//! 1. the keys of every run are read from its owners, all at once, until `R − W + 1` of
+//!    them answered (and [`Config::grace`] more for the others). A record acknowledged is
+//!    committed on `W` owners, so at least one of any `R − W + 1` owners holds it: if one
+//!    holds a key committed with another value, its run stops before that record, which
+//!    answers [`StoreError::RecordConflict`]. Fewer answers, and the call fails;
+//! 2. each run in turn is set provisional: on its **decider**, the owner with the lowest
+//!    number (or, if it fails, the next), in one request that stores each record in order
+//!    or finds it set, and stops at the first that holds another value committed; then on
+//!    the other owners at once until `W` copies are durable. An owner that fails is left
+//!    out, with no fallback and no hint: a record on a fallback could be missed by step 1.
+//!    A decider that holds another value provisional is asked again for [`Config::grace`]
+//!    (a writer of that value may be under way, and its commit makes the refusal a
+//!    conflict); past that the value is taken for one a failed write left, and the next
+//!    owner decides;
+//! 3. each run, once provisional on `W` owners, is committed on its owners, until `W`
+//!    answered, while the next run is set provisional; a run is committed only once the
+//!    run before it is. The call answers once its last run is committed.
 //!
-//! The next run starts only once the one before is durable on `W` owners. So the promise of
-//! `set_records` holds across nodes: **no record is durable on any node before every record
-//! before it is durable on `W` owners.** Within a run, each node sets the run's records in
-//! order, each of its transactions durable after the one before, so a node holds a record
-//! only with the records before it. A reader that finds a record on an owner finds each
-//! record before it too, as long as fewer than `W` of its owners are lost.
+//! So the promise of `set_records` holds across nodes: **no record is committed on any
+//! node before every record before it is committed on `W` owners.** Within a run, each
+//! node sets the run's records in order, each of its transactions durable after the one
+//! before. At most one value of a key is ever held by `W` owners (two would share a node,
+//! which holds one value at a time), and a writer commits only a value held by `W`: a
+//! committed value is the one value of its key. So a value a failed write left on its
+//! decider alone, provisional, never wins over one acknowledged: a reader skips it, a
+//! round never copies it, and the committed value replaces it wherever it comes.
 //!
-//! A value acknowledged is never answered otherwise, and another value for its key is
-//! refused: step 1 meets it. The decider settles races between writers of two values at
-//! once: each asks the same decider first, which takes one value and refuses the others; a
-//! writer refused writes nothing else. What this does not settle: a writer that stopped
-//! between steps 2 and 3, its call failed, may leave a value on the decider alone; if the
-//! decider is then down while another writer sets another value for the key, two values
-//! are stored, one of them never acknowledged, and a read that meets both fails rather
-//! than choose. Records carry facts that recomputing gives again, so two values for a key
-//! are a bug elsewhere.
+//! A read of records asks the first owner of each key, all keys of one node in one
+//! request; then, for the keys it does not hold committed, every other owner of each at
+//! once. A committed value is the answer; two committed values for one key fail the read,
+//! as only a bug could make them. A key committed nowhere is absent if fewer than `W` of
+//! its owners did not answer: then `R − W + 1` answered without it, and a record
+//! acknowledged is committed on `W` owners.
 //!
-//! A read of records asks the first owner of each key, all keys of one node in one request;
-//! then, for the keys not found, every other owner of each at once. When two owners answer
-//! a value, the values are compared. A key found nowhere is absent only if fewer than `W`
-//! of its owners did not answer: then `R − W + 1` answered without it, and a record
-//! acknowledged is on `W` owners.
-//!
-//! A value found on `W` owners or more, after an owner said it lacked it, is written back
-//! to that owner; a value found on fewer is not. Such a record may be one of a run that a
-//! writer left on its decider alone when it stopped, and writing it elsewhere without the
-//! records before it would break the order: once on `W` owners, every record before it is
-//! on `W` owners too, and the repair loses nothing of the order.
+//! A value found committed on `W` owners or more is written back, committed, to the
+//! owners that lacked it or held it provisional; a value found on fewer is not: it may be
+//! one of a run whose commit stopped, and writing it elsewhere without the records before
+//! it would break the order.
 //!
 //! # Regions and bubbles
 //!
@@ -119,6 +127,7 @@ use crate::RepoKey;
 use crate::latency::Latencies;
 use crate::map::{ClusterMap, NodeId};
 use crate::place::{Key, Placed, Placement};
+use crate::spaces::SpaceLog;
 use crate::transport::Transport;
 
 /// How a [`ReplicatedObjects`] writes and reads.
@@ -177,6 +186,8 @@ pub(crate) struct Inner<T: Transport, M: ClusterMap> {
     pub(crate) config: Config,
     placement: Mutex<Option<Arc<Placement>>>,
     pub(crate) latencies: Latencies,
+    /// Where the changes of namespaces are recorded first, on a cluster.
+    pub(crate) log: Option<SpaceLog>,
     #[cfg(feature = "bugs")]
     pub(crate) bug: Option<crate::Bug>,
 }
@@ -203,8 +214,29 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 config,
                 placement: Mutex::new(None),
                 latencies: Latencies::default(),
+                log: None,
                 #[cfg(feature = "bugs")]
                 bug: None,
+            }),
+        }
+    }
+
+    /// The same store, recording each change of a namespace in `log` before it sends it to
+    /// the store nodes (see [`crate::spaces`]).
+    #[must_use]
+    pub fn with_space_log(self, log: SpaceLog) -> Self {
+        let inner = &self.inner;
+        Self {
+            inner: Arc::new(Inner {
+                repo: inner.repo,
+                transport: inner.transport.clone(),
+                map: inner.map.clone(),
+                config: inner.config.clone(),
+                placement: Mutex::new(None),
+                latencies: Latencies::default(),
+                log: Some(log),
+                #[cfg(feature = "bugs")]
+                bug: inner.bug,
             }),
         }
     }
@@ -222,6 +254,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
                 config: inner.config.clone(),
                 placement: Mutex::new(None),
                 latencies: Latencies::default(),
+                log: inner.log.clone(),
                 bug: Some(bug),
             }),
         }
@@ -241,7 +274,7 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match &*cached {
-            Some(placement) if placement.epoch() == map.epoch => placement.clone(),
+            Some(placement) if placement.epochs() == map.epochs() => placement.clone(),
             _ => {
                 let placement = Arc::new(Placement::new(&map));
                 *cached = Some(placement.clone());
@@ -262,6 +295,35 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
     pub(crate) fn placed(&self, placement: &Placement, key: Key<'_>) -> Placed {
         let (replicas, _) = self.quorum(placement);
         placement.place(&self.inner.repo, key, replicas, self.inner.config.fallbacks)
+    }
+
+    /// The owners of `key` in the maps before `placement`'s whose keys are still moving,
+    /// that are not its owners now.
+    pub(crate) fn old_owners(&self, placement: &Placement, key: Key<'_>) -> Vec<NodeId> {
+        if placement.before().is_empty() || planted!(self.inner.bug, OldOwnersForgotten) {
+            return Vec::new();
+        }
+        placement.old_owners(&self.inner.repo, key, self.inner.config.replicas)
+    }
+
+    /// How many owners of `key` did not answer, among `silent`, in the first map before
+    /// `placement`'s where `W` or more of them did not: a key found nowhere may have been
+    /// acknowledged on them. `None` if there is none.
+    pub(crate) fn silent_before(
+        &self,
+        placement: &Placement,
+        key: Key<'_>,
+        silent: &[NodeId],
+    ) -> Option<usize> {
+        if placement.before().is_empty() || planted!(self.inner.bug, OldOwnersForgotten) {
+            return None;
+        }
+        let by_map = placement.owners_by_map(&self.inner.repo, key, self.inner.config.replicas);
+        by_map.iter().skip(1).find_map(|owners| {
+            let writes = self.inner.config.writes.clamp(1, owners.len().max(1));
+            let count = owners.iter().filter(|o| silent.contains(o)).count();
+            (count >= writes).then_some(count)
+        })
     }
 
     /// Fails if there is no store node.

@@ -1,16 +1,75 @@
 //! Whole namespaces through [`ReplicatedObjects`]: regions and bubbles live on every store
 //! node, so their drops, removals and trash go to every node.
+//!
+//! On a cluster, each change of a namespace is first recorded where every store node reads
+//! it ([`SpaceLog`], the cluster's directory), then sent to every node: a node that missed
+//! the call, being down, applies the change from the record when it comes back, and a
+//! bubble made while it was away is made there too, for the rounds to fill.
+//!
+//! # Why a crash at any point is safe
+//!
+//! A change is recorded before any node applies it, and applying one twice changes
+//! nothing: a writer that crashes after the record leaves it to the nodes, which apply it
+//! from the record; one that crashes before leaves the namespace as it was everywhere. A
+//! bubble is removed only once it is in the trash on every node, so a removal stopped part
+//! way is finished by the next, or by the nodes from the record.
 
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use urd_store::{BubbleId, RegionId, StoreError};
+
+use crate::RepoKey;
 
 use crate::map::{ClusterMap, NodeId};
 use crate::message::{Request, Response};
 use crate::replicated::ReplicatedObjects;
 use crate::transport::Transport;
 
+/// A namespace of a repository, as a [`SpaceLog`] records it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Space {
+    /// A bubble: its public part and its regions.
+    Bubble(BubbleId),
+    /// A region, in the public namespace and in every bubble.
+    Region(RegionId),
+}
+
+/// The state a [`SpaceLog`] records of a namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SpaceState {
+    /// Made: it takes objects.
+    Live,
+    /// In the trash: it may come back.
+    Trashed,
+    /// Removed, for good.
+    Removed,
+}
+
+/// Where the changes of namespaces are recorded before they are sent to the store nodes:
+/// each call records that `Space` of the repository is now in that state, durably, or
+/// fails.
+pub type SpaceLog = Arc<
+    dyn Fn(
+            RepoKey,
+            Space,
+            SpaceState,
+        ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
+    /// Records that `space` is now `state`, if the store records changes of namespaces.
+    async fn record(&self, space: Space, state: SpaceState) -> Result<(), StoreError> {
+        match &self.inner.log {
+            Some(log) => log(self.inner.repo, space, state).await,
+            None => Ok(()),
+        }
+    }
+
     /// Sends the request `request` makes to every store node at once: each node with its
     /// answer, or the failure of its call.
     async fn everywhere(
@@ -64,6 +123,8 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
 
     /// Drops the namespace of `region` on every store node.
     pub(crate) async fn drop_region_everywhere(&self, region: &RegionId) -> Result<(), StoreError> {
+        self.record(Space::Region(region.clone()), SpaceState::Removed)
+            .await?;
         let repo = self.inner.repo;
         self.done_everywhere(|| Request::DropRegion {
             repo,
@@ -75,6 +136,8 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
     /// Makes ready the store of `bubble` on every store node: refused if a node has it in
     /// the trash; a node that fails makes it at its first put.
     pub(crate) async fn make_bubble_everywhere(&self, bubble: &BubbleId) -> Result<(), StoreError> {
+        self.record(Space::Bubble(*bubble), SpaceState::Live)
+            .await?;
         let repo = self.inner.repo;
         let answers = self
             .everywhere(|| Request::MakeBubble {
@@ -106,6 +169,10 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
         &self,
         bubbles: &[BubbleId],
     ) -> Result<(), StoreError> {
+        for bubble in bubbles {
+            self.record(Space::Bubble(*bubble), SpaceState::Trashed)
+                .await?;
+        }
         let repo = self.inner.repo;
         self.done_everywhere(|| Request::DropBubbles {
             repo,
@@ -120,6 +187,8 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
         &self,
         bubble: &BubbleId,
     ) -> Result<bool, StoreError> {
+        self.record(Space::Bubble(*bubble), SpaceState::Live)
+            .await?;
         let repo = self.inner.repo;
         let answers = self
             .everywhere(|| Request::RestoreBubble {
@@ -157,6 +226,10 @@ impl<T: Transport, M: ClusterMap> ReplicatedObjects<T, M> {
             return Ok(());
         }
         self.drop_bubbles_everywhere(&removed).await?;
+        for bubble in &removed {
+            self.record(Space::Bubble(*bubble), SpaceState::Removed)
+                .await?;
+        }
         let repo = self.inner.repo;
         self.done_everywhere(|| Request::RemoveBubbles {
             repo,

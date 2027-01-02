@@ -113,7 +113,7 @@ async fn write(caller: BoardTransport, answered: Rc<RefCell<Answered>>) {
                 let request = Request::SetRecords {
                     repo: repo(),
                     records: vec![(key.clone(), vec![7; 40])],
-                    hint: None,
+                    provisional: false,
                 };
                 if let Ok(Response::Set(Ok(_))) = caller.call(node(at), request).await {
                     answered.borrow_mut().records.insert(key);

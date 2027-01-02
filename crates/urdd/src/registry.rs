@@ -88,6 +88,11 @@ const MAX_MADE_BY: usize = 256;
 pub struct RepoId([u8; 16]);
 
 impl RepoId {
+    /// Its bytes.
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+
     /// A new id, drawn from the randomness of `env`.
     ///
     /// # Errors

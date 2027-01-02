@@ -44,7 +44,7 @@ fn a_server_writes_its_address_without_waiting_for_its_directory() {
     let times = Rc::new(Cell::new(None));
     let measured = Rc::clone(&times);
     sim.client(HOST, move |env| async move {
-        let announced = announced_after(&env, Path::new("/data")).await?;
+        let announced = Box::pin(announced_after(&env, Path::new("/data"))).await?;
         let started = tokio::time::Instant::now();
         let info = NodeInfo::new("127.0.0.1:7700".to_owned(), Roles::ALL);
         let directory = MetaNode::alone(env.clone(), Path::new("/other/cluster"), 7, info)

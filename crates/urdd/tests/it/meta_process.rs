@@ -44,7 +44,7 @@ const ELECTION_MAX: u64 = 300;
     clippy::disallowed_types,
     reason = "the log of a program this test runs, beside its data folder"
 )]
-fn serve_logged(dir: &Path, more: &[&str], log: &Path) -> Child {
+pub(crate) fn serve_logged(dir: &Path, more: &[&str], log: &Path) -> Child {
     let file = std::fs::File::create(log).unwrap();
     Command::new(env!("CARGO_BIN_EXE_urdd"))
         .arg("serve")
@@ -58,12 +58,12 @@ fn serve_logged(dir: &Path, more: &[&str], log: &Path) -> Child {
 }
 
 /// What the program wrote in the log `log`.
-fn log_of(log: &Path) -> String {
+pub(crate) fn log_of(log: &Path) -> String {
     String::from_utf8_lossy(&common::read_file(log).unwrap_or_default()).into_owned()
 }
 
 /// The cluster address of the server of `dir`, once it says it serves; its log is `log`.
-fn address_of(dir: &Path, server: &mut Child, log: &Path) -> String {
+pub(crate) fn address_of(dir: &Path, server: &mut Child, log: &Path) -> String {
     for _ in 0..3000 {
         if let Some(status) = server.try_wait().unwrap() {
             panic!(

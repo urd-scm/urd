@@ -199,6 +199,16 @@ enum ClusterCommand {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
     },
+    /// Drain a store node, through the server that holds the folder, which must run a
+    /// replica of the directory: out of the placement, what it holds moved to the new
+    /// owners, after which `remove-node` removes it.
+    DrainNode {
+        /// The node's number, in hexadecimal.
+        node: urd_ca::NodeId,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
     /// Show the cluster, through the server that holds the folder: its members, and each
     /// group's leader, voters, learners, and how far behind its leader each node is.
     Status {
@@ -772,6 +782,14 @@ async fn cluster(env: &RealEnv, command: ClusterCommand, cwd: &Path) -> Result<(
             };
             println!("removed the node {node} ({by}): revoked {revoked} certificates");
         }
+        ClusterCommand::DrainNode { node, dir } => {
+            let placement = cluster::drain_node(env, &cwd.join(dir), node)
+                .await
+                .map_err(said)?;
+            println!(
+                "draining the node {node}: placement {placement}, whose store nodes move what it holds"
+            );
+        }
         ClusterCommand::Hello { address, dir } => {
             let greeting = cluster::hello(env, &cwd.join(dir), &address)
                 .await
@@ -802,7 +820,11 @@ fn shown_status(status: &urdd::pb::ClusterStatusResponse) -> String {
     use std::fmt::Write as _;
     let mut out = format!("epoch {}\n", status.epoch);
     for member in &status.members {
-        let leaving = if member.leaving { " leaving" } else { "" };
+        let leaving = match (member.leaving, member.draining) {
+            (true, _) => " leaving",
+            (false, true) => " draining",
+            (false, false) => "",
+        };
         let address = if member.address.is_empty() {
             "-"
         } else {

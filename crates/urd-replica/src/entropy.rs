@@ -80,7 +80,7 @@
 //! buckets of their own, in bytes and objects per second ([`Entropy`]), so that reads and
 //! writes in the foreground keep their latency.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -180,12 +180,15 @@ pub struct Metrics {
     pub bytes_pulled: u64,
     /// The frames it pulled that failed their check, and were not kept.
     pub pulls_refused: u64,
+    /// The frames it pulled of a type this version does not know, as a node of a newer
+    /// version sends them: not damage, and not kept.
+    pub pulls_foreign: u64,
     /// The frames a pull handed to the store that the store refused: none, as each is
     /// checked first.
     pub store_refused: u64,
     /// The records it copied from a peer.
     pub records_copied: u64,
-    /// The keys it found holding two values, over all rounds.
+    /// The keys it found holding two values, each once, over all rounds.
     pub record_disagreements: u64,
     /// The last of them, for the eyes of people.
     pub disagreements: Vec<String>,
@@ -199,6 +202,9 @@ pub struct Metrics {
     pub scrub_passes: u64,
     /// The trees it built by a scan, as after a crash.
     pub rebuilds: u64,
+    /// The records its refreshes of the trees read again: those of the leaves that
+    /// records set since changed, not every record.
+    pub records_reread: u64,
     /// The bytes of the messages of its rounds, beyond the frames of the objects.
     pub exchanged: u64,
     /// For each peer with which a round was ever clean, how long ago the last one ended.
@@ -211,6 +217,10 @@ pub struct Metrics {
 
 /// The most disagreements of records [`Metrics::disagreements`] keeps.
 const DISAGREEMENTS_KEPT: usize = 64;
+
+/// The most records found holding two values a node remembers, to count each once: past
+/// them, no more are counted.
+const DISAGREEING_KEPT: usize = 65_536;
 
 /// What one round did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -280,6 +290,8 @@ pub(crate) struct Keeper {
 struct Counts {
     metrics: Metrics,
     last_clean: BTreeMap<NodeId, Instant>,
+    /// The records found holding two values, each counted once.
+    disagreeing: BTreeSet<(RepoKey, Vec<u8>)>,
 }
 
 impl Keeper {
@@ -329,15 +341,22 @@ impl Keeper {
         count(&mut self.counts().metrics);
     }
 
-    /// Notes a key found holding two values.
-    pub(crate) fn disagreement(&self, what: String) {
+    /// Notes the record `key` of `repo` found holding two values, said as `what`: counted
+    /// once for each key, whichever rounds meet it. Whether it was not noted before.
+    pub(crate) fn disagreement(&self, repo: &RepoKey, key: &[u8], what: String) -> bool {
         let mut counts = self.counts();
+        if counts.disagreeing.len() >= DISAGREEING_KEPT
+            || !counts.disagreeing.insert((*repo, key.to_vec()))
+        {
+            return false;
+        }
         let metrics = &mut counts.metrics;
         metrics.record_disagreements += 1;
         if metrics.disagreements.len() == DISAGREEMENTS_KEPT {
             metrics.disagreements.remove(0);
         }
         metrics.disagreements.push(what);
+        true
     }
 
     /// Notes the round with `peer` that ended as `round` says.

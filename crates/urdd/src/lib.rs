@@ -88,6 +88,7 @@ pub mod registry;
 mod repos;
 pub mod roster;
 mod server;
+pub mod store;
 #[cfg(target_os = "linux")]
 pub mod syntax;
 mod tasks;
@@ -96,7 +97,7 @@ pub mod tokens;
 pub mod users;
 
 pub use admin::{AdminClient, AdminError, CommandError, Done};
-pub use config::{Bubbles, Config, ConfigError, Land, Limits, Login, Tls};
+pub use config::{Bubbles, Config, ConfigError, Land, Limits, Login, Objects, Tls};
 pub use folder::{CreateError, FolderError};
 pub use names::{InvalidRepoName, RepoName};
 pub use server::{Options, ServeError, Server};

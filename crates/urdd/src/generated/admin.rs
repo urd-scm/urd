@@ -2041,6 +2041,258 @@ pub const __REMOVE_NODE_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry 
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
+pub struct DrainNodeRequest {
+    /// The node, as 1 to 16 hexadecimal digits.
+    ///
+    /// Field 1: `node`
+    #[serde(
+        rename = "node",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub node: ::buffa::alloc::string::String,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for DrainNodeRequest {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("DrainNodeRequest").field("node", &self.node).finish()
+    }
+}
+impl DrainNodeRequest {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.admin.v1.DrainNodeRequest";
+}
+::buffa::impl_default_instance!(DrainNodeRequest);
+impl ::buffa::MessageName for DrainNodeRequest {
+    const PACKAGE: &'static str = "urd.admin.v1";
+    const NAME: &'static str = "DrainNodeRequest";
+    const FULL_NAME: &'static str = "urd.admin.v1.DrainNodeRequest";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.admin.v1.DrainNodeRequest";
+}
+impl ::buffa::Message for DrainNodeRequest {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.node.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.node) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.node.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.node, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.node, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.node.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for DrainNodeRequest {
+    const PROTO_FQN: &'static str = "urd.admin.v1.DrainNodeRequest";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for DrainNodeRequest {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __DRAIN_NODE_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.admin.v1.DrainNodeRequest",
+    to_json: ::buffa::type_registry::any_to_json::<DrainNodeRequest>,
+    from_json: ::buffa::type_registry::any_from_json::<DrainNodeRequest>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct DrainNodeResponse {
+    /// The placement it drains to, by its epoch.
+    ///
+    /// Field 1: `placement`
+    #[serde(
+        rename = "placement",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub placement: u64,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for DrainNodeResponse {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("DrainNodeResponse").field("placement", &self.placement).finish()
+    }
+}
+impl DrainNodeResponse {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.admin.v1.DrainNodeResponse";
+}
+::buffa::impl_default_instance!(DrainNodeResponse);
+impl ::buffa::MessageName for DrainNodeResponse {
+    const PACKAGE: &'static str = "urd.admin.v1";
+    const NAME: &'static str = "DrainNodeResponse";
+    const FULL_NAME: &'static str = "urd.admin.v1.DrainNodeResponse";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.admin.v1.DrainNodeResponse";
+}
+impl ::buffa::Message for DrainNodeResponse {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.placement != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.placement) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.placement != 0u64 {
+            ::buffa::types::put_uint64_field(1u32, self.placement, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.placement = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.placement = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for DrainNodeResponse {
+    const PROTO_FQN: &'static str = "urd.admin.v1.DrainNodeResponse";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for DrainNodeResponse {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __DRAIN_NODE_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.admin.v1.DrainNodeResponse",
+    to_json: ::buffa::type_registry::any_to_json::<DrainNodeResponse>,
+    from_json: ::buffa::type_registry::any_from_json::<DrainNodeResponse>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
 pub struct ClusterStatusRequest {
     #[serde(skip)]
     #[doc(hidden)]
@@ -2191,6 +2443,24 @@ pub struct ClusterMember {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
     )]
     pub leaving: bool,
+    /// What it holds, for a store node, in the unit of the cluster.
+    ///
+    /// Field 6: `capacity`
+    #[serde(
+        rename = "capacity",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub capacity: u64,
+    /// Whether it is draining: out of the placement, what it holds moved to the new owners.
+    ///
+    /// Field 7: `draining`
+    #[serde(
+        rename = "draining",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub draining: bool,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -2203,6 +2473,8 @@ impl ::core::fmt::Debug for ClusterMember {
             .field("roles", &self.roles)
             .field("domain", &self.domain)
             .field("leaving", &self.leaving)
+            .field("capacity", &self.capacity)
+            .field("draining", &self.draining)
             .finish()
     }
 }
@@ -2248,6 +2520,12 @@ impl ::buffa::Message for ClusterMember {
         if self.leaving {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
+        if self.capacity != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.capacity) as u64;
+        }
+        if self.draining {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -2272,6 +2550,12 @@ impl ::buffa::Message for ClusterMember {
         }
         if self.leaving {
             ::buffa::types::put_bool_field(5u32, self.leaving, buf);
+        }
+        if self.capacity != 0u64 {
+            ::buffa::types::put_uint64_field(6u32, self.capacity, buf);
+        }
+        if self.draining {
+            ::buffa::types::put_bool_field(7u32, self.draining, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2321,6 +2605,20 @@ impl ::buffa::Message for ClusterMember {
                 )?;
                 self.leaving = ::buffa::types::decode_bool(buf)?;
             }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.capacity = ::buffa::types::decode_uint64(buf)?;
+            }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.draining = ::buffa::types::decode_bool(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2334,6 +2632,8 @@ impl ::buffa::Message for ClusterMember {
         self.roles.clear();
         self.domain.clear();
         self.leaving = false;
+        self.capacity = 0u64;
+        self.draining = false;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -2847,6 +3147,24 @@ pub struct ClusterStatusResponse {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub held: ::buffa::alloc::vec::Vec<ClusterHeld>,
+    /// The placement of the store nodes, by its epoch: 0 if there is none.
+    ///
+    /// Field 5: `placement`
+    #[serde(
+        rename = "placement",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub placement: u64,
+    /// The placements before it kept while their objects move, by their epochs.
+    ///
+    /// Field 6: `moving`
+    #[serde(
+        rename = "moving",
+        with = "::buffa::json_helpers::proto_seq",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec"
+    )]
+    pub moving: ::buffa::alloc::vec::Vec<u64>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -2858,6 +3176,8 @@ impl ::core::fmt::Debug for ClusterStatusResponse {
             .field("members", &self.members)
             .field("groups", &self.groups)
             .field("held", &self.held)
+            .field("placement", &self.placement)
+            .field("moving", &self.moving)
             .finish()
     }
 }
@@ -2915,6 +3235,17 @@ impl ::buffa::Message for ClusterStatusResponse {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.placement != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.placement) as u64;
+        }
+        if !self.moving.is_empty() {
+            let payload: u64 = self
+                .moving
+                .iter()
+                .map(|&v| ::buffa::types::uint64_encoded_len(v) as u64)
+                .sum::<u64>();
+            size += 1u64 + ::buffa::encoding::varint_len(payload) as u64 + payload;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -2951,6 +3282,20 @@ impl ::buffa::Message for ClusterStatusResponse {
                 buf,
             );
             v.write_to(__cache, buf);
+        }
+        if self.placement != 0u64 {
+            ::buffa::types::put_uint64_field(5u32, self.placement, buf);
+        }
+        if !self.moving.is_empty() {
+            let payload: u64 = self
+                .moving
+                .iter()
+                .map(|&v| ::buffa::types::uint64_encoded_len(v) as u64)
+                .sum::<u64>();
+            ::buffa::types::put_len_delimited_header(6u32, payload, buf);
+            for &v in &self.moving {
+                ::buffa::types::encode_uint64(v, buf);
+            }
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -3008,6 +3353,53 @@ impl ::buffa::Message for ClusterStatusResponse {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.held.push(elem);
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.placement = ::buffa::types::decode_uint64(buf)?;
+            }
+            6u32 => {
+                if tag.wire_type() == ::buffa::encoding::WireType::LengthDelimited {
+                    let len = ::buffa::encoding::decode_varint(buf)?;
+                    let len = usize::try_from(len)
+                        .map_err(|_| ::buffa::DecodeError::MessageTooLarge)?;
+                    if buf.remaining() < len {
+                        return ::core::result::Result::Err(
+                            ::buffa::DecodeError::UnexpectedEof,
+                        );
+                    }
+                    if buf.chunk().len() >= len {
+                        ::buffa::types::extend_packed_uint64(
+                            &buf.chunk()[..len],
+                            &mut self.moving,
+                            len,
+                        )?;
+                        buf.advance(len);
+                    } else {
+                        self.moving.reserve(len);
+                        let mut limited = buf.take(len);
+                        while limited.has_remaining() {
+                            self.moving
+                                .push(::buffa::types::decode_uint64_packed(&mut limited)?);
+                        }
+                        let leftover = limited.remaining();
+                        if leftover > 0 {
+                            limited.advance(leftover);
+                        }
+                    }
+                } else if tag.wire_type() == ::buffa::encoding::WireType::Varint {
+                    self.moving.push(::buffa::types::decode_uint64(buf)?);
+                } else {
+                    return ::core::result::Result::Err(
+                        ::buffa::encoding::wire_type_mismatch(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        ),
+                    );
+                }
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -3020,6 +3412,8 @@ impl ::buffa::Message for ClusterStatusResponse {
         self.members.clear();
         self.groups.clear();
         self.held.clear();
+        self.placement = 0u64;
+        self.moving.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -7551,6 +7945,550 @@ pub mod __buffa {
             }
         }
         #[derive(Clone, Debug, Default)]
+        pub struct DrainNodeRequestView<'a> {
+            /// The node, as 1 to 16 hexadecimal digits.
+            ///
+            /// Field 1: `node`
+            pub node: &'a str,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for DrainNodeRequestView<'a> {
+            type Owned = super::super::DrainNodeRequest;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.node = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::DrainNodeRequest,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::DrainNodeRequest,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::DrainNodeRequest {
+                    node: self.node.to_string(),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for DrainNodeRequestView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.node.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.node) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.node.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.node, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for DrainNodeRequestView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.node) {
+                    __map.serialize_entry("node", self.node)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for DrainNodeRequestView<'a> {
+            const PACKAGE: &'static str = "urd.admin.v1";
+            const NAME: &'static str = "DrainNodeRequest";
+            const FULL_NAME: &'static str = "urd.admin.v1.DrainNodeRequest";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.admin.v1.DrainNodeRequest";
+        }
+        ::buffa::impl_default_view_instance!(DrainNodeRequestView);
+        ::buffa::impl_view_reborrow!(DrainNodeRequestView);
+        /** Self-contained, `'static` owned view of a `DrainNodeRequest` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`DrainNodeRequestView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`DrainNodeRequestView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct DrainNodeRequestOwnedView(
+            ::buffa::OwnedView<DrainNodeRequestView<'static>>,
+        );
+        impl DrainNodeRequestOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    DrainNodeRequestOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    DrainNodeRequestOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::DrainNodeRequest,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    DrainNodeRequestOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`DrainNodeRequestView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &DrainNodeRequestView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::DrainNodeRequest {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The node, as 1 to 16 hexadecimal digits.
+            ///
+            /// Field 1: `node`
+            #[must_use]
+            pub fn node(&self) -> &'_ str {
+                self.0.reborrow().node
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<DrainNodeRequestView<'static>>>
+        for DrainNodeRequestOwnedView {
+            fn from(inner: ::buffa::OwnedView<DrainNodeRequestView<'static>>) -> Self {
+                DrainNodeRequestOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<DrainNodeRequestOwnedView>
+        for ::buffa::OwnedView<DrainNodeRequestView<'static>> {
+            fn from(wrapper: DrainNodeRequestOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<DrainNodeRequestView<'static>>>
+        for DrainNodeRequestOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<DrainNodeRequestView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::DrainNodeRequest {
+            type View<'a> = DrainNodeRequestView<'a>;
+            type ViewHandle = DrainNodeRequestOwnedView;
+        }
+        impl ::serde::Serialize for DrainNodeRequestOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        #[derive(Clone, Debug, Default)]
+        pub struct DrainNodeResponseView<'a> {
+            /// The placement it drains to, by its epoch.
+            ///
+            /// Field 1: `placement`
+            pub placement: u64,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for DrainNodeResponseView<'a> {
+            type Owned = super::super::DrainNodeResponse;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.placement = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::DrainNodeResponse,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::DrainNodeResponse,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::DrainNodeResponse {
+                    placement: self.placement,
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for DrainNodeResponseView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if self.placement != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.placement) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if self.placement != 0u64 {
+                    ::buffa::types::put_uint64_field(1u32, self.placement, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for DrainNodeResponseView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.placement) {
+                    __map
+                        .serialize_entry(
+                            "placement",
+                            &::buffa::json_helpers::ProtoJson(&self.placement),
+                        )?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for DrainNodeResponseView<'a> {
+            const PACKAGE: &'static str = "urd.admin.v1";
+            const NAME: &'static str = "DrainNodeResponse";
+            const FULL_NAME: &'static str = "urd.admin.v1.DrainNodeResponse";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.admin.v1.DrainNodeResponse";
+        }
+        ::buffa::impl_default_view_instance!(DrainNodeResponseView);
+        ::buffa::impl_view_reborrow!(DrainNodeResponseView);
+        /** Self-contained, `'static` owned view of a `DrainNodeResponse` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`DrainNodeResponseView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`DrainNodeResponseView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct DrainNodeResponseOwnedView(
+            ::buffa::OwnedView<DrainNodeResponseView<'static>>,
+        );
+        impl DrainNodeResponseOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    DrainNodeResponseOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    DrainNodeResponseOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::DrainNodeResponse,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    DrainNodeResponseOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`DrainNodeResponseView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &DrainNodeResponseView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::DrainNodeResponse {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The placement it drains to, by its epoch.
+            ///
+            /// Field 1: `placement`
+            #[must_use]
+            pub fn placement(&self) -> u64 {
+                self.0.reborrow().placement
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<DrainNodeResponseView<'static>>>
+        for DrainNodeResponseOwnedView {
+            fn from(inner: ::buffa::OwnedView<DrainNodeResponseView<'static>>) -> Self {
+                DrainNodeResponseOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<DrainNodeResponseOwnedView>
+        for ::buffa::OwnedView<DrainNodeResponseView<'static>> {
+            fn from(wrapper: DrainNodeResponseOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<DrainNodeResponseView<'static>>>
+        for DrainNodeResponseOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<DrainNodeResponseView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::DrainNodeResponse {
+            type View<'a> = DrainNodeResponseView<'a>;
+            type ViewHandle = DrainNodeResponseOwnedView;
+        }
+        impl ::serde::Serialize for DrainNodeResponseOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        #[derive(Clone, Debug, Default)]
         pub struct ClusterStatusRequestView<'a> {
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
@@ -7817,6 +8755,14 @@ pub mod __buffa {
             ///
             /// Field 5: `leaving`
             pub leaving: bool,
+            /// What it holds, for a store node, in the unit of the cluster.
+            ///
+            /// Field 6: `capacity`
+            pub capacity: u64,
+            /// Whether it is draining: out of the placement, what it holds moved to the new owners.
+            ///
+            /// Field 7: `draining`
+            pub draining: bool,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for ClusterMemberView<'a> {
@@ -7890,6 +8836,20 @@ pub mod __buffa {
                         )?;
                         view.leaving = ::buffa::types::decode_bool(&mut cur)?;
                     }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.capacity = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    7u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.draining = ::buffa::types::decode_bool(&mut cur)?;
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -7924,6 +8884,8 @@ pub mod __buffa {
                     roles: self.roles.to_string(),
                     domain: self.domain.to_string(),
                     leaving: self.leaving,
+                    capacity: self.capacity,
+                    draining: self.draining,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -7958,6 +8920,14 @@ pub mod __buffa {
                 if self.leaving {
                     size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
                 }
+                if self.capacity != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.capacity) as u64;
+                }
+                if self.draining {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -7983,6 +8953,12 @@ pub mod __buffa {
                 }
                 if self.leaving {
                     ::buffa::types::put_bool_field(5u32, self.leaving, buf);
+                }
+                if self.capacity != 0u64 {
+                    ::buffa::types::put_uint64_field(6u32, self.capacity, buf);
+                }
+                if self.draining {
+                    ::buffa::types::put_bool_field(7u32, self.draining, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -8019,6 +8995,16 @@ pub mod __buffa {
                 }
                 if self.leaving {
                     __map.serialize_entry("leaving", &self.leaving)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.capacity) {
+                    __map
+                        .serialize_entry(
+                            "capacity",
+                            &::buffa::json_helpers::ProtoJson(&self.capacity),
+                        )?;
+                }
+                if self.draining {
+                    __map.serialize_entry("draining", &self.draining)?;
                 }
                 __map.end()
             }
@@ -8149,6 +9135,20 @@ pub mod __buffa {
             #[must_use]
             pub fn leaving(&self) -> bool {
                 self.0.reborrow().leaving
+            }
+            /// What it holds, for a store node, in the unit of the cluster.
+            ///
+            /// Field 6: `capacity`
+            #[must_use]
+            pub fn capacity(&self) -> u64 {
+                self.0.reborrow().capacity
+            }
+            /// Whether it is draining: out of the placement, what it holds moved to the new owners.
+            ///
+            /// Field 7: `draining`
+            #[must_use]
+            pub fn draining(&self) -> bool {
+                self.0.reborrow().draining
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<ClusterMemberView<'static>>>
@@ -8981,6 +9981,14 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::ClusterHeldView<'a>,
             >,
+            /// The placement of the store nodes, by its epoch: 0 if there is none.
+            ///
+            /// Field 5: `placement`
+            pub placement: u64,
+            /// The placements before it kept while their objects move, by their epochs.
+            ///
+            /// Field 6: `moving`
+            pub moving: ::buffa::RepeatedView<'a, u64>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for ClusterStatusResponseView<'a> {
@@ -9025,6 +10033,13 @@ pub mod __buffa {
                             ::buffa::encoding::WireType::Varint,
                         )?;
                         view.epoch = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.placement = ::buffa::types::decode_uint64(&mut cur)?;
                     }
                     2u32 => {
                         ::buffa::encoding::check_wire_type(
@@ -9086,6 +10101,28 @@ pub mod __buffa {
                                 )?,
                             );
                     }
+                    6u32 => {
+                        if tag.wire_type()
+                            == ::buffa::encoding::WireType::LengthDelimited
+                        {
+                            let payload = ::buffa::types::borrow_bytes(&mut cur)?;
+                            ::buffa::types::extend_packed_uint64(
+                                payload,
+                                view.moving.as_mut_vec(),
+                                ::buffa::encoding::count_varints(payload),
+                            )?;
+                        } else if tag.wire_type() == ::buffa::encoding::WireType::Varint
+                        {
+                            view.moving.push(::buffa::types::decode_uint64(&mut cur)?);
+                        } else {
+                            return Err(
+                                ::buffa::encoding::wire_type_mismatch(
+                                    tag,
+                                    ::buffa::encoding::WireType::LengthDelimited,
+                                ),
+                            );
+                        }
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -9131,6 +10168,8 @@ pub mod __buffa {
                         .iter()
                         .map(|v| v.to_owned_from_source(__buffa_src))
                         .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+                    placement: self.placement,
+                    moving: self.moving.to_vec(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -9172,6 +10211,21 @@ pub mod __buffa {
                         += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                             + inner_size as u64;
                 }
+                if self.placement != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.placement) as u64;
+                }
+                if !self.moving.is_empty() {
+                    let payload: u64 = self
+                        .moving
+                        .iter()
+                        .map(|&v| ::buffa::types::uint64_encoded_len(v) as u64)
+                        .sum::<u64>();
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(payload) as u64
+                            + payload;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -9210,6 +10264,20 @@ pub mod __buffa {
                     );
                     v.write_to(__cache, buf);
                 }
+                if self.placement != 0u64 {
+                    ::buffa::types::put_uint64_field(5u32, self.placement, buf);
+                }
+                if !self.moving.is_empty() {
+                    let payload: u64 = self
+                        .moving
+                        .iter()
+                        .map(|&v| ::buffa::types::uint64_encoded_len(v) as u64)
+                        .sum::<u64>();
+                    ::buffa::types::put_len_delimited_header(6u32, payload, buf);
+                    for &v in &self.moving {
+                        ::buffa::types::encode_uint64(v, buf);
+                    }
+                }
                 self.__buffa_unknown_fields.write_to(buf);
             }
         }
@@ -9246,6 +10314,20 @@ pub mod __buffa {
                 }
                 if !self.held.is_empty() {
                     __map.serialize_entry("held", &*self.held)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.placement) {
+                    __map
+                        .serialize_entry(
+                            "placement",
+                            &::buffa::json_helpers::ProtoJson(&self.placement),
+                        )?;
+                }
+                if !self.moving.is_empty() {
+                    __map
+                        .serialize_entry(
+                            "moving",
+                            &::buffa::json_helpers::RepeatedJson(&self.moving),
+                        )?;
                 }
                 __map.end()
             }
@@ -9382,6 +10464,20 @@ pub mod __buffa {
                 super::super::__buffa::view::ClusterHeldView<'_>,
             > {
                 &self.0.reborrow().held
+            }
+            /// The placement of the store nodes, by its epoch: 0 if there is none.
+            ///
+            /// Field 5: `placement`
+            #[must_use]
+            pub fn placement(&self) -> u64 {
+                self.0.reborrow().placement
+            }
+            /// The placements before it kept while their objects move, by their epochs.
+            ///
+            /// Field 6: `moving`
+            #[must_use]
+            pub fn moving(&self) -> &::buffa::RepeatedView<'_, u64> {
+                &self.0.reborrow().moving
             }
         }
         impl ::core::convert::From<
@@ -9808,6 +10904,14 @@ pub use self::__buffa::view::RemoveNodeResponseView;
 #[doc(inline)]
 pub use self::__buffa::view::RemoveNodeResponseOwnedView;
 #[doc(inline)]
+pub use self::__buffa::view::DrainNodeRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainNodeRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainNodeResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainNodeResponseOwnedView;
+#[doc(inline)]
 pub use self::__buffa::view::ClusterStatusRequestView;
 #[doc(inline)]
 pub use self::__buffa::view::ClusterStatusRequestOwnedView;
@@ -9887,6 +10991,14 @@ pub type OwnedRemoveNodeRequestView = ::buffa::view::OwnedView<
 ///Shorthand for `OwnedView<RemoveNodeResponseView<'static>>`.
 pub type OwnedRemoveNodeResponseView = ::buffa::view::OwnedView<
     __buffa::view::RemoveNodeResponseView<'static>,
+>;
+///Shorthand for `OwnedView<DrainNodeRequestView<'static>>`.
+pub type OwnedDrainNodeRequestView = ::buffa::view::OwnedView<
+    __buffa::view::DrainNodeRequestView<'static>,
+>;
+///Shorthand for `OwnedView<DrainNodeResponseView<'static>>`.
+pub type OwnedDrainNodeResponseView = ::buffa::view::OwnedView<
+    __buffa::view::DrainNodeResponseView<'static>,
 >;
 ///Shorthand for `OwnedView<ClusterStatusRequestView<'static>>`.
 pub type OwnedClusterStatusRequestView = ::buffa::view::OwnedView<
@@ -10120,6 +11232,38 @@ for ::buffa::view::OwnedView<__buffa::view::RemoveNodeResponseView<'static>> {
         )
     }
 }
+impl ::connectrpc::Encodable<DrainNodeResponse>
+for __buffa::view::DrainNodeResponseView<'_> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self, codec)
+    }
+}
+impl ::connectrpc::Encodable<DrainNodeResponse>
+for ::buffa::view::OwnedView<__buffa::view::DrainNodeResponseView<'static>> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self.reborrow(), codec)
+    }
+    /// An `OwnedView` still holds the buffer it was decoded from, so
+    /// its large fields can be handed to the response body by
+    /// reference count instead of copied. The bare view impl above
+    /// cannot do this: it has borrows but no buffer to name.
+    fn encode_segments(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::connectrpc::EncodedBody, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body_segments(
+            self.reborrow(),
+            self.bytes(),
+            codec,
+        )
+    }
+}
 impl ::connectrpc::Encodable<ClusterStatusResponse>
 for __buffa::view::ClusterStatusResponseView<'_> {
     fn encode(
@@ -10193,6 +11337,12 @@ pub const ADMIN_PURGE_REPOSITORY_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::
 /// Static [`Spec`](::connectrpc::Spec) for the `RemoveNode` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
 pub const ADMIN_REMOVE_NODE_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
         "/urd.admin.v1.Admin/RemoveNode",
+        ::connectrpc::StreamType::Unary,
+    )
+    .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
+/// Static [`Spec`](::connectrpc::Spec) for the `DrainNode` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
+pub const ADMIN_DRAIN_NODE_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
+        "/urd.admin.v1.Admin/DrainNode",
         ::connectrpc::StreamType::Unary,
     )
     .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
@@ -10403,6 +11553,29 @@ pub trait Admin: ::std::marker::Send + ::std::marker::Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 RemoveNodeResponse,
+            > + ::std::marker::Send + use<'a, Self>,
+        >,
+    > + ::std::marker::Send;
+    /// Drains a store node of the server's cluster: out of the placement, so that the store
+    /// nodes move what it holds to the new owners, after which it may be removed. Fails with
+    /// `failed_precondition` if the server runs no replica of the cluster's directory, and
+    /// `not_found` if the node is no member.
+    ///
+    /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
+    ///
+    /// `request` is borrowed from the request body and is valid for the
+    /// duration of the call; message fields are read directly on it
+    /// (zero-copy). The response cannot borrow from `request` — use
+    /// `.to_owned_message()` (or copy the specific fields) for anything
+    /// returned, stored, or moved into `tokio::spawn`.
+    fn drain_node<'a>(
+        &'a self,
+        ctx: ::connectrpc::RequestContext,
+        request: ::connectrpc::ServiceRequest<'_, DrainNodeRequest>,
+    ) -> impl ::std::future::Future<
+        Output = ::connectrpc::ServiceResult<
+            impl ::connectrpc::Encodable<
+                DrainNodeResponse,
             > + ::std::marker::Send + use<'a, Self>,
         >,
     > + ::std::marker::Send;
@@ -10637,6 +11810,31 @@ impl<S: Admin> AdminExt for S {
             .with_spec(ADMIN_REMOVE_NODE_SPEC)
             .route_view(
                 ADMIN_SERVICE_NAME,
+                "DrainNode",
+                {
+                    let svc = ::std::sync::Arc::clone(&self);
+                    ::connectrpc::view_handler_fn(move |
+                        ctx,
+                        req: ::buffa::view::OwnedView<
+                            __buffa::view::DrainNodeRequestView<'static>,
+                        >,
+                        format|
+                    {
+                        let svc = ::std::sync::Arc::clone(&svc);
+                        async move {
+                            let sreq = ::connectrpc::ServiceRequest::<
+                                DrainNodeRequest,
+                            >::from_parts(req.reborrow(), req.bytes());
+                            svc.drain_node(ctx, sreq)
+                                .await?
+                                .encode::<DrainNodeResponse>(format)
+                        }
+                    })
+                },
+            )
+            .with_spec(ADMIN_DRAIN_NODE_SPEC)
+            .route_view(
+                ADMIN_SERVICE_NAME,
                 "ClusterStatus",
                 {
                     let svc = ::std::sync::Arc::clone(&self);
@@ -10754,6 +11952,12 @@ impl<T: Admin> ::connectrpc::Dispatcher for AdminServer<T> {
                 ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(ADMIN_REMOVE_NODE_SPEC),
+                )
+            }
+            "DrainNode" => {
+                ::std::option::Option::Some(
+                    ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
+                        .with_spec(ADMIN_DRAIN_NODE_SPEC),
                 )
             }
             "ClusterStatus" => {
@@ -10900,6 +12104,22 @@ impl<T: Admin> ::connectrpc::Dispatcher for AdminServer<T> {
                         RemoveNodeRequest,
                     >::from_parts(&req, &body);
                     svc.remove_node(ctx, req).await?.encode::<RemoveNodeResponse>(format)
+                })
+            }
+            "DrainNode" => {
+                let svc = ::std::sync::Arc::clone(&self.inner);
+                ::std::boxed::Box::pin(async move {
+                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
+                        DrainNodeRequest,
+                    >(request.encoded()?, format)?;
+                    let req: __buffa::view::DrainNodeRequestView<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
+                        &body,
+                        ctx.decode_options(),
+                    )?;
+                    let req = ::connectrpc::ServiceRequest::<
+                        DrainNodeRequest,
+                    >::from_parts(&req, &body);
+                    svc.drain_node(ctx, req).await?.encode::<DrainNodeResponse>(format)
                 })
             }
             "ClusterStatus" => {
@@ -11332,6 +12552,42 @@ where
                 &self.transport,
                 &self.config,
                 ADMIN_REMOVE_NODE_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
+                request,
+                options,
+            )
+            .await
+    }
+    /// Call the DrainNode RPC. Sends a request to /urd.admin.v1.Admin/DrainNode.
+    pub async fn drain_node(
+        &self,
+        request: DrainNodeRequest,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::DrainNodeResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        self.drain_node_with_options(
+                request,
+                ::connectrpc::client::CallOptions::default(),
+            )
+            .await
+    }
+    /// Call the DrainNode RPC with explicit per-call options. Options override [`ClientConfig`](::connectrpc::client::ClientConfig) defaults.
+    pub async fn drain_node_with_options(
+        &self,
+        request: DrainNodeRequest,
+        options: ::connectrpc::client::CallOptions,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::DrainNodeResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        ::connectrpc::client::call_unary(
+                &self.transport,
+                &self.config,
+                ADMIN_DRAIN_NODE_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
                 request,
                 options,
             )
