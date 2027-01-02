@@ -407,7 +407,7 @@ use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::object::ObjectType;
 
 pub use activity::{Activity, BarrierDoing};
-pub use error::{CallError, OpenError};
+pub use error::{CallError, OpenError, is_damage};
 pub use layout::{
     FORMAT_DRAFT, FORMAT_FILE, FORMAT_MARK, INTENT_FILE, LOCK_FILE, META_DIR, OBJECTS_DIR,
 };
@@ -1054,6 +1054,77 @@ impl<E: Env> Local<E> {
     /// It fails every call once the repository is closed.
     pub fn meta(&self) -> &(impl MetaBackend + use<E>) {
         &self.inner.stores.meta
+    }
+
+    /// The ids of the objects of `ns` between `start` and `end`, in their order: at most
+    /// `limit` of them, with where to go on (see [`SegStore::ids`]). A namespace whose
+    /// store was never made holds none, and listing it makes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InTrash`] in a bubble in the trash; a failure if the store does not
+    /// open, or its index's store fails.
+    pub async fn ids_in(
+        &self,
+        ns: &Namespace,
+        start: std::ops::Bound<Hash>,
+        end: std::ops::Bound<Hash>,
+        limit: usize,
+    ) -> Result<urd_segstore::Listed, StoreError> {
+        match self.objects_of(ns).await? {
+            Some(objects) => objects
+                .store
+                .ids(start, end, limit)
+                .await
+                .map_err(|error| objects.failed(error)),
+            None => Ok(urd_segstore::Listed::default()),
+        }
+    }
+
+    /// Has the index of the store of `ns` take the entries of every object put in it before,
+    /// as [`SegStore::sync`] does. A put of an object the store holds past the index's mark
+    /// answers that it holds it, unchecked; one the index names is read and checked first,
+    /// and a copy that fails its checks replaced. So a caller that found a copy damaged
+    /// calls this before it puts the object again. In a namespace never made, nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InTrash`] in a bubble in the trash; a failure if the store stopped or
+    /// its disk fails.
+    pub async fn index_now(&self, ns: &Namespace) -> Result<(), StoreError> {
+        match self.objects_of(ns).await? {
+            Some(objects) => objects
+                .store
+                .sync()
+                .await
+                .map_err(|error| objects.failed(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// The namespaces the repository holds live, in their order: the public one; each
+    /// region whose store's folder is in `regions/`, not set aside by a drop; and each
+    /// namespace of a bubble whose store's folder is in `bubbles/`, out of the trash. A
+    /// namespace dropped, in the trash or removed is not among them, even half way.
+    ///
+    /// # Errors
+    ///
+    /// A failure if a folder or the metadata store can't be read.
+    pub async fn namespaces(&self) -> Result<Vec<Namespace>, StoreError> {
+        self.check_open()?;
+        let stores = &self.inner.stores;
+        let mut live = vec![Namespace::Public];
+        live.extend(
+            stores
+                .regions
+                .live()
+                .await?
+                .into_iter()
+                .map(Namespace::Region),
+        );
+        live.extend(stores.bubbles.live().await?);
+        live.sort();
+        Ok(live)
     }
 
     /// Closes the repository, for every clone: answers the calls made before, closes both
