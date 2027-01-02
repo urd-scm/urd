@@ -46,6 +46,7 @@ mod process;
 mod public;
 mod regions;
 mod serve;
+mod shared_registry;
 mod speed;
 mod ssh_keygen;
 mod stop;
